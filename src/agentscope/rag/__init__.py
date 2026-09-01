@@ -32,6 +32,7 @@ from ._vdb import (
     ZvecStore,
 )
 from ._knowledge import KnowledgeBase
+from ._ragflow import RAGFlowConfig, RAGFlowKnowledge
 
 __all__ = [
     "ApproxTokenChunker",
@@ -57,4 +58,6 @@ __all__ = [
     "MongoDBStore",
     "RecursiveTokenChunker",
     "ZvecStore",
+    "RAGFlowConfig",
+    "RAGFlowKnowledge",
 ]
