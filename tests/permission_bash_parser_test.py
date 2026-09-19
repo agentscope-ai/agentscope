@@ -763,6 +763,38 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 result = self.parser.extract_file_paths(cmd)
                 self.assertEqual(result, expected)
 
+    async def test_quoted_and_expanded_redirection_targets(self) -> None:
+        """Extract paths across quoting, expansion, and descriptor forms."""
+        test_cases = [
+            ("echo x > ~/.zshrc", [("redirect", "~/.zshrc")]),
+            ('echo x > "~/.zshrc"', [("redirect", "~/.zshrc")]),
+            ("echo x > '$HOME/.zshrc'", [("redirect", "$HOME/.zshrc")]),
+            ("echo x > $HOME/.zshrc", [("redirect", "$HOME/.zshrc")]),
+            ('echo x > "$HOME/.zshrc"', [("redirect", "$HOME/.zshrc")]),
+            ("echo hi 2>errors.log", [("redirect", "errors.log")]),
+            ('echo hi 2>>"error log"', [("redirect", "error log")]),
+            ('echo 你好 > "运行.log"', [("redirect", "运行.log")]),
+            (
+                'echo hi > "build logs"/out.log',
+                [("redirect", "build logs/out.log")],
+            ),
+            ("echo hi > logs/'Q4'/out", [("redirect", "logs/Q4/out")]),
+            ("echo hi > 1 2>&1", [("redirect", "1")]),
+            ("echo hi 2>&-", []),
+            (
+                'ls > "file with spaces.log"',
+                [("redirect", "file with spaces.log")],
+            ),
+            (
+                'cat key > "~/.ssh/authorized_keys"',
+                [("redirect", "~/.ssh/authorized_keys")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
     async def test_compound_commands(self) -> None:
         """Test file path extraction from compound commands."""
         test_cases = [

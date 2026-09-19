@@ -357,13 +357,11 @@ class BashCommandParser:
             paths (`List[Tuple[str, str]]`):
                 List to append (command_name, path) tuples to
         """
-        # Check for redirections
         if node.type == "file_redirect":
-            # Extract the target file
-            for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    paths.append(("redirect", path.strip("'\"")))
+            path = self._redirect_path(node)
+            if path is not None:
+                paths.append(("redirect", path))
+
         # Check for commands
         if node.type == "command":
             # Extract command name and arguments
@@ -399,6 +397,33 @@ class BashCommandParser:
         # Recursively process children
         for child in node.children:
             self._extract_paths_from_node(child, paths)
+
+    @staticmethod
+    def _redirect_path(node: Node) -> Optional[str]:
+        """Read a redirect destination without evaluating shell expansions."""
+        target = node.child_by_field_name("destination")
+        if target is None:
+            return None
+        parts = (
+            target.named_children
+            if target.type == "concatenation"
+            else [target]
+        )
+        fragments = []
+        for part in parts:
+            text = part.text.decode("utf8")
+            if part.type in ("string", "raw_string"):
+                text = text[1:-1]
+            fragments.append(text)
+        path = "".join(fragments)
+        operator = target.prev_sibling
+        if (
+            operator is not None
+            and operator.type in ("<&", ">&")
+            and re.fullmatch(r"[0-9]+-?|-", path)
+        ):
+            return None
+        return path
 
     def _extract_paths_fallback(
         self,
