@@ -31,8 +31,12 @@ from ._vdb import (
     MongoDBStore,
     ZvecStore,
 )
-from ._knowledge import KnowledgeBase
-from ._ragflow import RAGFlowConfig, RAGFlowKnowledge
+from ._knowledge import KnowledgeBase, KnowledgeBaseBase
+from ._ragflow import (
+    RAGFlowConfig,
+    RAGFlowError,
+    RAGFlowKnowledgeBase,
+)
 
 __all__ = [
     "ApproxTokenChunker",
@@ -55,9 +59,11 @@ __all__ = [
     "VectorSearchResult",
     "QdrantStore",
     "KnowledgeBase",
+    "KnowledgeBaseBase",
     "MongoDBStore",
     "RecursiveTokenChunker",
     "ZvecStore",
     "RAGFlowConfig",
-    "RAGFlowKnowledge",
+    "RAGFlowError",
+    "RAGFlowKnowledgeBase",
 ]

@@ -29,6 +29,7 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
+from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -80,7 +81,38 @@ def _supports_prepared_writes(insert: _Result) -> _Result:
     return insert
 
 
-class KnowledgeBase:
+class KnowledgeBaseBase(ABC):
+    """Shared agent-facing contract for knowledge backends.
+
+    Backends only need to expose descriptive metadata and text retrieval to
+    participate in :class:`~agentscope.middleware.RAGMiddleware`.  Document
+    ingestion and storage management deliberately stay backend-specific:
+    AgentScope vector stores accept pre-built chunks, while managed services
+    such as RAGFlow accept source files.
+    """
+
+    name: str
+    """Agent-oriented knowledge base name."""
+
+    description: str
+    """Description used by agents to decide when to retrieve."""
+
+    def __init__(self, name: str, description: str) -> None:
+        """Initialize the shared descriptive fields."""
+        self.name = name
+        self.description = description
+
+    @abstractmethod
+    async def search(
+        self,
+        queries: list[str | TextBlock | DataBlock],
+        top_k: int = 5,
+        score_threshold: float | None = None,
+    ) -> list[VectorSearchResult]:
+        """Search the backend and return ranked chunks."""
+
+
+class KnowledgeBase(KnowledgeBaseBase):
     """Runtime handle for one knowledge base.
 
     Binds an embedding model and a vector-store collection together so
@@ -174,8 +206,7 @@ class KnowledgeBase:
         self._stored_dimensions = (
             dimensions if model_loader is not None else None
         )
-        self.name = name
-        self.description = description
+        super().__init__(name, description)
         self._embedding_model = embedding_model
         self._model_loader = model_loader
         self._model_lock = asyncio.Lock()
