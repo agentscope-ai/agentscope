@@ -629,8 +629,10 @@ class MCPClient(BaseModel):
         :class:`mcp.types.Tool` form, applying ``enable_tools`` and
         ``disable_tools`` filtering.
 
-        The full (unfiltered) tool list is cached on ``_cached_tools`` so
-        :meth:`get_tool` can resolve names that were filtered out as well.
+        All pages are fetched in the same session. The full (unfiltered)
+        tool list is cached on ``_cached_tools`` only after every page
+        succeeds, so :meth:`get_tool` can resolve filtered-out names too.
+        A failed fetch never caches a partial list.
 
         Returns:
             `list[mcp.types.Tool]`:
@@ -767,21 +769,43 @@ class MCPClient(BaseModel):
             if not self.is_stateful:
                 async with self._get_client_gen() as client:
                     generation = self._tool_list_generation
-                    res = await client.list_tools(cache_mode="refresh")
+                    tools = await self._list_all_tools(client)
             else:
                 self._validate_connection()
                 generation = self._tool_list_generation
-                res = await self._client.list_tools(cache_mode="refresh")
+                tools = await self._list_all_tools(self._client)
             if (
                 generation == self._tool_list_generation
                 and headers_generation == self._runtime_headers_generation
             ):
-                self._cached_tools = res.tools
-                return res.tools
+                self._cached_tools = tools
+                return tools
         raise RuntimeError(
             f"MCP {self.name!r} tool list changed during discovery; "
             "retry the lookup.",
         )
+
+    @staticmethod
+    async def _list_all_tools(client: SDKClient) -> list[mcp.types.Tool]:
+        """Fetch every tool page within one session.
+
+        Args:
+            client: The initialized MCP client to use for every page.
+
+        Returns:
+            The complete tool list in server order.
+        """
+        res = await client.list_tools(cache_mode="refresh")
+        tools = list(res.tools)
+        seen: set[str] = set()
+        while res.next_cursor is not None:
+            cursor = res.next_cursor
+            if cursor in seen:
+                raise RuntimeError("MCP tools/list repeated a cursor.")
+            seen.add(cursor)
+            res = await client.list_tools(cursor=cursor, cache_mode="refresh")
+            tools.extend(res.tools)
+        return tools
 
     async def list_tools(self) -> list[ToolBase]:
         """List available tools from the MCP server as wrapped
