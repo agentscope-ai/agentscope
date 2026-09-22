@@ -34,7 +34,6 @@ from ._vdb import (
 from ._knowledge import KnowledgeBase, KnowledgeBaseBase
 from ._ragflow import (
     RAGFlowConfig,
-    RAGFlowError,
     RAGFlowKnowledgeBase,
 )
 
@@ -64,6 +63,5 @@ __all__ = [
     "RecursiveTokenChunker",
     "ZvecStore",
     "RAGFlowConfig",
-    "RAGFlowError",
     "RAGFlowKnowledgeBase",
 ]
