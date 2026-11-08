@@ -872,8 +872,16 @@ async def get_session_status(
 # ----------------------------------------------------------------------
 
 _HEARTBEAT_INTERVAL_SECS = 30
+# Interval between SSE heartbeat comment frames (``:\n\n``).
 _SUBSCRIBE_TIMEOUT_SECS = 5.0
-# Interval between SSE heartbeat comment frames (``:\\n\\n``).
+_closing_feeders: set[asyncio.Task[None]] = set()
+
+
+def _feeder_closed(task: asyncio.Task[None]) -> None:
+    """Release a failed setup's feeder and observe any cleanup error."""
+    _closing_feeders.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 def _subscribe_session_events(
@@ -1224,7 +1232,7 @@ async def stream_session_events(
         ready = asyncio.Event()
         legacy_barrier = _LegacySessionBarrier(message_bus, events_key)
         flush: Callable[[], Awaitable[None]] = legacy_barrier.flush
-        queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        queue: asyncio.Queue[dict | Exception | None] = asyncio.Queue()
 
         replay = _SessionEventReplay(message_bus, events_key, after)
 
@@ -1247,6 +1255,8 @@ async def stream_session_events(
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if feeder_task in done and not flushing.done():
+                        if not feeder_task.cancelled() and feeder_task.exception() is not None:
+                            await feeder_task
                         return
                     if not done:
                         yield ": replay-pending\n\n" if notify else ":\n\n"
@@ -1262,6 +1272,8 @@ async def stream_session_events(
                 if item is None:
                     queue.put_nowait(None)
                     break
+                if isinstance(item, Exception):
+                    raise item
                 async for frame in replay.frames(item):
                     yield frame
             if last_id is not None and last_id in replay.pending:
@@ -1295,6 +1307,9 @@ async def stream_session_events(
                     await queue.put(evt)
             except asyncio.CancelledError:
                 pass
+            except Exception as error:
+                await queue.put(error)
+                raise
             finally:
                 await queue.put(None)
 
@@ -1302,14 +1317,20 @@ async def stream_session_events(
             _feeder(),
             name=f"sse-feeder:{session_id}",
         )
+        ready_task = asyncio.create_task(ready.wait())
 
         try:
             # Subscribe first, then replay. Events arriving across that
             # seam are present in both paths and deduplicated by entry id.
-            await asyncio.wait_for(
-                ready.wait(),
+            done, _ = await asyncio.wait(
+                {ready_task, feeder_task},
                 timeout=_SUBSCRIBE_TIMEOUT_SECS,
+                return_when=asyncio.FIRST_COMPLETED,
             )
+            if not ready.is_set():
+                if feeder_task in done:
+                    await feeder_task
+                raise TimeoutError("Timed out waiting for the bus subscription")
             await replay.read_initial()
             if validate_history:
                 history = await replay.history_status(session_id)
@@ -1375,6 +1396,8 @@ async def stream_session_events(
                     continue
                 if item is None:
                     break
+                if isinstance(item, Exception):
+                    raise item
                 async for frame in replay.frames(item):
                     yield frame
         except _SessionHistoryGap:
@@ -1389,11 +1412,14 @@ async def stream_session_events(
             # Close without advancing past unconfirmed live events.
             return
         finally:
-            feeder_task.cancel()
+            ready_task.cancel()
             try:
-                await feeder_task
+                await ready_task
             except asyncio.CancelledError:
                 pass
+            _closing_feeders.add(feeder_task)
+            feeder_task.add_done_callback(_feeder_closed)
+            feeder_task.cancel()
 
     return StreamingResponse(
         _sse_generator(),
