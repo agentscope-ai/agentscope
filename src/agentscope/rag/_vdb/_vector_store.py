@@ -21,6 +21,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
+import json
 from typing import Any, Awaitable, Callable, Self
 
 from pydantic import BaseModel, Field
@@ -50,6 +51,32 @@ async def _rollback_collection(
             cancellation = exc
     if cancellation is not None:
         raise cancellation
+
+
+def _record_identity_key(
+    record: "VectorRecord",
+    metadata_filter: dict[str, Any] | None = None,
+) -> str:
+    """Build a collision-free identity key for a vector record.
+
+    When ``metadata_filter`` is omitted or empty, returns the legacy
+    ``f"{record.document_id}\\0{record.chunk.chunk_index}"`` string so
+    unscoped collection IDs remain unchanged. When a non-empty scope
+    filter is supplied, appends a NUL delimiter and the canonical JSON
+    encoding of the filter so scoped ``KnowledgeBase`` instances sharing
+    a collection do not overwrite each other's chunks when ``document_id``
+    overlaps.
+    """
+    base_key = f"{record.document_id}\0{record.chunk.chunk_index}"
+    if not metadata_filter:
+        return base_key
+    scope_key = json.dumps(
+        metadata_filter,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return f"{base_key}\0{scope_key}"
 
 
 class VectorRecord(BaseModel):
@@ -257,6 +284,7 @@ class VectorStoreBase(ABC):
         self,
         collection: str,
         records: list[VectorRecord],
+        metadata_filter: dict[str, Any] | None = None,
     ) -> None:
         """Insert records into a collection.
 
@@ -266,6 +294,10 @@ class VectorStoreBase(ABC):
             records (`list[VectorRecord]`):
                 The records to insert (each carrying a
                 :class:`Chunk` and its embedding vector).
+            metadata_filter (`dict[str, Any] | None`, optional):
+                Optional scope filter to include in deterministic record ID
+                derivation so scoped ``KnowledgeBase`` instances sharing a
+                collection do not overwrite another scope's records.
         """
 
     @abstractmethod
