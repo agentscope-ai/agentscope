@@ -382,6 +382,7 @@ class KnowledgeBase:
                 vector=vector,
                 document_id=document_id,
                 chunk=chunk,
+                scope=self._metadata_filter,
             )
             for vector, chunk in zip(response.embeddings, chunks)
         ]
@@ -404,14 +405,7 @@ class KnowledgeBase:
                     self._collection,
                     exc,
                 )
-        if self._metadata_filter:
-            await self._vector_store.insert(
-                self._collection,
-                records,
-                metadata_filter=self._metadata_filter,
-            )
-        else:
-            await self._vector_store.insert(self._collection, records)
+        await self._vector_store.insert(self._collection, records)
         return document_id
 
     async def delete_document(self, document_id: str) -> None:
