@@ -1339,6 +1339,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
                             decision.behavior,
                             PermissionBehavior.ALLOW,
                         )
+
     async def test_equivalent_dangerous_commands_not_bypassed_by_allow_rule(
         self,
     ) -> None:
