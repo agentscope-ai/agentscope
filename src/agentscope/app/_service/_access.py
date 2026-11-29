@@ -384,7 +384,11 @@ class ResourceAccessService:
             # "team"`` agents, and we want a single call site.
             return self._build_view(own, viewer_id, True)
 
-        for ref in await self._list_refs(viewer_id, resource_kind):
+        for ref in await self._resolve_refs(
+            viewer_id,
+            resource_kind,
+            resource_id,
+        ):
             if ref.resource_id != resource_id:
                 continue
             record = await self._get_owned(
@@ -423,7 +427,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.CREDENTIAL):
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.CREDENTIAL,
+            credential_id,
+        ):
             if ref.resource_id != credential_id:
                 continue
             record = await self._storage.get_credential(
@@ -466,7 +474,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.AGENT):
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.AGENT,
+            agent_id,
+        ):
             if ref.resource_id != agent_id:
                 continue
             record = await self._storage.get_agent(
@@ -492,9 +504,10 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(
+        for ref in await self._resolve_refs(
             viewer_id,
             ResourceKind.KNOWLEDGE_BASE,
+            knowledge_base_id,
         ):
             if ref.resource_id != knowledge_base_id:
                 continue
@@ -539,7 +552,7 @@ class ResourceAccessService:
         if own is not None:
             return viewer_id, own
 
-        for ref in await self._list_refs(viewer_id, kind):
+        for ref in await self._resolve_refs(viewer_id, kind, resource_id):
             if ref.resource_id != resource_id:
                 continue
             record = await self._get_owned(
@@ -608,6 +621,25 @@ class ResourceAccessService:
         return KnowledgeBaseView.model_validate(
             {**record.model_dump(), "editable": editable},
         )
+
+    async def _resolve_refs(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        resource_id: str,
+    ) -> list[ResourceRef]:
+        """Resolve authorized candidates, rejecting mismatched kind/id."""
+        refs = await self._policy.resolve_accessible(
+            viewer_id,
+            kind,
+            resource_id,
+            self._storage,
+        )
+        return [
+            ref
+            for ref in refs
+            if ref.kind == kind and ref.resource_id == resource_id
+        ]
 
     async def _list_refs(
         self,

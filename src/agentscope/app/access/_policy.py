@@ -111,6 +111,41 @@ class ResourceAccessPolicyBase(ABC):
             references.
         """
 
+    async def resolve_accessible(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        resource_id: str,
+        storage: StorageBase,
+    ) -> list[ResourceRef]:
+        """Resolve authorized cross-owner references for one resource id.
+
+        Override this hook for indexed IAM or a known preset owner without
+        enumerating every share. Return no refs when hidden. Multiple owners
+        may use the same id; order candidates by preference so a missing
+        record can fall through to the next candidate. Returned references
+        must already be authorized for this viewer, including READ for EDIT.
+
+        The compatibility default filters :meth:`list_accessible`. Owner
+        records are resolved by the service before consulting the policy.
+        List endpoints continue to use :meth:`list_accessible`.
+
+        Args:
+            viewer_id: The current viewer.
+            kind: The requested resource kind.
+            resource_id: The requested id, with an as-yet unknown owner.
+            storage: Owner-scoped storage for read-only policy lookups.
+
+        Returns:
+            Authorized candidates for this exact kind and id.
+        """
+        refs = await self.list_accessible(viewer_id, kind, storage)
+        return [
+            ref
+            for ref in refs
+            if ref.kind == kind and ref.resource_id == resource_id
+        ]
+
     async def can_edit(
         self,
         viewer_id: str,
