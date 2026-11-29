@@ -256,6 +256,19 @@ class TestResult:
 # ---------------------------------------------------------------------------
 
 
+def _captured_env() -> dict[str, str]:
+    """Return the environment for a captured example run.
+
+    Examples print arbitrary Unicode (``25°C``, Chinese text, emoji). Captured
+    output is decoded as UTF-8 here, so the child is told to write UTF-8
+    regardless of the host locale. Verbose runs stream to the terminal and keep
+    the terminal's own encoding.
+    """
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def run_script(
     script_path: Path,
     timeout: int,
@@ -283,6 +296,8 @@ def run_script(
                 timeout=timeout,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                env=_captured_env(),
                 check=False,
             )
             captured = (result.stdout or "") + (result.stderr or "")
