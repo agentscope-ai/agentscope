@@ -22,6 +22,7 @@ from typing import (
     Type,
 )
 
+import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
@@ -796,15 +797,17 @@ class Agent:
 
         apply_task = asyncio.create_task(_apply_change())
         cancellation: asyncio.CancelledError | None = None
-        while True:
-            try:
-                await asyncio.shield(apply_task)
-                break
-            except asyncio.CancelledError as error:
-                if apply_task.cancelled():
-                    raise
-                # A later interrupt must not cancel post-offload cleanup.
-                cancellation = error
+        with anyio.CancelScope() as scope:
+            while True:
+                try:
+                    await asyncio.shield(apply_task)
+                    break
+                except asyncio.CancelledError as error:
+                    if apply_task.cancelled():
+                        raise
+                    cancellation = error
+                    # An outer cancel scope would cancel every later await.
+                    scope.shield = True
         if cancellation is not None:
             raise cancellation
 

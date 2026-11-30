@@ -13,6 +13,7 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+import anyio
 from utils import MockModel, AnyString
 
 from agentscope.model import ChatResponse, ChatUsage, StructuredResponse
@@ -2942,6 +2943,45 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
         self.assertIn("sessions/123/context.jsonl", agent.state.summary)
         self.assertNotIn("1", [msg.id for msg in agent.state.context])
+
+    async def test_cancel_scope_waits_for_compression_without_spinning(
+        self,
+    ) -> None:
+        """One scope cancellation should suspend until cleanup finishes."""
+        agent, _ = _make_failing_compression_agent(
+            offloader=FixedPathOffloader(),
+        )
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def clear_cache(_messages: list[Msg]) -> None:
+            cleanup_started.set()
+            await release_cleanup.wait()
+
+        async def compress(*, task_status: anyio.abc.TaskStatus) -> None:
+            task_status.started(asyncio.current_task())
+            with self.assertRaises(asyncio.CancelledError):
+                await agent.compress_context()
+            self.assertIn("sessions/123/context.jsonl", agent.state.summary)
+            self.assertEqual(
+                [msg.id for msg in agent.state.context],
+                ["2", "3"],
+            )
+
+        with patch.object(agent, "_clear_unreserved_read_cache", clear_cache):
+            async with anyio.create_task_group() as group:
+                worker = await group.start(compress)
+                try:
+                    await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+                    group.cancel_scope.cancel()
+                    with anyio.CancelScope(shield=True):
+                        # Allow repeated cancellation deliveries while the
+                        # update is paused, independent of wall-clock time.
+                        for _ in range(12):
+                            await asyncio.sleep(0)
+                        self.assertLessEqual(worker.cancelling(), 1)
+                finally:
+                    release_cleanup.set()
 
     async def test_offload_reminder_is_not_duplicated(self) -> None:
         """Repeated fallback preserves one reminder for a stable path."""
