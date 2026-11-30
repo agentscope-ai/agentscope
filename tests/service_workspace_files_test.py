@@ -2127,7 +2127,11 @@ class WorkspaceEditorLocalPathTests(_WorkspaceTextFixture):
         backend = LocalBackend()
         path = "/sandbox/中文 $(echo bad) #%.txt\n"
         paths = ["/sandbox", path]
-        with patch.object(
+        # The mock speaks POSIX sandbox paths, while a host-local backend on
+        # Windows validates them with ntpath, and since Python 3.13
+        # ntpath.isabs("/sandbox") is False. Pin the case to posixpath, the
+        # same way test_remote_path_frame_survives_merged_stderr does.
+        with patch.object(backend, "_path_module", posixpath), patch.object(
             backend,
             "exec_shell",
             AsyncMock(
