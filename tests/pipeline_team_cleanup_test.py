@@ -45,8 +45,66 @@ class FailingMemberModel(MockModel):
         raise self.error
 
 
+class RepeatedCancellationTool(SlowTool):
+    """Pause cleanup so a second cancellation can be delivered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cleaning = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cleaned = asyncio.Event()
+
+    async def call(self) -> ToolChunk:
+        """Wait for cancellation, then complete asynchronous cleanup."""
+        try:
+            return await super().call()
+        finally:
+            self.cleaning.set()
+            await self.release.wait()
+            self.cleaned.set()
+
+
 class TeamCleanupTest(IsolatedAsyncioTestCase):
     """A failing member must not leave sibling tool executions alive."""
+
+    async def test_repeated_cancellation_joins_member_cleanup(self) -> None:
+        """A second cancellation must not interrupt a member's cleanup."""
+        tool = RepeatedCancellationTool()
+        member = _agent("worker", [tool])
+        member.model.set_responses([_tool_call("slow", "{}", "slow_tool")])
+        leader = _agent("leader")
+        leader.model.set_responses(
+            [
+                _tool_call("assign", '{"member":"worker","prompt":"go"}'),
+                _text("done"),
+            ],
+        )
+        pipeline = TeamPipeline(
+            leader,
+            [TeamMember(agent=member, description="worker")],
+        )
+
+        async def consume() -> None:
+            async for _ in pipeline.reply_stream(
+                UserMsg(name="user", content="go"),
+            ):
+                pass
+
+        task = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(tool.started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.wait_for(tool.cleaning.wait(), timeout=5)
+            task.cancel()
+            tool.release.set()
+            await asyncio.wait_for(task, timeout=5)
+            self.assertTrue(tool.cleaned.is_set())
+            self.assertFalse(
+                leader.state.has_awaiting_tool_calls(leader.name),
+            )
+        finally:
+            tool.release.set()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_model_failure_joins_all_siblings(self) -> None:
         """Preserve the original failure after every sibling has cleaned up.
