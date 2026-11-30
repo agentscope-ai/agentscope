@@ -280,6 +280,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 message_bus=message_bus,
                 resource_access_service=resource_access_service,
                 chunkers=app.state.knowledge_chunkers,
+                enable_chunker_updates=app.state.enable_chunker_updates,
             )
 
         app.state.knowledge_base_service = knowledge_base_service

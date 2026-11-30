@@ -28,7 +28,10 @@ from pydantic import ValidationError
 
 from ..access import ResourceKind
 from ..message_bus import MessageBusKeys
-from ..rag.knowledge_base_manager._vector_slots import version_knowledge
+from ..rag.knowledge_base_manager._vector_slots import (
+    resolve_version_collection,
+    version_knowledge,
+)
 from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
@@ -49,6 +52,7 @@ from ._access import (
 from ._knowledge_reindex import (
     resume_knowledge_base_reindex,
     supports_index_publication,
+    supports_reindex_leases,
     validate_chunker_parameters,
 )
 
@@ -91,6 +95,8 @@ class KnowledgeBaseService:
         message_bus: "MessageBus",
         resource_access_service: "ResourceAccessService",
         chunkers: "list[type[ChunkerBase]] | None" = None,
+        *,
+        enable_chunker_updates: bool = False,
     ) -> None:
         """Initialize the service.
 
@@ -120,9 +126,13 @@ class KnowledgeBaseService:
                 The chunker classes users can choose from when creating
                 a knowledge base; used to validate ``chunker_config``.
                 Defaults to ``[ApproxTokenChunker]``.
+            enable_chunker_updates (`bool`):
+                Allow changing an existing KB's chunker after API cutover.
         """
+        self._enable_chunker_updates = enable_chunker_updates
         self._storage = storage
         self._manager = knowledge_base_manager
+        self._manager.message_bus = message_bus
         self._blob_store = blob_store
         self._bus = message_bus
         self._access = resource_access_service
@@ -353,6 +363,15 @@ class KnowledgeBaseService:
                 chunker_config,
             )
             if chunker_changed:
+                if not self._enable_chunker_updates:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        detail="Chunker updates are disabled.",
+                    )
+                self._upload_requires_new_worker(
+                    chunker_config,
+                    current.data.reindex_id,
+                )
                 if current.data.reindex_pending:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -410,7 +429,7 @@ class KnowledgeBaseService:
         if not supports_index_publication(self._storage):
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail="Storage cannot publish an index with a lease check.",
+                detail="Storage cannot safely isolate and publish a rebuild.",
             )
 
     async def _require_recoverable_reindex(self) -> None:
@@ -428,7 +447,7 @@ class KnowledgeBaseService:
         self,
         chunker_config: ChunkerConfig,
     ) -> ChunkerConfig:
-        """Validate and normalize the explicitly supplied parameters."""
+        """Validate the input while preserving the worker's wire format."""
         chunker_cls = self._chunkers_by_type.get(chunker_config.type)
         if chunker_cls is None:
             raise HTTPException(
@@ -439,7 +458,7 @@ class KnowledgeBaseService:
                 ),
             )
         try:
-            params = validate_chunker_parameters(
+            validate_chunker_parameters(
                 chunker_cls,
                 chunker_config.parameters,
             )
@@ -449,16 +468,7 @@ class KnowledgeBaseService:
                 detail=f"Invalid chunker parameters: {exc}",
             ) from exc
 
-        normalized = params.model_dump(
-            mode="json",
-            by_alias=True,
-            exclude_unset=True,
-            round_trip=True,
-        )
-        # A custom schema can have different input and serialization aliases.
-        if normalized.keys() != chunker_config.parameters.keys():
-            return chunker_config
-        return ChunkerConfig(type=chunker_config.type, parameters=normalized)
+        return chunker_config
 
     def _chunker_configs_match(
         self,
@@ -474,13 +484,43 @@ class KnowledgeBaseService:
         if chunker_cls is None:
             return False
         try:
-            current_parameters = chunker_cls.Parameters(**current.parameters)
-            requested_parameters = chunker_cls.Parameters(
-                **requested.parameters,
+            current_parameters = validate_chunker_parameters(
+                chunker_cls,
+                current.parameters,
+            )
+            requested_parameters = validate_chunker_parameters(
+                chunker_cls,
+                requested.parameters,
             )
         except (TypeError, ValueError, ValidationError):
             return False
         return current_parameters == requested_parameters
+
+    def _upload_requires_new_worker(
+        self,
+        config: ChunkerConfig | None,
+        reindex_id: str | None,
+    ) -> bool:
+        """Select a queue whose consumers can honor the saved configuration."""
+        capable = supports_reindex_leases(self._storage)
+        if reindex_id is None:
+            if config is None:
+                return False
+            registered = self._chunkers_by_type.get(config.type)
+            if registered is ApproxTokenChunker:
+                if not self._enable_chunker_updates:
+                    # Legacy workers can construct this built-in with the
+                    # saved parameters, but fall back on validation errors.
+                    self._validate_chunker_config(config)
+                    return False
+                if not capable and self._chunker_configs_match(None, config):
+                    return False
+        if capable:
+            return True
+        raise HTTPException(
+            status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Storage cannot reserve uploads for this chunker.",
+        )
 
     def _default_chunker_config(self) -> ChunkerConfig:
         """Build the configured default chunker payload."""
@@ -623,6 +663,12 @@ class KnowledgeBaseService:
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail="The knowledge base no longer exists.",
                     )
+                record.data.requires_configured_chunker = (
+                    self._upload_requires_new_worker(
+                        knowledge_base.data.chunker_config,
+                        knowledge_base.data.reindex_id,
+                    )
+                )
                 batch = knowledge_base.data.reindex_id
                 if (
                     batch
@@ -640,6 +686,7 @@ class KnowledgeBaseService:
                     user_id=owner_id,
                     knowledge_base_id=knowledge_base_id,
                     document_id=document_id,
+                    requires_new_worker=stored.data.requires_new_worker,
                 )
         except (Exception, asyncio.CancelledError):
             # Include cancellation while waiting for the KB lock. Keep
@@ -994,6 +1041,12 @@ class KnowledgeBaseService:
             )
             if kb is None:
                 raise HTTPException(404, detail="Knowledge base not found.")
+            doc.data.requires_configured_chunker = (
+                self._upload_requires_new_worker(
+                    kb.data.chunker_config,
+                    kb.data.reindex_id,
+                )
+            )
             if doc.data.reindex_id is not None:
                 self._require_index_publication()
             if supports_index_publication(self._storage):
@@ -1009,6 +1062,7 @@ class KnowledgeBaseService:
                 user_id=owner,
                 knowledge_base_id=knowledge_base_id,
                 document_id=document_id,
+                requires_new_worker=doc.data.requires_new_worker,
             )
             return doc
 
@@ -1099,10 +1153,23 @@ class KnowledgeBaseService:
                 await self._storage.upsert_knowledge_base(owner_id, kb)
             if record.data.owns_legacy_alias:
                 primary_ids.append(f"~{document_id}")
-        for target, ids in (
-            (version_knowledge(knowledge), [document_id]),
-            (knowledge, primary_ids),
-        ):
+        targets = [(knowledge, primary_ids)]
+        kb = await self._storage.get_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
+        if kb:
+            name = await resolve_version_collection(
+                knowledge,
+                self._storage,
+                kb,
+            )
+            if name:
+                targets.insert(
+                    0,
+                    (version_knowledge(knowledge, name), [document_id]),
+                )
+        for target, ids in targets:
             store = target.vector_store
             if not await store.has_collection(target.collection):
                 continue

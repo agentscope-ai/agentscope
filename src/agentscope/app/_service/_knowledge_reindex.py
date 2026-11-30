@@ -43,9 +43,26 @@ def status_update_keywords(storage: "StorageBase") -> set[str]:
     }
 
 
+def supports_reindex_leases(storage: "StorageBase") -> bool:
+    """A compatible store fences rebuilds unless the claimant opts in."""
+    try:
+        parameter = inspect.signature(
+            storage.acquire_knowledge_document_lease,
+        ).parameters.get("allow_reindex")
+        return parameter is not None and parameter.kind in (
+            parameter.POSITIONAL_OR_KEYWORD,
+            parameter.KEYWORD_ONLY,
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def supports_index_publication(storage: "StorageBase") -> bool:
     """Publishing a replacement requires both fields in the same write."""
-    return {"expected_lease_token", "alternate_index"}.issubset(
+    return supports_reindex_leases(storage) and {
+        "expected_lease_token",
+        "alternate_index",
+    }.issubset(
         status_update_keywords(storage),
     )
 
@@ -67,9 +84,11 @@ async def resume_knowledge_base_reindex(
     # Without a batch ID there is no dispatch to resume. Legacy writers
     # could only start empty batches, independent of later uploads.
     batch = record.data.reindex_id
-    if batch is None or not supports_index_publication(storage):
+    if batch is None:
         record.data.reindex_pending = False
         return await storage.upsert_knowledge_base(record.user_id, record)
+    if not supports_index_publication(storage):
+        return record
     documents = await storage.list_knowledge_documents(
         record.user_id,
         record.id,
@@ -89,6 +108,7 @@ async def resume_knowledge_base_reindex(
                 user_id=record.user_id,
                 knowledge_base_id=record.id,
                 document_id=document.id,
+                requires_new_worker=True,
             )
     record.data.reindex_pending = False
     return await storage.upsert_knowledge_base(record.user_id, record)

@@ -1905,6 +1905,8 @@ async def enqueue_index_task(
     user_id: str,
     knowledge_base_id: str,
     document_id: str,
+    *,
+    requires_new_worker: bool = False,
 ) -> None:
     """Enqueue a knowledge-document indexing task and signal consumers.
 
@@ -1928,9 +1930,13 @@ async def enqueue_index_task(
             The parent knowledge base id.
         document_id (`str`):
             The document id to index.
+        requires_new_worker (`bool`):
+            Route strict chunking and rebuilds to compatible workers.
     """
     await bus.queue_push(
-        MessageBusKeys.index_tasks_queue(),
+        MessageBusKeys.reindex_tasks_queue()
+        if requires_new_worker
+        else MessageBusKeys.index_tasks_queue(),
         {
             "user_id": user_id,
             "knowledge_base_id": knowledge_base_id,

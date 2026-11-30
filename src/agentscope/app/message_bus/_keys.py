@@ -560,6 +560,11 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         return cls._INDEX_TASKS_QUEUE
 
     @classmethod
+    def reindex_tasks_queue(cls) -> str:
+        """Rebuilds and strict uploads that require upgraded consumers."""
+        return "agentscope:index:rebuilds"
+
+    @classmethod
     def index_tasks_signal(cls) -> str:
         """Shared pub/sub channel that nudges every running index-task
         consumer to drain the queue.

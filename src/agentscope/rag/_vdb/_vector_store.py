@@ -325,7 +325,7 @@ async def _eligible_window(
     top_k: int,
     excluded: set[str],
     max_limit: int | None,
-    metadata_filter: dict | None = None,
+    matches: Callable[[Chunk], bool] | None = None,
     first_hits: list[VectorSearchResult] | None = None,
 ) -> tuple[list[VectorSearchResult], int]:
     """Grow the caller's ranked window until enough eligible hits remain."""
@@ -337,10 +337,7 @@ async def _eligible_window(
             hit
             for hit in hits
             if hit.document_id not in excluded
-            and (
-                not metadata_filter
-                or metadata_filter.items() <= hit.chunk.metadata.items()
-            )
+            and (matches is None or matches(hit.chunk))
         ]
         if len(visible) >= top_k or len(hits) < limit or limit == max_limit:
             return visible[:top_k], len(hits)
@@ -460,7 +457,19 @@ class _StoreQuery:
                 resolved = query.argument("metadata_filter") or {}
                 merged = {**resolved, **(scope or {})}
                 if not resolved.items() <= merged.items():
-                    return []
+
+                    async def read(limit: int) -> list:
+                        return await query.window(target, limit, merged, omit)
+
+                    hits, _ = await _eligible_window(
+                        read,
+                        query.argument("top_k"),
+                        omit,
+                        # pylint: disable-next=protected-access
+                        self.store._max_search_limit,
+                        self.store.staged_metadata_matcher(resolved),
+                    )
+                    return hits
                 return await query.window(
                     target,
                     query.argument("top_k"),
@@ -485,7 +494,7 @@ class _StoreQuery:
             omit,
             # pylint: disable-next=protected-access
             self.store._max_search_limit,
-            scope,
+            self.store.staged_metadata_matcher(scope) if scope else None,
             first_hits,
         )
         return hits

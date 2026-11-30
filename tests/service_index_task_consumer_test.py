@@ -304,7 +304,7 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
         bus = _FakeBus()
         worker = _RecordingWorker()
         await bus.queue_push(
-            MessageBusKeys.index_tasks_queue(),
+            MessageBusKeys.reindex_tasks_queue(),
             {
                 "user_id": "u",
                 "knowledge_base_id": "kb",

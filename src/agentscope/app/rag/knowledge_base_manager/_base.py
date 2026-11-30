@@ -27,6 +27,7 @@ from ._published_knowledge import PublishedKnowledge
 
 if TYPE_CHECKING:
     from types import TracebackType
+    from ...message_bus import MessageBus
 
     from ...storage import (
         ChunkerConfig,
@@ -65,6 +66,7 @@ class KnowledgeBaseManagerBase(ABC):
         """
         self._storage = storage
         self._vector_store = vector_store
+        self.message_bus: "MessageBus | None" = None
 
     # ------------------------------------------------------------------
     # Lifecycle hooks
@@ -268,7 +270,7 @@ class KnowledgeBaseManagerBase(ABC):
 
         1. authorise the call by looking the record up first;
         2. remove the KB's scope from its primary collection and its
-           companion ``<collection>_versions`` when present;
+           recorded companion when present;
         3. remove the :class:`KnowledgeBaseRecord` from storage.
 
         Args:
@@ -312,6 +314,7 @@ class KnowledgeBaseManagerBase(ABC):
             self._storage,
             user_id,
             knowledge_base_id,
+            self.message_bus,
         )
 
     @abstractmethod

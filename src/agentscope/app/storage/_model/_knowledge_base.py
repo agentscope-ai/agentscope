@@ -87,11 +87,32 @@ class KnowledgeBaseData(BaseModel):
     reindex_id: str | None = None
     """Latest chunker-change batch, shared with its document records."""
 
+    version_collection_name: str | None = None
+    """Physical companion reserved by the hosted indexing service."""
+
+    owns_version_collection: bool = False
+    """Whether the entire companion may be dropped when deleting this KB."""
+
     reindex_pending: bool = False
     """Whether documents still need to be dispatched for this batch."""
 
     retired_vector_aliases: set[str] = Field(default_factory=set)
     """Ambiguous legacy IDs kept out of reads after their upload is gone."""
+
+    def restore_dispatch(
+        self,
+        reindex_id: str | None,
+        reindex_pending: bool,
+        chunker_config: dict | None,
+    ) -> None:
+        """Restore the batch target after reading a legacy KB payload."""
+        self.reindex_id = reindex_id
+        self.reindex_pending = reindex_pending
+        self.chunker_config = (
+            ChunkerConfig.model_validate(chunker_config)
+            if chunker_config is not None
+            else None
+        )
 
 
 class KnowledgeBaseRecord(_RecordBase):

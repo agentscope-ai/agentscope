@@ -24,10 +24,13 @@ its own. They exist to be queried and indexed, never to be read back.
 Both functions are dialect-agnostic — they only touch pydantic and
 plain Python dicts.  All dialect specifics live in :mod:`_storage`.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, TypeVar
 
+from ._tables import KnowledgeBaseRow
+from .._model._knowledge_base import KnowledgeBaseRecord
 from .._model._base import _RecordBase
+from .._model._knowledge_document import KnowledgeDocumentRecord
 
 if TYPE_CHECKING:
     from ._tables import _JsonRecordMixin
@@ -73,6 +76,16 @@ def _from_record(
             column together carry every field of the record with no
             duplication.
     """
+    if (
+        isinstance(record, KnowledgeDocumentRecord)
+        and record.data.requires_new_worker
+    ):
+        if record.lease_expires_at and record.lease_expires_at.tzinfo:
+            deadline = record.lease_expires_at.astimezone(timezone.utc)
+            record = record.model_copy(
+                update={"lease_expires_at": deadline.replace(tzinfo=None)},
+            )
+        record = record.for_storage()
     dump = record.model_dump(mode="json")
     for field in _ENVELOPE_FIELDS:
         dump.pop(field, None)
@@ -134,4 +147,17 @@ def _to_record(
     if roots and not roots & obj.keys():
         for column in paths:
             obj[column] = getattr(row, column)
-    return record_cls.model_validate(obj)
+    record = record_cls.model_validate(obj)
+    if isinstance(row, KnowledgeBaseRow):
+        assert isinstance(record, KnowledgeBaseRecord)
+        if row.dispatch is not None:
+            record.data.restore_dispatch(
+                row.dispatch.batch_id,
+                row.dispatch.pending,
+                row.dispatch.chunker_config,
+            )
+        if row.vector_binding is not None:
+            binding = row.vector_binding
+            record.data.version_collection_name = binding.collection_name
+            record.data.owns_version_collection = binding.owned
+    return record

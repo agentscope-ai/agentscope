@@ -126,6 +126,7 @@ def create_app(
     mcp_hubs: list[MCPHubBase] | None = None,
     skill_hubs: list[SkillHubBase] | None = None,
     *,
+    enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
     extra_credentials: list[Type[CredentialBase]] | None = None,
@@ -220,6 +221,9 @@ def create_app(
             :class:`~agentscope.app.rag.blob_store.LocalBlobStore`
             rooted at ``./blobs``.  Its lifecycle (``__aenter__`` /
             ``__aexit__``) is managed by the app lifespan.
+        enable_chunker_updates (`bool`, defaults to ``False``):
+            Allow changing an existing knowledge base's chunker. Enable
+            after every upload writer has switched to the upgraded API.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an
@@ -435,6 +439,7 @@ def create_app(
         app.state.knowledge_parsers = knowledge_parsers
         app.state.knowledge_chunkers = knowledge_chunkers
         app.state.blob_store = blob_store
+    app.state.enable_chunker_updates = enable_chunker_updates
     app.state.enable_index_worker = (
         enable_index_worker and knowledge_base_manager is not None
     )

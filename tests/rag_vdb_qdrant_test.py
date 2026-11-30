@@ -375,6 +375,11 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
                         ),
                     )
                     storage = AsyncMock()
+                    storage.get_knowledge_base.return_value = SimpleNamespace(
+                        data=SimpleNamespace(
+                            version_collection_name=versions.collection,
+                        ),
+                    )
                     storage.get_knowledge_vector_ownership.return_value = (
                         set(),
                         set(),

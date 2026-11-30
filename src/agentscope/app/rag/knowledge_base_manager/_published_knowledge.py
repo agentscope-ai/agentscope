@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Resolve hosted document IDs to their last fully published vectors."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -11,15 +12,18 @@ from ....rag import KnowledgeBase
 from ....rag._knowledge import _use_vector_search
 from ....rag._vdb import DocumentSummary, QdrantStore, VectorSearchResult
 from ....rag._vdb._vector_store import (
+    _eligible_window,
     _observe_store_searches,
     _RankStages,
     _ReadHits,
     _ReadWindow,
     _StoreQuery,
 )
-from ._vector_slots import version_knowledge
+from ._vector_slots import resolve_version_collection, version_knowledge
+from ...message_bus import MessageBusKeys
 
 if TYPE_CHECKING:
+    from ...message_bus import MessageBus
     from ....rag import Chunk
     from ...storage import KnowledgeDocumentRecord, StorageBase
 
@@ -159,6 +163,7 @@ class PublishedKnowledge(KnowledgeBase):
         storage: "StorageBase",
         user_id: str,
         knowledge_base_id: str,
+        message_bus: "MessageBus | None" = None,
     ) -> None:
         """Keep the runtime scope and resolve versions on each read."""
         super().__init__(
@@ -172,8 +177,30 @@ class PublishedKnowledge(KnowledgeBase):
         self._storage = storage
         self._owner = user_id
         self._kb_id = knowledge_base_id
+        self._bus = message_bus
         self._primary = knowledge
         self._versions = version_knowledge(knowledge)
+        self._version_address_known = False
+
+    async def _resolve_versions(self, *, allocate: bool = False) -> bool:
+        """Follow the persisted allocation, including on long-lived handles."""
+        if self._version_address_known:
+            return True
+        kb = await self._storage.get_knowledge_base(self._owner, self._kb_id)
+        if kb is None:
+            return False
+        name = await resolve_version_collection(
+            self._primary,
+            self._storage,
+            kb,
+            allocate=allocate,
+        )
+        if name and name != self._versions.collection:
+            self._versions = version_knowledge(self._primary, name)
+        self._version_address_known = (
+            kb.data.version_collection_name is not None
+        )
+        return name is not None
 
     @property
     def primary(self) -> KnowledgeBase:
@@ -187,6 +214,7 @@ class PublishedKnowledge(KnowledgeBase):
         score_threshold: float | None = None,
     ) -> list[VectorSearchResult]:
         """Let the selected handle rank candidates from the published slots."""
+        await self._resolve_versions()
         search = self._primary.search
         native_ranker = (
             isinstance(self.vector_store, QdrantStore)
@@ -230,12 +258,7 @@ class PublishedKnowledge(KnowledgeBase):
                 )
             requested = query.argument("metadata_filter") or {}
             scope = self.metadata_filter or {}
-            if any(
-                requested[k] != scope[k]
-                for k in requested.keys() & scope.keys()
-            ):
-                return []
-            metadata_filter = {**scope, **requested} or None
+            metadata_filter = {**requested, **scope} or None
 
             async def publish(
                 limit: int,
@@ -248,6 +271,7 @@ class PublishedKnowledge(KnowledgeBase):
                     limit,
                     read_window=read_window,
                     metadata_filter=metadata_filter,
+                    requested_filter=requested,
                     observed=observed,
                 )
 
@@ -369,6 +393,9 @@ class PublishedKnowledge(KnowledgeBase):
             None,
         )
         prior = None
+        matches = self.vector_store.staged_metadata_matcher(
+            self.metadata_filter,
+        )
         while True:
             hits = await read()
             if not hits:
@@ -378,10 +405,7 @@ class PublishedKnowledge(KnowledgeBase):
             visible = []
             for hit in hits:
                 logical = view.visible_id(alternate, hit.document_id)
-                if logical is not None and (
-                    (self.metadata_filter or {}).items()
-                    <= hit.chunk.metadata.items()
-                ):
+                if logical is not None and matches(hit.chunk):
                     visible.append((logical, hit))
             if revision is not None:
                 stable = revision == (
@@ -419,6 +443,8 @@ class PublishedKnowledge(KnowledgeBase):
     async def _address(
         self,
         document_id: str,
+        *,
+        for_insert: bool = False,
     ) -> _DocumentAddress:
         view = await self._publications({document_id})
         if document_id in view.expired:
@@ -427,6 +453,8 @@ class PublishedKnowledge(KnowledgeBase):
         if record:
             data = record.data
             alternate = data.alternate_index and data.slot_layout != "legacy"
+            if alternate and not await self._resolve_versions():
+                return _DocumentAddress(None, document_id)
             return _DocumentAddress(
                 self._versions if alternate else self._primary,
                 data.vector_id(document_id),
@@ -434,6 +462,23 @@ class PublishedKnowledge(KnowledgeBase):
                 data.reindex_id,
             )
         if view.visible_id(True, document_id) is not None:
+            if not await self._resolve_versions():
+                if not for_insert:
+                    return _DocumentAddress(None, document_id)
+                # SDK writes can be the first user of a legacy shadow slot.
+                lock = (
+                    self._bus.acquire_lock(
+                        MessageBusKeys.knowledge_base_mutation_lock(
+                            self._owner,
+                            self._kb_id,
+                        ),
+                    )
+                    if self._bus
+                    else nullcontext()
+                )
+                async with lock:
+                    if not await self._resolve_versions(allocate=True):
+                        return _DocumentAddress(None, document_id)
             return _DocumentAddress(self._versions, document_id)
         return _DocumentAddress(self._primary, document_id)
 
@@ -445,8 +490,35 @@ class PublishedKnowledge(KnowledgeBase):
         collections: set[bool],
         read_window: _ReadWindow | None,
         metadata_filter: dict | None,
+        requested_filter: dict | None,
     ) -> dict[bool, list[VectorSearchResult]]:
         """Fetch each collection's best hits with its own exclusions."""
+
+        async def eligible(collection: str, omit: set[str]) -> list:
+            assert read_window is not None
+
+            async def read(limit: int) -> list:
+                return await read_window(
+                    collection,
+                    limit,
+                    metadata_filter,
+                    omit,
+                )
+
+            matches = self.vector_store.staged_metadata_matcher(
+                metadata_filter,
+                requested_filter,
+            )
+            hits, _ = await _eligible_window(
+                read,
+                top_k,
+                omit,
+                # pylint: disable-next=protected-access
+                self.vector_store._max_search_limit,
+                matches,
+            )
+            return hits
+
         candidates = {}
         for alternate, handle in (
             (True, self._versions),
@@ -454,12 +526,16 @@ class PublishedKnowledge(KnowledgeBase):
         ):
             if alternate not in collections:
                 continue
-            if alternate and not await self.vector_store.has_collection(
-                handle.collection,
-            ):
+            if alternate and not await self._resolve_versions():
                 candidates[alternate] = []
                 continue
             if alternate:
+                handle = self._versions
+                if not await self.vector_store.has_collection(
+                    handle.collection,
+                ):
+                    candidates[alternate] = []
+                    continue
                 if not await self.vector_store.is_search_index_ready(
                     handle.collection,
                 ) and not await self._has_published_versions(metadata_filter):
@@ -468,19 +544,7 @@ class PublishedKnowledge(KnowledgeBase):
                 await handle.ensure_collection()
             omit = {key for lane, key in excluded if lane == alternate}
             if read_window is not None:
-                hits = await read_window(
-                    handle.collection,
-                    top_k,
-                    metadata_filter,
-                    omit,
-                )
-                if metadata_filter:
-                    hits = [
-                        hit
-                        for hit in hits
-                        if metadata_filter.items()
-                        <= hit.chunk.metadata.items()
-                    ]
+                hits = await eligible(handle.collection, omit)
             elif omit:
                 hits = await self.vector_store.search_excluding(
                     handle.collection,
@@ -567,6 +631,7 @@ class PublishedKnowledge(KnowledgeBase):
         *,
         read_window: _ReadWindow | None = None,
         metadata_filter: dict | None = None,
+        requested_filter: dict | None = None,
         observed: dict[tuple[bool, str], _Publications] | None = None,
     ) -> list[VectorSearchResult]:
         """Refill only windows that can still improve the published top-k."""
@@ -591,6 +656,7 @@ class PublishedKnowledge(KnowledgeBase):
                     self.metadata_filter
                     if read_window is None
                     else metadata_filter,
+                    requested_filter,
                 ),
             )
             candidates = [
@@ -717,7 +783,7 @@ class PublishedKnowledge(KnowledgeBase):
                 None,
                 document_metadata,
             )
-        address = await self._address(document_id)
+        address = await self._address(document_id, for_insert=True)
         if address.handle is None:
             raise ValueError(
                 f"Document ID {document_id!r} belongs to an expired upload.",
@@ -749,8 +815,11 @@ class PublishedKnowledge(KnowledgeBase):
             for alternate in collections:
                 if not alternate:
                     docs[False] = await self._primary.list_documents()
-                elif await self.vector_store.has_collection(
-                    self._versions.collection,
+                elif (
+                    await self._resolve_versions()
+                    and await self.vector_store.has_collection(
+                        self._versions.collection,
+                    )
                 ):
                     docs[True] = await self._versions.list_documents()
                 else:

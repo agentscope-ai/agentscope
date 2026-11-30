@@ -42,6 +42,7 @@ from agentscope.app.storage import (
     ChannelRecord,
     ChatModelConfig,
     EmbeddingModelConfig,
+    ChunkerConfig,
     KnowledgeBaseData,
     KnowledgeBaseRecord,
     KnowledgeDocumentData,
@@ -71,7 +72,7 @@ from agentscope.app.storage import (
     VoiceProfileData,
     VoiceProfileRecord,
 )
-from agentscope.app.storage._sql._tables import ChannelRow
+from agentscope.app.storage._sql._tables import ChannelRow, KnowledgeBaseRow
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.credential import DashScopeCredential
 from agentscope.mcp import HttpMCPConfig, MCPClient
@@ -1237,9 +1238,39 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         kb = _kb_record("user-1")
         kb.data.reindex_id = "batch-1"
         kb.data.reindex_pending = True
+        kb.data.chunker_config = ChunkerConfig(
+            type="custom",
+            parameters={"units": "2 tokens"},
+        )
         other = _kb_record("user-2")
         await self.storage.upsert_knowledge_base("user-1", kb)
         await self.storage.upsert_knowledge_base("user-2", other)
+        # Legacy SQL replaces the parent JSON while the queue is offline.
+        legacy = {
+            "data": kb.data.model_dump(
+                mode="json",
+                exclude={
+                    "reindex_id",
+                    "reindex_pending",
+                    "version_collection_name",
+                    "owns_version_collection",
+                    "retired_vector_aliases",
+                },
+            ),
+        }
+        legacy["data"].update(name="renamed", chunker_config=None)
+        async with self.storage._session() as session:
+            await session.execute(
+                sa.update(KnowledgeBaseRow)
+                .where(KnowledgeBaseRow.id == kb.id)
+                .values(payload=legacy),
+            )
+            await session.commit()
+        kb.data.name = "renamed"
+        self.assertEqual(
+            await self.storage.get_knowledge_base("user-1", kb.id),
+            kb,
+        )
         self.assertEqual(
             await self.storage.list_pending_knowledge_base_reindexes(),
             [kb],
@@ -1432,6 +1463,145 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertIsNone(fetched.processing_node)
         self.assertIsNone(fetched.lease_expires_at)
 
+    async def test_expired_rebuild_lease_only_allows_versioned_takeover(
+        self,
+    ) -> None:
+        """Keep the legacy lease reserved across expiry, release and retry."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        doc = _kd_record(owner, kb.id)
+        doc.data.begin_reindex("batch")
+        await self.storage.upsert_knowledge_document(owner, doc)
+        key = (owner, kb.id, doc.id)
+        now = datetime.now(timezone.utc)
+        ttl = timedelta(minutes=1)
+        later = now + ttl + ttl
+        self.assertFalse(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "legacy",
+                ttl,
+                now,
+            ),
+        )
+        self.assertTrue(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "first",
+                ttl,
+                now,
+                allow_reindex=True,
+            ),
+        )
+        self.assertFalse(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "second",
+                ttl,
+                now,
+                allow_reindex=True,
+            ),
+        )
+        expired = (
+            await self.storage.list_knowledge_documents_with_expired_lease(
+                later,
+            )
+        )
+        self.assertEqual(
+            [(r.id, r.processing_node) for r in expired],
+            [(doc.id, "first")],
+        )
+        self.assertFalse(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "legacy",
+                ttl,
+                later,
+            ),
+        )
+        self.assertTrue(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "second",
+                ttl,
+                later,
+                allow_reindex=True,
+            ),
+        )
+        await self.storage.release_knowledge_document_lease(*key, "first")
+        await self.storage.update_knowledge_document_status(
+            *key,
+            "error",
+            expected_lease_token="first",
+        )
+        row = await self.storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (row.processing_node, row.lease_expires_at),
+            ("second", (later + ttl).replace(tzinfo=None)),
+        )
+        self.assertNotEqual(row.status, "error")
+        await self.storage.update_knowledge_document_status(
+            *key,
+            "ready",
+            alternate_index=True,
+            expected_lease_token="second",
+        )
+        await self.storage.release_knowledge_document_lease(*key, "second")
+        row = await self.storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (row.status, row.data.alternate_index, row.processing_node),
+            ("ready", True, None),
+        )
+
+    async def test_configured_upload_requires_new_worker(self) -> None:
+        """Fence an explicitly configured first upload without a batch ID."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        doc = _kd_record(owner, kb.id)
+        doc.data.requires_configured_chunker = True
+        await self.storage.upsert_knowledge_document(owner, doc)
+        args = (owner, kb.id, doc.id, "worker", timedelta(minutes=1))
+        self.assertFalse(
+            await self.storage.acquire_knowledge_document_lease(*args),
+        )
+        self.assertTrue(
+            await self.storage.acquire_knowledge_document_lease(
+                *args,
+                allow_reindex=True,
+            ),
+        )
+
+    async def test_old_kb_payload_update_preserves_vector_binding(
+        self,
+    ) -> None:
+        """A legacy SQL writer replaces only the JSON payload on rename."""
+        kb = _kb_record("user-1")
+        legacy_payload = {"data": kb.data.model_dump(mode="json")}
+        legacy_payload["data"].pop("version_collection_name")
+        legacy_payload["data"].pop("owns_version_collection")
+        legacy_payload["data"]["name"] = "renamed"
+        kb.data.version_collection_name = "companion"
+        kb.data.owns_version_collection = True
+        await self.storage.upsert_knowledge_base(kb.user_id, kb)
+        async with self.storage._session() as sess:
+            await sess.execute(
+                sa.update(KnowledgeBaseRow)
+                .where(KnowledgeBaseRow.id == kb.id)
+                .values(payload=legacy_payload),
+            )
+            await sess.commit()
+        record = await self.storage.get_knowledge_base(kb.user_id, kb.id)
+        self.assertEqual(
+            (
+                record.data.name,
+                record.data.version_collection_name,
+                record.data.owns_version_collection,
+            ),
+            ("renamed", "companion", True),
+        )
+
     async def test_upsert_leased_document(self) -> None:
         """A leased document read back from storage can be upserted again."""
         kb = _kb_record("user-1")
@@ -1482,6 +1652,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                     "alternate_index": False,
                     "slot_layout": "legacy",
                     "legacy_alias_published": False,
+                    "requires_configured_chunker": False,
                 },
             },
         )

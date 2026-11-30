@@ -150,6 +150,7 @@ class IndexSweeper:
                     user_id=record.user_id,
                     knowledge_base_id=record.knowledge_base_id,
                     document_id=record.id,
+                    requires_new_worker=record.data.requires_new_worker,
                 )
             except Exception:  # noqa: BLE001 — keep iterating
                 logger.exception(
@@ -183,12 +184,16 @@ class IndexSweeper:
                         record.id,
                     )
                     if current is not None and current.data.reindex_pending:
-                        await resume_knowledge_base_reindex(
+                        result = await resume_knowledge_base_reindex(
                             self._storage,
                             self._bus,
                             current,
                         )
-                        resumed.add((current.user_id, current.id))
+                        if (
+                            result.data.reindex_id
+                            and not result.data.reindex_pending
+                        ):
+                            resumed.add((current.user_id, current.id))
             except Exception:
                 logger.exception("Failed to resume KB reindex %s", record.id)
         return resumed

@@ -16,12 +16,34 @@ them straight into columns and the sweeper can query them without
 deserialising :attr:`data`.  Everything else lives inside ``data`` per
 the project record convention.
 """
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from ._base import _RecordBase
+
+
+# Old workers accept any document whose public lease is free or expired.
+# Reserve that lease permanently and encode the real deadline and holder in
+# its token, so upgraded SQL and Redis workers can still recover atomically.
+REINDEX_LEASE = "reindex/"
+RESERVED_DEADLINE = datetime(9999, 1, 1)
+
+# Let a strict worker claim already-fenced first uploads through a legacy
+# override that forwards its original arguments to the built-in store.
+STRICT_UPLOAD_ATTEMPT: ContextVar[str | None] = ContextVar(
+    "strict_upload_attempt",
+    default=None,
+)
+
+
+def reindex_holder(deadline: datetime, token: str) -> str:
+    """Prefix a holder with a lexically sortable lease deadline."""
+    return (
+        f"{REINDEX_LEASE}{deadline.isoformat(timespec='microseconds')}/{token}"
+    )
 
 
 KnowledgeDocumentStatus = Literal[
@@ -100,6 +122,14 @@ class KnowledgeDocumentData(BaseModel):
 
     reindex_id: str | None = None
     """The chunker-change batch for which this document was reset."""
+
+    requires_configured_chunker: bool = False
+    """This upload requires a worker that strictly loads the KB chunker."""
+
+    @property
+    def requires_new_worker(self) -> bool:
+        """Whether only a publication-aware worker may claim this task."""
+        return self.requires_configured_chunker or self.reindex_id is not None
 
     alternate_index: bool = False
     """Whether reads use the alternate vector slot for this document."""
@@ -205,6 +235,26 @@ class KnowledgeDocumentRecord(_RecordBase):
     """The mutable document payload (filename, size, blob_uri, error,
     chunk_count)."""
 
+    def for_storage(self) -> "KnowledgeDocumentRecord":
+        """Reserve the public lease while preserving the real lease token."""
+        if not self.data.requires_new_worker:
+            return self
+        holder = REINDEX_LEASE
+        if self.processing_node is not None and self.lease_expires_at:
+            holder = reindex_holder(
+                self.lease_expires_at,
+                self.processing_node,
+            )
+        return self.model_copy(
+            update={
+                "processing_node": holder,
+                "lease_expires_at": RESERVED_DEADLINE,
+                "status": "indexing"
+                if self.status == "pending"
+                else self.status,
+            },
+        )
+
     @model_validator(mode="before")
     @classmethod
     def _lift_legacy_lifecycle_fields(cls, obj: Any) -> Any:
@@ -243,6 +293,24 @@ class KnowledgeDocumentRecord(_RecordBase):
         data = obj.get("data")
         if not isinstance(data, dict):
             return obj
+        holder = obj.get("processing_node") or ""
+        if (
+            (data.get("reindex_id") or data.get("requires_configured_chunker"))
+            and holder.startswith(REINDEX_LEASE)
+            and obj.get("lease_expires_at")
+            in (
+                RESERVED_DEADLINE,
+                RESERVED_DEADLINE.isoformat(),
+            )
+        ):
+            deadline, _, token = holder[len(REINDEX_LEASE) :].partition("/")
+            obj = {
+                **obj,
+                "processing_node": token or None,
+                "lease_expires_at": deadline or None,
+            }
+            if not token and obj.get("status") == "indexing":
+                obj["status"] = "pending"
         # Only lift when the top level does NOT already carry the
         # field — a caller passing both wins at the top level.
         lifted: dict = {}

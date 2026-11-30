@@ -149,6 +149,7 @@ class _KnowledgeBaseServiceTestCase(IsolatedAsyncioTestCase):
                 DenyAllResourceAccessPolicy(),
             ),
             chunkers=[ApproxTokenChunker, _AlternateApproxTokenChunker],
+            enable_chunker_updates=True,
         )
         self._original_chunker = ChunkerConfig(
             type="approx_token",
@@ -206,6 +207,16 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
     """Verify configuration persistence and reindex dispatch semantics."""
 
     # pylint: disable=too-many-public-methods
+
+    async def _record_existing_companion(self, name: str) -> None:
+        """Describe a companion already allocated by a previous worker."""
+        kb = await self._storage.get_knowledge_base(
+            "user-1",
+            self._knowledge_base_id,
+        )
+        kb.data.version_collection_name = name
+        kb.data.owns_version_collection = True
+        await self._storage.upsert_knowledge_base("user-1", kb)
 
     async def test_service_honors_collection_manager_read_override(
         self,
@@ -1581,7 +1592,14 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ) as singles:
                 hits = await self._service.search(owner, kb, "q", top_k=count)
                 self.assertEqual(
-                    (len(hits), batch.call_count, singles.await_count),
+                    (
+                        len(hits),
+                        sum(
+                            isinstance(call.args[0], list)
+                            for call in batch.call_args_list
+                        ),
+                        singles.await_count,
+                    ),
                     (count, 1, 0),
                 )
         with patch.object(
@@ -1665,6 +1683,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             key,
         )
         read = reader._versions.list_documents
+        await self._record_existing_companion(reader._versions.collection)
 
         async def publish_after_read() -> list:
             docs = await read()
@@ -2287,8 +2306,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             )
             await self._assert_dispatched([])
 
-            # Recover the marker left by an older empty-KB update. Both
-            # uploads finished after that update and must remain untouched.
+            # Only a capable sweeper may decide this batch is complete.
             before.data.reindex_id = "interrupted-empty-batch"
             before.data.reindex_pending = True
             await self._storage.upsert_knowledge_base(owner, before)
@@ -2297,7 +2315,15 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 await self._storage.list_knowledge_documents(owner, kb),
                 docs,
             )
-            await self._assert_dispatched([])
+            self.assertEqual(
+                await self._storage.list_pending_knowledge_base_reindexes(),
+                [before],
+            )
+            for queue in (
+                MessageBusKeys.index_tasks_queue(),
+                MessageBusKeys.reindex_tasks_queue(),
+            ):
+                self.assertEqual(await self._bus.queue_drain(queue), [])
 
     async def test_search_rechecks_exclusions_after_publication(self) -> None:
         """A newly published first choice outranks a full fallback window."""
@@ -2435,6 +2461,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         await self._store_document("doc", "ready")
         row = await self._storage.get_knowledge_document(owner, kb, "doc")
         row.data.begin_reindex("batch-C")
+        await self._record_existing_companion(versions.collection)
         await self._storage.upsert_knowledge_document(owner, row)
 
         async def write(handle: Any, text: str) -> None:
@@ -2796,7 +2823,11 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         client, _, doc = await self._es_rebuild_to_two_chunks()
         key = (owner, kb, doc.id)
         primary = await self._manager.get_write_knowledge(owner, kb)
-        versions = version_knowledge(primary)
+        record = await self._storage.get_knowledge_base(owner, kb)
+        versions = version_knowledge(
+            primary,
+            record.data.version_collection_name,
+        )
         delete = client.delete_by_query.side_effect
 
         async def partial_delete(index: str, **kwargs: Any) -> dict:
@@ -2901,7 +2932,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             self.assertEqual(create.await_count, 1)
 
         await self._service.retry_document(owner, kb, doc.id)
-        companion = store._col(version_knowledge(reader).collection)
+        record = await self._storage.get_knowledge_base(owner, kb)
+        companion = store._col(record.data.version_collection_name)
         create_index = companion.create_search_index
         named_index = store._named_index
 
@@ -3081,6 +3113,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
         target = store._col(version_knowledge(reader).collection)
         target.search_snapshot = {}
+        await self._record_existing_companion(target._name)
         generations = []
         write = target.bulk_write
 
@@ -3103,6 +3136,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                         *key,
                         "new-owner",
                         timedelta(minutes=5),
+                        allow_reindex=True,
                     )
                 )
                 self.assertTrue(acquired)
@@ -3212,6 +3246,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             )
             await primary.insert_document([chunk], key)
             await versions.insert_document([chunk], key)
+        await self._record_existing_companion(versions.collection)
         store = primary.vector_store
         with patch.object(
             store,
@@ -3605,7 +3640,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             self._knowledge_base_id,
         )
         queued = await self._bus.queue_drain(
-            MessageBusKeys.index_tasks_queue(),
+            MessageBusKeys.reindex_tasks_queue(),
         )
 
         document_state = sorted(
@@ -3666,7 +3701,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             key: str,
             payload: dict,
         ) -> None:
-            if key == MessageBusKeys.index_tasks_queue():
+            if key == MessageBusKeys.reindex_tasks_queue():
                 events.append(("enqueue", payload["document_id"]))
             await original_queue_push(key, payload)
 
@@ -4077,6 +4112,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                         document.id,
                         "replacement",
                         timedelta(minutes=5),
+                        allow_reindex=True,
                     ),
                     True,
                 )
@@ -4382,6 +4418,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 DenyAllResourceAccessPolicy(),
             ),
             chunkers=[_AlternateApproxTokenChunker, ApproxTokenChunker],
+            enable_chunker_updates=True,
         )
 
         self.assertEqual(
@@ -4417,6 +4454,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """Assert the complete dispatch payload and recovery marker."""
         queued = await self._bus.queue_drain(
             MessageBusKeys.index_tasks_queue(),
+        )
+        queued += await self._bus.queue_drain(
+            MessageBusKeys.reindex_tasks_queue(),
         )
         self.assertEqual(
             sorted((payload for _, payload in queued), key=str),
@@ -4516,7 +4556,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 )
 
         queued = await self._bus.queue_drain(
-            MessageBusKeys.index_tasks_queue(),
+            MessageBusKeys.reindex_tasks_queue(),
         )
         self.assertEqual(len(queued), 1)
         completed_id = queued[0][1]["document_id"]
@@ -4677,7 +4717,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                         type="alternate_approx_token",
                     ),
                 )
-        await self._bus.queue_drain(MessageBusKeys.index_tasks_queue())
+        await self._bus.queue_drain(MessageBusKeys.reindex_tasks_queue())
         await self._storage.update_knowledge_document_status(
             "user-1",
             self._knowledge_base_id,

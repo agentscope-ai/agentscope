@@ -34,10 +34,15 @@ from ...message import DataBlock
 from ...rag import ApproxTokenChunker, KnowledgeBase
 from ...rag._vdb._vector_store import _stage_document_write
 from ..message_bus import MessageBusKeys
-from ..rag.knowledge_base_manager._vector_slots import version_knowledge
+from ..storage._model._knowledge_document import STRICT_UPLOAD_ATTEMPT
+from ..rag.knowledge_base_manager._vector_slots import (
+    resolve_version_collection,
+    version_knowledge,
+)
 from ._knowledge_reindex import (
     status_update_keywords,
     supports_index_publication,
+    supports_reindex_leases,
     validate_chunker_parameters,
 )
 
@@ -276,13 +281,23 @@ class IndexWorker:
                 The document to process.
         """
         lease_token = uuid.uuid4().hex
-        acquired = await self._storage.acquire_knowledge_document_lease(
-            user_id=user_id,
-            knowledge_base_id=knowledge_base_id,
-            document_id=document_id,
-            processing_node=lease_token,
-            lease_ttl=self._lease_ttl,
+        options = (
+            {"allow_reindex": True}
+            if supports_reindex_leases(self._storage)
+            else {}
         )
+        attempt = STRICT_UPLOAD_ATTEMPT.set(lease_token)
+        try:
+            acquired = await self._storage.acquire_knowledge_document_lease(
+                user_id=user_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                processing_node=lease_token,
+                lease_ttl=self._lease_ttl,
+                **options,
+            )
+        finally:
+            STRICT_UPLOAD_ATTEMPT.reset(attempt)
         if not acquired:
             logger.debug(
                 "Skipping %s — document is not eligible for processing.",
@@ -602,15 +617,15 @@ class IndexWorker:
                 knowledge_base_id,
                 document_id,
             )
+            current_kb = await self._manager.get_knowledge_base(
+                user_id,
+                knowledge_base_id,
+            )
             if (
                 current is None
                 or current.status in {"ready", "error"}
                 or current.data.reindex_id != data.reindex_id
-                or await self._manager.get_knowledge_base(
-                    user_id,
-                    knowledge_base_id,
-                )
-                is None
+                or current_kb is None
             ):
                 return
             # CAS renewal verifies ownership and refreshes the lease
@@ -625,12 +640,19 @@ class IndexWorker:
                 return
             chunk_count = len(chunks)
             if replacing:
+                name = await resolve_version_collection(
+                    knowledge,
+                    self._storage,
+                    current_kb,
+                    allocate=True,
+                )
                 chunk_count = await _write_replacement(
                     knowledge,
                     document_id,
                     records,
                     alternate,
                     insert,
+                    version_knowledge(knowledge, name),
                 )
                 status_options["alternate_index"] = alternate
             else:
@@ -848,9 +870,9 @@ async def _write_replacement(
     records: list["VectorRecord"] | None,
     alternate: bool,
     insert: Callable[[], Awaitable[str]],
+    versions: KnowledgeBase,
 ) -> int:
     """Recycle the inactive slot and discard any partial replacement."""
-    versions = version_knowledge(knowledge)
     target = versions if alternate else knowledge
     if not alternate and await knowledge.vector_store.has_collection(
         versions.collection,

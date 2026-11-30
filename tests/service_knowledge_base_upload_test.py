@@ -24,6 +24,7 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 import fakeredis.aioredis
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agentscope.app import create_app
@@ -289,22 +290,13 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
     """End-to-end wiring of the upload pipeline through ``TestClient``."""
 
     async def asyncSetUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        # enterContext releases the blob directory after the client closes.
+        # pylint: disable-next=consider-using-with
+        self._blob_root = self.enterContext(tempfile.TemporaryDirectory())
         self._fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self._vector_store = _FakeVectorStore()
-        storage = _make_storage(self._fr)
-        message_bus = _make_bus(self._fr)
-
-        self._app = create_app(
-            storage=storage,
-            message_bus=message_bus,
-            workspace_manager=_NoopWorkspaceManager(),
-            knowledge_base_manager=_FakeKbManager(
-                storage=storage,
-                vector_store=self._vector_store,
-            ),
-            blob_store=LocalBlobStore(root_dir=self._tmp.name),
-        )
+        self._app = self._create_app()
+        storage = self._app.state.storage
         # Seed a knowledge base directly through storage so we don't
         # have to mock the manager's create flow over HTTP.
         kb_record = KnowledgeBaseRecord(
@@ -334,9 +326,24 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
         storage._client = None
         self._kb_id = kb_record.id
 
+    def _create_app(self, **options: bool) -> FastAPI:
+        storage = _make_storage(self._fr)
+        message_bus = _make_bus(self._fr)
+
+        return create_app(
+            storage=storage,
+            message_bus=message_bus,
+            workspace_manager=_NoopWorkspaceManager(),
+            knowledge_base_manager=_FakeKbManager(
+                storage=storage,
+                vector_store=self._vector_store,
+            ),
+            blob_store=LocalBlobStore(root_dir=self._blob_root),
+            **options,
+        )
+
     async def asyncTearDown(self) -> None:
         await self._fr.aclose()
-        self._tmp.cleanup()
 
     async def test_upload_drives_document_to_ready(self) -> None:
         """Upload a small text file and observe the lifecycle."""
@@ -445,10 +452,49 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.json()["items"], [])
 
+    async def test_chunker_update_disabled_during_rollout(self) -> None:
+        """A disabled PATCH leaves empty and populated KBs on their chunker."""
+        path = f"/knowledge_bases/{self._kb_id}"
+        headers = {"X-User-ID": "user-1"}
+        target = {
+            "type": "approx_token",
+            "parameters": {"chunk_size": 4, "overlap": 0},
+        }
+        with TestClient(self._app) as client:
+            for populated in (False, True):
+                if populated:
+                    upload = client.post(
+                        f"{path}/documents",
+                        files={
+                            "file": ("note.txt", b"text" * 10, "text/plain"),
+                        },
+                        headers=headers,
+                    )
+                    self.assertEqual(upload.status_code, 201, upload.text)
+                response = client.patch(
+                    path,
+                    json={"name": "blocked", "chunker_config": target},
+                    headers=headers,
+                )
+                self.assertEqual(
+                    (response.status_code, response.json()["detail"]),
+                    (409, "Chunker updates are disabled."),
+                )
+            response = client.patch(
+                path,
+                json={"name": "renamed"},
+                headers=headers,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["name"], "renamed")
+            self.assertIsNone(response.json()["chunker_config"])
+
     async def test_chunker_update_reindexes_existing_document(self) -> None:
         """PATCH persists chunking and drives a second worker pass."""
         headers = {"X-User-ID": "user-1"}
-        with TestClient(self._app) as client:
+        with TestClient(
+            self._create_app(enable_chunker_updates=True),
+        ) as client:
             uploaded = client.post(
                 f"/knowledge_bases/{self._kb_id}/documents",
                 files={

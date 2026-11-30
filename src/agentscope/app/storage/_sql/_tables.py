@@ -30,6 +30,11 @@ from typing import Any, ClassVar
 
 from sqlalchemy import (
     JSON,
+    Boolean,
+    event,
+    false,
+    func,
+    select,
     DateTime,
     ForeignKey,
     Index,
@@ -37,7 +42,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.dialects.mysql import DATETIME as _MySQLDateTime
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 # Every id column is sized uniformly
@@ -305,7 +310,81 @@ class KnowledgeBaseRow(_JsonRecordMixin):
         index=True,
     )
 
+    dispatch: Mapped["KnowledgeReindexRow | None"] = relationship(
+        lazy="joined",
+        viewonly=True,
+    )
+    vector_binding: Mapped["KnowledgeVectorBindingRow | None"] = relationship(
+        lazy="joined",
+        viewonly=True,
+    )
+
     _indexed_fields = ("user_id",)
+
+
+class KnowledgeReindexRow(_Base):
+    """Dispatch state retained when old APIs replace the parent payload."""
+
+    __tablename__ = "knowledge_reindex_batches"
+    knowledge_base_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    batch_id: Mapped[str | None] = mapped_column(String(_ID_LEN))
+    pending: Mapped[bool] = mapped_column(Boolean, index=True)
+    chunker_config: Mapped[dict | None] = mapped_column(JSON)
+
+
+@event.listens_for(KnowledgeReindexRow.__table__, "after_create")
+def _copy_reindex_batches(table: Any, connection: Any, **_kw: Any) -> None:
+    """Preserve dispatch state when create_all upgrades an existing DB."""
+    data = KnowledgeBaseRow.payload["data"]
+    batch = data["reindex_id"].as_string()
+    pending = data["reindex_pending"].as_boolean()
+    connection.execute(
+        table.insert().from_select(
+            ["knowledge_base_id", "batch_id", "pending", "chunker_config"],
+            select(
+                KnowledgeBaseRow.id,
+                batch,
+                func.coalesce(pending, false()),
+                data["chunker_config"],
+            ).where(batch.is_not(None) | pending.is_(True)),
+        ),
+    )
+
+
+class KnowledgeVectorBindingRow(_Base):
+    """A companion address preserved across older writers' KB updates."""
+
+    __tablename__ = "knowledge_vector_bindings"
+
+    knowledge_base_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    collection_name: Mapped[str] = mapped_column(String(_NAME_LEN))
+    owned: Mapped[bool] = mapped_column(Boolean)
+
+
+@event.listens_for(KnowledgeVectorBindingRow.__table__, "after_create")
+def _copy_vector_bindings(table: Any, connection: Any, **_kw: Any) -> None:
+    """Backfill when create_all adds the table to an existing database."""
+    data = KnowledgeBaseRow.payload["data"]
+    name = data["version_collection_name"].as_string()
+    connection.execute(
+        table.insert().from_select(
+            ["knowledge_base_id", "collection_name", "owned"],
+            select(
+                KnowledgeBaseRow.id,
+                name,
+                func.coalesce(
+                    data["owns_version_collection"].as_boolean(),
+                    false(),
+                ),
+            ).where(name.is_not(None)),
+        ),
+    )
 
 
 class KnowledgeDocumentRow(_JsonRecordMixin):

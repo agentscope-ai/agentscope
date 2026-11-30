@@ -20,7 +20,6 @@ from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import KnowledgeBaseNotFoundError
 from ._published_knowledge import PublishedKnowledge
-from ._vector_slots import version_collection
 from ...._logging import logger
 from ....rag import KnowledgeBase
 from ..._service._embedding import build_embedding_model
@@ -138,10 +137,14 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             return False
 
         for collection in (
-            version_collection(record.data.collection_name),
+            record.data.version_collection_name
+            if record.data.owns_version_collection
+            else None,
             record.data.collection_name,
         ):
-            if await self._vector_store.has_collection(collection):
+            if collection and await self._vector_store.has_collection(
+                collection,
+            ):
                 await self._vector_store.delete_collection(collection)
         return await self._storage.delete_knowledge_base(
             user_id,
@@ -217,4 +220,5 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             self._storage,
             user_id,
             knowledge_base_id,
+            self.message_bus,
         )

@@ -1404,9 +1404,12 @@ class StorageBase(ABC):
         processing_node: str,
         lease_ttl: timedelta,
         now: datetime | None = None,
+        *,
+        allow_reindex: bool = False,
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
 
+        Only publication-aware workers opt into versioned rebuild leases.
         Terminal documents (``ready`` / ``error``) cannot be acquired.
         A retry must first reset them to ``pending``. Otherwise succeeds
         only if no other worker currently holds a live lease —

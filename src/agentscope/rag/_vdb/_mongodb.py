@@ -427,6 +427,59 @@ class MongoDBStore(VectorStoreBase):
         await self._col(collection).bulk_write(operations, ordered=False)
         return ids
 
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Compact surviving rows without dropping vectors or hook metadata."""
+        from pymongo import UpdateOne
+
+        query = {
+            "document_id": document_id,
+            **(self._build_metadata_filter(metadata_filter) or {}),
+        }
+        col = self._col(collection)
+        moved = {}
+        total = 0
+        cursor = col.find(query, {"chunk.chunk_index": 1})
+        async for row in cursor.sort("chunk.chunk_index", 1):
+            if row["chunk"]["chunk_index"] != total:
+                moved[row["_id"]] = total
+            total += 1
+
+        # MongoDB primary keys are immutable. Generation IDs address the new
+        # positions without overwriting rows that still occupy those slots.
+        source_ids = list(moved)
+        generation = uuid.uuid4().hex
+        for start in range(0, len(source_ids), 256):
+            batch = source_ids[start : start + 256]
+            selection = {**query, "_id": {"$in": batch}}
+            updates = []
+            async for row in col.find(selection):
+                index = moved[row.pop("_id")]
+                new_id = f"{document_id}_{index}:{generation}"
+                row["chunk"].update(chunk_index=index, total_chunks=total)
+                updates.append(
+                    UpdateOne(
+                        {"_id": new_id},
+                        {"$setOnInsert": {"_id": new_id}, "$set": row},
+                        upsert=True,
+                    ),
+                )
+            if len(updates) != len(batch):
+                raise RuntimeError("Uploaded rows changed during publication.")
+            await col.bulk_write(updates, ordered=True)
+            await col.delete_many(selection)
+        if total:
+            await col.update_many(
+                {**query, "chunk.total_chunks": {"$ne": total}},
+                {"$set": {"chunk.total_chunks": total}},
+            )
+        return total
+
     async def insert_for_publication(
         self,
         collection: str,

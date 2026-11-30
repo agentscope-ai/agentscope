@@ -64,6 +64,19 @@ After that, you can set the API endpoint `http://localhost:8000` in the Web UI a
 
 <img src="https://gw.alicdn.com/imgextra/i2/O1CN01Phmg1G1brIVC8WXyU_!!6000000003518-2-tps-2938-1736.png" alt="Web UI Screenshot" width="100%">
 
+## Changing a knowledge base's chunker
+
+During a rolling upgrade, keep `enable_chunker_updates` at its default
+of `False`. Uploads and renames remain available. A PATCH that changes
+an existing knowledge base's chunker returns HTTP 409.
+
+Once all upload traffic is routed to upgraded API instances and in-flight
+requests on older instances have drained, set `enable_chunker_updates=True`
+in `create_app(...)` on the API instances. Run an upgraded index worker
+with the target chunker registered to process the resulting tasks. Keep
+upload traffic on upgraded instances for knowledge bases whose chunker
+has changed, including during a rollback.
+
 ## What Next
 
 - You can customize the service in `main.py` by adding your own MCPs, middlewares, or workspace manager implementations.

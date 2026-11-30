@@ -3,9 +3,8 @@
 
 One asyncio task per worker process. Subscribes to the shared
 :meth:`~agentscope.app.message_bus.MessageBusKeys.index_tasks_signal`
-channel and drains the durable
-:meth:`~agentscope.app.message_bus.MessageBusKeys.index_tasks_queue`
-on each signal. For each queued entry it invokes
+channel and drains both the ordinary upload queue and the versioned
+rebuild queue on each signal. For each queued entry it invokes
 :meth:`IndexWorker.process` directly — the worker holds its own
 semaphore so we can fire-and-forget multiple ``process`` calls without
 overrunning resources.
@@ -149,10 +148,15 @@ class IndexTaskConsumer:
             ready.set()
 
     async def _drain_and_dispatch(self) -> None:
+        """Drain each durable queue independently on a shared wake signal."""
+        await self._drain_queue(MessageBusKeys.index_tasks_queue())
+        await self._drain_queue(MessageBusKeys.reindex_tasks_queue())
+
+    async def _drain_queue(self, queue: str) -> None:
         """Read up to a batch of task entries and dispatch each one."""
         try:
             entries = await self._bus.queue_drain(
-                MessageBusKeys.index_tasks_queue(),
+                queue,
                 max_count=self._max_batch,
             )
         except Exception:  # pylint: disable=broad-except

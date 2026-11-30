@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 import re
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
@@ -163,7 +164,7 @@ class _FakeMongoCollection:
         """Return a chainable cursor over matching documents."""
         del projection  # the fake returns whole documents regardless
         matched = [
-            doc
+            deepcopy(doc)
             for doc in self._docs.values()
             if self._matches_match_stage(doc, filter_doc)
         ]
@@ -191,12 +192,18 @@ class _FakeMongoCollection:
             for row in self._docs.values()
         )
 
+    async def update_many(self, query: dict, update: dict) -> None:
+        for row in self._docs.values():
+            if self._matches_match_stage(row, query):
+                row["chunk"]["total_chunks"] = update["$set"][
+                    "chunk.total_chunks"
+                ]
+
     async def delete_many(self, filter_doc: dict[str, Any]) -> None:
-        document_id = filter_doc["document_id"]
         to_remove = [
             doc_id
             for doc_id, doc in self._docs.items()
-            if doc.get("document_id") == document_id
+            if self._matches_match_stage(doc, filter_doc)
         ]
         for doc_id in to_remove:
             del self._docs[doc_id]
@@ -311,6 +318,14 @@ class _FakeMongoCollection:
                     return False
                 continue
             value = _read_dotted(doc, key)
+            if isinstance(expected, dict) and "$ne" in expected:
+                if value == expected["$ne"]:
+                    return False
+                continue
+            if isinstance(expected, dict) and "$in" in expected:
+                if value not in expected["$in"]:
+                    return False
+                continue
             if isinstance(expected, dict) and "$nin" in expected:
                 if value in expected["$nin"]:
                     return False
