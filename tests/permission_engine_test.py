@@ -668,6 +668,72 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = None
 
 
+@unittest.skipUnless(
+    sys.platform == "win32",
+    "Windows-specific path name resolution",
+)
+class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
+    """Windows opens ``.env.``, ``.env `` and ``.env::$DATA`` as ``.env``,
+    so a new file under such a name is judged as the real target."""
+
+    async def asyncSetUp(self) -> None:
+        """Set up a working directory without the dangerous files."""
+        self.tmp = tempfile.mkdtemp()
+        self.context = PermissionContext(
+            mode=PermissionMode.ACCEPT_EDITS,
+            working_directories={
+                self.tmp: AdditionalWorkingDirectory(
+                    path=self.tmp,
+                    source="test",
+                ),
+            },
+        )
+        self.engine = PermissionEngine(self.context)
+
+    async def asyncTearDown(self) -> None:
+        """Remove the working directory."""
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    async def _check(self, tool: ToolBase, *names: str) -> PermissionDecision:
+        """Check a write to ``names`` joined under the working directory."""
+        return await self.engine.check_permission(
+            tool,
+            {"file_path": os.path.join(self.tmp, *names)},
+        )
+
+    async def test_dangerous_file_aliases_ask(self) -> None:
+        """Trailing dots, spaces and a stream suffix do not hide a
+        dangerous file name."""
+        for name in [".env.", ".env ", ".env::$DATA", ".BASHRC. ."]:
+            for tool in (Write(), Edit()):
+                with self.subTest(name=name, tool=tool.name):
+                    decision = await self._check(tool, name)
+                    self.assertEqual(
+                        decision.behavior,
+                        PermissionBehavior.ASK,
+                    )
+                    self.assertTrue(decision.bypass_immune)
+
+    async def test_dangerous_directory_aliases_ask(self) -> None:
+        """A dangerous directory spelled with a trailing dot or a stream
+        suffix is still a dangerous directory."""
+        for names in [
+            (".vscode.", "tasks.json"),
+            (".git::$INDEX_ALLOCATION", "config"),
+        ]:
+            with self.subTest(names=names):
+                decision = await self._check(Write(), *names)
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+
+    async def test_safe_name_with_trailing_dot_is_allowed(self) -> None:
+        """Only names that resolve to a dangerous one are affected."""
+        decision = await self._check(Write(), "notes.txt.")
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+
 class PermissionEngineSuggestionTest(IsolatedAsyncioTestCase):
     """Test cases for permission rule suggestions."""
 

@@ -26,6 +26,23 @@ if TYPE_CHECKING:
     from ..message import ToolResultBlock
 
 
+def _windows_name(name: str) -> str:
+    """Return the name Windows uses for a path segment.
+
+    Windows drops trailing dots and spaces from a name, and ``name:stream``
+    (e.g. ``.env::$DATA``) addresses ``name`` itself.
+
+    Args:
+        name (`str`):
+            A single path segment.
+
+    Returns:
+        `str`:
+            The segment without a stream suffix or trailing dots and spaces.
+    """
+    return name.split(":", 1)[0].rstrip(". ")
+
+
 class ParamsBase(BaseModel):
     """A base class for tool parameters that remove the title field from the
     exported JSON schema.
@@ -512,10 +529,17 @@ class ToolBase(ABC):
 
         # Split path into segments
         path_parts = Path(abs_path).parts
+        filename = os.path.basename(abs_path)
+        if os.name == "nt":
+            # ``realpath`` only resolves names that already exist, and
+            # Windows creates ``.env.``, ``.env `` or ``.env::$DATA`` as
+            # ``.env``. Judge the name Windows will actually use.
+            anchor, *names = path_parts
+            path_parts = (anchor, *(_windows_name(n) for n in names))
+            filename = _windows_name(filename)
         path_parts_lower = [p.lower() for p in path_parts]
 
         # Check if filename matches dangerous files (case-insensitive)
-        filename = os.path.basename(abs_path)
         filename_lower = filename.lower()
         for dangerous_file in self.dangerous_files:
             if filename_lower == dangerous_file.lower():
