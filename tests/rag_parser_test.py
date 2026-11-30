@@ -4450,16 +4450,20 @@ class WordParserTableTextBoxTest(IsolatedAsyncioTestCase):
         """A removed box leaves the surrounding cell text untouched."""
         for revision in ("del", "moveFrom"):
             with self.subTest(revision=revision):
-                template = _DOCX_MODERN_TEXT_BOX.replace(
-                    "<w:t>{before}</w:t>",
-                    "<w:tab/><w:t>{before}</w:t>",
-                ).replace(
-                    "<w:r><w:drawing>",
-                    f'<w:{revision} w:id="1" w:author="Editor">'
-                    "<w:r><w:drawing>",
-                ).replace(
-                    "</w:drawing></w:r>",
-                    f"</w:drawing></w:r></w:{revision}>",
+                template = (
+                    _DOCX_MODERN_TEXT_BOX.replace(
+                        "<w:t>{before}</w:t>",
+                        "<w:tab/><w:t>{before}</w:t>",
+                    )
+                    .replace(
+                        "<w:r><w:drawing>",
+                        f'<w:{revision} w:id="1" w:author="Editor">'
+                        "<w:r><w:drawing>",
+                    )
+                    .replace(
+                        "</w:drawing></w:r>",
+                        f"</w:drawing></w:r></w:{revision}>",
+                    )
                 )
                 sections = await WordParser(
                     separate_table=True,
