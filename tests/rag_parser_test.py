@@ -10,8 +10,10 @@ import io
 import json
 import os
 import zipfile
+from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
@@ -26,6 +28,7 @@ from agentscope.rag import (
     WordParser,
     ExcelParser,
 )
+from agentscope.rag._parser._excel import _restore_native_excel_values
 from agentscope.rag._parser._utils import _guess_image_media_type
 
 
@@ -1148,7 +1151,6 @@ class PDFParserTest(IsolatedAsyncioTestCase):
 
     async def test_text_extraction_read_error_raises_value_error(self) -> None:
         """Read errors raised after page enumeration are wrapped as well."""
-        from unittest.mock import patch
         from pypdf import PageObject
         from pypdf.errors import PdfReadError
 
@@ -1168,7 +1170,6 @@ class PDFParserTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Other pypdf parsing failures honor the ValueError contract."""
-        from unittest.mock import patch
         from pypdf import PageObject, PdfWriter
         from pypdf.errors import LimitReachedError
 
@@ -1718,7 +1719,7 @@ class PPTParserTest(IsolatedAsyncioTestCase):
 
     async def test_image_media_type_falls_back_when_unavailable(self) -> None:
         """Missing or unreadable MIME information preserves readable images."""
-        from unittest.mock import PropertyMock, patch
+        from unittest.mock import PropertyMock
 
         from pptx.parts.image import Image
 
@@ -1770,7 +1771,7 @@ class PPTParserTest(IsolatedAsyncioTestCase):
 
     async def test_unreadable_image_is_skipped(self) -> None:
         """Unreadable picture objects or image bytes keep warning and skip."""
-        from unittest.mock import PropertyMock, patch
+        from unittest.mock import PropertyMock
 
         from pptx.parts.image import Image
         from pptx.shapes.picture import Picture
@@ -2196,6 +2197,96 @@ class PPTParserAlternateContentTest(IsolatedAsyncioTestCase):
                 self._text_section("After"),
             ],
         )
+
+
+class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
+    """Regression coverage for mixed native Excel scalar values."""
+
+    def test_unambiguous_values_skip_worksheet_scan(self) -> None:
+        """Text and numbers other than zero and one need no second read."""
+        import pandas as pd
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        values = [["Value", "Code"], [2, "001"], [3.5, "0"]]
+        df = pd.DataFrame(values, dtype=object)
+        with patch.object(sheet, "iter_rows", wraps=sheet.iter_rows) as scan:
+            _restore_native_excel_values(
+                df,
+                SimpleNamespace(book=book),
+                sheet.title,
+            )
+        scan.assert_not_called()
+        self.assertEqual(df.values.tolist(), values)
+        book.close()
+
+    def test_numbers_can_hide_booleans_without_missing_values(self) -> None:
+        """A numeric-first column can lose every boolean during parsing."""
+        import pandas as pd
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        for value in (1, True, 0, False):
+            sheet.append([value])
+        df = pd.DataFrame([1, 1, 0, 0], dtype=object)
+        _restore_native_excel_values(
+            df,
+            SimpleNamespace(book=book),
+            sheet.title,
+        )
+        self.assertEqual(
+            df.astype(str).values.tolist(),
+            [["1"], ["True"], ["0"], ["False"]],
+        )
+        book.close()
+
+    async def test_boolean_and_numeric_cells_keep_their_values(self) -> None:
+        """Equal boolean/numeric values must not overwrite one another."""
+        from openpyxl import Workbook
+
+        for values in ([True, 1, False, 0], [1, True, 0, False]):
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.append(["Value", "Other"])
+            for value in values:
+                sheet.append([value, None])
+            sheet.append([1.25, "00123"])
+            sheet.append([2.0, "#DIV/0!"])
+            sheet.append(["=1/0", "NA"])
+            payload = io.BytesIO()
+            workbook.save(payload)
+            workbook.close()
+            rows = [
+                ["Value", "Other"],
+                *[[str(value), ""] for value in values],
+                ["1.25", "00123"],
+                ["2", "#DIV/0!"],
+                ["", "NA"],
+            ]
+            for table_format in ("json", "markdown"):
+                with self.subTest(values=values, table_format=table_format):
+                    sections = await ExcelParser(
+                        table_format=table_format,
+                        include_sheet_names=False,
+                        include_image=False,
+                    ).parse(payload.getvalue(), "mixed.xlsx")
+                    text = sections[0].content.text
+                    if table_format == "json":
+                        self.assertEqual(
+                            [
+                                json.loads(line)
+                                for line in text.splitlines()[1:]
+                            ],
+                            rows,
+                        )
+                    else:
+                        expected = ["| Value | Other |", "| --- | --- |"]
+                        expected.extend(
+                            f"| {left} | {right} |" for left, right in rows[1:]
+                        )
+                        self.assertEqual(text.strip().splitlines(), expected)
 
 
 class ExcelParserTest(IsolatedAsyncioTestCase):
