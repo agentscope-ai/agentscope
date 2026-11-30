@@ -1306,6 +1306,7 @@ class ChatService:
                         status_code=404,
                         detail=f"Agent {agent_id!r} not found.",
                     ) from exc
+                worker_name = agent_record.data.name
                 session_record = await self._storage.get_session(
                     user_id,
                     agent_id,
@@ -1328,7 +1329,6 @@ class ChatService:
                     # The queued interrupt may outlive its parked reply.
                     # Check under the session lock before touching state.
                     return
-                worker_name = agent_record.data.name
                 if (
                     isinstance(session_record.origin, SOPOrigin)
                     and sop_dispatch is None
