@@ -512,6 +512,62 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                     },
                 )
 
+    async def test_known_text_extension_without_system_mime_mapping(
+        self,
+    ) -> None:
+        """Resolve text formats the platform MIME table cannot name."""
+        payload = b"name: AgentScope\nenabled: true\n"
+        cases = (
+            ("config.yaml", "application/yaml"),
+            ("config.yml", "application/yaml"),
+            ("notes.md", "text/markdown"),
+            ("notes.markdown", "text/markdown"),
+            ("notes.rst", "text/x-rst"),
+        )
+        for content_type in (None, "application/octet-stream"):
+            for filename, expected in cases:
+                with self.subTest(
+                    content_type=content_type,
+                    filename=filename,
+                ):
+                    storage = _Storage(
+                        content_type,
+                        filename=filename,
+                        size=len(payload),
+                    )
+                    worker, manager = _worker(storage, [TextParser()])
+                    worker.blob_content = payload
+
+                    with patch(
+                        "mimetypes.guess_type", return_value=(None, None)
+                    ):
+                        with patch.multiple(
+                            storage,
+                            acquire_knowledge_document_lease=AsyncMock(
+                                return_value=True,
+                            ),
+                            release_knowledge_document_lease=AsyncMock(),
+                            create=True,
+                        ):
+                            await worker.process(
+                                "user-1",
+                                "kb-1",
+                                "doc-1",
+                            )
+
+                    self.assertEqual(storage.statuses[-1], "ready")
+                    self.assertEqual(
+                        manager.knowledge.inserted_metadata["media_type"],
+                        expected,
+                    )
+                    self.assertEqual(
+                        [
+                            c.content.text
+                            for c in manager.knowledge.inserted_chunks
+                        ],
+                        [payload.decode()],
+                    )
+
     async def test_ambiguous_extension_does_not_invent_media_type(
         self,
     ) -> None:
