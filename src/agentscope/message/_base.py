@@ -47,28 +47,14 @@ def _assert_system_content_blocks(
             raise ValueError("System message can only contain text blocks.")
 
 
-def _to_blocks(content: str | list | ContentBlock) -> list:
-    """Normalize message content to a list of content blocks.
-
-    A plain string becomes a single-element :class:`TextBlock` list. A lone
-    :class:`ContentBlock` is wrapped the same way so callers bridging from a
-    UI event or tool result can pass one block without hitting a multi-error
-    pydantic ``ValidationError`` on ``Msg.content``.
-    """
+def _to_blocks(content: str | list) -> list:
+    """Convert a plain string to a single-element TextBlock list."""
     if isinstance(content, str):
         return [TextBlock(text=content)]
-    if isinstance(
-        content,
-        (
-            TextBlock,
-            ThinkingBlock,
-            HintBlock,
-            ToolCallBlock,
-            ToolResultBlock,
-            DataBlock,
-        ),
-    ):
-        return [content]
+    if isinstance(content, ContentBlock):
+        raise TypeError(
+            "Got a single content block. Use content=[block] to pass it.",
+        )
     return content
 
 
@@ -170,10 +156,14 @@ class Msg(BaseModel):
         typs = [block_type] if isinstance(block_type, str) else block_type
         return any(b.type in typs for b in self.content)
 
-    def get_text_content(self, separator: str = "\n") -> str | None:
-        """Get the concatenated text from all TextBlocks."""
+    def get_text_content(self, separator: str = "\n") -> str:
+        """Join all top-level TextBlocks, returning "" if none are present.
+
+        Use ``has_content_blocks("text")`` to distinguish missing text
+        blocks from text blocks containing empty strings.
+        """
         gathered = [b.text for b in self.content if b.type == "text"]
-        return separator.join(gathered) if gathered else None
+        return separator.join(gathered)
 
     @overload
     def get_content_blocks(
@@ -213,7 +203,7 @@ class Msg(BaseModel):
     @overload
     def get_content_blocks(
         self,
-        block_type: None = None,
+        block_type: list[ContentBlockTypes] | None = None,
     ) -> list[ContentBlock]:
         ...
 
@@ -268,6 +258,7 @@ class Msg(BaseModel):
         content blocks are appended/updated by block-level events,
         ``finished_at`` is stamped by ``REPLY_END``, and ``usage`` is
         initialized then accumulated across each ``MODEL_CALL_END``.
+        Custom events are skipped because they do not update message content.
         Events whose ``reply_id`` does not match ``self.id`` are skipped with
         a warning. Block-level delta/end events whose target block cannot be
         found are also skipped with a warning.
@@ -277,6 +268,9 @@ class Msg(BaseModel):
                 The event to apply.
         """
         from ..event import EventType  # local import to avoid circular dep
+
+        if event.type == EventType.CUSTOM:
+            return self
 
         if event.reply_id != self.id:
             logger.warning(
@@ -466,9 +460,40 @@ class Msg(BaseModel):
                             media_type=event.media_type,
                         )
                     )
-                    block.output.append(
-                        DataBlock(id=event.block_id, source=src),
-                    )
+                    # Merge same-id Base64 chunks like
+                    # ToolResponse.append_chunk.
+                    merge_target: DataBlock | None = None
+                    for output_block in block.output:
+                        if (
+                            isinstance(output_block, DataBlock)
+                            and output_block.id == event.block_id
+                            and isinstance(output_block.source, Base64Source)
+                        ):
+                            merge_target = output_block
+                            break
+                    if merge_target is not None and isinstance(
+                        src,
+                        Base64Source,
+                    ):
+                        existing = base64.b64decode(merge_target.source.data)
+                        incoming = base64.b64decode(src.data)
+                        merge_target.source.data = base64.b64encode(
+                            existing + incoming,
+                        ).decode("ascii")
+                        merge_target.source.media_type = (
+                            src.media_type or merge_target.source.media_type
+                        )
+                        # Delta events carry the block name only when the
+                        # provider sends it, so keep the one already known.
+                        merge_target.name = event.name or merge_target.name
+                    else:
+                        block.output.append(
+                            DataBlock(
+                                id=event.block_id,
+                                source=src,
+                                name=event.name,
+                            ),
+                        )
                 else:
                     assert isinstance(block, ToolResultBlock)
                     block.state = event.state
@@ -558,7 +583,7 @@ class Msg(BaseModel):
 
 def UserMsg(
     name: str,
-    content: str | TextBlock | DataBlock | list[TextBlock | DataBlock],
+    content: str | list[TextBlock | DataBlock],
     metadata: dict | None = None,
     created_at: str | None = None,
     finished_at: str | None = None,
@@ -570,11 +595,10 @@ def UserMsg(
     Args:
         name (`str`):
             The name of the sender.
-        content (`str | TextBlock | DataBlock | list[TextBlock | DataBlock]`):
-            The message content. A plain string or a single block will be
-            automatically wrapped in a one-element list. Only
-            :class:`TextBlock` and :class:`DataBlock` are allowed for user
-            messages.
+        content (`str | list[TextBlock | DataBlock]`):
+            The message content. A plain string will be automatically wrapped
+            in a :class:`TextBlock`. Only :class:`TextBlock` and
+            :class:`DataBlock` are allowed for user messages.
         metadata (`dict | None`, optional):
             Arbitrary key-value metadata attached to the message. Defaults to
             an empty dict when not provided.
@@ -612,7 +636,7 @@ def UserMsg(
 
 def AssistantMsg(
     name: str,
-    content: str | ContentBlock | list[ContentBlock],
+    content: str | list[ContentBlock],
     metadata: dict | None = None,
     created_at: str | None = None,
     finished_at: str | None = None,
@@ -626,11 +650,10 @@ def AssistantMsg(
     Args:
         name (`str`):
             The name of the sender.
-        content (`str | ContentBlock | list[ContentBlock]`):
-            The message content. A plain string or a single block will be
-            automatically wrapped in a one-element list. Any
-            :class:`ContentBlock` subtype is permitted for assistant
-            messages.
+        content (`str | list[ContentBlock]`):
+            The message content. A plain string will be automatically wrapped
+            in a :class:`TextBlock`. Any :class:`ContentBlock` subtype is
+            permitted for assistant messages.
         metadata (`dict | None`, optional):
             Arbitrary key-value metadata attached to the message. Defaults to
             an empty dict when not provided.
@@ -670,7 +693,7 @@ def AssistantMsg(
 
 def SystemMsg(
     name: str,
-    content: str | TextBlock | list[TextBlock],
+    content: str | list[TextBlock],
     metadata: dict | None = None,
     created_at: str | None = None,
     finished_at: str | None = None,
@@ -682,10 +705,10 @@ def SystemMsg(
     Args:
         name (`str`):
             The name of the sender.
-        content (`str | TextBlock | list[TextBlock]`):
-            The message content. A plain string or a single :class:`TextBlock`
-            will be automatically wrapped in a one-element list. Only
-            :class:`TextBlock` is allowed for system messages.
+        content (`str | list[TextBlock]`):
+            The message content. A plain string will be automatically wrapped
+            in a :class:`TextBlock`. Only :class:`TextBlock` is allowed for
+            system messages.
         metadata (`dict | None`, optional):
             Arbitrary key-value metadata attached to the message. Defaults to
             an empty dict when not provided.
