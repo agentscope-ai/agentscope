@@ -42,6 +42,7 @@ responsibility.
 """
 import asyncio
 import json
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -151,6 +152,37 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 id). Useful for tracing; not required for normal
                 consumption.
         """
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Append entries whose string identity fields are absent.
+
+        Serialize competing producers and check the live queue so a removed
+        entry can be submitted again. Legacy write-only buses retain their
+        original delivery semantics until they implement this primitive.
+        """
+        async with self.acquire_lock(f"{key}:push_missing"):
+            try:
+                entries = await self.queue_read(key, max_count=sys.maxsize)
+            except NotImplementedError:
+                entries = []
+
+            def identity(payload: dict) -> str:
+                return json.dumps([payload.get(f) for f in identity_fields])
+
+            seen = {identity(entry) for _, entry in entries}
+            added = 0
+            for payload in payloads:
+                item = identity(payload)
+                if item not in seen:
+                    await self.queue_push(key, payload)
+                    seen.add(item)
+                    added += 1
+            return added
 
     @abstractmethod
     async def queue_drain(

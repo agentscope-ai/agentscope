@@ -1,31 +1,19 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Tests for :func:`agentscope.app._bus_ops.enqueue_index_task`.
-
-The helper is a three-line composition over two bus primitives —
-``queue_push`` and ``publish`` — so the tests verify only that:
-
-- the queued payload carries the three fields the
-  :class:`~agentscope.app._service.IndexTaskConsumer` reads;
-- a signal is published exactly once per call;
-- both primitives reach the production
-  :class:`~agentscope.app.message_bus.RedisMessageBus` backend
-  (proxied by ``fakeredis``), not just an in-memory mock — keeping
-  the test honest against the wire-level contract the worker side
-  relies on.
-
-If a future change adds metadata to the payload, this test is the
-contract gate: callers are expected to keep ``user_id`` /
-``knowledge_base_id`` / ``document_id`` as the primary keys.
-"""
+"""Index task delivery, wakeup retries and queue membership."""
 import asyncio
 from contextlib import AsyncExitStack
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 import fakeredis.aioredis
 
 from agentscope.app._bus_ops import enqueue_index_task
-from agentscope.app.message_bus import MessageBusKeys, RedisMessageBus
+from agentscope.app.message_bus import (
+    InMemoryMessageBus,
+    MessageBusKeys,
+    RedisMessageBus,
+)
 
 
 def _make_bus(fr: fakeredis.aioredis.FakeRedis) -> RedisMessageBus:
@@ -131,24 +119,81 @@ class TestEnqueueIndexTask(IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_double_enqueue_queues_twice(self) -> None:
-        """Two enqueues for the same document leave two entries on
-        the queue — the helper is intentionally not deduplicating,
-        the worker's lease CAS is the dedup contract."""
-        await enqueue_index_task(
+    async def test_single_pending_entry_recovers_a_lost_signal(self) -> None:
+        """Retry the wake even if the task is already on the queue."""
+        queue = MessageBusKeys.index_tasks_queue()
+        with patch.object(
             self.bus,
-            user_id="u",
-            knowledge_base_id="kb",
-            document_id="doc",
-        )
-        await enqueue_index_task(
+            "publish",
+            side_effect=RuntimeError("signal lost"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "signal lost"):
+                await enqueue_index_task(self.bus, "u", "kb", "doc")
+        previous = await self.bus.queue_read(queue)
+        with patch.object(
             self.bus,
-            user_id="u",
-            knowledge_base_id="kb",
-            document_id="doc",
+            "publish",
+            wraps=self.bus.publish,
+        ) as publish:
+            await enqueue_index_task(self.bus, "u", "kb", "doc")
+        publish.assert_awaited_once_with(
+            MessageBusKeys.index_tasks_signal(),
+            {},
         )
-        entries = await self.bus.queue_drain(
-            MessageBusKeys.index_tasks_queue(),
-            max_count=10,
+        self.assertEqual(await self.bus.queue_read(queue), previous)
+
+    async def test_recovery_finds_legacy_entries_after_first_page(
+        self,
+    ) -> None:
+        """An older producer may have queued the task without a batch ID."""
+        queue = MessageBusKeys.index_tasks_queue()
+        payloads = [
+            {"document_id": str(i), "knowledge_base_id": "kb", "user_id": "u"}
+            for i in range(300)
+        ]
+        await self.bus.queue_replace(queue, payloads)
+        initial = await self.bus.queue_read(queue, max_count=500)
+        await enqueue_index_task(self.bus, "u", "kb", "299")
+        self.assertEqual(
+            await self.bus.queue_read(queue, max_count=500),
+            initial,
         )
-        self.assertEqual(len(entries), 2)
+
+    async def test_index_batches_and_scopes_are_independent(self) -> None:
+        """Only identical owner, KB, document and batch share an entry."""
+        for bus in (self.bus, InMemoryMessageBus()):
+            with self.subTest(bus=type(bus).__name__):
+                jobs = [
+                    ("u", "kb", "doc", "old"),
+                    ("u", "kb", "doc", "new"),
+                    ("other", "kb", "doc", "old"),
+                    ("u", "other", "doc", "old"),
+                ]
+                await asyncio.gather(
+                    *(
+                        enqueue_index_task(
+                            bus,
+                            owner,
+                            kb,
+                            doc,
+                            reindex_id=batch,
+                            requires_new_worker=True,
+                        )
+                        for owner, kb, doc, batch in jobs * 2
+                    ),
+                )
+                entries = await bus.queue_drain(
+                    MessageBusKeys.reindex_tasks_queue(),
+                )
+                self.assertCountEqual(
+                    [
+                        (
+                            p["user_id"],
+                            p["knowledge_base_id"],
+                            p["document_id"],
+                            p["reindex_id"],
+                        )
+                        for _, p in entries
+                    ],
+                    jobs,
+                )

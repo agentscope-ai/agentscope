@@ -219,6 +219,7 @@ class _RecordingWorker:
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.started = asyncio.Event()
         self.notify = asyncio.Event()
         self.fail_on_doc: str | None = None
         self.process_delay = 0.0
@@ -246,6 +247,7 @@ class _RecordingWorker:
                 When ``fail_on_doc`` matches ``document_id`` — used by
                 the consumer-resilience tests.
         """
+        self.started.set()
         if self.process_delay:
             await asyncio.sleep(self.process_delay)
         self.calls.append(
@@ -439,8 +441,7 @@ class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
             },
         )
         await bus.publish(MessageBusKeys.index_tasks_signal(), {})
-        # Give the loop a tick to start the worker task.
-        await asyncio.sleep(0)
+        await asyncio.wait_for(worker.started.wait(), timeout=2.0)
         self.assertGreaterEqual(len(consumer._inflight), 1)
 
         await consumer.__aexit__(None, None, None)

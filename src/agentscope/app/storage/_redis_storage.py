@@ -6,6 +6,7 @@ import json
 import warnings
 from datetime import datetime, timedelta
 from functools import partial
+from itertools import islice
 from uuid import uuid4
 from typing import Any, TYPE_CHECKING, Self
 
@@ -2892,74 +2893,83 @@ class RedisStorage(StorageBase):
                 except _watch_error():
                     continue
 
+    async def list_index_recovery_candidates(
+        self,
+        now: datetime,
+        threshold: datetime,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
+        """Classify both recovery reasons during one batched Redis scan."""
+        cls = type(self)
+        if (
+            cls.list_knowledge_documents_with_expired_lease
+            is not RedisStorage.list_knowledge_documents_with_expired_lease
+            or cls.list_knowledge_documents_pending_since
+            is not RedisStorage.list_knowledge_documents_pending_since
+        ):
+            # Honor subclasses that customize the original recovery queries.
+            return await super().list_index_recovery_candidates(
+                now,
+                threshold,
+            )
+        return await self._scan_knowledge_documents_for_recovery(
+            now,
+            threshold,
+        )
+
     async def list_knowledge_documents_with_expired_lease(
         self,
         now: datetime | None = None,
     ) -> list[KnowledgeDocumentRecord]:
-        """Return non-terminal documents whose lease has expired.
-
-        Reads the global document index and filters in-memory — there
-        is no Redis-side filter primitive that knows about our nested
-        ``data.lease_expires_at`` field.  For production deployments
-        with very large document counts a secondary index would pay
-        off, but for the v1 workload the global scan is acceptable
-        because the sweep runs on a slow cadence (minutes) and only
-        cares about the small subset of non-terminal documents.
-        """
-        now = now or datetime.now()
-        terminal = {"ready", "error"}
-        tokens = await self._client.smembers(
-            self.key_config.knowledge_document_global_index,
+        """Return non-terminal documents whose lease has expired."""
+        expired, _ = await self._scan_knowledge_documents_for_recovery(
+            now or datetime.now(),
+            None,
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
-                continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
-            if record.status in terminal:
-                continue
-            if record.processing_node is None:
-                continue
-            if (
-                record.lease_expires_at is not None
-                and record.lease_expires_at < now
-            ):
-                records.append(record)
-        return records
+        return expired
 
     async def list_knowledge_documents_pending_since(
         self,
         threshold: datetime,
     ) -> list[KnowledgeDocumentRecord]:
-        """Return documents stuck in ``pending`` since before ``threshold``."""
+        """Return documents stuck in pending since before the threshold."""
+        _, pending = await self._scan_knowledge_documents_for_recovery(
+            None,
+            threshold,
+        )
+        return pending
+
+    async def _scan_knowledge_documents_for_recovery(
+        self,
+        now: datetime | None,
+        threshold: datetime | None,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
         tokens = await self._client.smembers(
             self.key_config.knowledge_document_global_index,
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
-                continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
-            if record.status != "pending":
-                continue
-            pending_since = record.data.pending_since or record.created_at
-            if pending_since.astimezone() < threshold.astimezone():
-                records.append(record)
-        return records
+        members = (_index_member(token).split(":", 2) for token in tokens)
+        keys = (
+            self._document_key(*parts) for parts in members if len(parts) == 3
+        )
+        expired = []
+        pending = []
+        while batch := list(islice(keys, 256)):
+            for raw in await self._client.mget(batch):
+                if not raw:
+                    continue
+                record = KnowledgeDocumentRecord.model_validate_json(raw)
+                if (
+                    now is not None
+                    and record.status not in {"ready", "error"}
+                    and record.processing_node is not None
+                    and record.lease_expires_at is not None
+                    and record.lease_expires_at < now
+                ):
+                    expired.append(record)
+                if threshold is not None and record.status == "pending":
+                    since = record.data.pending_since or record.created_at
+                    if since.astimezone() < threshold.astimezone():
+                        pending.append(record)
+        return expired, pending
 
     # ------------------------------------------------------------------
     # Voice profile persistence

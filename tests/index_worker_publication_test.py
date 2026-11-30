@@ -13,14 +13,17 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from pydantic import field_validator
 from rag_vdb_mongodb_test import _FakeMongoClient
+from service_enqueue_index_task_test import _make_bus
 from service_knowledge_base_update_test import (
     _AlternateApproxTokenChunker,
     _KnowledgeBaseServiceTestCase,
 )
 
+from agentscope.app._bus_ops import enqueue_index_task
 from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app._service._index_task_consumer import IndexTaskConsumer
 from agentscope.app._service._index_sweeper import IndexSweeper
-from agentscope.app.message_bus import MessageBusKeys
+from agentscope.app.message_bus import MessageBus, MessageBusKeys
 from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.storage import ChunkerConfig, RedisStorage
@@ -62,6 +65,190 @@ class _LegacyLeaseStorage(RedisStorage):
 
 class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
     """Exercise the worker against the upload and retry service."""
+
+    # pylint: disable=too-many-public-methods
+
+    async def test_workers_share_backlog_and_refill_without_signals(
+        self,
+    ) -> None:
+        """A saturated worker leaves unclaimed tasks on the shared bus."""
+        owner, kb = "user-1", self._knowledge_base_id
+        uploads = MessageBusKeys.index_tasks_queue()
+        rebuilds = MessageBusKeys.reindex_tasks_queue()
+        starts = asyncio.Queue()
+        gates = {str(i): asyncio.Event() for i in range(32)}
+
+        async def pause(
+            _owner: str,
+            _kb: str,
+            document_id: str,
+            _lease: str,
+        ) -> None:
+            starts.put_nowait(document_id)
+            await gates[document_id].wait()
+
+        async def started(count: int) -> list[str]:
+            return [
+                await asyncio.wait_for(starts.get(), timeout=3)
+                for _ in range(count)
+            ]
+
+        async def snapshot() -> tuple[int, int, int]:
+            docs = await self._storage.list_knowledge_documents(owner, kb)
+            return (
+                len(await self._bus.queue_read(uploads))
+                + len(await self._bus.queue_read(rebuilds)),
+                sum(d.processing_node is not None for d in docs),
+                sum(
+                    t.get_name().startswith("lease-renew:")
+                    for t in asyncio.all_tasks()
+                ),
+            )
+
+        for key in gates:
+            await self._store_document(key, "pending")
+            await self._bus.queue_push(
+                rebuilds if key == "31" else uploads,
+                {
+                    "user_id": owner,
+                    "knowledge_base_id": kb,
+                    "document_id": key,
+                },
+            )
+        first, second = self.make_worker(), self.make_worker()
+        with patch.object(first, "_run_pipeline", pause), patch.object(
+            second,
+            "_run_pipeline",
+            pause,
+        ):
+            async with IndexTaskConsumer(self._bus, first):
+                active = await started(4)
+                self.assertEqual(await snapshot(), (28, 4, 4))
+                async with IndexTaskConsumer(self._bus, second):
+                    active.extend(await started(4))
+                    self.assertEqual(await snapshot(), (24, 8, 8))
+                    gates[active[0]].set()
+                    self.assertEqual(await started(1), ["31"])
+                    for gate in gates.values():
+                        gate.set()
+                    self.assertCountEqual(
+                        active + ["31"] + await started(23),
+                        list(gates),
+                    )
+
+    async def test_sweep_repairs_only_missing_backlog_entries(self) -> None:
+        """Busy slots leave the same 28 pending entries across sweeps."""
+        async with _make_bus(self._redis) as redis_bus:
+            for bus in (self._bus, redis_bus):
+                with self.subTest(bus=type(bus).__name__):
+                    await self._assert_backlog_recovery(bus)
+
+    async def _assert_backlog_recovery(self, bus: MessageBus) -> None:
+        owner, kb = "user-1", self._knowledge_base_id
+        ids = [str(i) for i in range(32)]
+        queue = MessageBusKeys.index_tasks_queue()
+        for doc_id in ids:
+            await self._store_document(doc_id, "pending")
+            await enqueue_index_task(bus, owner, kb, doc_id)
+        busy = asyncio.Queue()
+
+        async def pause(
+            user_id: str,
+            knowledge_base_id: str,
+            document_id: str,
+            lease: str,
+        ) -> None:
+            await self._storage.update_knowledge_document_status(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                "parsing",
+                expected_lease_token=lease,
+            )
+            busy.put_nowait(document_id)
+            await asyncio.Event().wait()
+
+        worker = self.make_worker()
+        with patch.object(worker, "_run_pipeline", pause):
+            async with IndexTaskConsumer(bus, worker):
+                for _ in range(4):
+                    await asyncio.wait_for(busy.get(), 3)
+                first = IndexSweeper(self._storage, bus)
+                second = IndexSweeper(self._storage, bus)
+                initial = await bus.queue_read(queue)
+                self.assertEqual(len(initial), 28)
+                for _ in range(2):
+                    await first._sweep_once()
+                    self.assertEqual(await bus.queue_read(queue), initial)
+                lost = await bus.queue_drain(queue, max_count=1)
+                await asyncio.gather(first._sweep_once(), second._sweep_once())
+                repaired = await bus.queue_read(queue)
+                self.assertEqual(repaired[:-1], initial[1:])
+                self.assertEqual(repaired[-1][1], lost[0][1])
+
+    async def test_redis_sweep_reads_document_index_once(self) -> None:
+        """Terminal rows need a single batched read and no dispatch."""
+        for i in range(100):
+            await self._store_document(str(i), "ready")
+        redis = self._redis
+        index = self._storage.key_config.knowledge_document_global_index
+        with (
+            patch.object(redis, "smembers", wraps=redis.smembers) as members,
+            patch.object(redis, "mget", wraps=redis.mget) as batches,
+            patch.object(redis, "get", wraps=redis.get) as singles,
+        ):
+            await IndexSweeper(self._storage, self._bus)._sweep_once()
+        self.assertEqual(
+            (
+                sum(c.args == (index,) for c in members.call_args_list),
+                [len(c.args[0]) for c in batches.call_args_list],
+                singles.call_count,
+                await self._bus.queue_read(MessageBusKeys.index_tasks_queue()),
+            ),
+            (1, [100], 0, []),
+        )
+
+    async def test_sweep_batches_and_dispatches_overlapping_reasons_once(
+        self,
+    ) -> None:
+        """An overdue pending document can also hold an expired lease."""
+        owner, kb = "user-1", self._knowledge_base_id
+        index = self._storage.key_config.knowledge_document_global_index
+        for doc_id, status in [
+            ("both", "pending"),
+            ("late", "pending"),
+            ("expired", "parsing"),
+            ("recent", "pending"),
+            ("active", "indexing"),
+        ]:
+            await self._store_document(doc_id, status)
+            row = await self._storage.get_knowledge_document(owner, kb, doc_id)
+            if doc_id in {"both", "expired", "active"}:
+                row.processing_node = "worker"
+                days = 1 if doc_id == "active" else -1
+                row.lease_expires_at = datetime.now() + timedelta(days=days)
+            if doc_id == "recent":
+                row.data.pending_since = datetime.now()
+            await self._storage.upsert_knowledge_document(owner, row)
+        # TTL expiry can leave index entries without a document key.
+        await self._redis.sadd(index, *(f"u:kb:{i}" for i in range(256)))
+        with patch.object(
+            self._redis,
+            "mget",
+            wraps=self._redis.mget,
+        ) as batches:
+            await IndexSweeper(self._storage, self._bus)._sweep_once()
+        self.assertEqual(
+            [len(c.args[0]) for c in batches.call_args_list],
+            [256, 5],
+        )
+        entries = await self._bus.queue_read(
+            MessageBusKeys.index_tasks_queue(),
+        )
+        self.assertCountEqual(
+            [data["document_id"] for _, data in entries],
+            ["both", "late", "expired"],
+        )
 
     async def test_rebuild_is_fenced_from_legacy_consumers(self) -> None:
         """A stale task or an old sweeper cannot hand off the live slot."""
@@ -196,13 +383,18 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             self._bus,
             "queue_push",
             side_effect=OSError("queue offline"),
-        ):
+        ), patch.object(
+            self._storage,
+            "list_knowledge_documents",
+            wraps=self._storage.list_knowledge_documents,
+        ) as documents:
             with self.assertRaisesRegex(OSError, "queue offline"):
                 await self._service.update_knowledge_base(
                     owner,
                     kb,
                     chunker_config=target,
                 )
+        documents.assert_awaited_once_with(owner, kb)
         await self._redis.set(key, json.dumps(legacy))
         pending = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual(len(pending), 1)
@@ -219,7 +411,13 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual(await self._bus.queue_drain(queue), [])
         self.assertEqual(await legacy_sweeper._resume_reindexes(), set())
         sweeper = IndexSweeper(self._storage, self._bus)
-        await sweeper._sweep_once()
+        with patch.object(
+            self._storage,
+            "list_knowledge_documents",
+            wraps=self._storage.list_knowledge_documents,
+        ) as documents:
+            await sweeper._sweep_once()
+        documents.assert_awaited_once_with(owner, kb)
         tasks = await self._bus.queue_drain(queue)
         self.assertCountEqual([task["document_id"] for _, task in tasks], ids)
         for _, task in tasks:

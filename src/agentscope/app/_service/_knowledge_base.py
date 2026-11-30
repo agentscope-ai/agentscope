@@ -347,6 +347,7 @@ class KnowledgeBaseService:
     ) -> "KnowledgeBaseRecord":
         """Apply an update while holding the knowledge-base lock."""
         reindex_id = None
+        documents = None
         if chunker_config is not None:
             chunker_config = self._validate_chunker_config(chunker_config)
             current = await self._manager.get_knowledge_base(
@@ -422,6 +423,7 @@ class KnowledgeBaseService:
             self._storage,
             self._bus,
             record,
+            documents=documents,
         )
 
     def _require_index_publication(self) -> None:
@@ -687,6 +689,7 @@ class KnowledgeBaseService:
                     knowledge_base_id=knowledge_base_id,
                     document_id=document_id,
                     requires_new_worker=stored.data.requires_new_worker,
+                    reindex_id=stored.data.reindex_id,
                 )
         except (Exception, asyncio.CancelledError):
             # Include cancellation while waiting for the KB lock. Keep
@@ -1063,6 +1066,7 @@ class KnowledgeBaseService:
                 knowledge_base_id=knowledge_base_id,
                 document_id=document_id,
                 requires_new_worker=doc.data.requires_new_worker,
+                reindex_id=doc.data.reindex_id,
             )
             return doc
 

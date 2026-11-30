@@ -239,6 +239,7 @@ class IndexWorker:
         }
         self._node_id = node_id
         self._lease_ttl = lease_ttl
+        self._max_concurrency = max_concurrency
         self._sem = asyncio.Semaphore(max_concurrency)
         self._parser_executor = parser_executor
         # Renewal cadence: refresh while there is still half the
@@ -251,6 +252,11 @@ class IndexWorker:
             raise ValueError("lease_ttl must be positive.")
         self._renew_interval = lease_ttl / 2
 
+    @property
+    def max_concurrency(self) -> int:
+        """Return the number of processing slots on this worker."""
+        return self._max_concurrency
+
     async def process(
         self,
         user_id: str,
@@ -261,10 +267,8 @@ class IndexWorker:
 
         Steps:
 
-        1. **Lease** — CAS-acquire the processing lease; bail if already
-           terminal or another worker holds it (duplicate dispatch).
-        2. **Throttle** — wait on the per-worker semaphore so the
-           number of in-flight parses stays bounded.
+        1. **Throttle** — wait for an available processing slot.
+        2. **Lease** — acquire the lease if the document is eligible.
         3. **Pipeline** — parse → chunk → embed + write vector store,
            updating status before each phase.  A background heartbeat
            keeps the lease alive while parsing runs.
@@ -280,6 +284,20 @@ class IndexWorker:
             document_id (`str`):
                 The document to process.
         """
+        async with self._sem:
+            await self._process_document(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
+
+    async def _process_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> None:
+        """Hold the lease and heartbeat for one admitted document."""
         lease_token = uuid.uuid4().hex
         options = (
             {"allow_reindex": True}
@@ -312,7 +330,7 @@ class IndexWorker:
             lease_token,
         )
         pipeline_task = asyncio.create_task(
-            self._guarded_pipeline(
+            self._run_pipeline(
                 user_id,
                 knowledge_base_id,
                 document_id,
@@ -392,22 +410,6 @@ class IndexWorker:
                     document_id=document_id,
                     processing_node=lease_token,
                 )
-
-    async def _guarded_pipeline(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-        lease_token: str,
-    ) -> None:
-        """Run the throttled pipeline inside the per-worker semaphore."""
-        async with self._sem:
-            await self._run_pipeline(
-                user_id,
-                knowledge_base_id,
-                document_id,
-                lease_token,
-            )
 
     # ------------------------------------------------------------------
     # Pipeline

@@ -5,12 +5,16 @@ import inspect
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from .._bus_ops import enqueue_index_task
+from .._bus_ops import enqueue_index_tasks
 
 if TYPE_CHECKING:
     from ...rag import ChunkerBase
     from ..message_bus import MessageBus
-    from ..storage import KnowledgeBaseRecord, StorageBase
+    from ..storage import (
+        KnowledgeBaseRecord,
+        KnowledgeDocumentRecord,
+        StorageBase,
+    )
 
 
 def validate_chunker_parameters(
@@ -71,13 +75,17 @@ async def resume_knowledge_base_reindex(
     storage: "StorageBase",
     message_bus: "MessageBus",
     record: "KnowledgeBaseRecord",
+    *,
+    documents: "list[KnowledgeDocumentRecord] | None" = None,
 ) -> "KnowledgeBaseRecord":
     """Resume dispatch while the caller holds the KB mutation lock.
 
-    Persist each document's batch before enqueueing it. A retry skips
-    documents already processed in that batch and re-enqueues pending
-    ones, including a write whose original enqueue failed. Keep the
-    batch pending until every document has been dispatched.
+    Initial dispatch can reuse the documents checked under this lock.
+    Recovery reads their current state from storage.
+
+    Persist the document resets before submitting the pending tasks together.
+    Keep the batch pending until both enqueue and wake succeed. On retry,
+    submit only documents still pending in this batch.
     """
     if not record.data.reindex_pending:
         return record
@@ -89,10 +97,12 @@ async def resume_knowledge_base_reindex(
         return await storage.upsert_knowledge_base(record.user_id, record)
     if not supports_index_publication(storage):
         return record
-    documents = await storage.list_knowledge_documents(
-        record.user_id,
-        record.id,
-    )
+    if documents is None:
+        documents = await storage.list_knowledge_documents(
+            record.user_id,
+            record.id,
+        )
+    tasks: list[tuple[str, str, str, str | None]] = []
     for document in documents:
         if document.data.reindex_id != batch:
             document.status = "pending"
@@ -103,12 +113,8 @@ async def resume_knowledge_base_reindex(
             document.data.begin_reindex(batch)
             await storage.upsert_knowledge_document(record.user_id, document)
         if document.status == "pending":
-            await enqueue_index_task(
-                message_bus,
-                user_id=record.user_id,
-                knowledge_base_id=record.id,
-                document_id=document.id,
-                requires_new_worker=True,
-            )
+            tasks.append((record.user_id, record.id, document.id, batch))
+    if tasks:
+        await enqueue_index_tasks(message_bus, tasks, requires_new_worker=True)
     record.data.reindex_pending = False
     return await storage.upsert_knowledge_base(record.user_id, record)

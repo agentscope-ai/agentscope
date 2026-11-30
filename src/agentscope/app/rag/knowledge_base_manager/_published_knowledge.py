@@ -214,7 +214,6 @@ class PublishedKnowledge(KnowledgeBase):
         score_threshold: float | None = None,
     ) -> list[VectorSearchResult]:
         """Let the selected handle rank candidates from the published slots."""
-        await self._resolve_versions()
         search = self._primary.search
         native_ranker = (
             isinstance(self.vector_store, QdrantStore)
@@ -226,6 +225,7 @@ class PublishedKnowledge(KnowledgeBase):
         ):
             return await super().search(queries, top_k, score_threshold)
 
+        await self._resolve_versions()
         verified: dict[tuple[str, int], "Chunk"] = {}
 
         def snapshot(

@@ -1511,6 +1511,20 @@ class StorageBase(ABC):
                 record's current holder.
         """
 
+    async def list_index_recovery_candidates(
+        self,
+        now: datetime,
+        threshold: datetime,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
+        """Return expired leases and overdue pending documents separately."""
+        expired = await self.list_knowledge_documents_with_expired_lease(
+            now=now,
+        )
+        pending = await self.list_knowledge_documents_pending_since(
+            threshold=threshold,
+        )
+        return expired, pending
+
     @abstractmethod
     async def list_knowledge_documents_with_expired_lease(
         self,

@@ -31,6 +31,49 @@ end
 return entries
 """
 
+# Check the live stream and append missing identities in the same operation.
+_QUEUE_PUSH_MISSING_LUA = """
+local fields = cjson.decode(ARGV[1])
+local function identity(payload)
+  local values = {}
+  for i, field in ipairs(fields) do
+    values[i] = payload[field] or cjson.null
+  end
+  return cjson.encode(values)
+end
+local wanted = {}
+local identities = {}
+for i = 2, #ARGV do
+  identities[i] = identity(cjson.decode(ARGV[i]))
+  wanted[identities[i]] = true
+end
+local cursor = '-'
+while next(wanted) do
+  local page = redis.call('XRANGE', KEYS[1], cursor, '+', 'COUNT', 256)
+  for _, entry in ipairs(page) do
+    for i = 1, #entry[2], 2 do
+      if entry[2][i] == 'payload' then
+        local ok, row = pcall(cjson.decode, entry[2][i + 1])
+        if ok and type(row) == 'table' then wanted[identity(row)] = nil end
+      end
+    end
+  end
+  if #page < 256 then break end
+  cursor = '(' .. page[#page][1]
+end
+local added = 0
+for i = 2, #ARGV do
+  local id = identities[i]
+  if wanted[id] then
+    redis.call('XADD', KEYS[1], '*', 'payload', ARGV[i])
+    wanted[id] = nil
+    added = added + 1
+  end
+end
+return added
+"""
+
+
 # Return only the two IDs across the wire, never the previous audio payload.
 _LOG_APPEND_WITH_PREVIOUS_LUA = """
 local tail = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
@@ -356,6 +399,21 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         if ttl_secs is not None:
             await self._client.expire(key, ttl_secs)
         return self._text(entry_id)
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Check pending stream entries once for the entire submission."""
+        return await self._client.eval(
+            _QUEUE_PUSH_MISSING_LUA,
+            1,
+            key,
+            json.dumps(identity_fields),
+            *(json.dumps(p, ensure_ascii=False) for p in payloads),
+        )
 
     async def queue_drain(
         self,

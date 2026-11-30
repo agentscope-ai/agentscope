@@ -11,7 +11,7 @@ from io import BytesIO
 from typing import Any, AsyncIterator
 from unittest import skipUnless
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import fakeredis.aioredis
 from fastapi import HTTPException
@@ -1564,6 +1564,37 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
         self.assertEqual(without_revision, hits)
         self.assertEqual({tuple(v) for v in vectors}, {(99.0,)})
+
+    async def test_default_search_probes_missing_companion_once(self) -> None:
+        """One candidate window needs only one companion lookup."""
+        owner, kb = "user-1", self._knowledge_base_id
+        await self._store_document("doc", "ready")
+        primary = await self._manager.get_write_knowledge(owner, kb)
+        chunk = Chunk(
+            content=TextBlock(text="needle"),
+            source="doc",
+            chunk_index=0,
+            total_chunks=1,
+        )
+        await primary.insert_document([chunk], "doc")
+        reader = await self._manager.get_published_knowledge(owner, kb)
+        store = primary.vector_store
+        with patch.object(
+            self._storage,
+            "get_knowledge_base",
+            wraps=self._storage.get_knowledge_base,
+        ) as lookup, patch.object(
+            store,
+            "has_collection",
+            wraps=store.has_collection,
+        ) as exists:
+            hits = await reader.search(["needle"], top_k=1)
+        self.assertEqual([h.document_id for h in hits], ["doc"])
+        lookup.assert_awaited_once_with(owner, kb)
+        self.assertEqual(
+            exists.await_args_list.count(call(reader._versions.collection)),
+            1,
+        )
 
     async def test_stable_search_and_listing_storage_calls(self) -> None:
         """Count backend reads for managed hits and a stable catalog."""
@@ -3630,7 +3661,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             parameters={"chunk_size": 64, "overlap": 8},
         )
 
-        await self._service.update_knowledge_base(
+        updated = await self._service.update_knowledge_base(
             user_id="user-1",
             knowledge_base_id=self._knowledge_base_id,
             chunker_config=requested,
@@ -3671,78 +3702,61 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     "user_id": "user-1",
                     "knowledge_base_id": self._knowledge_base_id,
                     "document_id": "doc-error",
+                    "reindex_id": updated.data.reindex_id,
                 },
                 {
                     "user_id": "user-1",
                     "knowledge_base_id": self._knowledge_base_id,
                     "document_id": "doc-ready",
+                    "reindex_id": updated.data.reindex_id,
                 },
             ],
         )
 
-    async def test_reindex_persists_each_document_before_enqueue(
+    async def test_reindex_persists_all_documents_before_one_enqueue(
         self,
     ) -> None:
-        """Each reset is immediately followed by its queue operation."""
+        """Dispatch all persisted rows together and send a single wake."""
+        owner, kb = "user-1", self._knowledge_base_id
         await self._store_document("doc-ready", "ready")
         await self._store_document("doc-error", "error")
-        events: list[tuple[str, str]] = []
-        original_upsert = self._storage.upsert_knowledge_document
-        original_queue_push = self._bus.queue_push
+        push = self._bus.queue_push_missing
 
-        async def tracking_upsert(
-            user_id: str,
-            record: KnowledgeDocumentRecord,
-        ) -> KnowledgeDocumentRecord:
-            events.append(("upsert", record.id))
-            return await original_upsert(user_id, record)
-
-        async def tracking_queue_push(
+        async def check_persisted_rows(
             key: str,
-            payload: dict,
-        ) -> None:
-            if key == MessageBusKeys.reindex_tasks_queue():
-                events.append(("enqueue", payload["document_id"]))
-            await original_queue_push(key, payload)
+            payloads: list[dict],
+            identity_fields: tuple[str, ...],
+        ) -> int:
+            docs = await self._storage.list_knowledge_documents(owner, kb)
+            self.assertCountEqual(
+                [(d.id, d.status, d.data.reindex_id) for d in docs],
+                [
+                    (p["document_id"], "pending", p["reindex_id"])
+                    for p in payloads
+                ],
+            )
+            return await push(key, payloads, identity_fields)
 
         with (
             patch.object(
-                self._storage,
-                "upsert_knowledge_document",
-                new=tracking_upsert,
-            ),
+                self._bus,
+                "queue_push_missing",
+                side_effect=check_persisted_rows,
+            ) as enqueue,
             patch.object(
                 self._bus,
-                "queue_push",
-                new=tracking_queue_push,
-            ),
+                "publish",
+                wraps=self._bus.publish,
+            ) as wake,
         ):
             await self._service.update_knowledge_base(
-                user_id="user-1",
-                knowledge_base_id=self._knowledge_base_id,
-                chunker_config=ChunkerConfig(
-                    type="alternate_approx_token",
-                    parameters={},
-                ),
+                owner,
+                kb,
+                chunker_config=ChunkerConfig(type="alternate_approx_token"),
             )
-
-        paired_events = sorted(
-            (events[index], events[index + 1])
-            for index in range(0, len(events), 2)
-        )
-        self.assertEqual(
-            paired_events,
-            [
-                (
-                    ("upsert", "doc-error"),
-                    ("enqueue", "doc-error"),
-                ),
-                (
-                    ("upsert", "doc-ready"),
-                    ("enqueue", "doc-ready"),
-                ),
-            ],
-        )
+        enqueue.assert_awaited_once()
+        wake.assert_awaited_once_with(MessageBusKeys.index_tasks_signal(), {})
+        await self._assert_dispatched(["doc-ready", "doc-error"])
 
     async def test_upload_waits_for_chunker_update_lock(self) -> None:
         """A document cannot enter storage during a chunker update."""
@@ -4458,20 +4472,22 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         queued += await self._bus.queue_drain(
             MessageBusKeys.reindex_tasks_queue(),
         )
-        self.assertEqual(
-            sorted((payload for _, payload in queued), key=str),
-            sorted(
-                [
-                    {
-                        "user_id": "user-1",
-                        "knowledge_base_id": self._knowledge_base_id,
-                        "document_id": document_id,
-                    }
-                    for document_id in document_ids
-                ],
-                key=str,
-            ),
-        )
+        expected = []
+        for document_id in document_ids:
+            payload = {
+                "user_id": "user-1",
+                "knowledge_base_id": self._knowledge_base_id,
+                "document_id": document_id,
+            }
+            doc = await self._storage.get_knowledge_document(
+                "user-1",
+                self._knowledge_base_id,
+                document_id,
+            )
+            if doc.data.reindex_id is not None:
+                payload["reindex_id"] = doc.data.reindex_id
+            expected.append(payload)
+        self.assertCountEqual([payload for _, payload in queued], expected)
         self.assertEqual(
             await self._storage.list_pending_knowledge_base_reindexes(),
             [],
@@ -4522,10 +4538,10 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ],
         )
 
-    async def test_sweeper_recovers_write_failure_without_repeating_work(
+    async def test_sweeper_recovers_partial_batch_write(
         self,
     ) -> None:
-        """A completed document survives recovery of a partial batch."""
+        """An interrupted reset is durable before anything is enqueued."""
         await self._store_document("doc-a", "ready")
         await self._store_document("doc-b", "ready")
         original_upsert = self._storage.upsert_knowledge_document
@@ -4555,34 +4571,69 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     ),
                 )
 
-        queued = await self._bus.queue_drain(
-            MessageBusKeys.reindex_tasks_queue(),
+        self.assertEqual(
+            await self._bus.queue_read(MessageBusKeys.reindex_tasks_queue()),
+            [],
         )
-        self.assertEqual(len(queued), 1)
-        completed_id = queued[0][1]["document_id"]
-        remaining_id = ({"doc-a", "doc-b"} - {completed_id}).pop()
-        await self._storage.update_knowledge_document_status(
+        [intent] = await self._storage.list_pending_knowledge_base_reindexes()
+        docs = await self._storage.list_knowledge_documents(
             "user-1",
             self._knowledge_base_id,
-            completed_id,
+        )
+        self.assertCountEqual(
+            [(d.status, d.data.reindex_id) for d in docs],
+            [("pending", intent.data.reindex_id), ("ready", None)],
+        )
+        await IndexSweeper(self._storage, self._bus)._sweep_once()
+        await self._assert_dispatched(["doc-a", "doc-b"])
+
+    async def test_sweeper_retries_wake_without_repeating_work(self) -> None:
+        """After a lost wake, keep queued entries and skip completed rows."""
+        owner, kb = "user-1", self._knowledge_base_id
+        for doc_id in ("doc-a", "doc-b"):
+            await self._store_document(doc_id, "ready")
+        with patch.object(self._bus, "publish", side_effect=OSError("wake")):
+            with self.assertRaisesRegex(OSError, "wake"):
+                await self._service.update_knowledge_base(
+                    owner,
+                    kb,
+                    chunker_config=ChunkerConfig(
+                        type="alternate_approx_token",
+                    ),
+                )
+        [intent] = await self._storage.list_pending_knowledge_base_reindexes()
+        queue = MessageBusKeys.reindex_tasks_queue()
+        entries = await self._bus.queue_read(queue)
+        self.assertCountEqual(
+            [(p["document_id"], p["reindex_id"]) for _, p in entries],
+            [
+                (doc_id, intent.data.reindex_id)
+                for doc_id in ("doc-a", "doc-b")
+            ],
+        )
+        [(_, completed)] = await self._bus.queue_drain(queue, max_count=1)
+        key = (owner, kb, completed["document_id"])
+        await self._storage.update_knowledge_document_status(
+            *key,
             "ready",
             chunk_count=9,
         )
-        completed = await self._storage.get_knowledge_document(
-            "user-1",
-            self._knowledge_base_id,
-            completed_id,
-        )
-        sweeper = IndexSweeper(self._storage, self._bus)
-        await sweeper._sweep_once()
-        await self._assert_dispatched([remaining_id])
+        previous = await self._storage.get_knowledge_document(*key)
+        with patch.object(
+            self._bus,
+            "publish",
+            wraps=self._bus.publish,
+        ) as wake:
+            await IndexSweeper(self._storage, self._bus)._sweep_once()
+        wake.assert_awaited_once_with(MessageBusKeys.index_tasks_signal(), {})
+        self.assertEqual(await self._bus.queue_read(queue), entries[1:])
         self.assertEqual(
-            await self._storage.get_knowledge_document(
-                "user-1",
-                self._knowledge_base_id,
-                completed_id,
-            ),
-            completed,
+            await self._storage.get_knowledge_document(*key),
+            previous,
+        )
+        self.assertEqual(
+            await self._storage.list_pending_knowledge_base_reindexes(),
+            [],
         )
 
     async def test_delete_waits_for_reindex_and_is_not_resurrected(

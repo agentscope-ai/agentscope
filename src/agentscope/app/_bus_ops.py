@@ -1907,40 +1907,39 @@ async def enqueue_index_task(
     document_id: str,
     *,
     requires_new_worker: bool = False,
+    reindex_id: str | None = None,
 ) -> None:
-    """Enqueue a knowledge-document indexing task and signal consumers.
+    """Queue one document in its indexing batch and wake consumers."""
+    await enqueue_index_tasks(
+        bus,
+        [(user_id, knowledge_base_id, document_id, reindex_id)],
+        requires_new_worker=requires_new_worker,
+    )
 
-    Pushes a structured payload onto the durable index-task queue and
-    publishes a signal so any subscribed
-    :class:`~agentscope.app._service.IndexTaskConsumer` drains it within
-    one ``subscribe`` round-trip.
 
-    The push happens *before* the publish so a worker woken by the
-    signal is guaranteed to find the entry on its drain.  Re-enqueuing
-    the same document is safe — the worker's lease CAS rejects
-    duplicates — so the queue may legitimately hold multiple entries
-    for the same document (one from upload, one from sweeper).
-
-    Args:
-        bus (`MessageBus`):
-            The application message bus.
-        user_id (`str`):
-            The owning user id.
-        knowledge_base_id (`str`):
-            The parent knowledge base id.
-        document_id (`str`):
-            The document id to index.
-        requires_new_worker (`bool`):
-            Route strict chunking and rebuilds to compatible workers.
-    """
-    await bus.queue_push(
+async def enqueue_index_tasks(
+    bus: "MessageBus",
+    tasks: list[tuple[str, str, str, str | None]],
+    *,
+    requires_new_worker: bool,
+) -> int:
+    """Append missing tasks in order and retry the wake even on duplicates."""
+    payloads = []
+    for owner, kb, doc, batch in tasks:
+        payload = {
+            "user_id": owner,
+            "knowledge_base_id": kb,
+            "document_id": doc,
+        }
+        if batch is not None:
+            payload["reindex_id"] = batch
+        payloads.append(payload)
+    added = await bus.queue_push_missing(
         MessageBusKeys.reindex_tasks_queue()
         if requires_new_worker
         else MessageBusKeys.index_tasks_queue(),
-        {
-            "user_id": user_id,
-            "knowledge_base_id": knowledge_base_id,
-            "document_id": document_id,
-        },
+        payloads,
+        ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
     )
     await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+    return added

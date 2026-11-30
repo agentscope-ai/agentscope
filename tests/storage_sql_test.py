@@ -10,7 +10,7 @@ literal assertions) of the Redis backend's tests so both backends
 stay behavioural equivalents.
 """
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from os import environ
@@ -72,7 +72,12 @@ from agentscope.app.storage import (
     VoiceProfileData,
     VoiceProfileRecord,
 )
-from agentscope.app.storage._sql._tables import ChannelRow, KnowledgeBaseRow
+from agentscope.app.storage._sql._tables import (
+    ChannelRow,
+    KnowledgeBaseRow,
+    KnowledgeReindexRow,
+    KnowledgeVectorBindingRow,
+)
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.credential import DashScopeCredential
 from agentscope.mcp import HttpMCPConfig, MCPClient
@@ -2052,6 +2057,67 @@ class AsyncSQLAlchemyStorageAutoMigrateTest(IsolatedAsyncioTestCase):
                         ),
                     ),
                     1,
+                )
+
+
+class KnowledgeIndexMigrationTest(TestCase):
+    """Exercise both KB backfills at the same revision boundary."""
+
+    def test_upgrade_and_downgrade_0007(self) -> None:
+        """Upgrading from 0006 protects the address and the pending batch."""
+        with ExitStack() as stack:
+            directory = stack.enter_context(TemporaryDirectory())
+            path = str(Path(directory) / "migration.db")
+            scripts = Path(sql_storage.__file__).parent / "_alembic"
+            config = Config(str(scripts / "alembic.ini"))
+            url = URL.create("sqlite+aiosqlite", database=path)
+            config.set_main_option(
+                "sqlalchemy.url",
+                str(url).replace("%", "%%"),
+            )
+            previous = "0006_session_list_index"
+            revision = "0007_knowledge_vector_bindings"
+            command.upgrade(config, previous)
+            engine = sa.create_engine(url.set(drivername="sqlite"))
+            stack.callback(engine.dispose)
+            chunker = {
+                "type": "approx_token",
+                "parameters": {"chunk_size": 8},
+            }
+            data = {
+                "version_collection_name": "alternate",
+                "owns_version_collection": True,
+                "reindex_id": "batch",
+                "reindex_pending": True,
+                "chunker_config": chunker,
+            }
+            with engine.begin() as conn:
+                conn.execute(
+                    sa.insert(KnowledgeBaseRow.__table__).values(
+                        id="kb",
+                        user_id="owner",
+                        created_at=datetime(2026, 1, 1),
+                        updated_at=datetime(2026, 1, 1),
+                        payload={"data": data},
+                    ),
+                )
+            bindings = KnowledgeVectorBindingRow.__table__
+            batches = KnowledgeReindexRow.__table__
+            for _ in range(2):
+                command.upgrade(config, revision)
+                with engine.connect() as conn:
+                    self.assertEqual(
+                        conn.execute(sa.select(bindings)).all(),
+                        [("kb", "alternate", True)],
+                    )
+                    self.assertEqual(
+                        conn.execute(sa.select(batches)).all(),
+                        [("kb", "batch", True, chunker)],
+                    )
+                command.downgrade(config, previous)
+                tables = sa.inspect(engine).get_table_names()
+                self.assertTrue(
+                    {bindings.name, batches.name}.isdisjoint(tables),
                 )
 
 

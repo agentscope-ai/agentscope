@@ -99,12 +99,17 @@ class _SlowPipelineWorker(IndexWorker):
     and a vector store is to make the pipeline trivially long-running.
     """
 
-    def __init__(self, storage: _LeaseStorage, pipeline_seconds: float):
+    def __init__(
+        self,
+        storage: _LeaseStorage,
+        pipeline_seconds: float,
+        max_concurrency: int = 4,
+    ) -> None:
         # Skip the real __init__ — we only need a handful of fields.
         self._storage = storage  # type: ignore[assignment]
         self._node_id = "test-node"
         self._lease_ttl = timedelta(seconds=10)
-        self._sem = asyncio.Semaphore(4)
+        self._sem = asyncio.Semaphore(max_concurrency)
         # Renew quickly so a False result is visible within the test.
         self._renew_interval = timedelta(seconds=0.05)
         self._pipeline_seconds = pipeline_seconds
@@ -153,6 +158,33 @@ class _SlowPipelineWorker(IndexWorker):
 
 class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
     """Pipeline-vs-heartbeat race coverage."""
+
+    async def test_direct_calls_wait_for_a_slot_before_leasing(self) -> None:
+        """Cancelling a waiting caller leaves its document unclaimed."""
+        storage = _LeaseStorage()
+        worker = _SlowPipelineWorker(storage, 5, max_concurrency=1)
+        with patch.object(
+            storage,
+            "acquire_knowledge_document_lease",
+            wraps=storage.acquire_knowledge_document_lease,
+        ) as acquire:
+            active = asyncio.create_task(worker.process("u", "kb", "active"))
+            try:
+                await asyncio.wait_for(worker.heartbeat_started.wait(), 1)
+                waiting = asyncio.create_task(
+                    worker.process("u", "kb", "waiting"),
+                )
+                await asyncio.sleep(0)
+                waiting.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiting
+                self.assertEqual(
+                    [c.kwargs["document_id"] for c in acquire.await_args_list],
+                    ["active"],
+                )
+            finally:
+                active.cancel()
+                await asyncio.gather(active, return_exceptions=True)
 
     async def test_lost_lease_cancels_pipeline_without_marking_error(
         self,

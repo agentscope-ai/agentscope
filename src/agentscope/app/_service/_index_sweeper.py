@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ..._logging import logger
-from .._bus_ops import enqueue_index_task
+from .._bus_ops import enqueue_index_tasks
 from ..message_bus import MessageBusKeys
 from ._knowledge_reindex import resume_knowledge_base_reindex
 
@@ -113,24 +113,13 @@ class IndexSweeper:
                 logger.exception("Sweep iteration failed")
 
     async def _sweep_once(self) -> None:
-        """Find and re-enqueue every stuck document.
-
-        De-duplication: a document showing up in both the
-        expired-lease and orphan-pending queries (a record that was
-        never picked up and whose lease pre-dates the grace period)
-        is enqueued only once per sweep, by record id.
-        """
+        """Restore missing queue entries for recoverable document batches."""
         resumed = await self._resume_reindexes()
         now = datetime.now()
         pending_threshold = now - self._pending_grace
 
-        seen: set[str] = set()
-        stuck = (
-            await self._storage.list_knowledge_documents_with_expired_lease(
-                now=now,
-            )
-        )
-        orphans = await self._storage.list_knowledge_documents_pending_since(
+        stuck, orphans = await self._storage.list_index_recovery_candidates(
+            now=now,
             threshold=pending_threshold,
         )
         # A resumed batch already enqueued its pending documents, even
@@ -140,26 +129,28 @@ class IndexSweeper:
             for record in orphans
             if (record.user_id, record.knowledge_base_id) not in resumed
         ]
+        queues: dict[bool, list[tuple[str, str, str, str | None]]] = {}
         for record in (*stuck, *orphans):
-            if record.id in seen:
-                continue
-            seen.add(record.id)
-            try:
-                await enqueue_index_task(
-                    self._bus,
-                    user_id=record.user_id,
-                    knowledge_base_id=record.knowledge_base_id,
-                    document_id=record.id,
-                    requires_new_worker=record.data.requires_new_worker,
-                )
-            except Exception:  # noqa: BLE001 — keep iterating
-                logger.exception(
-                    "Failed to re-enqueue document %s",
+            queues.setdefault(record.data.requires_new_worker, []).append(
+                (
+                    record.user_id,
+                    record.knowledge_base_id,
                     record.id,
+                    record.data.reindex_id,
+                ),
+            )
+        added = 0
+        for requires_new_worker, tasks in queues.items():
+            try:
+                added += await enqueue_index_tasks(
+                    self._bus,
+                    tasks,
+                    requires_new_worker=requires_new_worker,
                 )
-
-        if seen:
-            logger.info("Re-enqueued %d stuck document(s)", len(seen))
+            except Exception:  # noqa: BLE001 — continue with the other queue
+                logger.exception("Failed to recover queued index tasks.")
+        if added:
+            logger.info("Re-enqueued %d stuck document(s)", added)
 
     async def _resume_reindexes(self) -> set[tuple[str, str]]:
         """Resume incomplete batches without overwriting newer KB state."""
