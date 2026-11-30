@@ -142,7 +142,10 @@ export class PipelineAudioPlayer {
 					bytes = bytes.subarray(block.header.dataOffset);
 				}
 				const frameSize = (block.header.channels * block.header.bitsPerSample) / 8;
-				bytes = bytes.subarray(0, Math.max(0, block.header.dataSize - block.pcmBytesPlayed));
+				bytes = bytes.subarray(
+					0,
+					Math.max(0, block.header.dataSize - block.pcmBytesPlayed),
+				);
 				const count = bytes.length - (bytes.length % frameSize);
 				block.pcmBytesPlayed += count;
 				if (count < bytes.length) block.chunks.push(bytes.slice(count));
