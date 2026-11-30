@@ -122,6 +122,7 @@ def _merge_gemini_all_of(schema: dict) -> dict:
     if not isinstance(branches, list) or not branches:
         raise ValueError("Gemini allOf requires a nonempty list of schemas.")
     merged: dict = {}
+    restricted_fields = []
     siblings = {k: v for k, v in schema.items() if k != "allOf"}
     for branch in [*branches, siblings]:
         if branch is True:
@@ -130,10 +131,14 @@ def _merge_gemini_all_of(schema: dict) -> dict:
             raise ValueError(
                 f"Cannot represent Gemini allOf branch {branch!r}.",
             )
-        if "allOf" in branch:
-            branch = _merge_gemini_all_of(branch)
+        branch = _normalize_gemini_schema_node(branch)
+        # A sibling cannot declare new fields on a closed object.
+        if branch.get("additionalProperties", True) is not True:
+            restricted_fields.append(set(branch.get("properties", {})))
         for key, value in branch.items():
-            if key == "$schema":
+            if key == "additionalProperties":
+                if value is not True:
+                    merged[key] = value
                 continue
             if key == "const":
                 key, value = "enum", [value]
@@ -159,7 +164,7 @@ def _merge_gemini_all_of(schema: dict) -> dict:
             elif key == "items":
                 if key in merged:
                     value = {"allOf": [merged[key], value]}
-            elif key in ("type", "format", "pattern"):
+            elif key in ("type", "format", "pattern", "anyOf"):
                 if key in merged and merged[key] != value:
                     raise ValueError(
                         f"Gemini allOf has conflicting values for {key!r}.",
@@ -168,13 +173,17 @@ def _merge_gemini_all_of(schema: dict) -> dict:
                 "title",
                 "description",
                 "default",
-                "examples",
-                "deprecated",
             ):
                 raise ValueError(
                     f"Cannot safely merge Gemini allOf keyword {key!r}.",
                 )
             merged[key] = value
+    fields = set(merged.get("properties", {}))
+    fields.update(merged.get("required", []))
+    if any(not fields <= allowed for allowed in restricted_fields):
+        raise ValueError(
+            "Cannot safely merge Gemini allOf additionalProperties.",
+        )
     return merged
 
 
@@ -226,11 +235,42 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
             return [_sanitize_schema_for_gemini(v) for v in schema]
         return schema
 
-    schema = dict(schema)
+    has_all_of = "allOf" in schema
+    schema = _normalize_gemini_schema_node(schema)
+    if has_all_of and not all(
+        isinstance(v, str) for v in schema.get("enum", [])
+    ):
+        raise ValueError("Gemini allOf enum requires string values.")
+    schema.pop("additionalProperties", None)
+
+    if "const" in schema:
+        const_value = schema.pop("const")
+        schema.setdefault("enum", [const_value])
+
+    for key in ["properties", "patternProperties", "$defs"]:
+        if key in schema and isinstance(schema[key], dict):
+            schema[key] = {
+                k: _sanitize_schema_for_gemini(v)
+                for k, v in schema[key].items()
+            }
+
+    for key in ["items", "not", "if", "then", "else"]:
+        if key in schema:
+            schema[key] = _sanitize_schema_for_gemini(schema[key])
+
+    if isinstance(schema.get("anyOf"), list):
+        schema["anyOf"] = [
+            _sanitize_schema_for_gemini(v) for v in schema["anyOf"]
+        ]
+
+    return schema
+
+
+def _normalize_gemini_schema_node(schema: dict) -> dict:
+    """Normalize one node, retaining constraints needed to merge branches."""
     if "allOf" in schema:
-        schema = _merge_gemini_all_of(schema)
-        if not all(isinstance(v, str) for v in schema.get("enum", [])):
-            raise ValueError("Gemini allOf enum requires string values.")
+        return _merge_gemini_all_of(schema)
+    schema = dict(schema)
 
     # Gemini's Schema model does not support the JSON Schema dialect marker.
     schema.pop("$schema", None)
@@ -256,9 +296,6 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
         else:
             schema["type"] = "object"
 
-    # Remove additionalProperties — not supported by Gemini
-    schema.pop("additionalProperties", None)
-
     # Gemini tool schemas do not support pattern-based property names.
     schema.pop("patternProperties", None)
 
@@ -275,12 +312,6 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
         "deprecated",
     ):
         schema.pop(keyword, None)
-
-    # Convert `const` into an equivalent single-value `enum` — Gemini's
-    # Schema model does not support the `const` keyword.
-    if "const" in schema:
-        const_value = schema.pop("const")
-        schema.setdefault("enum", [const_value])
 
     # Gemini lacks `oneOf`; discriminated unions can use `anyOf` because
     # their branches are mutually exclusive.
@@ -323,34 +354,15 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
         if len(non_null) < len(any_of):  # at least one null entry removed
             if len(non_null) == 1:
                 # Inline the single non-null type, preserving outer keys
-                merged = dict(_sanitize_schema_for_gemini(non_null[0]))
+                merged = _normalize_gemini_schema_node(non_null[0])
                 for k, v in schema.items():
                     if k != "anyOf":
                         merged.setdefault(k, v)
                 schema = merged
             elif non_null:
-                schema["anyOf"] = [
-                    _sanitize_schema_for_gemini(v) for v in non_null
-                ]
+                schema["anyOf"] = non_null
             else:
                 del schema["anyOf"]
-
-    # Recursively process nested object schemas
-    for key in ["properties", "patternProperties", "$defs"]:
-        if key in schema and isinstance(schema[key], dict):
-            schema[key] = {
-                k: _sanitize_schema_for_gemini(v)
-                for k, v in schema[key].items()
-            }
-
-    for key in ["items", "not", "if", "then", "else"]:
-        if key in schema:
-            schema[key] = _sanitize_schema_for_gemini(schema[key])
-
-    if isinstance(schema.get("anyOf"), list):
-        schema["anyOf"] = [
-            _sanitize_schema_for_gemini(v) for v in schema["anyOf"]
-        ]
 
     return schema
 

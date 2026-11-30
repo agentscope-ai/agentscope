@@ -1659,7 +1659,24 @@ class TestGeminiFormatTools(unittest.TestCase):
         """Preserve conjunctive constraints through the SDK entry point."""
         fields = {name: {"type": "string"} for name in ("a", "b", "c")}
         row = {"type": "object", "properties": fields}
+        union = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
         cases: list[tuple[dict, dict, dict]] = [
+            (
+                {"type": "integer", "exclusiveMinimum": 0},
+                {"maximum": 10},
+                {"type": "integer", "maximum": 10},
+            ),
+            (
+                {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                {"maxLength": 10},
+                {"type": "string", "maxLength": 10},
+            ),
+            (union, {"maxLength": 10}, {**union, "maxLength": 10}),
+            (
+                {**row, "additionalProperties": False},
+                {"maxProperties": 2},
+                {**row, "maxProperties": 2},
+            ),
             (
                 {"type": "string", "minLength": 1},
                 {"maxLength": 10},
@@ -1703,6 +1720,11 @@ class TestGeminiFormatTools(unittest.TestCase):
         for left, right, keyword in (
             ({"enum": ["a"]}, {"enum": ["b"]}, "enum"),
             ({"pattern": "^a"}, {"pattern": "b$"}, "pattern"),
+            (
+                {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                {"anyOf": [{"type": "string"}, {"type": "boolean"}]},
+                "anyOf",
+            ),
             (
                 {"additionalProperties": False},
                 {"properties": {"x": {}}},
