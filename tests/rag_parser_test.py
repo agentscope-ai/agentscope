@@ -4415,6 +4415,54 @@ class WordTrackedMovesTest(IsolatedAsyncioTestCase):
 class WordParserTableTextBoxTest(IsolatedAsyncioTestCase):
     """Regression coverage for text boxes anchored in table cells."""
 
+    async def test_removed_text_box_preserves_cell_whitespace(self) -> None:
+        """A removed box leaves the surrounding cell text untouched."""
+        for revision in ("del", "moveFrom"):
+            with self.subTest(revision=revision):
+                template = _DOCX_MODERN_TEXT_BOX.replace(
+                    "<w:t>{before}</w:t>",
+                    "<w:tab/><w:t>{before}</w:t>",
+                ).replace(
+                    "<w:r><w:drawing>",
+                    f'<w:{revision} w:id="1" w:author="Editor">'
+                    "<w:r><w:drawing>",
+                ).replace(
+                    "</w:drawing></w:r>",
+                    f"</w:drawing></w:r></w:{revision}>",
+                )
+                sections = await WordParser(
+                    separate_table=True,
+                    table_format="json",
+                ).parse(
+                    _make_docx_with_table_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    json.loads(sections[0].content.text.split("\n", 1)[1]),
+                    [["Note", "\tCell text"]],
+                )
+
+    async def test_hyphen_only_choice_beats_empty_fallback(self) -> None:
+        """A non-breaking hyphen makes a text-box choice readable."""
+        template = _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+            "<w:t>{inside}</w:t>",
+            "<w:noBreakHyphen/>",
+            1,
+        ).replace("<w:t>{inside}</w:t>", "<w:t/>")
+        sections = await WordParser(separate_table=True).parse(
+            _make_docx_with_table_text_box(template),
+            "demo.docx",
+        )
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            [
+                *_expected_word_sections(
+                    "| Note | Cell text<br>- |\n| --- | --- |\n",
+                ),
+                *_expected_word_sections("After"),
+            ],
+        )
+
     async def test_text_box_in_table_cell_is_read_once(self) -> None:
         """A cell reads a text box once, on its own line, like a body
         paragraph, with or without the VML copy in ``mc:Fallback``."""

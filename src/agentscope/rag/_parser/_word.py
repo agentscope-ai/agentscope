@@ -95,7 +95,8 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
                 texts = list(iter_text(branch))
                 # Separators alone must not hide a readable fallback.
                 if any(
-                    text.tag == text_tag and text.text and text.text.strip()
+                    text.tag == no_break_hyphen_tag
+                    or (text.tag == text_tag and (text.text or "").strip())
                     for text in texts
                 ):
                     break
@@ -219,14 +220,13 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
 
-    A cell paragraph that anchors a text box is read the way a body
+    A cell paragraph that anchors a visible text box is read the way a body
     paragraph is: its own text first, then each text box once, on its own
     line.
     """
     from docx.oxml.ns import qn
     from docx.text.paragraph import Paragraph
 
-    text_box_tag = qn("w:txbxContent")
     text_tag = qn("w:t")
     tab_tag = qn("w:tab")
     run_tag = qn("w:r")
@@ -251,7 +251,10 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             # Include paragraphs of tables nested in this cell and those
             # wrapped in content controls, but not text-box paragraphs.
             for p_elem in tc.xpath(".//w:p[not(ancestor::w:p)]"):
-                if p_elem.find(".//" + text_box_tag) is not None:
+                if p_elem.xpath(
+                    ".//w:txbxContent[not(ancestor::w:del"
+                    " or ancestor::w:moveFrom)]",
+                ):
                     # Reading every w:t here would splice the text box
                     # into the sentence and read its mc:Fallback copy too.
                     para_text = _extract_text_from_paragraph(
