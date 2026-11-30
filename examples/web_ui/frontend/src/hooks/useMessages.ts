@@ -610,6 +610,7 @@ export function useMessages(
 			let connected = false;
 			try {
 				let eventCursor: string | null = null;
+				let unfinishedTailId: string | undefined;
 				let restoreHistory: (() => void) | undefined;
 				const requests = new Map(reconnecting ? externalSubmissionsRef.current : []);
 				if (reconnecting || !takeFreshlyCreated(sessionId)) {
@@ -713,6 +714,14 @@ export function useMessages(
 						setStartingInputId(null);
 						clearInterruptTimer();
 						const parked = getPendingHitlCalls(messages)[0];
+						if (
+							!is_running &&
+							!parked &&
+							tail?.role === 'assistant' &&
+							!tail.finished_at
+						) {
+							unfinishedTailId = tail.id;
+						}
 						const active =
 							is_running &&
 							!parked &&
@@ -736,6 +745,23 @@ export function useMessages(
 				setLoadedKey(`${agentId}:${sessionId}`);
 				const finishReplay = () => {
 					if (controller.signal.aborted) return;
+					// Deltas replace the message object. Check its state by ID
+					// after replay so a partial reply keeps the replayed content.
+					if (unfinishedTailId && currentReplyRef.current?.id !== unfinishedTailId) {
+						msgsRef.current = msgsRef.current.map((msg) =>
+							msg.id === unfinishedTailId &&
+							!msg.finished_at &&
+							!getPendingHitlCalls([msg]).length
+								? {
+										...msg,
+										finished_at: new Date().toISOString(),
+										finished_reason:
+											msg.finished_reason ?? ReplyFinishedReason.ERROR,
+									}
+								: msg,
+						);
+						scheduleUpdate();
+					}
 					for (const [id, request] of requests) {
 						if (externalSubmissionsRef.current.get(id) !== request) continue;
 						request.allowRetry();
@@ -760,7 +786,7 @@ export function useMessages(
 							setStreamConnected(true);
 							if (reconnecting) setError(null);
 						},
-						onReplayComplete: requests.size ? finishReplay : undefined,
+						onReplayComplete: finishReplay,
 					},
 				)) {
 					if (controller.signal.aborted) return;
@@ -794,6 +820,7 @@ export function useMessages(
 		sessionId,
 		processEvent,
 		restoreConversation,
+		scheduleUpdate,
 		audioManager,
 		clearInterruptTimer,
 		t,

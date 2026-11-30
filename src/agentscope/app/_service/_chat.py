@@ -119,7 +119,10 @@ from ...event import (
     ExternalExecutionResultEvent,
     UserInterruptEvent,
 )
-from ._errors import _classify_error, _classify_setup_error
+from ...exception._classification import (
+    _classify_error,
+    _classify_setup_error,
+)
 from ..._utils._common import _generate_id
 from ...message import AssistantMsg, Base64Source, HintBlock, Msg, UserMsg
 from ...permission import AdditionalWorkingDirectory
@@ -703,9 +706,9 @@ class ChatService:
         """
         if reply_msg.finished_reason is not None:
             logger.exception(
-                "Post-reply failure for session %r; the reply itself "
-                "completed.",
+                "Exception after reply ended for session %r (reason=%s).",
                 session_id,
+                reply_msg.finished_reason,
             )
             return None
 
