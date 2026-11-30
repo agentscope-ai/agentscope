@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+from openpyxl import Workbook
 from PIL import Image
 from pypdf import PdfWriter
 
@@ -511,6 +512,139 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                         },
                     },
                 )
+
+    async def test_xlsx_fallback_without_system_mime_mapping(self) -> None:
+        """Route generic .xlsx uploads to ExcelParser when MIME misses."""
+        xlsx_media_type = (
+            "application/vnd.openxmlformats-officedocument"
+            ".spreadsheetml.sheet"
+        )
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Metrics"
+        sheet.append(["Key", "Value"])
+        sheet.append(["Revenue", "42"])
+        buf = BytesIO()
+        workbook.save(buf)
+        payload = buf.getvalue()
+
+        for content_type in (None, "", "application/octet-stream"):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="REPORT.XLSX",
+                    size=len(payload),
+                )
+                worker, manager = _worker(
+                    storage,
+                    [TextParser(), ExcelParser()],
+                )
+                worker.blob_content = payload
+
+                with patch("mimetypes.guess_type", return_value=(None, None)):
+                    await worker.run_pipeline()
+
+                self.assertListEqual(
+                    storage.statuses,
+                    ["parsing", "chunking", "indexing", "ready"],
+                )
+                self.assertDictEqual(
+                    manager.knowledge.inserted_metadata,
+                    {
+                        "filename": "REPORT.XLSX",
+                        "media_type": xlsx_media_type,
+                        "size_bytes": len(payload),
+                    },
+                )
+                self.assertTrue(
+                    any(
+                        "Revenue" in chunk.content.text
+                        for chunk in manager.knowledge.inserted_chunks
+                    ),
+                )
+
+    async def test_excel_fallback_respects_boundaries_without_mime_mapping(
+        self,
+    ) -> None:
+        """Keep explicit types, generic overrides, and unregistered bounds."""
+
+        class _MultiExcelParser(_Parser):
+            supported_media_types = [
+                (
+                    "application/vnd.openxmlformats-officedocument"
+                    ".spreadsheetml.sheet"
+                ),
+                "application/vnd.ms-excel",
+            ]
+            extensions = [".xls", ".xlsx"]
+
+        # .xls routes to a multi-type Excel parser when MIME lookup misses.
+        xls_storage = _Storage(
+            "application/octet-stream",
+            filename="BOOK.XLS",
+        )
+        xls_parser = _MultiExcelParser()
+        xls_worker, xls_manager = _worker(
+            xls_storage,
+            [TextParser(), xls_parser],
+        )
+        with patch("mimetypes.guess_type", return_value=(None, None)):
+            await xls_worker.run_pipeline()
+        self.assertListEqual(
+            xls_parser.calls,
+            [(b"# AgentScope", "BOOK.XLS")],
+        )
+        self.assertEqual(
+            xls_manager.knowledge.inserted_metadata["media_type"],
+            "application/vnd.ms-excel",
+        )
+
+        # Without an Excel parser registered, .xlsx must not invent a route.
+        no_excel_storage = _Storage(
+            "application/octet-stream",
+            filename="report.xlsx",
+        )
+        no_excel_worker, _ = _worker(no_excel_storage, [TextParser()])
+        with (
+            patch("mimetypes.guess_type", return_value=(None, None)),
+            self.assertRaisesRegex(
+                ValueError,
+                "No parser registered for media type "
+                "'application/octet-stream'",
+            ),
+        ):
+            await no_excel_worker.run_pipeline()
+
+        # Custom generic octet-stream parser stays authoritative.
+        generic_storage = _Storage(
+            "application/octet-stream",
+            filename="report.xlsx",
+        )
+        generic = _Parser()
+        generic.supported_media_types = ["application/octet-stream"]
+        generic.extensions = [".xlsx"]
+        generic_worker, _ = _worker(
+            generic_storage,
+            [ExcelParser(), generic],
+        )
+        with patch("mimetypes.guess_type", return_value=(None, None)):
+            await generic_worker.run_pipeline()
+        self.assertListEqual(
+            generic.calls,
+            [(b"# AgentScope", "report.xlsx")],
+        )
+
+        # Explicit unrelated type stays authoritative for .xlsx.
+        explicit_storage = _Storage("image/png", filename="report.xlsx")
+        explicit_worker, _ = _worker(explicit_storage, [ExcelParser()])
+        with (
+            patch("mimetypes.guess_type", return_value=(None, None)),
+            self.assertRaisesRegex(
+                ValueError,
+                "No parser registered for media type 'image/png'",
+            ),
+        ):
+            await explicit_worker.run_pipeline()
 
     async def test_ambiguous_extension_does_not_invent_media_type(
         self,
