@@ -610,7 +610,7 @@ export function useMessages(
 			let connected = false;
 			try {
 				let eventCursor: string | null = null;
-				let unfinishedTail: Msg | undefined;
+				let unfinishedTailId: string | undefined;
 				let restoreHistory: (() => void) | undefined;
 				const requests = new Map(reconnecting ? externalSubmissionsRef.current : []);
 				if (reconnecting || !takeFreshlyCreated(sessionId)) {
@@ -720,7 +720,7 @@ export function useMessages(
 							tail?.role === 'assistant' &&
 							!tail.finished_at
 						) {
-							unfinishedTail = tail;
+							unfinishedTailId = tail.id;
 						}
 						const active =
 							is_running &&
@@ -745,11 +745,13 @@ export function useMessages(
 				setLoadedKey(`${agentId}:${sessionId}`);
 				const finishReplay = () => {
 					if (controller.signal.aborted) return;
-					// Replay can resume or close this reply. Only mark an untouched
-					// idle history entry locally after all buffered events arrive.
-					if (unfinishedTail && currentReplyRef.current !== unfinishedTail) {
+					// Deltas replace the message object. Check its state by ID
+					// after replay so a partial reply keeps the replayed content.
+					if (unfinishedTailId && currentReplyRef.current?.id !== unfinishedTailId) {
 						msgsRef.current = msgsRef.current.map((msg) =>
-							msg === unfinishedTail
+							msg.id === unfinishedTailId &&
+							!msg.finished_at &&
+							!getPendingHitlCalls([msg]).length
 								? {
 										...msg,
 										finished_at: new Date().toISOString(),
