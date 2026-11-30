@@ -1323,6 +1323,25 @@ class StorageBase(ABC):
                 ``None`` leaves the existing value unchanged.
         """
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """Atomically move an unleased error document back to pending.
+
+        Match owner, KB, id, status='error', processing_node=None and
+        lease_expires_at=None. Clear data.error and data.chunk_count while
+        retaining identity, upload metadata and blob_uri. Return True only
+        for the caller that performs the transition; return False for missing,
+        held or non-error records. Never implement this as an unguarded upsert.
+
+        The default raises NotImplementedError so third-party backends remain
+        instantiable without silently providing a non-atomic implementation.
+        """
+        raise NotImplementedError("Atomic document retry is not supported")
+
     @abstractmethod
     async def acquire_knowledge_document_lease(
         self,

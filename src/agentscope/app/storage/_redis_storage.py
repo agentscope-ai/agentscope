@@ -2389,6 +2389,46 @@ class RedisStorage(StorageBase):
         record.updated_at = datetime.now()
         await self._set_with_ttl(key, record.model_dump_json())
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """WATCH the exact error record so only one retry can reset it."""
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.user_id != user_id
+                        or record.knowledge_base_id != knowledge_base_id
+                        or record.status != "error"
+                        or record.processing_node is not None
+                        or record.lease_expires_at is not None
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    record.status = "pending"
+                    record.data.error = None
+                    record.data.chunk_count = 0
+                    record.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, record.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return True
+                except _watch_error():
+                    continue
+        return False
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
