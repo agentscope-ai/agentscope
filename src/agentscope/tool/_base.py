@@ -530,24 +530,31 @@ class ToolBase(ABC):
         # Split path into segments
         path_parts = Path(abs_path).parts
         filename = os.path.basename(abs_path)
+        dangerous_files = self.dangerous_files
+        dangerous_directories = self.dangerous_directories
         if os.name == "nt":
             # ``realpath`` only resolves names that already exist, and
             # Windows creates ``.env.``, ``.env `` or ``.env::$DATA`` as
-            # ``.env``. Judge the name Windows will actually use.
+            # ``.env``. Judge the name Windows will actually use, and
+            # read the configured names the same way.
             anchor, *names = path_parts
             path_parts = (anchor, *(_windows_name(n) for n in names))
             filename = _windows_name(filename)
+            dangerous_files = [_windows_name(f) for f in dangerous_files]
+            dangerous_directories = [
+                _windows_name(d) for d in dangerous_directories
+            ]
         path_parts_lower = [p.lower() for p in path_parts]
 
         # Check if filename matches dangerous files (case-insensitive)
         filename_lower = filename.lower()
-        for dangerous_file in self.dangerous_files:
+        for dangerous_file in dangerous_files:
             if filename_lower == dangerous_file.lower():
                 return True
 
         # Check if any path segment matches dangerous directories
         # (case-insensitive)
-        for dangerous_dir in self.dangerous_directories:
+        for dangerous_dir in dangerous_directories:
             dangerous_dir_lower = dangerous_dir.lower()
             if dangerous_dir_lower in path_parts_lower:
                 return True

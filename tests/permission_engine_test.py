@@ -728,6 +728,22 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
                 self.assertTrue(decision.bypass_immune)
 
+    async def test_configured_names_are_read_the_same_way(self) -> None:
+        """Custom dangerous names with a trailing dot still match."""
+        tool = Write(
+            dangerous_files=["secrets.txt."],
+            dangerous_directories=["private "],
+        )
+        for names in [
+            ("secrets.txt",),
+            ("secrets.txt.",),
+            ("private", "a.txt"),
+        ]:
+            with self.subTest(names=names):
+                decision = await self._check(tool, *names)
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+
     async def test_safe_name_with_trailing_dot_is_allowed(self) -> None:
         """Only names that resolve to a dangerous one are affected."""
         decision = await self._check(Write(), "notes.txt.")
