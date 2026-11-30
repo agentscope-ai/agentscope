@@ -539,7 +539,8 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                     worker.blob_content = payload
 
                     with patch(
-                        "mimetypes.guess_type", return_value=(None, None)
+                        "mimetypes.guess_type",
+                        return_value=(None, None),
                     ):
                         with patch.multiple(
                             storage,
