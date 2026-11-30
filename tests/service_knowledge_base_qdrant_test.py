@@ -143,9 +143,14 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                     native = await store.search(reference, [1.0], top_k=2)
                 native_page = pages[-1]
                 self.assertEqual([hit.document_id for hit in native], expected)
-                for mode in ("explicit", "omit"):
+                for mode, search in (
+                    ("default", KnowledgeBase.search),
+                    ("explicit", DirectKnowledge.search),
+                    ("omit", DirectKnowledge.search),
+                ):
                     pages.clear()
-                    hits = await self._service.search(owner, kb, mode, 2)
+                    with patch.object(DirectKnowledge, "search", search):
+                        hits = await self._service.search(owner, kb, mode, 2)
                     self.assertEqual(
                         [hit.document_id for hit in hits],
                         expected,

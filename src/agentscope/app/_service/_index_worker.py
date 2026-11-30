@@ -23,20 +23,22 @@ import asyncio
 import contextlib
 import mimetypes
 import uuid
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
+from functools import partial
 from typing import Any, TYPE_CHECKING
-
-from pydantic import ValidationError
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker
+from ...rag import ApproxTokenChunker, KnowledgeBase
+from ...rag._vdb._vector_store import _stage_document_write
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._vector_slots import version_knowledge
 from ._knowledge_reindex import (
     status_update_keywords,
     supports_index_publication,
+    validate_chunker_parameters,
 )
 
 if TYPE_CHECKING:
@@ -44,7 +46,7 @@ if TYPE_CHECKING:
     from ..rag.blob_store import BlobStoreBase
     from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
     from ..storage import KnowledgeBaseRecord, StorageBase
-    from ...rag import ChunkerBase, ParserBase, Section
+    from ...rag import ChunkerBase, ParserBase, Section, VectorRecord
 
 # Read blob bytes in chunks bounded so the worker never holds the whole
 # file in memory at once even when the parser is byte-oriented.
@@ -436,10 +438,9 @@ class IndexWorker:
                 document_id,
             )
             return
-        chunker = self._resolve_chunker_from_record(kb_record)
-
         data = record.data
         replacing = data.reindex_id is not None
+        chunker = self._resolve_chunker_from_record(kb_record)
         if replacing and not supports_index_publication(self._storage):
             raise RuntimeError("Storage cannot publish a replacement index.")
         status_options: dict[str, Any] = {}
@@ -565,15 +566,29 @@ class IndexWorker:
             ):
                 raise RuntimeError("Retry to allocate an isolated slot.")
             status_options["migrate_vector_slot"] = True
-        records = await knowledge.prepare_document(
+        metadata = {
+            "filename": data.filename,
+            "media_type": media_type,
+            "size_bytes": data.size,
+        }
+        records = None
+        insert = partial(
+            knowledge.insert_document,
             chunks=chunks,
             document_id=document_id,
-            document_metadata={
-                "filename": data.filename,
-                "media_type": media_type,
-                "size_bytes": data.size,
-            },
+            document_metadata=metadata,
         )
+        if (
+            getattr(knowledge.insert_document, "__func__", None)
+            is KnowledgeBase.insert_document
+        ):
+            # Keep standard embedding outside the mutation lock. A custom
+            # upload hook owns both embedding and insertion in one call.
+            records = await knowledge.prepare_document(
+                chunks=chunks,
+                document_id=document_id,
+                document_metadata=metadata,
+            )
         async with self._bus.acquire_lock(
             MessageBusKeys.knowledge_base_mutation_lock(
                 user_id,
@@ -608,47 +623,36 @@ class IndexWorker:
                 lease_ttl=self._lease_ttl,
             ):
                 return
+            chunk_count = len(chunks)
             if replacing:
-                versions = version_knowledge(knowledge)
-                if alternate:
-                    knowledge = versions
-                elif await knowledge.vector_store.has_collection(
-                    versions.collection,
-                ):
-                    await versions.ensure_collection()
-                await knowledge.vector_store.prepare_for_replacement(
-                    knowledge.collection,
+                chunk_count = await _write_replacement(
+                    knowledge,
+                    document_id,
+                    records,
+                    alternate,
+                    insert,
                 )
-            # Reclaim the inactive version immediately before reusing it.
-            # Keeping it until then lets a search spanning both collections
-            # observe a publication even when it reads across the switch.
-            await knowledge.delete_document(document_id)
-            try:
-                if replacing:
-                    await knowledge.vector_store.insert_for_publication(
-                        knowledge.collection,
-                        document_id,
-                        records,
-                        knowledge.metadata_filter,
-                    )
-                    status_options["alternate_index"] = alternate
+                status_options["alternate_index"] = alternate
+            else:
+                await knowledge.delete_document(document_id)
+                if records is None:
+                    await insert()
+                    if isinstance(knowledge, KnowledgeBase):
+                        store = knowledge.vector_store
+                        chunk_count = await store.finalize_document_upload(
+                            knowledge.collection,
+                            document_id,
+                            knowledge.metadata_filter,
+                            chunk_count,
+                        )
                 else:
                     await knowledge.write_document_records(records)
-            except Exception:
-                # Bulk inserts may have committed only a prefix. The target
-                # is still unpublished, even if this cleanup also fails.
-                if replacing:
-                    try:
-                        await knowledge.delete_document(document_id)
-                    except Exception:
-                        logger.exception("Failed to discard %s", document_id)
-                raise
             await self._storage.update_knowledge_document_status(
                 user_id,
                 knowledge_base_id,
                 document_id,
                 "ready",
-                chunk_count=len(chunks),
+                chunk_count=chunk_count,
                 **status_options,
             )
 
@@ -702,28 +706,24 @@ class IndexWorker:
         (``chunker_config`` is ``None``).
         """
         cfg = kb_record.data.chunker_config
-        if cfg is not None:
-            chunker_cls = self._chunkers_by_type.get(cfg.type)
-            if chunker_cls is None:
-                logger.warning(
-                    "Unknown chunker type %r on KB %s — "
-                    "falling back to ApproxTokenChunker.",
-                    cfg.type,
-                    kb_record.id,
-                )
-                return ApproxTokenChunker()
-            try:
-                return chunker_cls(
-                    parameters=chunker_cls.Parameters(**cfg.parameters),
-                )
-            except (ValidationError, TypeError, ValueError) as exc:
-                logger.warning(
-                    "Invalid chunker parameters on KB %s: %s — "
-                    "falling back to ApproxTokenChunker.",
-                    kb_record.id,
-                    exc,
-                )
-        return ApproxTokenChunker()
+        if cfg is None:
+            return ApproxTokenChunker()
+        chunker_cls = self._chunkers_by_type.get(cfg.type)
+        if chunker_cls is None:
+            raise ValueError(
+                f"Unknown chunker type {cfg.type!r} on this worker.",
+            )
+        try:
+            return chunker_cls(
+                parameters=validate_chunker_parameters(
+                    chunker_cls,
+                    cfg.parameters,
+                ),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid parameters for chunker {cfg.type!r}: {exc}",
+            ) from exc
 
     async def _read_blob(self, blob_uri: str) -> bytes:
         """Stream the blob into memory in bounded chunks.
@@ -840,6 +840,50 @@ class IndexWorker:
 # ----------------------------------------------------------------------
 # Module-level helpers (picklable for ProcessPoolExecutor)
 # ----------------------------------------------------------------------
+
+
+async def _write_replacement(
+    knowledge: KnowledgeBase,
+    document_id: str,
+    records: list["VectorRecord"] | None,
+    alternate: bool,
+    insert: Callable[[], Awaitable[str]],
+) -> int:
+    """Recycle the inactive slot and discard any partial replacement."""
+    versions = version_knowledge(knowledge)
+    target = versions if alternate else knowledge
+    if not alternate and await knowledge.vector_store.has_collection(
+        versions.collection,
+    ):
+        await versions.ensure_collection()
+    await target.vector_store.prepare_for_replacement(target.collection)
+    await target.delete_document(document_id)
+    try:
+        if records is None:
+            with _stage_document_write(
+                knowledge,
+                target.collection,
+                document_id,
+            ) as staged:
+                await insert()
+            if not staged.records and not staged.deleted:
+                raise ValueError(
+                    "The insert hook produced no document records.",
+                )
+            records = staged.publication_records()
+        await target.vector_store.insert_for_publication(
+            target.collection,
+            document_id,
+            records,
+            target.metadata_filter,
+        )
+    except Exception:
+        try:
+            await target.delete_document(document_id)
+        except Exception:
+            logger.exception("Failed to discard %s", document_id)
+        raise
+    return len(records)
 
 
 def _run_parser_sync(

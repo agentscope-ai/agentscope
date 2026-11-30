@@ -188,7 +188,14 @@ class PublishedKnowledge(KnowledgeBase):
     ) -> list[VectorSearchResult]:
         """Let the selected handle rank candidates from the published slots."""
         search = self._primary.search
-        if getattr(search, "__func__", None) is KnowledgeBase.search:
+        native_ranker = (
+            isinstance(self.vector_store, QdrantStore)
+            and type(self.vector_store).search is not QdrantStore.search
+        )
+        if (
+            not native_ranker
+            and getattr(search, "__func__", None) is KnowledgeBase.search
+        ):
             return await super().search(queries, top_k, score_threshold)
 
         verified: dict[tuple[str, int], "Chunk"] = {}
@@ -314,9 +321,12 @@ class PublishedKnowledge(KnowledgeBase):
                 await self._published_physical_hits(alternate, query.read),
             )
 
+        # The native ranker must see one logical query. The store observer
+        # merges published candidates for each prefetch before fusion.
+        vector_search = super()._search_vector if native_ranker else retrieve
         with _observe_store_searches(
             (self.vector_store, observe),
-        ), _use_vector_search(self._primary, retrieve):
+        ), _use_vector_search(self._primary, vector_search):
             if score_threshold is None:
                 hits = await search(queries=queries, top_k=top_k)
             else:

@@ -49,6 +49,7 @@ from ._access import (
 from ._knowledge_reindex import (
     resume_knowledge_base_reindex,
     supports_index_publication,
+    validate_chunker_parameters,
 )
 
 
@@ -438,14 +439,9 @@ class KnowledgeBaseService:
                 ),
             )
         try:
-            params = chunker_cls.Parameters.model_validate(
+            params = validate_chunker_parameters(
+                chunker_cls,
                 chunker_config.parameters,
-                extra=(
-                    "allow"
-                    if chunker_cls.Parameters.model_config.get("extra")
-                    == "allow"
-                    else "forbid"
-                ),
             )
         except (TypeError, ValueError, ValidationError) as exc:
             raise HTTPException(
@@ -628,7 +624,12 @@ class KnowledgeBaseService:
                         detail="The knowledge base no longer exists.",
                     )
                 batch = knowledge_base.data.reindex_id
-                if batch and supports_index_publication(self._storage):
+                if (
+                    batch
+                    and knowledge_base.data.reindex_pending
+                    and supports_index_publication(self._storage)
+                ):
+                    # Recovery must not reset uploads made during dispatch.
                     record.data.reindex_id = batch
                 stored = await self._storage.upsert_knowledge_document(
                     owner_id,

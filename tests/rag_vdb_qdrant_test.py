@@ -4,6 +4,7 @@ from contextlib import AsyncExitStack
 from importlib.util import find_spec
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 from unittest import skipUnless
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -25,6 +26,9 @@ from agentscope.rag import (
     VectorRecord,
     VectorSearchResult,
 )
+
+if find_spec("qdrant_client"):
+    from qdrant_client import models as qdrant_models
 
 
 def _knowledge_base(
@@ -115,6 +119,169 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Close the store after each test."""
         await self._exit_stack.aclose()
+
+    async def test_compact_upload_across_scroll_pages(self) -> None:
+        """Keep native vectors and payloads while moving overlapping IDs."""
+        store = self.store
+        collection = "tagged"
+        await store.create_collection(collection, dimensions=2)
+        records = [
+            _make_record(str(i), [1.0, 0.0], "doc", i, 258)
+            for i in range(1, 258)
+        ]
+        await store.insert(collection, records)
+        client = store.get_client()
+        # pylint: disable-next=protected-access
+        ids = [store._point_id(r) for r in records]
+        await client.set_payload(collection, {"custom": "last"}, [ids[-1]])
+        for _ in range(2):
+            self.assertEqual(
+                await store.finalize_document_upload(
+                    collection,
+                    "doc",
+                    None,
+                    258,
+                ),
+                257,
+            )
+        rows = await client.retrieve(
+            collection,
+            ids[-2:],
+            with_payload=True,
+            with_vectors=True,
+        )
+        expected = records[-1].chunk.model_dump(mode="json")
+        expected.update(chunk_index=256, total_chunks=257)
+        self.assertEqual(
+            [(r.id, r.vector, r.payload) for r in rows],
+            [
+                (
+                    ids[-2],
+                    [1.0, 0.0],
+                    {
+                        "document_id": "doc",
+                        "chunk": expected,
+                        "custom": "last",
+                    },
+                ),
+            ],
+        )
+
+    async def test_scoped_delete_and_page_prepare_payload_indexes(
+        self,
+    ) -> None:
+        """Repair missing indexes before filtering a new or existing slot."""
+        primary = _knowledge_base(self.store, {"tenant": "one"})
+        versions = version_knowledge(primary)
+        client = self.store.get_client()
+        info = client.get_collection
+        scroll = client.scroll
+        keyword = qdrant_models.PayloadSchemaType.KEYWORD
+        tenant = qdrant_models.KeywordIndexParams(
+            type="keyword",
+            is_tenant=True,
+        )
+        schema = {
+            "document_id": qdrant_models.PayloadIndexInfo(
+                data_type=keyword,
+                points=1,
+            ),
+            "chunk.metadata.tenant": qdrant_models.PayloadIndexInfo(
+                data_type=keyword,
+                params=tenant,
+                points=1,
+            ),
+            "chunk.chunk_index": qdrant_models.PayloadIndexInfo(
+                data_type=qdrant_models.PayloadSchemaType.INTEGER,
+                points=1,
+            ),
+        }
+        installed = {}
+        primary_schema = {
+            "chunk.metadata.tenant": schema["chunk.metadata.tenant"],
+        }
+
+        async def collection(name: str) -> qdrant_models.CollectionInfo:
+            result = await info(name)
+            result.payload_schema = (
+                primary_schema if name == primary.collection else installed
+            )
+            return result
+
+        async def create(
+            collection_name: str,
+            field_name: str,
+            field_schema: object,
+            wait: bool,
+        ) -> None:
+            index = schema[field_name]
+            self.assertEqual(
+                (collection_name, field_schema, wait),
+                (versions.collection, index.params or index.data_type, True),
+            )
+            installed[field_name] = index
+
+        async def delete(**_kwargs: object) -> None:
+            self.assertEqual(installed, schema)
+
+        async def strict_scroll(**kwargs: Any) -> tuple:
+            fields = {c.key: c for c in kwargs["scroll_filter"].must}
+            self.assertEqual(set(fields), set(schema))
+            interval = fields["chunk.chunk_index"].range
+            self.assertEqual((interval.gte, interval.lt), (1, 2))
+            self.assertEqual(installed, schema)
+            return await scroll(**kwargs)
+
+        with (
+            patch.object(client, "get_collection", side_effect=collection),
+            patch.object(
+                client,
+                "create_payload_index",
+                side_effect=create,
+            ) as create_index,
+            patch.object(client, "delete", side_effect=delete),
+            patch.object(client, "scroll", side_effect=strict_scroll),
+        ):
+            await versions.delete_document("doc")
+            self.assertEqual(create_index.await_count, 3)
+            rows = [
+                _make_record(str(i), [1.0, 0.0, 0.0], "doc", i, 3)
+                for i in range(3)
+            ]
+            for row in rows:
+                row.chunk.metadata["tenant"] = "one"
+            await self.store.insert(versions.collection, rows)
+            del installed["chunk.chunk_index"]
+            self.assertEqual(
+                await versions.list_chunks("doc", offset=1, limit=1),
+                [rows[1].chunk],
+            )
+            self.assertEqual(create_index.await_count, 4)
+            primary_schema.update(schema)
+            del installed["chunk.metadata.tenant"]
+            await versions.delete_document("doc")
+            await versions.delete_document("doc")
+            self.assertEqual(create_index.await_count, 5)
+
+            params = qdrant_models.IntegerIndexParams(
+                type="integer",
+                lookup=True,
+                range=False,
+                on_disk=True,
+            )
+            field = "chunk.chunk_index"
+            installed[field] = schema[field].model_copy(
+                update={"params": params},
+            )
+            schema[field] = schema[field].model_copy(
+                update={"params": params.model_copy(update={"range": True})},
+            )
+            self.assertEqual(
+                await versions.list_chunks("doc", offset=1, limit=1),
+                [rows[1].chunk],
+            )
+            await versions.ensure_collection()
+            self.assertEqual(create_index.await_count, 6)
 
     async def test_unpublished_documents_do_not_consume_top_k(self) -> None:
         """A lower-ranked published hit survives filtering before ranking."""

@@ -113,20 +113,16 @@ class _Knowledge:
         """Accept the worker's cleanup call."""
         del document_id
 
-    async def prepare_document(
+    async def insert_document(
         self,
         *,
         chunks: list[Chunk],
         document_id: str,
         document_metadata: dict[str, object],
-    ) -> list[Chunk]:
-        """Record the metadata passed to the embedding stage."""
+    ) -> None:
+        """Capture the chunks and metadata supplied by the upload worker."""
         del document_id
         self.inserted_metadata = document_metadata
-        return chunks
-
-    async def write_document_records(self, chunks: list[Chunk]) -> None:
-        """Record the chunks committed by the worker."""
         self.inserted_chunks = chunks
 
 

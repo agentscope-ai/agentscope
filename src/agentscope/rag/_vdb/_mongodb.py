@@ -18,6 +18,7 @@ import math
 import re
 import time
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._vector_store import (
@@ -31,6 +32,44 @@ from .._document import Chunk
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
+
+
+def _mongo_equal(actual: Any, expected: Any) -> bool:
+    """Compare JSON payloads with BSON document order and boolean types."""
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return list(actual) == list(expected) and all(
+            _mongo_equal(actual[k], expected[k]) for k in actual
+        )
+    if isinstance(actual, list) and isinstance(expected, (list, tuple)):
+        return len(actual) == len(expected) and all(
+            _mongo_equal(a, b) for a, b in zip(actual, expected)
+        )
+    return (
+        isinstance(actual, bool) == isinstance(expected, bool)
+        and actual == expected
+    )
+
+
+def _matches_path(actual: Any, path: list[str], expected: Any) -> bool:
+    """Apply a MongoDB equality predicate to a dotted metadata path."""
+    if not path:
+        return _mongo_equal(actual, expected) or (
+            isinstance(actual, list)
+            and any(_mongo_equal(item, expected) for item in actual)
+        )
+    key, *rest = path
+    if isinstance(actual, dict):
+        return key in actual and _matches_path(actual[key], rest, expected)
+    if isinstance(actual, list):
+        if key.isascii() and key.isdecimal() and int(key) < len(actual):
+            if _matches_path(actual[int(key)], rest, expected):
+                return True
+        return any(
+            _matches_path(item, path, expected)
+            for item in actual
+            if isinstance(item, dict)
+        )
+    return False
 
 
 class MongoDBStore(VectorStoreBase):
@@ -643,6 +682,29 @@ class MongoDBStore(VectorStoreBase):
             )
             for score, _, doc in sorted(best, reverse=True)
         ]
+
+    def staged_metadata_matcher(
+        self,
+        *filters: dict | None,
+    ) -> Callable[[Chunk], bool]:
+        """Match pending chunks against the scope and native $eq filters."""
+        constraints = []
+        for scope in filters:
+            _reject_none_metadata_values("MongoDBStore", scope)
+            constraints.extend(
+                (key.split("."), value) for key, value in (scope or {}).items()
+            )
+        if not constraints:
+            return lambda chunk: True
+
+        def matches(chunk: Chunk) -> bool:
+            metadata = chunk.model_dump(mode="json", include={"metadata"})
+            return all(
+                _matches_path(metadata["metadata"], path, value)
+                for path, value in constraints
+            )
+
+        return matches
 
     @staticmethod
     def _build_metadata_filter(

@@ -38,6 +38,7 @@ from contextvars import ContextVar
 
 from ._document import Chunk
 from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
+from ._vdb._vector_store import _document_write
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
@@ -176,6 +177,9 @@ class KnowledgeBase:
     @property
     def collection(self) -> str:
         """The physical collection backing this knowledge base."""
+        write = _document_write.get()
+        if write is not None and write.handle is self:
+            return write.collection
         return self._collection
 
     @property
@@ -341,7 +345,7 @@ class KnowledgeBase:
     ) -> list[VectorSearchResult]:
         """Retrieve ranked hits for one already embedded query."""
         return await self._vector_store.search(
-            collection=self._collection,
+            collection=self.collection,
             query_vector=vector,
             top_k=top_k,
             metadata_filter=self._metadata_filter,
@@ -457,7 +461,7 @@ class KnowledgeBase:
         """Write previously prepared chunks without invoking the model."""
         if records:
             await self.ensure_collection()
-            await self._vector_store.insert(self._collection, records)
+            await self._vector_store.insert(self.collection, records)
 
     async def delete_document(self, document_id: str) -> None:
         """Remove every record for one source document within this scope.
@@ -473,7 +477,7 @@ class KnowledgeBase:
         await self.ensure_collection()
         if self._metadata_filter:
             await self._vector_store.delete(
-                self._collection,
+                self.collection,
                 document_id,
                 metadata_filter=self._metadata_filter,
             )
@@ -481,7 +485,7 @@ class KnowledgeBase:
             # Preserve compatibility with custom stores using the original
             # delete signature when no scoping is required.
             await self._vector_store.delete(
-                self._collection,
+                self.collection,
                 document_id,
             )
 
@@ -497,7 +501,7 @@ class KnowledgeBase:
         """
         await self.ensure_collection()
         return await self._vector_store.list_documents(
-            self._collection,
+            self.collection,
             metadata_filter=self._metadata_filter,
         )
 
@@ -534,7 +538,7 @@ class KnowledgeBase:
         """
         await self.ensure_collection()
         return await self._vector_store.list_chunks(
-            self._collection,
+            self.collection,
             document_id,
             offset=offset,
             limit=limit,

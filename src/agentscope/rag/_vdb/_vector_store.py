@@ -31,11 +31,14 @@ from inspect import (
     isfunction,
     signature,
 )
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import BaseModel, Field
 
 from .._document import Chunk
+
+if TYPE_CHECKING:
+    from .._knowledge import KnowledgeBase
 
 
 class VectorRecord(BaseModel):
@@ -61,6 +64,150 @@ class VectorRecord(BaseModel):
 
     chunk: Chunk
     """The business payload — content, source, structural metadata."""
+
+
+@dataclass
+class _DocumentWrite:
+    """Vector records emitted by one custom insertion before publication."""
+
+    handle: "KnowledgeBase"
+    collection: str
+    document_id: str
+    records: dict[int, VectorRecord]
+    deleted: bool = False
+
+    def insert(self, collection: str, records: list[VectorRecord]) -> None:
+        """Stage upserts for the document being rebuilt."""
+        if collection != self.collection or any(
+            row.document_id != self.document_id for row in records
+        ):
+            raise ValueError(
+                "The insert hook must write the document being rebuilt.",
+            )
+        for record in records:
+            self.records[record.chunk.chunk_index] = record.model_copy(
+                deep=True,
+            )
+
+    def publication_records(self) -> list[VectorRecord]:
+        """Number surviving chunks for pagination after the hook returns."""
+        records = [self.records[index] for index in sorted(self.records)]
+        for index, record in enumerate(records):
+            record.chunk.chunk_index = index
+            record.chunk.total_chunks = len(records)
+        return records
+
+    def delete(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None = None,
+    ) -> None:
+        """Delete only staged chunks within the requested document scope."""
+        if (collection, document_id) != (self.collection, self.document_id):
+            raise ValueError(
+                "The insert hook must delete from the document being rebuilt.",
+            )
+        matches = self.handle.vector_store.staged_metadata_matcher(
+            self.handle.metadata_filter,
+            metadata_filter,
+        )
+        removed = [
+            index
+            for index, record in self.records.items()
+            if matches(record.chunk)
+        ]
+        for index in removed:
+            del self.records[index]
+        # An explicit whole-document clear is valid even on an empty slot.
+        if (
+            removed
+            or (metadata_filter or {}).items()
+            <= (self.handle.metadata_filter or {}).items()
+        ):
+            self.deleted = True
+
+    def list_chunks(
+        self,
+        collection: str,
+        document_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 30,
+        metadata_filter: dict | None = None,
+    ) -> list[Chunk] | None:
+        """Read this document's pending page, or defer to the backing store."""
+        if (collection, document_id) != (self.collection, self.document_id):
+            return None
+        indexes = sorted(
+            i for i in self.records if offset <= i < offset + limit
+        )
+        chunks = (self.records[i].chunk for i in indexes)
+        matches = self.handle.vector_store.staged_metadata_matcher(
+            self.handle.metadata_filter,
+            metadata_filter,
+        )
+        return [
+            chunk.model_copy(deep=True) for chunk in chunks if matches(chunk)
+        ]
+
+
+_document_write: ContextVar[_DocumentWrite | None] = ContextVar(
+    "knowledge_document_write",
+    default=None,
+)
+
+
+@contextmanager
+def _stage_document_write(
+    handle: "KnowledgeBase",
+    collection: str,
+    document_id: str,
+) -> Iterator[_DocumentWrite]:
+    """Keep the hook's inserts and deletes private until publication."""
+    write = _DocumentWrite(handle, collection, document_id, {})
+    token = _document_write.set(write)
+    try:
+        yield write
+    finally:
+        _document_write.reset(token)
+
+
+def _staged_mutation(implementation: Callable, stage: Callable) -> Callable:
+    """Apply the hook's writes to its staged document until publication."""
+
+    @wraps(implementation)
+    async def mutate(
+        self: "VectorStoreBase",
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        write = _document_write.get()
+        if write is None or self is not write.handle.vector_store:
+            return await implementation(self, *args, **kwargs)
+        stage(write, *args, **kwargs)
+        return None
+
+    return mutate
+
+
+def _staged_list_chunks(implementation: Callable) -> Callable:
+    """Expose pending upserts only to the hook reading its own document."""
+
+    @wraps(implementation)
+    async def list_chunks(
+        self: "VectorStoreBase",
+        *args: Any,
+        **kwargs: Any,
+    ) -> list[Chunk]:
+        write = _document_write.get()
+        if write is not None and self is write.handle.vector_store:
+            page = write.list_chunks(*args, **kwargs)
+            if page is not None:
+                return page
+        return await implementation(self, *args, **kwargs)
+
+    return list_chunks
 
 
 class VectorSearchResult(BaseModel):
@@ -380,8 +527,17 @@ class VectorStoreBase(ABC):
     """Largest result window the backend accepts for a single search."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Expose physical searches to the current hosted read, if any."""
+        """Route store operations scoped to the active hosted call."""
         super().__init_subclass__(**kwargs)
+        insert = cls.__dict__.get("insert")
+        if iscoroutinefunction(insert):
+            cls.insert = _staged_mutation(insert, _DocumentWrite.insert)
+        delete = cls.__dict__.get("delete")
+        if iscoroutinefunction(delete):
+            cls.delete = _staged_mutation(delete, _DocumentWrite.delete)
+        list_chunks = cls.__dict__.get("list_chunks")
+        if iscoroutinefunction(list_chunks):
+            cls.list_chunks = _staged_list_chunks(list_chunks)
         implementation = cls.__dict__.get("search")
         if not isfunction(implementation) or not iscoroutinefunction(
             implementation,
@@ -565,6 +721,27 @@ class VectorStoreBase(ABC):
                 The records to insert (each carrying a
                 :class:`Chunk` and its embedding vector).
         """
+
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Return the count to publish after a custom native upload."""
+        del collection, document_id, metadata_filter
+        return chunk_count
+
+    def staged_metadata_matcher(
+        self,
+        *filters: dict | None,
+    ) -> Callable[[Chunk], bool]:
+        """Match all metadata constraints on a pending chunk."""
+        constraints = [f.items() for f in filters if f]
+        return lambda chunk: all(
+            items <= chunk.metadata.items() for items in constraints
+        )
 
     async def prepare_for_replacement(self, collection: str) -> None:
         """Make earlier writes visible to deletion in the inactive slot.

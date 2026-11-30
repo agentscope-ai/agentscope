@@ -21,6 +21,7 @@ from agentscope.rag import (
     VectorRecord,
     VectorSearchResult,
 )
+from agentscope.rag._vdb._vector_store import _stage_document_write
 
 
 def _dump_results(results: list[VectorSearchResult]) -> list[dict]:
@@ -676,6 +677,60 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                 collection.delete_many.assert_awaited_once_with(
                     {"document_id": "doc"},
                 )
+
+    def test_staged_array_equality_respects_scope(self) -> None:
+        """Apply the scope and each tag condition to the pending payload."""
+        chunk = _make_record("tagged", [1.0], "doc").chunk
+        chunk.metadata = {"tenant": "alpha", "tags": ["drop", "old"]}
+        for tenant, tags, expected in (
+            ("alpha", "drop", True),
+            ("alpha", "old", True),
+            ("alpha", "keep", False),
+            ("beta", "drop", False),
+            ("alpha", ["drop", "old"], True),
+            ("alpha", ["old", "drop"], False),
+        ):
+            with self.subTest(tenant=tenant, tags=tags):
+                matches = self.store.staged_metadata_matcher(
+                    {"tenant": tenant},
+                    {"tags": tags},
+                )
+                self.assertEqual(matches(chunk), expected)
+
+    async def test_staged_delete_by_array_element(self) -> None:
+        """Only remove pending rows matching both the tag and tenant."""
+        kb = KnowledgeBase(
+            "test",
+            "",
+            SimpleNamespace(dimensions=1),
+            self.store,
+            "shared",
+            {"tenant": "alpha"},
+        )
+        records = []
+        for i, (tenant, tag) in enumerate(
+            [("alpha", "drop"), ("alpha", "keep"), ("beta", "drop")],
+        ):
+            row = _make_record(str(i), [1.0], "doc", i, 3)
+            row.chunk.metadata = {"tenant": tenant, "tags": [tag, "old"]}
+            records.append(row)
+        scope = {"tags": "drop"}
+        with _stage_document_write(kb, "shared", "doc") as staged:
+            await self.store.insert("shared", records)
+            self.assertEqual(
+                await self.store.list_chunks(
+                    "shared",
+                    "doc",
+                    metadata_filter=scope,
+                ),
+                [records[0].chunk],
+            )
+            await self.store.delete("shared", "doc", metadata_filter=scope)
+            self.assertEqual(
+                await self.store.list_chunks("shared", "doc"),
+                [records[1].chunk],
+            )
+        self.assertEqual(list(staged.records.values()), records[1:])
 
     async def test_none_metadata_filter_value_is_rejected(self) -> None:
         """None would also match records that lack the key, so it raises."""

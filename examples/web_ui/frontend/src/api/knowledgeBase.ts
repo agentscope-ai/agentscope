@@ -283,16 +283,30 @@ export const knowledgeBaseApi = {
 	 * `items: []`, but skipping the round-trip is friendlier to the
 	 * polling loop.
 	 */
-	getDocumentStatus: (knowledgeBaseId: string, ids: string[]) => {
-		if (ids.length === 0) {
-			return Promise.resolve<ListKnowledgeDocumentStatusResponse>({
-				items: [],
-			});
+	getDocumentStatus: async (knowledgeBaseId: string, ids: string[], signal?: AbortSignal) => {
+		const path = `/knowledge_bases/${knowledgeBaseId}/documents/status`;
+		const items: KnowledgeDocumentView[] = [];
+		let batch = '';
+		const fetchBatch = async () => {
+			const page = await client.get<ListKnowledgeDocumentStatusResponse>(
+				path,
+				{ ids: batch },
+				{ signal, silent: true },
+			);
+			items.push(...page.items);
+		};
+		for (const id of ids) {
+			const next = batch ? `${batch},${id}` : id;
+			// Leave room for the path and proxy prefixes in an 8 KiB request line.
+			if (batch && new URLSearchParams({ ids: next }).toString().length > 4096) {
+				await fetchBatch();
+				batch = id;
+			} else {
+				batch = next;
+			}
 		}
-		return client.get<ListKnowledgeDocumentStatusResponse>(
-			`/knowledge_bases/${knowledgeBaseId}/documents/status`,
-			{ ids: ids.join(',') },
-		);
+		if (batch) await fetchBatch();
+		return { items };
 	},
 
 	uploadDocument: (knowledgeBaseId: string, file: File, options?: UploadDocumentOptions) =>

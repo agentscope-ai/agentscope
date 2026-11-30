@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type { KnowledgeDocumentView } from '@/api';
@@ -79,25 +79,22 @@ export function useDocumentStatusPolling({
 
 	const [statuses, setStatuses] = useState<Record<string, KnowledgeDocumentView>>({});
 
-	// Mutable refs keep the running interval alive across re-renders
-	// without forcing the effect to restart on every state change.
-	const inflightRef = useRef<AbortController | null>(null);
-
 	useEffect(() => {
 		if (!knowledgeBaseId) return;
 		const ids = watchIdsKey ? watchIdsKey.split(',') : [];
 		if (ids.length === 0) return;
 
-		let cancelled = false;
+		const controller = new AbortController();
+		let handle: number | undefined;
 
 		const tick = async () => {
-			if (cancelled) return;
-			inflightRef.current?.abort();
-			const controller = new AbortController();
-			inflightRef.current = controller;
 			try {
-				const { items } = await knowledgeBaseApi.getDocumentStatus(knowledgeBaseId, ids);
-				if (cancelled) return;
+				const { items } = await knowledgeBaseApi.getDocumentStatus(
+					knowledgeBaseId,
+					ids,
+					controller.signal,
+				);
+				if (controller.signal.aborted) return;
 				setStatuses((prev) => {
 					const next = { ...prev };
 					for (const item of items) next[item.id] = item;
@@ -117,16 +114,15 @@ export function useDocumentStatusPolling({
 				// shouldn't spam the user while indexing is in the
 				// background.
 			}
+			if (!controller.signal.aborted) handle = window.setTimeout(tick, POLL_INTERVAL_MS);
 		};
 
 		// Fire immediately so the first reading lands without waiting a
 		// full poll interval (important right after an upload).
 		void tick();
-		const handle = window.setInterval(tick, POLL_INTERVAL_MS);
 		return () => {
-			cancelled = true;
-			inflightRef.current?.abort();
-			window.clearInterval(handle);
+			controller.abort();
+			window.clearTimeout(handle);
 		};
 	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses]);
 
