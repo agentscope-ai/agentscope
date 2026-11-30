@@ -140,7 +140,7 @@ class GeminiApiVersionTest(IsolatedAsyncioTestCase):
 
                     options = types.HttpOptions(api_version=version)
                     before = options.model_dump(exclude_none=True)
-                    with patch.dict(os.environ, env, clear=True), patch(
+                    with patch.object(os, "environ", dict(env)), patch(
                         "google.genai.Client",
                         side_effect=create_client,
                     ):
