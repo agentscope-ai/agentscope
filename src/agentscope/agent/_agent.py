@@ -22,6 +22,7 @@ from typing import (
     Type,
 )
 
+import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
@@ -796,11 +797,20 @@ class Agent:
             )
 
         apply_task = asyncio.create_task(_apply_change())
-        try:
-            await asyncio.shield(apply_task)
-        except asyncio.CancelledError:
-            await apply_task
-            raise
+        cancellation: asyncio.CancelledError | None = None
+        with anyio.CancelScope() as scope:
+            while True:
+                try:
+                    await asyncio.shield(apply_task)
+                    break
+                except asyncio.CancelledError as error:
+                    if apply_task.cancelled():
+                        raise
+                    cancellation = error
+                    # An outer cancel scope would cancel every later await.
+                    scope.shield = True
+        if cancellation is not None:
+            raise cancellation
 
     async def _limit_context_images(self, cfg: ContextConfig) -> None:
         """Limit the number of images in the context according to
