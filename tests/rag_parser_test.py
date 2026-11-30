@@ -3688,6 +3688,33 @@ class WordParserInlineSeparatorTest(IsolatedAsyncioTestCase):
                     _expected_word_sections(expected),
                 )
 
+    async def test_break_types_in_table_cells(self) -> None:
+        """Page and column breaks do not insert text line breaks."""
+        from docx import Document
+        from docx.enum.text import WD_BREAK
+
+        for kind, expected in (
+            (WD_BREAK.PAGE, "beforeafter"),
+            (WD_BREAK.COLUMN, "beforeafter"),
+            (WD_BREAK.LINE, "before\nafter"),
+        ):
+            with self.subTest(kind=kind):
+                document = Document()
+                para = (
+                    document.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0]
+                )
+                para.add_run("before").add_break(kind)
+                para.add_run("after")
+                buf = io.BytesIO()
+                document.save(buf)
+                sections = await WordParser(
+                    include_image=False,
+                    separate_table=True,
+                    table_format="json",
+                ).parse(buf.getvalue(), "sample.docx")
+                payload = sections[0].content.text.split("\n", 1)[1]
+                self.assertEqual(json.loads(payload), [[expected]])
+
     async def test_table_deleted_breaks_are_omitted(self) -> None:
         """Deleted breaks in a cell are omitted, like in paragraphs."""
         from docx import Document as DocxDocument
