@@ -101,6 +101,7 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
     async def test_mixed_clixml_preserves_streams_and_unicode(self) -> None:
         """Render stream records separately and preserve direct stderr."""
         header = "#< CLIXML\r\n"
+        prefix = "native #< CLIXML\r\n#< CLIXML suffix_x0041_\r\n"
         direct = "\x1b[32mnative_x0041_\x1b[0m\r\n"
         records = (
             '<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04">'
@@ -114,7 +115,7 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
         backend.exec_shell.return_value = ExecResult(
             0,
             b"",
-            (header + direct + records).encode("utf-8"),
+            (prefix + header + direct + records).encode("utf-8"),
         )
         tool = PowerShell(backend=backend)
 
@@ -123,6 +124,7 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [chunk.content[0].text for chunk in chunks],
             [
+                "native #< CLIXML\n#< CLIXML suffix_x0041_\n"
                 "\x1b[32mnative_x0041_\x1b[0m\n"
                 "first\nsecond\nthird\nfourth\n🚀\n",
             ],
@@ -212,6 +214,7 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
             tool._executable = "powershell.exe"
         command = (
             "$detail = [char]::ConvertFromUtf32(0x1F680)\n"
+            '[Console]::Error.WriteLine("before-$detail")\n'
             'Write-Warning "warning-$detail"\n'
             'Write-Information "info-$detail" -InformationAction Continue\n'
             'Write-Error "error-$detail"\n'
@@ -223,7 +226,7 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
 
         self.assertEqual([chunk.state for chunk in chunks], ["running"])
         text = chunks[0].content[0].text
-        for label in ("warning", "info", "error", "stderr"):
+        for label in ("before", "warning", "info", "error", "stderr"):
             self.assertIn(f"{label}-\U0001f680", text)
         self.assertNotIn("#< CLIXML", text)
         self.assertNotIn("\x1b", text)

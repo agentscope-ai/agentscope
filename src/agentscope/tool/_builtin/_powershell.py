@@ -23,7 +23,7 @@ _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
 
 # PowerShell serializes its own error stream as CLIXML when the host runs a
 # command through ``-EncodedCommand``; native commands keep plain stderr.
-_CLIXML_HEADER = "#< CLIXML"
+_CLIXML_HEADER = re.compile(r"^#< CLIXML\r?\n", re.MULTILINE)
 _CLIXML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CLIXML_STREAMS = ("error", "warning", "verbose", "debug", "information")
@@ -48,15 +48,15 @@ def _decode_clixml(data: bytes) -> str:
         `str`: Readable stderr text.
     """
     text = data.decode("utf-8", errors="replace")
-    header, _, payload = text.partition("\n")
-    if header.rstrip("\r") != _CLIXML_HEADER:
+    header = _CLIXML_HEADER.search(text)
+    if header is None:
         return text
 
-    start = payload.find("<Objs")
+    start = text.find("<Objs", header.end())
     if start < 0:
         return text
     try:
-        root = ET.fromstring(payload[start:])
+        root = ET.fromstring(text[start:])
     except ET.ParseError:
         return text
 
@@ -95,7 +95,7 @@ def _decode_clixml(data: bytes) -> str:
             parts.append("\n")
     if not parts:
         return text
-    return payload[:start] + "".join(parts)
+    return text[: header.start()] + text[header.end() : start] + "".join(parts)
 
 
 class PowerShell(ToolBase):
