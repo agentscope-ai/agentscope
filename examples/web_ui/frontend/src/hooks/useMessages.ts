@@ -610,6 +610,7 @@ export function useMessages(
 			let connected = false;
 			try {
 				let eventCursor: string | null = null;
+				let unfinishedTail: Msg | undefined;
 				let restoreHistory: (() => void) | undefined;
 				const requests = new Map(reconnecting ? externalSubmissionsRef.current : []);
 				if (reconnecting || !takeFreshlyCreated(sessionId)) {
@@ -713,6 +714,14 @@ export function useMessages(
 						setStartingInputId(null);
 						clearInterruptTimer();
 						const parked = getPendingHitlCalls(messages)[0];
+						if (
+							!is_running &&
+							!parked &&
+							tail?.role === 'assistant' &&
+							!tail.finished_at
+						) {
+							unfinishedTail = tail;
+						}
 						const active =
 							is_running &&
 							!parked &&
@@ -736,6 +745,21 @@ export function useMessages(
 				setLoadedKey(`${agentId}:${sessionId}`);
 				const finishReplay = () => {
 					if (controller.signal.aborted) return;
+					// Replay can resume or close this reply. Only mark an untouched
+					// idle history entry locally after all buffered events arrive.
+					if (unfinishedTail && currentReplyRef.current !== unfinishedTail) {
+						msgsRef.current = msgsRef.current.map((msg) =>
+							msg === unfinishedTail
+								? {
+										...msg,
+										finished_at: new Date().toISOString(),
+										finished_reason:
+											msg.finished_reason ?? ReplyFinishedReason.ERROR,
+									}
+								: msg,
+						);
+						scheduleUpdate();
+					}
 					for (const [id, request] of requests) {
 						if (externalSubmissionsRef.current.get(id) !== request) continue;
 						request.allowRetry();
@@ -760,7 +784,7 @@ export function useMessages(
 							setStreamConnected(true);
 							if (reconnecting) setError(null);
 						},
-						onReplayComplete: requests.size ? finishReplay : undefined,
+						onReplayComplete: finishReplay,
 					},
 				)) {
 					if (controller.signal.aborted) return;
@@ -794,6 +818,7 @@ export function useMessages(
 		sessionId,
 		processEvent,
 		restoreConversation,
+		scheduleUpdate,
 		audioManager,
 		clearInterruptTimer,
 		t,
