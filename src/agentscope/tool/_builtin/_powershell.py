@@ -26,7 +26,7 @@ _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
 _CLIXML_HEADER = "#< CLIXML"
 _CLIXML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_CLIXML_STREAMS = ("Error", "Warning", "Verbose", "Debug", "Information")
+_CLIXML_STREAMS = ("error", "warning", "verbose", "debug", "information")
 
 
 def _decode_clixml(data: bytes) -> str:
@@ -48,32 +48,54 @@ def _decode_clixml(data: bytes) -> str:
         `str`: Readable stderr text.
     """
     text = data.decode("utf-8", errors="replace")
-    if not text.startswith(_CLIXML_HEADER):
+    header, _, payload = text.partition("\n")
+    if header.rstrip("\r") != _CLIXML_HEADER:
         return text
 
-    start = text.find("<Objs")
+    start = payload.find("<Objs")
     if start < 0:
         return text
     try:
-        root = ET.fromstring(text[start:])
+        root = ET.fromstring(payload[start:])
     except ET.ParseError:
         return text
 
-    parts = [
-        node.text
-        for node in root.iter()
-        if node.text
-        and node.tag.rsplit("}", 1)[-1] == "S"
-        and node.get("S") in _CLIXML_STREAMS
-    ]
+    if root.tag.rsplit("}", 1)[-1] != "Objs" or (root.text or "").strip():
+        return text
+    parts = []
+    for node in root:
+        # Raw stderr between records may contain literal XML entity text.
+        if (node.tail or "").strip():
+            return text
+        stream = node.get("S", "").lower()
+        if stream == "progress":
+            continue
+        if stream not in _CLIXML_STREAMS:
+            return text
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "Obj" and stream == "information":
+            value = node.findtext("{*}ToString")
+        elif tag == "S":
+            value = node.text or ""
+        else:
+            return text
+        if value is None:
+            return text
+        value = _CLIXML_ESCAPE.sub(
+            lambda match: chr(int(match.group(1), 16)),
+            value,
+        )
+        # Escapes encode UTF-16 code units, including surrogate pairs.
+        value = value.encode("utf-16-le", errors="surrogatepass").decode(
+            "utf-16-le",
+            errors="replace",
+        )
+        parts.append(_ANSI_ESCAPE.sub("", value))
+        if stream != "error" and not value.endswith(("\n", "\r")):
+            parts.append("\n")
     if not parts:
         return text
-    decoded = "".join(parts)
-    decoded = _CLIXML_ESCAPE.sub(
-        lambda match: chr(int(match.group(1), 16)),
-        decoded,
-    )
-    return _ANSI_ESCAPE.sub("", decoded)
+    return payload[:start] + "".join(parts)
 
 
 class PowerShell(ToolBase):
