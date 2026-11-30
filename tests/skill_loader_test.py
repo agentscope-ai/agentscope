@@ -154,7 +154,7 @@ This skill is loaded through a tilde path.
                 env["HOMEDRIVE"] = drive
                 env["HOMEPATH"] = tail
 
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 loader = LocalSkillLoader(
                     os.path.join("~", "tilde_skill"),
                     scan_subdir=False,

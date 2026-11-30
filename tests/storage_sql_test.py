@@ -13,13 +13,14 @@ import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
-from os import environ
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+from pytest import MonkeyPatch
 
 from alembic import command
 from alembic.config import Config
@@ -2058,7 +2059,8 @@ class VoiceProfileSQLTest(IsolatedAsyncioTestCase):
     async def test_migrations_accept_url_from_environment(self) -> None:
         """Environment URLs with percent signs reach the intended database."""
         self.config.set_main_option("sqlalchemy.url", "")
-        with patch.dict(environ, {"AGENTSCOPE_SQL_URL": self.url}):
+        with MonkeyPatch.context() as env:
+            env.setenv("AGENTSCOPE_SQL_URL", self.url)
             await asyncio.to_thread(command.upgrade, self.config, "head")
         self.assertEqual(
             self.config.get_main_option("sqlalchemy.url"),
