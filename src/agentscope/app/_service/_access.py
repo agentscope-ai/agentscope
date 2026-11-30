@@ -629,12 +629,17 @@ class ResourceAccessService:
         resource_id: str,
     ) -> list[ResourceRef]:
         """Resolve authorized candidates, rejecting mismatched kind/id."""
-        refs = await self._policy.resolve_accessible(
-            viewer_id,
-            kind,
-            resource_id,
-            self._storage,
-        )
+        resolver = getattr(self._policy, "resolve_accessible", None)
+        if resolver is None:
+            # Structural policies predating this hook may only implement
+            # list_accessible without inheriting ResourceAccessPolicyBase.
+            refs = await self._policy.list_accessible(
+                viewer_id,
+                kind,
+                self._storage,
+            )
+        else:
+            refs = await resolver(viewer_id, kind, resource_id, self._storage)
         return [
             ref
             for ref in refs
