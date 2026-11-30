@@ -10,8 +10,10 @@ import io
 import json
 import os
 import zipfile
+from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
@@ -26,6 +28,7 @@ from agentscope.rag import (
     WordParser,
     ExcelParser,
 )
+from agentscope.rag._parser._excel import _restore_native_excel_values
 from agentscope.rag._parser._utils import _guess_image_media_type
 
 
@@ -2167,6 +2170,46 @@ class PPTParserAlternateContentTest(IsolatedAsyncioTestCase):
 
 class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
     """Regression coverage for mixed native Excel scalar values."""
+
+    def test_unambiguous_values_skip_worksheet_scan(self) -> None:
+        """Text and numbers other than zero and one need no second read."""
+        import pandas as pd
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        values = [["Value", "Code"], [2, "001"], [3.5, "0"]]
+        df = pd.DataFrame(values, dtype=object)
+        with patch.object(sheet, "iter_rows", wraps=sheet.iter_rows) as scan:
+            _restore_native_excel_values(
+                df,
+                SimpleNamespace(book=book),
+                sheet.title,
+            )
+        scan.assert_not_called()
+        self.assertEqual(df.values.tolist(), values)
+        book.close()
+
+    def test_numbers_can_hide_booleans_without_missing_values(self) -> None:
+        """A numeric-first column can lose every boolean during parsing."""
+        import pandas as pd
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        for value in (1, True, 0, False):
+            sheet.append([value])
+        df = pd.DataFrame([1, 1, 0, 0], dtype=object)
+        _restore_native_excel_values(
+            df,
+            SimpleNamespace(book=book),
+            sheet.title,
+        )
+        self.assertEqual(
+            df.astype(str).values.tolist(),
+            [["1"], ["True"], ["0"], ["False"]],
+        )
+        book.close()
 
     async def test_boolean_and_numeric_cells_keep_their_values(self) -> None:
         """Equal boolean/numeric values must not overwrite one another."""

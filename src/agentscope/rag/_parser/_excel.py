@@ -123,6 +123,10 @@ def _restore_native_excel_values(
     if sheetnames is None or sheet_name not in sheetnames:
         return
 
+    # A boolean may already appear as 0 or 1 when a number came first.
+    if not df.isna().any(axis=None) and not df.isin([0, 1]).any(axis=None):
+        return
+
     worksheet = book[sheet_name]
     if not hasattr(worksheet, "iter_rows"):
         return
@@ -130,15 +134,16 @@ def _restore_native_excel_values(
     # Local import: openpyxl is an optional RAG dependency.
     from openpyxl.cell.cell import TYPE_BOOL, TYPE_ERROR, TYPE_NUMERIC
 
-    n_rows, n_cols = df.shape
+    parsed_values = df.to_numpy(dtype=object, copy=False)
+    n_rows, n_cols = parsed_values.shape
     for row in worksheet.iter_rows():
         for cell in row:
             data_type = getattr(cell, "data_type", None)
-            if data_type not in (TYPE_BOOL, TYPE_ERROR, TYPE_NUMERIC):
-                continue
             value = getattr(cell, "value", None)
-            # Padding and uncached formula results must remain blank.
-            if value is None:
+            if data_type in (TYPE_BOOL, TYPE_NUMERIC):
+                if value not in (0, 1):
+                    continue
+            elif data_type != TYPE_ERROR or not isinstance(value, str):
                 continue
             row_idx = getattr(cell, "row", 0) - 1
             col_idx = getattr(cell, "column", 0) - 1
@@ -149,15 +154,14 @@ def _restore_native_excel_values(
                 or col_idx >= n_cols
             ):
                 continue
+            parsed = parsed_values[row_idx, col_idx]
             if data_type == TYPE_ERROR:
-                if isinstance(value, str) and pd.isna(
-                    df.iat[row_idx, col_idx],
-                ):
+                if pd.isna(parsed):
                     df.iat[row_idx, col_idx] = value
-            else:
-                if isinstance(value, float) and value.is_integer():
-                    value = int(value)
-                df.iat[row_idx, col_idx] = value
+            elif pd.api.types.is_bool(parsed) != (data_type == TYPE_BOOL):
+                df.iat[row_idx, col_idx] = (
+                    value if data_type == TYPE_BOOL else int(value)
+                )
 
 
 def _extract_images_from_worksheet(
