@@ -4415,6 +4415,37 @@ class WordTrackedMovesTest(IsolatedAsyncioTestCase):
 class WordParserTableTextBoxTest(IsolatedAsyncioTestCase):
     """Regression coverage for text boxes anchored in table cells."""
 
+    async def test_visible_box_preserves_cell_whitespace(self) -> None:
+        """Keep original whitespace on either side of the box separator."""
+        cell_text = "<w:t>{before}</w:t>"
+        box_text = "<w:t>{inside}</w:t>"
+        for cell_run, box_run, expected in (
+            (f"<w:tab/>{cell_text}", box_text, "\tCell text\nCallout"),
+            (f"{cell_text}<w:br/>", box_text, "Cell text\n\nCallout"),
+            (
+                cell_text,
+                '<w:t xml:space="preserve"> {inside} </w:t>',
+                "Cell text\n Callout ",
+            ),
+            ("<w:tab/>", box_text, "\t\nCallout"),
+        ):
+            with self.subTest(expected=expected):
+                template = _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+                    cell_text,
+                    cell_run,
+                ).replace(box_text, box_run)
+                sections = await WordParser(
+                    separate_table=True,
+                    table_format="json",
+                ).parse(
+                    _make_docx_with_table_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    json.loads(sections[0].content.text.split("\n", 1)[1]),
+                    [["Note", expected]],
+                )
+
     async def test_removed_text_box_preserves_cell_whitespace(self) -> None:
         """A removed box leaves the surrounding cell text untouched."""
         for revision in ("del", "moveFrom"):
