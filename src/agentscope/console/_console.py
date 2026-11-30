@@ -1,16 +1,8 @@
 # -*- coding: utf-8 -*-
 """The interactive console entry for trying an agent in the terminal."""
 import asyncio
+import locale
 import signal
-
-try:
-    # Enable line editing for ``input`` so that pressing backspace on a
-    # multi-byte character (e.g. CJK) deletes the whole character instead
-    # of a single byte, which would corrupt both the terminal echo and
-    # the returned line. Not available on some platforms (e.g. Windows).
-    import readline  # noqa: F401  # pylint: disable=unused-import
-except ImportError:  # pragma: no cover
-    pass
 
 from ._renderer import ConsoleRenderer, Verbosity
 from ..agent import Agent
@@ -22,6 +14,13 @@ from ..event import (
     UserInterruptEvent,
 )
 from ..message import Msg, UserMsg
+
+# Readline uses the locale encoding to edit multibyte characters.
+if locale.getencoding().lower() in {"utf-8", "utf8"}:
+    try:
+        import readline  # noqa: F401  # pylint: disable=unused-import
+    except ImportError:
+        pass
 
 
 async def _run_reply(
