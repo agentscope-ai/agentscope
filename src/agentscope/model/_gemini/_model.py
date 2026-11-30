@@ -133,6 +133,8 @@ def _merge_gemini_all_of(schema: dict) -> dict:
         if "allOf" in branch:
             branch = _merge_gemini_all_of(branch)
         for key, value in branch.items():
+            if key == "$schema":
+                continue
             if key == "const":
                 key, value = "enum", [value]
             if key == "enum":

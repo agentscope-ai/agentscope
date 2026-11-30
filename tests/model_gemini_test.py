@@ -1746,6 +1746,40 @@ class TestGeminiFormatTools(unittest.TestCase):
         )
         self.assertEqual(schema, original)
 
+    def test_schema_keyword_in_gemini_conjunctions(self) -> None:
+        """Drop dialect markers while retaining a property named $schema."""
+        dialect = {"$schema": "https://json-schema.org/draft/2020-12/schema"}
+        text = {"type": "string", "minLength": 1}
+        fields = {"$schema": {"type": "string"}}
+        cases = [
+            (
+                {
+                    **dialect,
+                    "$defs": {"T": text},
+                    "$ref": "#/$defs/T",
+                    "maxLength": 10,
+                },
+                {**text, "maxLength": 10},
+            ),
+            (
+                {
+                    "type": "object",
+                    "allOf": [{**dialect, "properties": fields}],
+                },
+                {"type": "object", "properties": fields},
+            ),
+        ]
+        for schema, expected in cases:
+            with self.subTest(schema=schema):
+                function = {"name": "check", "parameters": schema}
+                formatted, _ = self.model._format_tools(
+                    [{"function": function}],
+                    None,
+                )
+                declaration = formatted[0]["function_declarations"][0]
+                FunctionDeclaration(**declaration)
+                self.assertEqual(declaration["parameters"], expected)
+
     def test_schema_keyword_removed_from_parameters(self) -> None:
         """The unsupported `$schema` keyword is removed before the call."""
         tools = [
