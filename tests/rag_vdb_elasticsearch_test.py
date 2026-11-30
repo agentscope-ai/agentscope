@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
+from copy import deepcopy
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -62,6 +63,147 @@ class _FakeClient:
         )
         self.search = AsyncMock()
         self.close = AsyncMock()
+
+
+class _SnapshotESClient(_FakeClient):
+    """Keep durable rows and searchable snapshots separate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.written: dict[str, dict] = {}
+        self.visible: dict[str, dict] = {}
+        self.snapshots: dict[str, list] = {}
+        self.open_point_in_time.side_effect = self._open_pit
+        self.indices.exists.side_effect = lambda index: index in self.written
+        self.indices.create.side_effect = self._create
+        self.bulk.side_effect = self._bulk
+        self.delete_by_query.side_effect = self._delete
+        self.search.side_effect = self._search
+        self.indices.refresh.side_effect = self.refresh_index
+
+    async def _create(self, index: str, **_kwargs: Any) -> None:
+        self.written[index] = {}
+
+    async def _bulk(self, operations: list, refresh: bool) -> dict:
+        assert refresh is False
+        items = iter(operations)
+        for op in items:
+            action, address = next(iter(op.items()))
+            rows = self.written[address["_index"]]
+            key = address["_id"]
+            if action == "delete":
+                del rows[key]
+            elif action == "update":
+                rows[key]["chunk"].update(next(items)["doc"]["chunk"])
+            else:
+                if action == "create":
+                    assert key not in rows
+                rows[key] = next(items)
+        return {"errors": False}
+
+    @staticmethod
+    def _matches(source: dict, query: dict) -> bool:
+        terms = query["bool"]["filter"] if "bool" in query else [query]
+        for term in terms:
+            ((field, value),) = term["term"].items()
+            current = source
+            for part in field.split("."):
+                current = current.get(part)
+            if current != value:
+                return False
+        return True
+
+    async def _open_pit(self, index: str, keep_alive: str) -> dict:
+        del keep_alive
+        snapshot = str(len(self.snapshots))
+        self.snapshots[snapshot] = deepcopy(list(self.visible[index].items()))
+        return {"id": snapshot}
+
+    async def _delete(self, index: str, query: dict, **kwargs: Any) -> dict:
+        for key, source in self.visible.get(index, {}).items():
+            if self._matches(source, query):
+                self.written[index].pop(key, None)
+        if kwargs["refresh"]:
+            await self.refresh_index(index)
+        return {"failures": [], "version_conflicts": 0, "timed_out": False}
+
+    async def _search(
+        self,
+        index: str = "",
+        knn: dict | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        if knn is None:
+            rows = self.snapshots[kwargs["pit"]["id"]]
+            start = kwargs.get("search_after", [-1])[0] + 1
+            hits = []
+            for pos, (key, source) in enumerate(rows[start:], start):
+                if self._matches(source, kwargs["query"]):
+                    payload = deepcopy(source)
+                    vector = payload.pop("vector")
+                    hit = {"_id": key, "_source": payload, "sort": [pos]}
+                    if "fields" in kwargs:
+                        hit["fields"] = {"vector": [vector]}
+                    hits.append(hit)
+                    if len(hits) == kwargs["size"]:
+                        break
+            return {"hits": {"hits": hits}}
+        excluded = {
+            key
+            for clause in knn.get("filter", [])
+            for omit in clause["bool"]["must_not"]
+            for key in omit["terms"]["document_id"]
+        }
+        hits = [
+            {"_score": 1.0, "_source": source}
+            for source in self.visible.get(index, {}).values()
+            if source["document_id"] not in excluded
+        ]
+        return {"hits": {"hits": hits[: kwargs["size"]]}}
+
+    async def refresh_index(self, index: str) -> dict:
+        """Expose writes and deletes on all shards of one index."""
+        self.visible[index] = deepcopy(self.written[index])
+        return {"_shards": {"failed": 0}}
+
+
+class ElasticsearchUploadPublicationTest(IsolatedAsyncioTestCase):
+    """Check compaction against a stateful index with deferred refresh."""
+
+    async def test_compact_upload_preserves_scoped_rows_and_vectors(
+        self,
+    ) -> None:
+        store = ElasticsearchStore("http://mock", refresh=False)
+        client = _SnapshotESClient()
+        store._client = client
+        await store.create_collection("shared", dimensions=3)
+        records = [
+            _record("doc", i, {"tenant": tenant})
+            for i, tenant in [(1, "a"), (2, "a"), (3, "b")]
+        ]
+        for record in records:
+            record.vector[0] = float(record.chunk.chunk_index)
+        await store.insert("shared", records)
+        original = deepcopy(client.written["shared"])
+        for row in client.written["shared"].values():
+            row["business"] = row["chunk"]["content"]["text"]
+        self.assertEqual(
+            await store.finalize_document_upload(
+                "shared",
+                "doc",
+                {"tenant": "a"},
+                10,
+            ),
+            2,
+        )
+        expected = {}
+        for record, index in zip(records, [0, 1, 3], strict=True):
+            row = original[store._record_id(record)]
+            row["business"] = row["chunk"]["content"]["text"]
+            record.chunk.chunk_index = index
+            row["chunk"]["chunk_index"] = index
+            expected[store._record_id(record)] = row
+        self.assertEqual(client.visible["shared"], expected)
 
 
 class ElasticsearchStoreTest(IsolatedAsyncioTestCase):

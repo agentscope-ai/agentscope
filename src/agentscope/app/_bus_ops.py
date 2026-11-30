@@ -1900,6 +1900,24 @@ async def abandon_inbox_consumer(
 # ── enqueue_index_task ─────────────────────────────────────────────────
 
 
+def _index_queue(requires_new_worker: bool) -> str:
+    if requires_new_worker:
+        return MessageBusKeys.reindex_tasks_queue()
+    return MessageBusKeys.index_tasks_queue()
+
+
+def _index_payload(
+    owner: str,
+    kb: str,
+    doc: str,
+    batch: str | None,
+) -> dict[str, str]:
+    payload = {"user_id": owner, "knowledge_base_id": kb, "document_id": doc}
+    if batch is not None:
+        payload["reindex_id"] = batch
+    return payload
+
+
 async def enqueue_index_task(
     bus: "MessageBus",
     user_id: str,
@@ -1908,8 +1926,21 @@ async def enqueue_index_task(
     *,
     requires_new_worker: bool = False,
     reindex_id: str | None = None,
+    first_upload: bool = False,
 ) -> None:
-    """Queue one document in its indexing batch and wake consumers."""
+    """Append a fresh upload directly; check for duplicates on recovery."""
+    if first_upload:
+        await bus.queue_push(
+            _index_queue(requires_new_worker),
+            _index_payload(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                reindex_id,
+            ),
+        )
+        await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+        return
     await enqueue_index_tasks(
         bus,
         [(user_id, knowledge_base_id, document_id, reindex_id)],
@@ -1924,21 +1955,9 @@ async def enqueue_index_tasks(
     requires_new_worker: bool,
 ) -> int:
     """Append missing tasks in order and retry the wake even on duplicates."""
-    payloads = []
-    for owner, kb, doc, batch in tasks:
-        payload = {
-            "user_id": owner,
-            "knowledge_base_id": kb,
-            "document_id": doc,
-        }
-        if batch is not None:
-            payload["reindex_id"] = batch
-        payloads.append(payload)
     added = await bus.queue_push_missing(
-        MessageBusKeys.reindex_tasks_queue()
-        if requires_new_worker
-        else MessageBusKeys.index_tasks_queue(),
-        payloads,
+        _index_queue(requires_new_worker),
+        [_index_payload(*task) for task in tasks],
         ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
     )
     await bus.publish(MessageBusKeys.index_tasks_signal(), {})

@@ -16,7 +16,7 @@ from unittest.mock import call, patch
 import fakeredis.aioredis
 from fastapi import HTTPException
 
-from rag_vdb_elasticsearch_test import _FakeClient as _FakeESClient
+from rag_vdb_elasticsearch_test import _SnapshotESClient
 from rag_vdb_mongodb_test import _FakeMongoClient
 from service_knowledge_base_upload_test import (
     _FakeKbManager,
@@ -69,58 +69,6 @@ class _AlternateApproxTokenChunker(ApproxTokenChunker):
     """Second registered type used to verify chunker replacement."""
 
     chunker_type = "alternate_approx_token"
-
-
-class _SnapshotESClient(_FakeESClient):
-    """Keep durable rows and searchable snapshots separate."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.written: dict[str, dict] = {}
-        self.visible: dict[str, dict] = {}
-        self.indices.exists.side_effect = lambda index: index in self.written
-        self.indices.create.side_effect = self._create
-        self.bulk.side_effect = self._bulk
-        self.delete_by_query.side_effect = self._delete
-        self.search.side_effect = self._search
-        self.indices.refresh.side_effect = self.refresh_index
-
-    async def _create(self, index: str, **_kwargs: Any) -> None:
-        self.written[index] = {}
-
-    async def _bulk(self, operations: list, refresh: bool) -> dict:
-        assert refresh is False
-        for op, source in zip(operations[::2], operations[1::2], strict=True):
-            action = op["index"]
-            self.written[action["_index"]][action["_id"]] = source
-        return {"errors": False}
-
-    async def _delete(self, index: str, query: dict, **kwargs: Any) -> dict:
-        for key, source in self.visible.get(index, {}).items():
-            if source["document_id"] == query["term"]["document_id"]:
-                self.written[index].pop(key, None)
-        if kwargs["refresh"]:
-            await self.refresh_index(index)
-        return {"failures": [], "version_conflicts": 0, "timed_out": False}
-
-    async def _search(self, index: str, knn: dict, **kwargs: Any) -> dict:
-        excluded = {
-            key
-            for clause in knn.get("filter", [])
-            for omit in clause["bool"]["must_not"]
-            for key in omit["terms"]["document_id"]
-        }
-        hits = [
-            {"_score": 1.0, "_source": source}
-            for source in self.visible.get(index, {}).values()
-            if source["document_id"] not in excluded
-        ]
-        return {"hits": {"hits": hits[: kwargs["size"]]}}
-
-    async def refresh_index(self, index: str) -> dict:
-        """Expose writes and deletes on all shards of one index."""
-        self.visible[index] = self.written[index].copy()
-        return {"_shards": {"failed": 0}}
 
 
 class _KnowledgeBaseServiceTestCase(IsolatedAsyncioTestCase):

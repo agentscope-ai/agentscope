@@ -1031,8 +1031,30 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         Yields:
             `None`: while the lock is held.
         """
+        async with self._managed_lock(key, ttl_secs, wait=True):
+            yield
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Make one SET NX attempt and renew the lease if it succeeds."""
+        async with self._managed_lock(key, ttl_secs, wait=False) as acquired:
+            yield acquired
+
+    @asynccontextmanager
+    async def _managed_lock(
+        self,
+        key: str,
+        ttl_secs: int,
+        *,
+        wait: bool,
+    ) -> AsyncGenerator[bool, None]:
+        """Acquire, renew and release the same ownership token."""
         token = uuid.uuid4().hex
-        # Acquire (poll until success).
         while True:
             attempt = asyncio.create_task(
                 self._client.set(key, token, nx=True, ex=ttl_secs),
@@ -1044,6 +1066,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 raise
             if ok:
                 break
+            if not wait:
+                yield False
+                return
             await asyncio.sleep(self._LOCK_RETRY_DELAY_SECS)
 
         # Heartbeat: renew TTL every ttl/2 seconds.
@@ -1064,7 +1089,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         )
 
         try:
-            yield
+            yield True
         finally:
             hb_task.cancel()
             try:

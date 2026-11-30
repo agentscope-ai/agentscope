@@ -690,6 +690,7 @@ class KnowledgeBaseService:
                     document_id=document_id,
                     requires_new_worker=stored.data.requires_new_worker,
                     reindex_id=stored.data.reindex_id,
+                    first_upload=True,
                 )
         except (Exception, asyncio.CancelledError):
             # Include cancellation while waiting for the KB lock. Keep

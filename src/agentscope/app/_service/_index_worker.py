@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
 from functools import partial
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, TypedDict
 
 from ..._logging import logger
 from ...message import DataBlock
@@ -52,6 +52,13 @@ if TYPE_CHECKING:
     from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
     from ..storage import KnowledgeBaseRecord, StorageBase
     from ...rag import ChunkerBase, ParserBase, Section, VectorRecord
+
+
+class _LeaseOptions(TypedDict, total=False):
+    """Keywords supported by leases that fence reindex tasks."""
+
+    allow_reindex: bool
+
 
 # Read blob bytes in chunks bounded so the worker never holds the whole
 # file in memory at once even when the parser is byte-oriented.
@@ -299,7 +306,7 @@ class IndexWorker:
     ) -> None:
         """Hold the lease and heartbeat for one admitted document."""
         lease_token = uuid.uuid4().hex
-        options = (
+        options: _LeaseOptions = (
             {"allow_reindex": True}
             if supports_reindex_leases(self._storage)
             else {}
@@ -890,7 +897,7 @@ async def _write_replacement(
                 document_id,
             ) as staged:
                 await insert()
-            if not staged.records and not staged.deleted:
+            if not staged.written:
                 raise ValueError(
                     "The insert hook produced no document records.",
                 )

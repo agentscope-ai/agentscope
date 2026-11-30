@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from pydantic import field_validator
+from rag_vdb_elasticsearch_test import _SnapshotESClient
 from rag_vdb_mongodb_test import _FakeMongoClient
 from service_enqueue_index_task_test import _make_bus
 from service_knowledge_base_update_test import (
@@ -26,12 +27,16 @@ from agentscope.app._service._index_sweeper import IndexSweeper
 from agentscope.app.message_bus import MessageBus, MessageBusKeys
 from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
 from agentscope.app.rag.blob_store import LocalBlobStore
-from agentscope.app.storage import ChunkerConfig, RedisStorage
+from agentscope.app.storage import (
+    ChunkerConfig,
+    RedisStorage,
+)
 from agentscope.rag import (
     ApproxTokenChunker,
     Chunk,
     ChunkerBase,
     KnowledgeBase,
+    ElasticsearchStore,
     MilvusLiteStore,
     MongoDBStore,
     QdrantStore,
@@ -185,6 +190,167 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 repaired = await bus.queue_read(queue)
                 self.assertEqual(repaired[:-1], initial[1:])
                 self.assertEqual(repaired[-1][1], lost[0][1])
+
+    async def test_busy_kb_does_not_block_startup_recovery(self) -> None:
+        """Recover B during startup and A on the first sweep after release."""
+        async with _make_bus(self._redis) as redis_bus:
+            for bus in (self._bus, redis_bus):
+                for rebuild in (False, True):
+                    with self.subTest(bus=type(bus).__name__, rebuild=rebuild):
+                        await self._check_busy_kb_recovery(bus, rebuild)
+
+    async def _check_busy_kb_recovery(
+        self,
+        bus: MessageBus,
+        rebuild: bool,
+    ) -> None:
+        owner, kb = "user-1", self._knowledge_base_id
+        record = await self._storage.get_knowledge_base(owner, kb)
+        other = record.model_copy(update={"id": "other"}, deep=True)
+        await self._storage.upsert_knowledge_base(owner, other)
+        await self._store_document("a", "pending")
+        doc = await self._storage.get_knowledge_document(owner, kb, "a")
+        await self._storage.upsert_knowledge_document(
+            owner,
+            doc.model_copy(update={"id": "b", "knowledge_base_id": other.id}),
+        )
+        if rebuild:
+            record.data.reindex_id = "batch"
+            record.data.reindex_pending = True
+            await self._storage.upsert_knowledge_base(owner, record)
+
+        async def queued() -> list[tuple[str, str, str | None]]:
+            result = []
+            for key in (
+                MessageBusKeys.index_tasks_queue(),
+                MessageBusKeys.reindex_tasks_queue(),
+            ):
+                for _, task in await bus.queue_read(key):
+                    result.append(
+                        (
+                            task["knowledge_base_id"],
+                            task["document_id"],
+                            task.get("reindex_id"),
+                        ),
+                    )
+            return result
+
+        sweep = IndexSweeper(self._storage, bus)
+        try:
+            async with bus.acquire_lock(
+                MessageBusKeys.knowledge_base_mutation_lock(owner, kb),
+            ):
+                await asyncio.wait_for(sweep.start(), 1)
+                self.assertEqual(await queued(), [(other.id, "b", None)])
+                pending = await self._storage.get_knowledge_base(owner, kb)
+                self.assertEqual(pending.data.reindex_pending, rebuild)
+            await sweep._sweep_once()
+            await sweep._sweep_once()
+            self.assertCountEqual(
+                await queued(),
+                [
+                    (other.id, "b", None),
+                    (kb, "a", "batch" if rebuild else None),
+                ],
+            )
+            current = await self._storage.get_knowledge_base(owner, kb)
+            self.assertFalse(current.data.reindex_pending)
+        finally:
+            await sweep.stop()
+            await bus.queue_drain(MessageBusKeys.index_tasks_queue())
+            await bus.queue_drain(MessageBusKeys.reindex_tasks_queue())
+
+    async def test_initial_upload_racing_recovery_appends_once(self) -> None:
+        """A sweep sees the persisted row before its first queue append."""
+        owner, kb = "user-1", self._knowledge_base_id
+        sweep = IndexSweeper(
+            self._storage,
+            self._bus,
+            pending_grace=timedelta(0),
+        )
+        appending = asyncio.Event()
+        release = asyncio.Event()
+        push = self._bus.queue_push
+
+        async def pause_upload(key: str, payload: dict) -> str:
+            appending.set()
+            await release.wait()
+            return await push(key, payload)
+
+        with (
+            patch.object(self._bus, "queue_push", pause_upload),
+            patch.object(
+                self._bus,
+                "queue_push_missing",
+                wraps=self._bus.queue_push_missing,
+            ) as dedup,
+        ):
+            upload = asyncio.create_task(
+                self._service.register_document(
+                    owner,
+                    kb,
+                    "note.txt",
+                    BytesIO(b"abc"),
+                    3,
+                    "text/plain",
+                ),
+            )
+            try:
+                await asyncio.wait_for(appending.wait(), 3)
+                await asyncio.wait_for(sweep._sweep_once(), 1)
+                dedup.assert_not_awaited()
+            finally:
+                release.set()
+            doc = await upload
+            await sweep._sweep_once()
+        dedup.assert_awaited_once()
+        entries = await self._bus.queue_read(
+            MessageBusKeys.reindex_tasks_queue(),
+        )
+        entries += await self._bus.queue_read(
+            MessageBusKeys.index_tasks_queue(),
+        )
+        self.assertEqual([p["document_id"] for _, p in entries], [doc.id])
+
+    async def test_sweeper_repairs_failed_first_upload_append(self) -> None:
+        """A failed direct append leaves a recoverable document and blob."""
+        owner, kb = "user-1", self._knowledge_base_id
+        with patch.object(
+            self._bus,
+            "queue_push",
+            side_effect=OSError("offline"),
+        ):
+            with self.assertRaisesRegex(OSError, "offline"):
+                await self._service.register_document(
+                    owner,
+                    kb,
+                    "note.txt",
+                    BytesIO(b"abc"),
+                    3,
+                    "text/plain",
+                )
+        [doc] = await self._storage.list_knowledge_documents(owner, kb)
+        queue = (
+            MessageBusKeys.reindex_tasks_queue()
+            if doc.data.requires_new_worker
+            else MessageBusKeys.index_tasks_queue()
+        )
+        self.assertEqual(
+            (doc.status, await self._bus.queue_read(queue)),
+            ("pending", []),
+        )
+        sweep = IndexSweeper(
+            self._storage,
+            self._bus,
+            pending_grace=timedelta(0),
+        )
+        await sweep._sweep_once()
+        await sweep._sweep_once()
+        tasks = await self._bus.queue_drain(queue)
+        self.assertEqual([p["document_id"] for _, p in tasks], [doc.id])
+        await self.make_worker().process(owner, kb, doc.id)
+        row = await self._storage.get_knowledge_document(owner, kb, doc.id)
+        self.assertEqual((row.status, row.data.chunk_count), ("ready", 1))
 
     async def test_redis_sweep_reads_document_index_once(self) -> None:
         """Terminal rows need a single batched read and no dispatch."""
@@ -952,9 +1118,21 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         async with MilvusLiteStore(uri=str(path)) as store:
             await self._check_partial_upload(store)
 
+    async def test_elasticsearch_upload_counts_only_hook_output(self) -> None:
+        """Publish the surviving first or last row with deferred refresh."""
+        store = ElasticsearchStore("http://mock", refresh=False)
+        client = _SnapshotESClient()
+        store._client = client
+        await self._check_partial_upload(store)
+        sources = [
+            row for index in client.visible.values() for row in index.values()
+        ]
+        self.assertEqual(len(sources), 2)
+        self.assertTrue(all(row["vector"] for row in sources))
+
     async def _check_partial_upload(
         self,
-        store: MilvusLiteStore | MongoDBStore,
+        store: MilvusLiteStore | MongoDBStore | ElasticsearchStore,
     ) -> None:
         owner, kb = "user-1", self._knowledge_base_id
         raw = await self._manager.get_write_knowledge(owner, kb)
@@ -1026,6 +1204,14 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                         ],
                     ),
                     ("ready", 1, 1, [(expected, 0, 1, "retained")]),
+                )
+                self.assertEqual(
+                    await self._service.list_document_chunks(
+                        *key,
+                        page=2,
+                        page_size=1,
+                    ),
+                    ([], 1),
                 )
         self.assertEqual(sizes, [10, 10])
 
@@ -1348,6 +1534,89 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             [(c.chunk_index, c.metadata["revision"]) for c in chunks],
             [(i, 2) for i in range(10)],
         )
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_distinguishes_explicit_empty_insert(self) -> None:
+        """A no-op hook fails, while a deliberate empty insert publishes."""
+        owner, kb = "user-1", self._knowledge_base_id
+        raw = await self._manager.get_write_knowledge(owner, kb)
+
+        class FilterShort(KnowledgeBase):
+            """Keep chunks longer than four characters."""
+
+            skip = False
+
+            async def insert_document(
+                self,
+                chunks: list[Chunk],
+                document_id: str | None = None,
+                document_metadata: dict | None = None,
+            ) -> str:
+                if self.skip:
+                    assert document_id is not None
+                    return document_id
+                return await super().insert_document(
+                    [c for c in chunks if len(c.content.text) > 4],
+                    document_id,
+                    document_metadata,
+                )
+
+        async with QdrantStore(location=":memory:") as store:
+            handle = FilterShort(
+                raw.name,
+                raw.description,
+                raw.embedding_model,
+                store,
+                raw.collection,
+            )
+            with patch.object(
+                self._manager,
+                "get_knowledge",
+                return_value=handle,
+            ):
+                doc = await self._service.register_document(
+                    owner,
+                    kb,
+                    "note.txt",
+                    BytesIO(b"abcd" * 10),
+                    40,
+                    "text/plain",
+                )
+                key = (owner, kb, doc.id)
+                worker = self.make_worker()
+                await worker.process(*key)
+                original = await self._service.list_document_chunks(*key)
+                self.assertEqual(original[1], 1)
+                await self._service.update_knowledge_base(
+                    owner,
+                    kb,
+                    chunker_config=ChunkerConfig(
+                        type="approx_token",
+                        parameters={"chunk_size": 1, "overlap": 0},
+                    ),
+                )
+                handle.skip = True
+                await worker.process(*key)
+                row = await self._storage.get_knowledge_document(*key)
+                self.assertEqual(
+                    (
+                        row.status,
+                        await self._service.list_document_chunks(*key),
+                    ),
+                    ("error", original),
+                )
+                handle.skip = False
+                await self._service.retry_document(*key)
+                await worker.process(*key)
+                row = await self._storage.get_knowledge_document(*key)
+                self.assertEqual(
+                    (
+                        row.status,
+                        row.data.chunk_count,
+                        await self._service.list_document_chunks(*key),
+                    ),
+                    ("ready", 0, ([], 0)),
+                )
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_rebuild_publishes_only_chunks_left_after_delete(

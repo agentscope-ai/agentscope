@@ -114,7 +114,7 @@ class IndexSweeper:
 
     async def _sweep_once(self) -> None:
         """Restore missing queue entries for recoverable document batches."""
-        resumed = await self._resume_reindexes()
+        skip_pending = await self._resume_reindexes()
         now = datetime.now()
         pending_threshold = now - self._pending_grace
 
@@ -122,15 +122,21 @@ class IndexSweeper:
             now=now,
             threshold=pending_threshold,
         )
-        # A resumed batch already enqueued its pending documents, even
-        # when their original upload timestamp predates the grace period.
-        orphans = [
-            record
-            for record in orphans
-            if (record.user_id, record.knowledge_base_id) not in resumed
-        ]
+        # A fresh pending row is visible before its uploader appends the task.
+        # Defer busy KBs to the next sweep so other queues can recover now.
+        owners = {(r.user_id, r.knowledge_base_id) for r in orphans}
+        for owner, kb in owners - skip_pending:
+            lock = MessageBusKeys.knowledge_base_mutation_lock(owner, kb)
+            if await self._bus.is_locked(lock):
+                skip_pending.add((owner, kb))
+
         queues: dict[bool, list[tuple[str, str, str, str | None]]] = {}
         for record in (*stuck, *orphans):
+            if (
+                record.status == "pending"
+                and (record.user_id, record.knowledge_base_id) in skip_pending
+            ):
+                continue
             queues.setdefault(record.data.requires_new_worker, []).append(
                 (
                     record.user_id,
@@ -153,23 +159,26 @@ class IndexSweeper:
             logger.info("Re-enqueued %d stuck document(s)", added)
 
     async def _resume_reindexes(self) -> set[tuple[str, str]]:
-        """Resume incomplete batches without overwriting newer KB state."""
-        resumed: set[tuple[str, str]] = set()
+        """Return KBs whose pending rows were dispatched or deferred."""
+        skip_pending: set[tuple[str, str]] = set()
         try:
             records = (
                 await self._storage.list_pending_knowledge_base_reindexes()
             )
         except NotImplementedError:
             # Older custom storage backends still get document recovery.
-            return resumed
+            return skip_pending
         for record in records:
             try:
-                async with self._bus.acquire_lock(
+                async with self._bus.acquire_lock_if_available(
                     MessageBusKeys.knowledge_base_mutation_lock(
                         record.user_id,
                         record.id,
                     ),
-                ):
+                ) as acquired:
+                    if not acquired:
+                        skip_pending.add((record.user_id, record.id))
+                        continue
                     current = await self._storage.get_knowledge_base(
                         record.user_id,
                         record.id,
@@ -184,7 +193,7 @@ class IndexSweeper:
                             result.data.reindex_id
                             and not result.data.reindex_pending
                         ):
-                            resumed.add((current.user_id, current.id))
+                            skip_pending.add((current.user_id, current.id))
             except Exception:
                 logger.exception("Failed to resume KB reindex %s", record.id)
-        return resumed
+        return skip_pending

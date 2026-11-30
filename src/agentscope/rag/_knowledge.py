@@ -408,6 +408,12 @@ class KnowledgeBase:
             document_metadata,
         )
         await self.write_document_records(records)
+        if not chunks:
+            write = _document_write.get()
+            if write is not None and write.handle is self:
+                if document_id != write.document_id:
+                    raise ValueError("Empty insert targets another document.")
+                write.written = True
         return document_id
 
     async def prepare_document(

@@ -547,6 +547,38 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 )
             yield
 
+    # Allow custom network transports one bounded acquisition after probing.
+    _available_lock_timeout_secs = 2.0
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Yield whether a renewable lock was acquired for this context.
+
+        Skip held locks. Custom transports without an atomic attempt can
+        race another writer after the probe, so bound their acquisition.
+        """
+        async with AsyncExitStack() as stack:
+            acquired = False
+            if not await self.is_locked(key):
+                try:
+                    await stack.enter_async_context(
+                        self.acquire_lock_bounded(
+                            key,
+                            ttl_secs=ttl_secs,
+                            timeout_secs=self._available_lock_timeout_secs,
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                else:
+                    acquired = True
+            yield acquired
+
     @abstractmethod
     async def is_locked(self, key: str) -> bool:
         """Return whether ``key`` currently holds a lock.

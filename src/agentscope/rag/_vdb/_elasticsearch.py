@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal
 
 from .._document import Chunk
@@ -145,6 +147,10 @@ class ElasticsearchStore(VectorStoreBase):
                 ],
             )
 
+        await self._bulk_write(operations)
+
+    async def _bulk_write(self, operations: list[dict]) -> None:
+        """Raise on partial writes before publishing the document."""
         response = await self.get_client().bulk(
             operations=operations,
             refresh=self._refresh,
@@ -191,6 +197,108 @@ class ElasticsearchStore(VectorStoreBase):
             # Refresh the target even for an empty replacement or shards
             # that only held deleted chunks. A bulk write skips those shards.
             await self.refresh_search(collection)
+
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Compact surviving rows and preserve vectors and custom fields."""
+        if self._refresh is False:
+            await self.refresh_search(collection)
+        positions = []
+        async with aclosing(
+            self._document_pages(
+                collection,
+                document_id,
+                metadata_filter,
+                _source=["chunk.chunk_index", "chunk.total_chunks"],
+            ),
+        ) as pages:
+            async for hits in pages:
+                for hit in hits:
+                    chunk = hit["_source"]["chunk"]
+                    positions.append(
+                        (
+                            chunk["chunk_index"],
+                            hit["_id"],
+                            chunk["total_chunks"],
+                        ),
+                    )
+
+        total = len(positions)
+        old_ids = {key for _, key, _ in positions}
+        changes = {}
+        final_ids = set()
+        for index, (old, key, old_total) in enumerate(sorted(positions)):
+            target = key
+            if key == self._chunk_id(document_id, old):
+                target = self._chunk_id(document_id, index)
+            final_ids.add(target)
+            if old != index or old_total != total:
+                changes[key] = (target, index)
+        if len(final_ids) != total:
+            raise ValueError(
+                "Compaction would overwrite a custom document ID.",
+            )
+        if not changes:
+            return total
+
+        # Read through a PIT so moves cannot overwrite later source rows.
+        moves = any(key != target for key, (target, _) in changes.items())
+        options = (
+            {"_source": True, "fields": ["vector"]}
+            if moves
+            else {"_source": False}
+        )
+        async with aclosing(
+            self._document_pages(
+                collection,
+                document_id,
+                metadata_filter,
+                **options,
+            ),
+        ) as pages:
+            async for hits in pages:
+                ops = []
+                for hit in hits:
+                    key = hit["_id"]
+                    if key not in changes:
+                        continue
+                    target, index = changes.pop(key)
+                    address = {"_index": collection, "_id": target}
+                    numbers = {"chunk_index": index, "total_chunks": total}
+                    if target == key:
+                        ops.extend(
+                            [{"update": address}, {"doc": {"chunk": numbers}}],
+                        )
+                    else:
+                        source = hit["_source"]
+                        if "vector" not in source:
+                            source["vector"] = hit["fields"]["vector"][0]
+                        source["chunk"].update(numbers)
+                        # A new ID must not replace another tenant's row.
+                        action = "index" if target in old_ids else "create"
+                        ops.extend([{action: address}, source])
+                if ops:
+                    await self._bulk_write(ops)
+        if changes:
+            raise RuntimeError(
+                "Uploaded documents changed during publication.",
+            )
+        obsolete = list(old_ids - final_ids)
+        for start in range(0, len(obsolete), 1000):
+            await self._bulk_write(
+                [
+                    {"delete": {"_index": collection, "_id": key}}
+                    for key in obsolete[start : start + 1000]
+                ],
+            )
+        if self._refresh is False:
+            await self.refresh_search(collection)
+        return total
 
     async def delete(
         self,
@@ -401,23 +509,47 @@ class ElasticsearchStore(VectorStoreBase):
         """
         if limit <= 0:
             return []
-        filters: list[dict[str, Any]] = [
-            {"term": {"document_id": document_id}},
-        ]
-        filters.extend(self._metadata_filters(metadata_filter))
+        by_index: dict[int, Chunk] = {}
+        async with aclosing(
+            self._document_pages(
+                collection,
+                document_id,
+                metadata_filter,
+                _source=["chunk"],
+            ),
+        ) as pages:
+            async for hits in pages:
+                for hit in hits:
+                    payload = hit["_source"]["chunk"]
+                    index = payload.get("chunk_index")
+                    if (
+                        isinstance(index, int)
+                        and offset <= index < offset + limit
+                    ):
+                        by_index.setdefault(
+                            index,
+                            Chunk.model_validate(payload),
+                        )
+        return [by_index[index] for index in sorted(by_index)]
 
+    async def _document_pages(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        **options: Any,
+    ) -> AsyncGenerator[list[dict], None]:
+        """Scan a scoped document snapshot and release the latest PIT ID."""
+        filters = [
+            {"term": {"document_id": document_id}},
+            *self._metadata_filters(metadata_filter),
+        ]
         client = self.get_client()
         pit = await client.open_point_in_time(
             index=collection,
             keep_alive="1m",
         )
         pit_id = pit["id"]
-        # Only the requested window is materialised: the scan still has
-        # to visit every hit of the document (``chunk`` is not
-        # filterable server-side), but chunks outside
-        # ``[offset, offset + limit)`` are discarded on sight, keeping
-        # memory O(page_size) regardless of the document's total size.
-        by_index: dict[int, Chunk] = {}
         try:
             search_after: list[Any] | None = None
             while True:
@@ -426,38 +558,38 @@ class ElasticsearchStore(VectorStoreBase):
                     "size": 1000,
                     "pit": {"id": pit_id, "keep_alive": "1m"},
                     "sort": [{"_shard_doc": "asc"}],
-                    "_source": ["chunk"],
+                    **options,
                 }
                 if search_after is not None:
                     body["search_after"] = search_after
                 response = await client.search(**body)
                 pit_id = response.get("pit_id", pit_id)
+                if response.get("timed_out") or response.get(
+                    "_shards",
+                    {},
+                ).get("failed"):
+                    raise RuntimeError(
+                        "Elasticsearch document scan was incomplete.",
+                    )
                 hits = response["hits"]["hits"]
                 if not hits:
                     break
-                for hit in hits:
-                    payload = hit["_source"]["chunk"]
-                    index = payload.get("chunk_index")
-                    if (
-                        not isinstance(index, int)
-                        or index < offset
-                        or index >= offset + limit
-                    ):
-                        continue
-                    by_index.setdefault(
-                        index,
-                        Chunk.model_validate(payload),
-                    )
+                yield hits
                 search_after = hits[-1]["sort"]
         finally:
             await client.close_point_in_time(id=pit_id)
 
-        return [by_index[index] for index in sorted(by_index)]
-
     @staticmethod
     def _record_id(record: VectorRecord) -> str:
         """Build a stable ID so re-indexing replaces the same chunk."""
-        raw = f"{record.document_id}\0{record.chunk.chunk_index}"
+        return ElasticsearchStore._chunk_id(
+            record.document_id,
+            record.chunk.chunk_index,
+        )
+
+    @staticmethod
+    def _chunk_id(document_id: str, index: int) -> str:
+        raw = f"{document_id}\0{index}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod

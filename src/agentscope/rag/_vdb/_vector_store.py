@@ -74,7 +74,7 @@ class _DocumentWrite:
     collection: str
     document_id: str
     records: dict[int, VectorRecord]
-    deleted: bool = False
+    written: bool = False
 
     def insert(self, collection: str, records: list[VectorRecord]) -> None:
         """Stage upserts for the document being rebuilt."""
@@ -84,6 +84,7 @@ class _DocumentWrite:
             raise ValueError(
                 "The insert hook must write the document being rebuilt.",
             )
+        self.written = True
         for record in records:
             self.records[record.chunk.chunk_index] = record.model_copy(
                 deep=True,
@@ -125,7 +126,7 @@ class _DocumentWrite:
             or (metadata_filter or {}).items()
             <= (self.handle.metadata_filter or {}).items()
         ):
-            self.deleted = True
+            self.written = True
 
     def list_chunks(
         self,
