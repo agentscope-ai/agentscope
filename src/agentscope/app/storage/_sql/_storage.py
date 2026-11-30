@@ -134,9 +134,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 when ``engine`` is provided.
             create_tables (`bool`, defaults to `True`):
                 When `True`, run ``Base.metadata.create_all`` on the
-                engine at ``__aenter__`` — convenient for tests and
-                single-node dev deployments where Alembic overhead is
-                unwanted.
+                engine at ``__aenter__``. This creates missing tables
+                for tests and new deployments. Existing tables need an
+                Alembic migration when the schema changes.
             auto_migrate (`bool`, defaults to `False`):
                 When `True`, run ``alembic upgrade head`` against the
                 packaged migration scripts at ``__aenter__``.
@@ -145,7 +145,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 **Not recommended for multi-replica production**:
                 two replicas racing on the same migration is unsafe.
                 In that setup keep this `False` and run
-                ``alembic upgrade head`` as a discrete deploy step.
+                ``alembic upgrade head`` with other writers stopped.
             engine (`AsyncEngine | None`, optional):
                 An externally managed engine.  When supplied the
                 engine is used as-is and **not** disposed by
@@ -1780,9 +1780,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         now = _utcnow()
         payload = msg.model_dump(mode="json")
 
-        # Atomic upsert on the composite key: insert a new event, or
-        # replace the payload of an existing ``(session_id, msg_id)``
-        # while keeping its original ``created_at``.
+        # Updating only the payload preserves the message's position.
         values = {
             "session_id": session_id,
             "msg_id": msg.id,
@@ -1883,7 +1881,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     await sess.execute(
                         select(
                             MessageRow.created_at,
-                            MessageRow.msg_id,
+                            MessageRow.sequence_id,
                         ).where(
                             MessageRow.session_id == session_id,
                             MessageRow.msg_id == before,
@@ -1892,18 +1890,15 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 ).one_or_none()
                 if cursor is None:
                     return [], False
-                c_created, c_msg = cursor
-                # Strictly older than the cursor in the
-                # ``(created_at, msg_id)`` total order (spelled out
-                # rather than a row-value comparison so every dialect
-                # can plan it).
+                c_created, c_sequence = cursor
+                # Use the same total order for the cursor and the page.
                 cond = and_(
                     cond,
                     or_(
                         MessageRow.created_at < c_created,
                         and_(
                             MessageRow.created_at == c_created,
-                            MessageRow.msg_id < c_msg,
+                            MessageRow.sequence_id < c_sequence,
                         ),
                     ),
                 )
@@ -1917,7 +1912,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         .where(cond)
                         .order_by(
                             MessageRow.created_at.desc(),
-                            MessageRow.msg_id.desc(),
+                            MessageRow.sequence_id.desc(),
                         )
                         .limit(limit + 1),
                     )
