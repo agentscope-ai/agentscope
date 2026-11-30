@@ -4,6 +4,8 @@ import asyncio
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
+import anyio
+
 from ._base import MiddlewareBase
 from ._steering_queue import (
     SteeringAcknowledgementUncertainError,
@@ -157,14 +159,19 @@ class SteeringMiddleware(MiddlewareBase):
         # Cancellation is not evidence that acknowledgement failed: the
         # source may already have removed the inputs. Resolve its outcome
         # before either rolling back or allowing reply persistence to run.
-        while not acknowledgement.done():
-            try:
-                await asyncio.shield(acknowledgement)
-            except asyncio.CancelledError as exc:
-                if cancellation is None:
-                    cancellation = exc
-            except Exception:
-                break
+        with anyio.CancelScope() as scope:
+            while not acknowledgement.done():
+                try:
+                    await asyncio.shield(acknowledgement)
+                except asyncio.CancelledError as exc:
+                    if acknowledgement.cancelled():
+                        break
+                    if cancellation is None:
+                        cancellation = exc
+                    # An outer cancel scope would cancel every later await.
+                    scope.shield = True
+                except Exception:
+                    break
         uncertainty: SteeringAcknowledgementUncertainError | None = None
         try:
             acknowledgement.result()
