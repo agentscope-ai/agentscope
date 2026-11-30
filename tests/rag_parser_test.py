@@ -1118,7 +1118,6 @@ class PDFParserTest(IsolatedAsyncioTestCase):
 
     async def test_text_extraction_read_error_raises_value_error(self) -> None:
         """Read errors raised after page enumeration are wrapped as well."""
-        from unittest.mock import patch
         from pypdf import PageObject
         from pypdf.errors import PdfReadError
 
@@ -1138,7 +1137,6 @@ class PDFParserTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Other pypdf parsing failures honor the ValueError contract."""
-        from unittest.mock import patch
         from pypdf import PageObject, PdfWriter
         from pypdf.errors import LimitReachedError
 
@@ -1688,7 +1686,7 @@ class PPTParserTest(IsolatedAsyncioTestCase):
 
     async def test_image_media_type_falls_back_when_unavailable(self) -> None:
         """Missing or unreadable MIME information preserves readable images."""
-        from unittest.mock import PropertyMock, patch
+        from unittest.mock import PropertyMock
 
         from pptx.parts.image import Image
 
@@ -1740,7 +1738,7 @@ class PPTParserTest(IsolatedAsyncioTestCase):
 
     async def test_unreadable_image_is_skipped(self) -> None:
         """Unreadable picture objects or image bytes keep warning and skip."""
-        from unittest.mock import PropertyMock, patch
+        from unittest.mock import PropertyMock
 
         from pptx.parts.image import Image
         from pptx.shapes.picture import Picture
