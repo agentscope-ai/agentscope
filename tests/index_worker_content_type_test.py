@@ -19,6 +19,7 @@ from utils import AnyString
 
 from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.message_bus import InMemoryMessageBus
+from agentscope.app.storage import KnowledgeDocumentData
 from agentscope.rag import (
     Chunk,
     ExcelParser,
@@ -68,8 +69,7 @@ class _Storage:
     ) -> None:
         self.record = SimpleNamespace(
             status="pending",
-            data=SimpleNamespace(
-                reindex_id=None,
+            data=KnowledgeDocumentData(
                 content_type=content_type,
                 filename=filename,
                 blob_uri=f"blob://{filename}",

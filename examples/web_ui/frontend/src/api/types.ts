@@ -1003,6 +1003,7 @@ export interface ChunkerInfo {
 }
 
 export interface ListChunkersResponse {
+	chunker_updates_enabled?: boolean;
 	chunkers: ChunkerInfo[];
 }
 

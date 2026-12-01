@@ -486,7 +486,10 @@ class IndexWorker:
             return
         data = record.data
         replacing = data.reindex_id is not None
-        chunker = self._resolve_chunker_from_record(kb_record)
+        chunker = self._resolve_chunker_from_record(
+            kb_record,
+            strict=data.requires_new_worker,
+        )
         if replacing and not self.supports_rebuilds:
             raise RuntimeError("Storage cannot publish a replacement index.")
         status_options: dict[str, Any] = {}
@@ -742,33 +745,35 @@ class IndexWorker:
     def _resolve_chunker_from_record(
         self,
         kb_record: "KnowledgeBaseRecord",
+        *,
+        strict: bool,
     ) -> "ChunkerBase":
-        """Resolve the chunker from a pre-fetched KB record.
-
-        Instantiates the matching chunker class using the record's
-        ``chunker_config``.  Falls back to
-        :class:`~agentscope.rag.ApproxTokenChunker` for legacy
-        records that predate per-KB chunker support
-        (``chunker_config`` is ``None``).
-        """
+        """Use the configured chunker, allowing fallback for ordinary jobs."""
         cfg = kb_record.data.chunker_config
         if cfg is None:
             return ApproxTokenChunker()
         chunker_cls = self._chunkers_by_type.get(cfg.type)
         if chunker_cls is None:
-            raise ValueError(
-                f"Unknown chunker type {cfg.type!r} on this worker.",
-            )
-        try:
-            return chunker_cls(
-                parameters=chunker_cls.Parameters.model_validate(
-                    cfg.parameters,
-                ),
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Invalid parameters for chunker {cfg.type!r}: {exc}",
-            ) from exc
+            message = f"Unknown chunker type {cfg.type!r} on this worker."
+            if strict:
+                raise ValueError(message)
+        else:
+            try:
+                return chunker_cls(
+                    parameters=chunker_cls.Parameters.model_validate(
+                        cfg.parameters,
+                    ),
+                )
+            except (TypeError, ValueError) as exc:
+                message = f"Invalid parameters for chunker {cfg.type!r}: {exc}"
+                if strict:
+                    raise ValueError(message) from exc
+        logger.warning(
+            "%s Falling back to ApproxTokenChunker for KB %s.",
+            message,
+            kb_record.id,
+        )
+        return ApproxTokenChunker()
 
     async def _read_blob(self, blob_uri: str) -> bytes:
         """Stream the blob into memory in bounded chunks.
@@ -916,7 +921,7 @@ async def _write_replacement(
                     "The insert hook produced no document records.",
                 )
             records = staged.publication_records()
-        await target.vector_store.insert_for_publication(
+        return await target.vector_store.insert_for_publication(
             target.collection,
             document_id,
             records,
@@ -928,7 +933,6 @@ async def _write_replacement(
         except Exception:
             logger.exception("Failed to discard %s", document_id)
         raise
-    return len(records)
 
 
 def _run_parser_sync(

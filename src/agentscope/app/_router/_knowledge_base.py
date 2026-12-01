@@ -18,6 +18,7 @@ from fastapi import (
     HTTPException,
     Path,
     Query,
+    Request,
     UploadFile,
     status,
 )
@@ -150,6 +151,7 @@ async def list_kb_embedding_models(
     summary="List available chunker types and their parameter schemas",
 )
 async def list_chunkers(
+    request: Request,
     _: str = Depends(get_current_user_id),
     chunker_classes: list[type[ChunkerBase]] = Depends(
         get_knowledge_chunkers,
@@ -162,6 +164,8 @@ async def list_chunkers(
     base.
 
     Args:
+        request (`Request`):
+            The app providing the chunker update setting.
         _ (`str`):
             Injected authenticated user ID; only used to gate the
             endpoint behind authentication.
@@ -174,6 +178,7 @@ async def list_chunkers(
             All available chunker types with their JSON Schemas.
     """
     return ListChunkersResponse(
+        chunker_updates_enabled=request.app.state.enable_chunker_updates,
         chunkers=[
             ChunkerInfo(
                 type=cls.chunker_type,

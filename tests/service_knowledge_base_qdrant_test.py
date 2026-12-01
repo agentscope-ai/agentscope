@@ -27,6 +27,80 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
     """Exercise fusion through the knowledge base service."""
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_dense_grpc_filter_keeps_kb_scope(self) -> None:
+        """Combine an SDK protobuf query filter with a hosted tenant scope."""
+        owner, kb = "user-1", self._knowledge_base_id
+        raw = await self._manager.get_knowledge(owner, kb)
+        native_filter = RestToGrpc.convert_filter(
+            qdrant_models.Filter(
+                must_not=[
+                    qdrant_models.FieldCondition(
+                        key="document_id",
+                        match=qdrant_models.MatchValue(value="excluded"),
+                    ),
+                ],
+            ),
+        )
+
+        class FilteredStore(QdrantStore):
+            """Run a plain dense query with a protobuf filter."""
+
+            async def search(
+                self,
+                collection: str,
+                query_vector: list,
+                **options: Any,
+            ) -> list:
+                result = await self.get_client().query_points(
+                    collection,
+                    query=query_vector,
+                    query_filter=native_filter,
+                    limit=options["top_k"],
+                )
+                return [
+                    VectorSearchResult(
+                        document_id=p.payload["document_id"],
+                        chunk=Chunk.model_validate(p.payload["chunk"]),
+                        score=p.score,
+                    )
+                    for p in result.points
+                ]
+
+        async with FilteredStore(location=":memory:") as store:
+            handle = KnowledgeBase(
+                raw.name,
+                raw.description,
+                raw.embedding_model,
+                store,
+                raw.collection,
+                {"tenant": owner},
+            )
+            await handle.ensure_collection()
+            for doc, tenant in (
+                ("visible", owner),
+                ("excluded", owner),
+                ("foreign", "other"),
+            ):
+                chunk = Chunk(
+                    source=doc,
+                    content=TextBlock(text=doc),
+                    metadata={"tenant": tenant},
+                    chunk_index=0,
+                    total_chunks=1,
+                )
+                await store.insert(
+                    handle.collection,
+                    [VectorRecord(document_id=doc, chunk=chunk, vector=[1])],
+                )
+            with patch.object(
+                self._manager,
+                "get_knowledge",
+                return_value=handle,
+            ):
+                hits = await self._service.search(owner, kb, "query", 3)
+                self.assertEqual([h.document_id for h in hits], ["visible"])
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_qdrant_fusion_uses_published_candidates(self) -> None:
         """Match single-collection fusion across a partial rebuild."""
         owner, kb = "user-1", self._knowledge_base_id

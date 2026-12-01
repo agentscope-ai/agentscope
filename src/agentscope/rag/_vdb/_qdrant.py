@@ -429,6 +429,29 @@ class QdrantStore(VectorStoreBase):
             conditions.extend(base_filter.must)
         return models.Filter(must=conditions)
 
+    async def insert_for_publication(
+        self,
+        collection: str,
+        document_id: str,
+        records: list[VectorRecord],
+        metadata_filter: dict[str, Any] | None,
+    ) -> int:
+        """Compact a custom insert's surviving points before publication."""
+        count = await super().insert_for_publication(
+            collection,
+            document_id,
+            records,
+            metadata_filter,
+        )
+        if getattr(self.insert, "__func__", None) is QdrantStore.insert:
+            return count
+        return await self.finalize_document_upload(
+            collection,
+            document_id,
+            metadata_filter,
+            count,
+        )
+
     async def finalize_document_upload(
         self,
         collection: str,

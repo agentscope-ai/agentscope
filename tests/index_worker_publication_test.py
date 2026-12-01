@@ -20,7 +20,7 @@ from pydantic import (
     field_validator,
 )
 from rag_vdb_elasticsearch_test import _SnapshotESClient
-from rag_vdb_mongodb_test import _FakeMongoClient
+from rag_vdb_mongodb_test import _FakeMongoClient, _FixedKeyMongoStore
 from service_enqueue_index_task_test import _make_bus
 from service_knowledge_base_update_test import (
     _AlternateApproxTokenChunker,
@@ -49,6 +49,7 @@ from agentscope.rag import (
     MongoDBStore,
     QdrantStore,
     TextParser,
+    VectorRecord,
 )
 from agentscope.message import TextBlock
 
@@ -196,6 +197,53 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 self.assertEqual(
                     (row.status, row.data.chunk_count),
                     ("ready", 1),
+                )
+
+    async def test_ordinary_upload_can_fall_back_on_worker(self) -> None:
+        """Preserve ordinary uploads on a worker missing the API's chunker."""
+
+        class IncompatibleChunker(_AlternateApproxTokenChunker):
+            """Require an option the API's installed chunker never needed."""
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Represent the worker's local parameter model."""
+
+                extra_option: int
+
+        owner = "user-1"
+        self._service._enable_chunker_updates = False
+        original = await self._manager.get_knowledge_base(
+            owner,
+            self._knowledge_base_id,
+        )
+        config = ChunkerConfig(
+            type=_AlternateApproxTokenChunker.chunker_type,
+            parameters={"chunk_size": 1, "overlap": 0},
+        )
+        kb = await self._service.create_knowledge_base(
+            owner,
+            "ordinary",
+            "",
+            original.data.embedding_model_config,
+            config,
+        )
+        content = b"abcd" * 10
+        for chunkers in (None, [IncompatibleChunker]):
+            with self.subTest(chunkers=chunkers):
+                doc = await self._service.register_document(
+                    owner,
+                    kb.id,
+                    "file.txt",
+                    BytesIO(content),
+                    len(content),
+                )
+                key = (owner, kb.id, doc.id)
+                await self.make_worker(chunkers).process(*key)
+                row = await self._storage.get_knowledge_document(*key)
+                chunks, total = await self._service.list_document_chunks(*key)
+                self.assertEqual(
+                    (row.status, total, [c.content.text for c in chunks]),
+                    ("ready", 1, [content.decode()]),
                 )
 
     async def test_upload_with_legacy_chunker_parameters(self) -> None:
@@ -1605,6 +1653,127 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                     ["doc"],
                 )
                 self.assertEqual(await reader.search(["q"]), expected)
+
+    async def test_mongo_deduplicated_positions_can_be_updated(self) -> None:
+        """Read two compacted chunks and upsert each by its published index."""
+
+        class LastDuplicate(_FixedKeyMongoStore):
+            """Use the last occurrence and key the row by its chunk index."""
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                by_text = {r.chunk.content.text: r for r in records}
+                await super().insert(collection, list(by_text.values()))
+
+        store = LastDuplicate("mongodb://mock", "test-db")
+        store._client = _FakeMongoClient("test-db")
+        self._manager._vector_store = store
+        owner, kb = "user-1", self._knowledge_base_id
+        content = b"abcdabcdijkl"
+        doc = await self._service.register_document(
+            owner,
+            kb,
+            "note.txt",
+            BytesIO(content),
+            len(content),
+        )
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        await self._service.update_knowledge_base(
+            owner,
+            kb,
+            chunker_config=ChunkerConfig(
+                type="approx_token",
+                parameters={"chunk_size": 1, "overlap": 0},
+            ),
+        )
+        await worker.process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        base = await self._manager.get_knowledge_base(owner, kb)
+        collection = base.data.version_collection_name
+        self.assertEqual((row.status, row.data.chunk_count), ("ready", 2))
+        self.assertEqual(
+            [
+                store._col(collection)._docs[f"{doc.id}-{i}"]["vector"]
+                for i in range(2)
+            ],
+            [[2.0], [2.0]],
+        )
+        for index, original in enumerate(("abcd", "ijkl")):
+            page, total = await self._service.list_document_chunks(
+                *key,
+                page=index + 1,
+                page_size=1,
+            )
+            [chunk] = page
+            self.assertEqual(
+                (
+                    total,
+                    chunk.chunk_index,
+                    chunk.total_chunks,
+                    chunk.content.text,
+                ),
+                (2, index, 2, original),
+            )
+            chunk.content = TextBlock(text=f"updated-{index}")
+            await store.insert(
+                collection,
+                [
+                    VectorRecord(document_id=doc.id, chunk=chunk, vector=[1]),
+                ],
+            )
+        hits = await store.search(collection, [1.0], 10)
+        self.assertEqual(
+            (
+                set(store._col(collection)._docs),
+                sorted(
+                    (h.chunk.chunk_index, h.chunk.content.text) for h in hits
+                ),
+            ),
+            (
+                {f"{doc.id}-0", f"{doc.id}-1"},
+                [(0, "updated-0"), (1, "updated-1")],
+            ),
+        )
+
+        # If the hook cannot write at the published position, keep the
+        # previous ready data rather than publishing an unaddressable key.
+        insert = store.insert
+
+        async def keep_original_second(
+            target: str,
+            records: list[VectorRecord],
+        ) -> None:
+            selected = [r for r in records if r.chunk.chunk_index == 1]
+            if selected:
+                await insert(target, selected)
+
+        await self._service.update_knowledge_base(
+            owner,
+            kb,
+            chunker_config=ChunkerConfig(
+                type="approx_token",
+                parameters={"chunk_size": 2, "overlap": 0},
+            ),
+        )
+        with patch.object(store, "insert", keep_original_second):
+            await worker.process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        page, total = await self._service.list_document_chunks(*key)
+        self.assertEqual(
+            (
+                row.status,
+                row.data.alternate_index,
+                total,
+                [c.content.text for c in page],
+            ),
+            ("error", True, 2, ["updated-0", "updated-1"]),
+        )
+        self.assertIn("published index", row.data.error)
 
     async def test_mongodb_upload_counts_only_hook_output(self) -> None:
         """Renumber native MongoDB hook output before publishing ready."""

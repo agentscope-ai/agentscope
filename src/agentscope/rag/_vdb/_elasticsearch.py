@@ -185,9 +185,9 @@ class ElasticsearchStore(VectorStoreBase):
         document_id: str,
         records: list[VectorRecord],
         metadata_filter: dict[str, Any] | None,
-    ) -> None:
+    ) -> int:
         """Make the replacement and any preceding deletions searchable."""
-        await super().insert_for_publication(
+        count = await super().insert_for_publication(
             collection,
             document_id,
             records,
@@ -197,6 +197,7 @@ class ElasticsearchStore(VectorStoreBase):
             # Refresh the target even for an empty replacement or shards
             # that only held deleted chunks. A bulk write skips those shards.
             await self.refresh_search(collection)
+        return count
 
     async def finalize_document_upload(
         self,

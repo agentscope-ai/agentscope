@@ -769,8 +769,8 @@ class VectorStoreBase(ABC):
         document_id: str,
         records: list[VectorRecord],
         metadata_filter: dict[str, Any] | None,
-    ) -> None:
-        """Write one replacement before switching the published document.
+    ) -> int:
+        """Write the replacement and return its published chunk count.
 
         Backends with asynchronous search indexing can wait for the exact
         write attempt here. Other stores retain their usual insert behavior.
@@ -778,6 +778,7 @@ class VectorStoreBase(ABC):
         del document_id, metadata_filter
         if records:
             await self.insert(collection, records)
+        return len(records)
 
     @abstractmethod
     async def delete(

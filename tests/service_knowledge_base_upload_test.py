@@ -453,6 +453,23 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.json()["items"], [])
 
+    async def test_chunker_list_advertises_update_capability(self) -> None:
+        """The same chunker can be listed with updates enabled or disabled."""
+        for enabled in (False, True):
+            app = self._create_app(
+                enable_chunker_updates=enabled,
+                knowledge_chunkers=[ApproxTokenChunker],
+            )
+            with TestClient(app, headers={"X-User-ID": "user-1"}) as client:
+                result = client.get("/knowledge_bases/chunkers").json()
+                self.assertEqual(
+                    (
+                        result["chunker_updates_enabled"],
+                        [c["type"] for c in result["chunkers"]],
+                    ),
+                    (enabled, ["approx_token"]),
+                )
+
     async def test_path_alias_edit_round_trip(self) -> None:
         """Describe the accepted wire paths and retain their siblings."""
 

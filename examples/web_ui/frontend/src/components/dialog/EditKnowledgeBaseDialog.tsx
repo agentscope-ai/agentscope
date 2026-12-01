@@ -62,7 +62,8 @@ function stableParameters(parameters: Record<string, unknown>): string {
 export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onUpdated }: Props) {
 	const { t } = useTranslation();
 	const { update } = useKnowledgeBases();
-	const { chunkers, loading: chunkersLoading } = useChunkers();
+	const { chunkers, updatesEnabled, loading: chunkersLoading } = useChunkers();
+	const canEditChunker = updatesEnabled && chunkers.length > 0;
 	const [name, setName] = useState('');
 	const [description, setDescription] = useState('');
 	const [selectedChunkerType, setSelectedChunkerType] = useState('');
@@ -149,13 +150,14 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 	);
 
 	const chunkerChanged = useMemo(() => {
-		if (!knowledgeBase || !selectedChunkerType) return false;
+		if (!canEditChunker || !knowledgeBase || !selectedChunkerType) return false;
 		return (
 			currentType !== selectedChunkerType ||
 			stableParameters({ ...currentDefaults, ...initialParameters }) !==
 				stableParameters({ ...currentDefaults, ...submittedParameters })
 		);
 	}, [
+		canEditChunker,
 		knowledgeBase,
 		currentType,
 		selectedChunkerType,
@@ -171,7 +173,7 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 			setErrorKey('dialog-knowledge-base-edit.errors.nameRequired');
 			return;
 		}
-		if (chunkers.length > 0 && !selectedChunkerType) {
+		if (canEditChunker && !selectedChunkerType) {
 			setErrorKey('dialog-knowledge-base-edit.errors.chunkerRequired');
 			return;
 		}
@@ -179,22 +181,30 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 		setErrorMessage(null);
 		setSubmitting(true);
 		try {
+			const chunkerConfig = chunkerChanged
+				? {
+						type: selectedChunkerType,
+						parameters: chunkerRequestParameters(
+							chunkerParamSchema,
+							selectedChunkerType === currentType ? savedParameters : {},
+							chunkerParams,
+						),
+					}
+				: undefined;
 			const view = await update(knowledgeBase.id, {
 				name: trimmedName,
 				description: description.trim(),
-				...(chunkerChanged
-					? {
-							chunker_config: {
-								type: selectedChunkerType,
-								parameters: chunkerRequestParameters(
-									chunkerParamSchema,
-									selectedChunkerType === currentType ? savedParameters : {},
-									chunkerParams,
-								),
-							},
-						}
-					: {}),
+				...(chunkerConfig && { chunker_config: chunkerConfig }),
 			});
+			if (
+				chunkerConfig &&
+				(view.chunker_config?.type !== chunkerConfig.type ||
+					stableParameters(view.chunker_config.parameters) !==
+						stableParameters(chunkerConfig.parameters))
+			) {
+				setErrorKey('dialog-knowledge-base-edit.errors.chunkerNotSaved');
+				return;
+			}
 			onUpdated?.(view);
 			onOpenChange(false);
 		} catch (error) {
@@ -259,7 +269,7 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 							{embeddingModelLabel}
 						</Badge>
 					</Field>
-					{chunkers.length > 0 && (
+					{canEditChunker && (
 						<>
 							<Field orientation="horizontal">
 								<FieldLabel>

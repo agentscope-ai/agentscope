@@ -81,6 +81,19 @@ Before enabling chunker changes for a knowledge base:
 3. Set `enable_chunker_updates=True` in `create_app(...)` on the upgraded API
    instances. Only enable changes for knowledge bases covered by this routing.
 
+MongoDB stores whose custom `insert()` writes stable `_id` values use the
+top-level field `_agentscope_publication_generation` to verify rebuilt vectors.
+The worker adds this field as a `filter` to the target vector search index on
+first use. If operators manage the index, they can add the filter in advance.
+If an online index build outlasts the worker timeout, retry the document once
+the updated index is serving. The previous slot stays published until then.
+
+When a MongoDB hook leaves gaps in the chunk indices and supplies its own
+keys, the worker calls the hook again on the retained chunks at their final
+indices to obtain the same keys a subsequent SDK upsert will use. The hook
+must support that repeat call. The worker publishes the original hook output
+under the resulting keys, including its metadata and vectors.
+
 During a rollback, set the flag to `False` to block further changes. Keep the
 upgraded routes and workers for affected knowledge bases. Disabling the flag
 preserves both the configured chunker and the published collection for each

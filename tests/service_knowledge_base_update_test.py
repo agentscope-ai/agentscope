@@ -17,7 +17,7 @@ import fakeredis.aioredis
 from fastapi import HTTPException
 
 from rag_vdb_elasticsearch_test import _SnapshotESClient
-from rag_vdb_mongodb_test import _FakeMongoClient
+from rag_vdb_mongodb_test import _FakeMongoClient, _FixedKeyMongoStore
 from service_knowledge_base_upload_test import (
     _FakeKbManager,
     _FakeVectorStore,
@@ -1846,7 +1846,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         async def finish_delete_after_read(*args: Any, **kwargs: Any) -> dict:
             windows = await candidates(*args, **kwargs)
             if not resume_delete.is_set():
-                self.assertEqual(windows[True], [])
+                self.assertEqual([h.chunk for h in windows[True]], [new])
                 self.assertEqual([h.chunk for h in windows[False]], old[::-1])
                 resume_delete.set()
                 await deletion
@@ -2715,11 +2715,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         client, _, doc = await self._es_rebuild_to_two_chunks()
         key = (owner, kb, doc.id)
         primary = await self._manager.get_write_knowledge(owner, kb)
-        record = await self._storage.get_knowledge_base(owner, kb)
-        versions = version_knowledge(
-            primary,
-            record.data.version_collection_name,
-        )
         delete = client.delete_by_query.side_effect
 
         async def partial_delete(index: str, **kwargs: Any) -> dict:
@@ -2730,13 +2725,16 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         client.delete_by_query.side_effect = partial_delete
         with self.assertRaisesRegex(RuntimeError, "delet"):
             await self._service.delete_document(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        chunks, total = await self._service.list_document_chunks(*key)
         self.assertEqual(
             (
-                (await self._storage.get_knowledge_document(*key)).id,
+                row.status,
                 await self._service._blob_store.exists(doc.data.blob_uri),
-                client.visible[versions.collection],
+                total,
+                [c.content.text for c in chunks],
             ),
-            (doc.id, True, {}),
+            ("ready", True, 2, ["abcdefgh", "ijklmnop"]),
         )
         client.delete_by_query.side_effect = delete
 
@@ -2771,8 +2769,11 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             (None, False, []),
         )
 
-    def _mongo_worker(self) -> tuple[MongoDBStore, IndexWorker]:
-        store = MongoDBStore("mongodb://mock", "test-db")
+    def _mongo_worker(
+        self,
+        store_type: type[MongoDBStore] = MongoDBStore,
+    ) -> tuple[MongoDBStore, IndexWorker]:
+        store = store_type("mongodb://mock", "test-db")
         store._client = _FakeMongoClient("test-db")
         self._manager._vector_store = store
         return store, IndexWorker(
@@ -2783,6 +2784,175 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "worker",
             message_bus=self._bus,
         )
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_qdrant_rebuild_counts_store_hook_survivors(self) -> None:
+        """Page one contains the last duplicate retained by the store."""
+        writes = []
+
+        class DeduplicatingStore(QdrantStore):
+            """Keep the last chunk for each distinct text."""
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                unique = {r.chunk.content.text: r for r in records}
+                retained = list(unique.values())
+                writes.append([r.chunk.chunk_index for r in retained])
+                await super().insert(collection, retained)
+
+        async with DeduplicatingStore(location=":memory:") as store:
+            self._manager._vector_store = store
+            owner, kb = "user-1", self._knowledge_base_id
+            content = b"abcdabcd"
+            doc = await self._service.register_document(
+                owner,
+                kb,
+                "note.txt",
+                BytesIO(content),
+                len(content),
+            )
+            key = (owner, kb, doc.id)
+            worker = IndexWorker(
+                self._storage,
+                self._service._blob_store,
+                self._manager,
+                [TextParser()],
+                "worker",
+                message_bus=self._bus,
+            )
+            await worker.process(*key)
+            await self._configure_chunk_size(1)
+            await worker.process(*key)
+            row = await self._storage.get_knowledge_document(*key)
+            page, total = await self._service.list_document_chunks(
+                *key,
+                page_size=1,
+            )
+            self.assertEqual(
+                (
+                    writes,
+                    row.status,
+                    row.data.chunk_count,
+                    total,
+                    [
+                        (c.chunk_index, c.total_chunks, c.content.text)
+                        for c in page
+                    ],
+                    await self._service.list_document_chunks(
+                        *key,
+                        page=2,
+                        page_size=1,
+                    ),
+                ),
+                ([[0], [1]], "ready", 1, 1, [(0, 1, "abcd")], ([], 1)),
+            )
+
+    async def test_mongo_rebuild_uses_store_insert_hook(self) -> None:
+        """Run the store hook once for each uploaded and rebuilt chunk."""
+
+        class StampedStore(MongoDBStore):
+            """Stamp copies so the input records carry no hook metadata."""
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                copies = [r.model_copy(deep=True) for r in records]
+                for r in copies:
+                    r.chunk.metadata["stamp"] = True
+                await super().insert(collection, copies)
+
+        owner, kb = "user-1", self._knowledge_base_id
+        _, worker = self._mongo_worker(StampedStore)
+        content = b"abcdefghijklmnop"
+        doc = await self._service.register_document(
+            owner,
+            kb,
+            "file.txt",
+            BytesIO(content),
+            len(content),
+        )
+        key = (owner, kb, doc.id)
+        for size, expected in (
+            (None, [content.decode()]),
+            (2, ["abcdefgh", "ijklmnop"]),
+        ):
+            if size is not None:
+                await self._configure_chunk_size(size)
+            await worker.process(*key)
+            chunks, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (
+                    total,
+                    [
+                        (c.content.text, c.metadata.get("stamp"))
+                        for c in chunks
+                    ],
+                ),
+                (len(expected), [(value, True) for value in expected]),
+            )
+
+    async def test_mongo_rebuild_publishes_only_retained_rows(self) -> None:
+        """Publish deduplicated or empty output across alternating slots."""
+
+        class DeduplicatingStore(MongoDBStore):
+            """Keep the last chunk for each text, or drop all chunks."""
+
+            discard_all = False
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                unique = {r.chunk.content.text: r for r in records}
+                await super().insert(
+                    collection,
+                    [] if self.discard_all else list(unique.values()),
+                )
+
+        owner, kb = "user-1", self._knowledge_base_id
+        store, worker = self._mongo_worker(DeduplicatingStore)
+        content = b"abcdabcd"
+        doc = await self._service.register_document(
+            owner,
+            kb,
+            "file.txt",
+            BytesIO(content),
+            len(content),
+        )
+        key = (owner, kb, doc.id)
+        cases: list[tuple[int | None, list[tuple[str, int, int]]]] = [
+            (None, [("abcdabcd", 0, 1)]),
+            (1, [("abcd", 0, 1)]),
+            (2, []),
+        ]
+        for size, expected in cases:
+            if size is not None:
+                await self._configure_chunk_size(size)
+            with (
+                patch.object(store, "_publication_timeout", 0.2),
+                patch.object(DeduplicatingStore, "discard_all", size == 2),
+            ):
+                await worker.process(*key)
+            row = await self._storage.get_knowledge_document(*key)
+            chunks, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (
+                    row.status,
+                    row.data.chunk_count,
+                    total,
+                    [
+                        (c.content.text, c.chunk_index, c.total_chunks)
+                        for c in chunks
+                    ],
+                ),
+                ("ready", len(expected), len(expected), expected),
+            )
 
     async def test_mongo_index_build_failure_and_retry(self) -> None:
         """Keep serving the old upload until the replacement index is ready."""
@@ -2895,20 +3065,46 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
 
     async def test_mongo_rebuild_waits_for_every_new_search_hit(self) -> None:
         """Reused slots may still return an entire previous generation."""
-        owner, kb = "user-1", self._knowledge_base_id
-        store, worker = self._mongo_worker()
+        await self._check_mongo_search_lag(MongoDBStore)
 
-        async def configure(size: int) -> None:
-            await self._service.update_knowledge_base(
-                owner,
-                kb,
-                chunker_config=ChunkerConfig(
-                    type="approx_token",
-                    parameters={"chunk_size": size, "overlap": 0},
+    @skipUnless(find_spec("pymongo"), "pymongo is required")
+    async def test_mongo_fixed_ids_wait_for_new_vectors(self) -> None:
+        """A custom hook can write the same Mongo IDs on every rebuild."""
+
+        store, collection, doc_id = await self._check_mongo_search_lag(
+            _FixedKeyMongoStore,
+        )
+        target = store._col(collection)
+        target.search_snapshot = None
+        old = await store.list_chunks(collection, doc_id)
+        edited = old[0].model_copy(update={"content": TextBlock(text="edit")})
+        await store.insert(
+            collection,
+            [VectorRecord(document_id=doc_id, chunk=edited, vector=[1.0])],
+        )
+        self.assertEqual(
+            (
+                set(target._docs),
+                await store.list_chunks(collection, doc_id),
+                sorted(
+                    h.chunk.content.text
+                    for h in await store.search(collection, [1.0], 5)
                 ),
-            )
+            ),
+            (
+                {f"{doc_id}-0", f"{doc_id}-1"},
+                [edited, old[1]],
+                ["edit", "mnop"],
+            ),
+        )
 
-        await configure(2)
+    async def _check_mongo_search_lag(
+        self,
+        store_type: type[MongoDBStore],
+    ) -> tuple[MongoDBStore, str, str]:
+        owner, kb = "user-1", self._knowledge_base_id
+        store, worker = self._mongo_worker(store_type)
+        await self._configure_chunk_size(2)
         content = b"abcdefghijklmnop"
         doc = await self._service.register_document(
             owner,
@@ -2923,22 +3119,24 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         target = store._col(reader.collection)
         stale = dict(target._docs)
         self.assertEqual(len(stale), 2)
-        await configure(4)
+        await self._configure_chunk_size(4)
         await worker.process(owner, kb, doc.id)
         previous = await reader.search(["query"])
         self.assertEqual(
             [hit.chunk.content.text for hit in previous],
             [content.decode()],
         )
-        await configure(2)
+        await self._configure_chunk_size(3)
         target.search_snapshot = stale
         aggregate = target.aggregate
         probes: asyncio.Queue = asyncio.Queue()
         proceed: asyncio.Queue = asyncio.Queue()
 
+        release_probes = False
+
         async def gate(pipeline: list) -> Any:
             cursor = await aggregate(pipeline)
-            if pipeline[-1] == {"$project": {"_id": 1}}:
+            if not release_probes and pipeline[-1] == {"$project": {"_id": 1}}:
                 probes.put_nowait(True)
                 await proceed.get()
             return cursor
@@ -2963,6 +3161,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     )
                     proceed.put_nowait(True)
                 await asyncio.wait_for(probes.get(), 3)
+                release_probes = True
                 proceed.put_nowait(True)
                 await asyncio.wait_for(task, 3)
             finally:
@@ -2975,8 +3174,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
         self.assertEqual(
             [hit.chunk.content.text for hit in await reader.search(["query"])],
-            ["abcdefgh", "ijklmnop"],
+            ["abcdefghijkl", "mnop"],
         )
+        return store, reader.collection, doc.id
 
     async def test_mongo_visibility_timeout_and_lease_takeover(self) -> None:
         """Keep the old slot when a probe times out or loses its lease."""

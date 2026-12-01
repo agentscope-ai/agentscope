@@ -321,6 +321,9 @@ class ChunkerInfo(BaseModel):
 class ListChunkersResponse(BaseModel):
     """Response body listing the available chunker types."""
 
+    chunker_updates_enabled: bool = Field(
+        description="Whether existing knowledge bases allow chunker updates.",
+    )
     chunkers: list[ChunkerInfo] = Field(
         description="The available chunker types, in configured order.",
     )

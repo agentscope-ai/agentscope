@@ -523,7 +523,8 @@
 		},
 		"errors": {
 			"nameRequired": "请填写知识库名称。",
-			"chunkerRequired": "请选择分块策略。"
+			"chunkerRequired": "请选择分块策略。",
+			"chunkerNotSaved": "服务器未保存本次分块设置。你编辑的内容仍保留在表单中。"
 		}
 	},
 	"dialog-knowledge-base-delete": {

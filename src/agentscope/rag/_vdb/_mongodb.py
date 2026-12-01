@@ -19,6 +19,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._vector_store import (
@@ -32,6 +33,23 @@ from .._document import Chunk
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
+
+
+_PUBLICATION_FIELD = "_agentscope_publication_generation"
+_PUBLICATION_FILTER = {"type": "filter", "path": _PUBLICATION_FIELD}
+
+
+# Scope the generation to this hook's writes for the replacement document.
+_publication_generation: ContextVar[
+    tuple["MongoDBStore", str, str, str] | None
+] = ContextVar("mongodb_publication_generation", default=None)
+
+
+def _bson_id(collection: Any, row_id: Any) -> bytes:
+    """Compare BSON identities without losing document order or type."""
+    from bson import encode
+
+    return encode({"_id": row_id}, codec_options=collection.codec_options)
 
 
 def _mongo_equal(actual: Any, expected: Any) -> bool:
@@ -339,13 +357,34 @@ class MongoDBStore(VectorStoreBase):
         self,
         collection: str,
         timeout: float = 30.0,
+        *,
+        require_generation: bool = False,
     ) -> dict:
-        """Wait for the named index and return its queryable definition."""
+        """Wait for the serving index, adding a generation filter if needed."""
         deadline = time.monotonic() + timeout
+        requested = False
         while time.monotonic() < deadline:
             index = await self._named_index(collection)
-            if definition := self._serving_definition(index):
-                return definition
+            if index and (definition := self._serving_definition(index)):
+                if not require_generation:
+                    return definition
+                fields = definition["fields"]
+                if _PUBLICATION_FILTER in fields:
+                    return definition
+                # Preserve existing fields and wait out any staged edits.
+                if (
+                    not requested
+                    and index["latestDefinition"] == definition
+                    and index.get("status") == "READY"
+                ):
+                    await self._col(collection).update_search_index(
+                        self._index_name,
+                        {
+                            **definition,
+                            "fields": [*fields, _PUBLICATION_FILTER],
+                        },
+                    )
+                    requested = True
             if index and index.get("status") == "FAILED":
                 raise RuntimeError(
                     f"Vector index {self._index_name!r} failed on "
@@ -383,33 +422,28 @@ class MongoDBStore(VectorStoreBase):
                 The records to insert (each carrying a
                 :class:`Chunk` and its embedding vector).
         """
-        await self._write_records(collection, records, generation=None)
-
-    async def _write_records(
-        self,
-        collection: str,
-        records: list[VectorRecord],
-        generation: str | None,
-    ) -> set[str]:
-        """Keep replacement IDs immutable across search-index lag."""
         if not records:
-            return set()
+            return
         from pymongo import UpdateOne
 
-        ids = set()
+        publication = _publication_generation.get()
         operations = []
         for record in records:
             key = f"{record.document_id}_{record.chunk.chunk_index}"
-            if generation is None:
+            if (
+                publication is not None
+                and publication[0] is self
+                and publication[1] == collection
+                and publication[2] == record.document_id
+            ):
+                row_id = f"{key}:{publication[3]}"
+                selector = row_id
+            else:
                 # SDK upserts update either the legacy key or its currently
                 # stored generation. The anchored prefix uses the _id index.
                 row_id = key
                 literal = re.escape(key).replace("\x00", r"\x00")
                 selector = re.compile(f"^{literal}(:[0-9a-f]{{32}})?$")
-            else:
-                row_id = f"{key}:{generation}"
-                selector = row_id
-            ids.add(row_id)
             operations.append(
                 UpdateOne(
                     {"_id": selector},
@@ -425,7 +459,6 @@ class MongoDBStore(VectorStoreBase):
                 ),
             )
         await self._col(collection).bulk_write(operations, ordered=False)
-        return ids
 
     async def finalize_document_upload(
         self,
@@ -434,7 +467,22 @@ class MongoDBStore(VectorStoreBase):
         metadata_filter: dict | None,
         chunk_count: int,
     ) -> int:
-        """Compact surviving rows without dropping vectors or hook metadata."""
+        """Publish the final count after any upload hook edits."""
+        count, _, _ = await self._compact_chunks(
+            collection,
+            document_id,
+            metadata_filter,
+        )
+        return count
+
+    async def _compact_chunks(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        publication_generation: str | None = None,
+    ) -> tuple[int, set[bytes], bool]:
+        """Renumber rows and mark the generation when a hook owns the keys."""
         from pymongo import UpdateOne
 
         query = {
@@ -442,25 +490,52 @@ class MongoDBStore(VectorStoreBase):
             **(self._build_metadata_filter(metadata_filter) or {}),
         }
         col = self._col(collection)
-        moved = {}
+        moved = []
+        rewrite_custom_keys = False
+        published_ids = set()
+        needs_marker = False
         total = 0
         cursor = col.find(query, {"chunk.chunk_index": 1})
         async for row in cursor.sort("chunk.chunk_index", 1):
-            if row["chunk"]["chunk_index"] != total:
-                moved[row["_id"]] = total
+            row_id = row["_id"]
+            old = row["chunk"]["chunk_index"]
+            if publication_generation is not None and row_id != (
+                f"{document_id}_{old}:{publication_generation}"
+            ):
+                # Keep keys chosen by the hook addressable by later SDK writes.
+                needs_marker = True
+                published_ids.add(_bson_id(col, row_id))
+                if old != total:
+                    rewrite_custom_keys = True
+            elif old != total:
+                moved.append((row_id, total))
+            elif publication_generation is not None:
+                published_ids.add(_bson_id(col, row_id))
             total += 1
+
+        if rewrite_custom_keys:
+            assert publication_generation is not None
+            published_ids = await self._rewrite_custom_keys(
+                collection,
+                query,
+                total,
+                publication_generation,
+            )
+            return total, published_ids, True
 
         # MongoDB primary keys are immutable. Generation IDs address the new
         # positions without overwriting rows that still occupy those slots.
-        source_ids = list(moved)
         generation = uuid.uuid4().hex
-        for start in range(0, len(source_ids), 256):
-            batch = source_ids[start : start + 256]
-            selection = {**query, "_id": {"$in": batch}}
+        for start in range(0, len(moved), 256):
+            batch = moved[start : start + 256]
+            positions = {_bson_id(col, key): index for key, index in batch}
+            selection = {**query, "_id": {"$in": [key for key, _ in batch]}}
             updates = []
             async for row in col.find(selection):
-                index = moved[row.pop("_id")]
+                index = positions[_bson_id(col, row.pop("_id"))]
                 new_id = f"{document_id}_{index}:{generation}"
+                if publication_generation is not None:
+                    published_ids.add(_bson_id(col, new_id))
                 row["chunk"].update(chunk_index=index, total_chunks=total)
                 updates.append(
                     UpdateOne(
@@ -473,12 +548,81 @@ class MongoDBStore(VectorStoreBase):
                 raise RuntimeError("Uploaded rows changed during publication.")
             await col.bulk_write(updates, ordered=True)
             await col.delete_many(selection)
-        if total:
+        if needs_marker:
+            await col.update_many(
+                query,
+                {
+                    "$set": {
+                        "chunk.total_chunks": total,
+                        _PUBLICATION_FIELD: publication_generation,
+                    },
+                },
+            )
+        elif total:
             await col.update_many(
                 {**query, "chunk.total_chunks": {"$ne": total}},
                 {"$set": {"chunk.total_chunks": total}},
             )
-        return total
+        return total, published_ids, needs_marker
+
+    async def _rewrite_custom_keys(
+        self,
+        collection: str,
+        query: dict,
+        total: int,
+        generation: str,
+    ) -> set[bytes]:
+        """Let the hook key the retained rows exactly as an SDK edit would."""
+        from bson.binary import Binary
+        from pymongo import ReplaceOne
+
+        col = self._col(collection)
+        rows = [
+            row async for row in col.find(query).sort("chunk.chunk_index", 1)
+        ]
+        if len(rows) != total:
+            raise RuntimeError("Replacement rows changed during publication.")
+        for index, row in enumerate(rows):
+            row["chunk"].update(chunk_index=index, total_chunks=total)
+
+        # A new key can be another survivor's old key. Keep all first-pass
+        # payloads and vectors before invoking the hook on the cleared slot.
+        records = []
+        for row in rows:
+            vector = row["vector"]
+            if isinstance(vector, Binary):
+                vector = vector.as_vector().data
+            record = VectorRecord(
+                document_id=row["document_id"],
+                chunk=row["chunk"],
+                vector=vector,
+            )
+            records.append(record.model_copy(deep=True))
+        await col.delete_many(query)
+        await self.insert(collection, records)
+        cursor = col.find(query, {"chunk.chunk_index": 1})
+        keyed = [
+            (row["chunk"]["chunk_index"], row["_id"])
+            async for row in cursor.sort("chunk.chunk_index", 1)
+        ]
+        if len(keyed) != total or any(
+            index != position for position, (index, _) in enumerate(keyed)
+        ):
+            raise ValueError(
+                "The MongoDB insert hook must upsert every retained chunk "
+                "at its published index.",
+            )
+        # Keep the keys from the replay, but publish the first-pass data so
+        # hook transformations are applied only once to the stored contents.
+        for start in range(0, total, 256):
+            updates = []
+            for index, row_id in keyed[start : start + 256]:
+                row = rows[index]
+                row["_id"] = row_id
+                row[_PUBLICATION_FIELD] = generation
+                updates.append(ReplaceOne({**query, "_id": row_id}, row))
+            await col.bulk_write(updates, ordered=True)
+        return {_bson_id(col, row_id) for _, row_id in keyed}
 
     async def insert_for_publication(
         self,
@@ -486,14 +630,26 @@ class MongoDBStore(VectorStoreBase):
         document_id: str,
         records: list[VectorRecord],
         metadata_filter: dict[str, Any] | None,
-    ) -> None:
-        """Wait for the new physical IDs to surface through vector search."""
-        expected = await self._write_records(
-            collection,
-            records,
-            uuid.uuid4().hex,
+    ) -> int:
+        """Wait for the final stored rows to surface through vector search."""
+        generation = uuid.uuid4().hex
+        token = _publication_generation.set(
+            (self, collection, document_id, generation),
         )
-        definition = await self._ensure_index_ready(collection)
+        try:
+            await self.insert(collection, records)
+            count, expected, needs_marker = await self._compact_chunks(
+                collection,
+                document_id,
+                metadata_filter,
+                generation,
+            )
+        finally:
+            _publication_generation.reset(token)
+        definition = await self._ensure_index_ready(
+            collection,
+            require_generation=needs_marker,
+        )
         filter_paths = {
             field["path"]
             for field in definition["fields"]
@@ -516,6 +672,17 @@ class MongoDBStore(VectorStoreBase):
         }
         if needed <= filter_paths:
             stage["filter"] = match
+        # Filter inside vector search so a current mongod payload cannot
+        # vouch for an older mongot entry with the same custom key.
+        probes: list[dict] = [{}]
+        if needs_marker:
+            marker = {_PUBLICATION_FIELD: generation}
+            condition = (
+                {"$and": [stage["filter"], marker]}
+                if "filter" in stage
+                else marker
+            )
+            probes.insert(0, {"filter": condition})
         try:
             async with asyncio.timeout(self._publication_timeout):
                 while True:
@@ -531,15 +698,20 @@ class MongoDBStore(VectorStoreBase):
                         )
                     else:
                         search["exact"] = True
-                    cursor = await col.aggregate(
-                        [
-                            {"$vectorSearch": search},
-                            {"$match": match},
-                            {"$project": {"_id": 1}},
-                        ],
-                    )
-                    if {doc["_id"] async for doc in cursor} == expected:
-                        return
+                    for probe in probes:
+                        cursor = await col.aggregate(
+                            [
+                                {"$vectorSearch": {**search, **probe}},
+                                {"$match": match},
+                                {"$project": {"_id": 1}},
+                            ],
+                        )
+                        if {
+                            _bson_id(col, d["_id"]) async for d in cursor
+                        } != expected:
+                            break
+                    else:
+                        return count
                     await asyncio.sleep(0.5)
         except TimeoutError as exc:
             raise TimeoutError(

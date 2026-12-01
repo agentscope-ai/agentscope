@@ -2356,13 +2356,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.status.notin_(("ready", "error")),
                     sa.or_(
                         allow_reindex,
-                        sa.and_(
-                            row.lease_expires_at.is_distinct_from(
-                                RESERVED_DEADLINE,
-                            ),
-                            row.payload["data"]["reindex_id"]
-                            .as_string()
-                            .is_(None),
+                        row.lease_expires_at.is_distinct_from(
+                            RESERVED_DEADLINE,
                         ),
                     ),
                     or_(

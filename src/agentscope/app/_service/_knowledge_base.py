@@ -1206,10 +1206,15 @@ class KnowledgeBaseService:
             knowledge_base_id,
         )
         if kb and kb.data.version_collection_name:
-            targets.insert(
-                0,
-                version_knowledge(knowledge, kb.data.version_collection_name),
+            versions = version_knowledge(
+                knowledge,
+                kb.data.version_collection_name,
             )
+            # Delete the published slot only after the inactive one is clean.
+            if record.data.alternate_index:
+                targets.append(versions)
+            else:
+                targets.insert(0, versions)
         for target in targets:
             store = target.vector_store
             if not await store.has_collection(target.collection):

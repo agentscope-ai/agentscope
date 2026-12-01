@@ -400,9 +400,12 @@ class _QdrantClient(AsyncQdrantClient):
             # pylint: disable-next=protected-access
             scoped = store._build_metadata_filter(scope)
             if scoped or omit or sources:
-                constraints = [
-                    f for f in (options["query_filter"], scoped) if f
-                ]
+                native_filter = options["query_filter"]
+                if isinstance(native_filter, grpc.Filter):
+                    native_filter = _QueryFilterConverter.convert_filter(
+                        native_filter,
+                    )
+                constraints = [f for f in (native_filter, scoped) if f]
                 if sources:
                     constraints.append(
                         models.HasIdCondition(

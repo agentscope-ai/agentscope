@@ -523,7 +523,8 @@
 		},
 		"errors": {
 			"nameRequired": "Please give the knowledge base a name.",
-			"chunkerRequired": "Please pick a chunking strategy."
+			"chunkerRequired": "Please pick a chunking strategy.",
+			"chunkerNotSaved": "The server did not save the requested chunking settings. Your edits are still here."
 		}
 	},
 	"dialog-knowledge-base-delete": {
