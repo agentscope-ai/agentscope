@@ -3,6 +3,8 @@
 
 import base64
 import os
+import re
+import xml.etree.ElementTree as ET
 from typing import AsyncGenerator, Any, List
 
 from ._backend import (
@@ -25,6 +27,82 @@ from ...permission import (
 
 
 _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
+
+# PowerShell serializes its own error stream as CLIXML when the host runs a
+# command through ``-EncodedCommand``; native commands keep plain stderr.
+_CLIXML_HEADER = re.compile(r"^#< CLIXML\r?\n", re.MULTILINE)
+_CLIXML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CLIXML_STREAMS = ("error", "warning", "verbose", "debug", "information")
+
+
+def _decode_clixml(data: bytes) -> str:
+    """Turn PowerShell's CLIXML error stream back into readable text.
+
+    ``-EncodedCommand`` makes Windows PowerShell 5.1 serialize its error,
+    warning, and progress records as ``#< CLIXML`` XML instead of plain
+    lines. Passing that XML to the model hides the actual message, so the
+    stream records are extracted, their ``_xHHHH_`` escapes decoded, and
+    ANSI color codes removed. Anything that is not a CLIXML stream — a
+    native command's stderr, truncated output, or unexpected XML — is
+    returned as decoded text unchanged.
+
+    Args:
+        data (`bytes`):
+            The captured stderr bytes.
+
+    Returns:
+        `str`: Readable stderr text.
+    """
+    text = data.decode("utf-8", errors="replace")
+    header = _CLIXML_HEADER.search(text)
+    if header is None:
+        return text
+
+    start = text.find("<Objs", header.end())
+    if start < 0:
+        return text
+    try:
+        root = ET.fromstring(text[start:])
+    except ET.ParseError:
+        return text
+
+    if root.tag.rsplit("}", 1)[-1] != "Objs" or (root.text or "").strip():
+        return text
+    parts = []
+    for node in root:
+        # Raw stderr between records may contain literal XML entity text.
+        if (node.tail or "").strip():
+            return text
+        stream = node.get("S", "").lower()
+        if stream == "progress":
+            continue
+        if stream not in _CLIXML_STREAMS:
+            return text
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "Obj" and stream == "information":
+            value = node.findtext("{*}ToString")
+        elif tag == "S":
+            value = node.text or ""
+        else:
+            return text
+        if value is None:
+            return text
+        value = _CLIXML_ESCAPE.sub(
+            lambda match: chr(int(match.group(1), 16)),
+            value,
+        )
+        # Escapes encode UTF-16 code units, including surrogate pairs.
+        value = value.encode("utf-16-le", errors="surrogatepass").decode(
+            "utf-16-le",
+            errors="replace",
+        )
+        parts.append(_ANSI_ESCAPE.sub("", value))
+        if stream != "error" and not value.endswith(("\n", "\r")):
+            parts.append("\n")
+    if not parts:
+        return text
+    return text[: header.start()] + text[header.end() : start] + "".join(parts)
 
 
 class PowerShell(ToolBase):
@@ -271,7 +349,7 @@ are easier for the user to review and authorize:
             result.stdout.decode("utf-8", errors="replace"),
         )
         stderr = _normalize_newlines(
-            result.stderr.decode("utf-8", errors="replace"),
+            _decode_clixml(result.stderr),
         )
         if result.exit_code == -1 and result.stderr == b"timed out":
             yield ToolChunk(
