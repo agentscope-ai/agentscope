@@ -2,13 +2,11 @@
 """The Volcengine Ark formatter module."""
 
 import base64
-from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from pydantic import Field
 
+from ._formatter_base import file_url_to_path
 from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
@@ -98,13 +96,11 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
             payload["data"] = source.data
         else:
             url = str(source.url)
-            parsed = urlsplit(url)
-            if parsed.scheme == "file":
-                path = parsed.path
-                if parsed.netloc and parsed.netloc != "localhost":
-                    path = "//" + parsed.netloc + path
-                data = Path(url2pathname(path)).read_bytes()
-                payload["data"] = base64.b64encode(data).decode("ascii")
+            if url.startswith("file://"):
+                with open(file_url_to_path(url), "rb") as f:
+                    payload["data"] = base64.b64encode(f.read()).decode(
+                        "ascii",
+                    )
             else:
                 payload["url"] = url
 
