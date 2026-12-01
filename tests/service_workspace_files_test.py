@@ -2125,13 +2125,11 @@ class WorkspaceEditorLocalPathTests(_WorkspaceTextFixture):
     async def test_remote_realpath_uses_argument_vector(self) -> None:
         """Backend resolution neither interpolates paths nor uses host I/O."""
         backend = LocalBackend()
+        # The mock sandbox returns POSIX paths on every host.
+        backend._path_module = posixpath
         path = "/sandbox/中文 $(echo bad) #%.txt\n"
         paths = ["/sandbox", path]
-        # The mock speaks POSIX sandbox paths, while a host-local backend on
-        # Windows validates them with ntpath, and since Python 3.13
-        # ntpath.isabs("/sandbox") is False. Pin the case to posixpath, the
-        # same way test_remote_path_frame_survives_merged_stderr does.
-        with patch.object(backend, "_path_module", posixpath), patch.object(
+        with patch.object(
             backend,
             "exec_shell",
             AsyncMock(
