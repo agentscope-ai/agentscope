@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
 """Test the goal pipeline."""
+import json
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from utils import AnyString
+from utils import AnyString, MockModel
 
+from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
     ConfirmResult,
+    ExternalExecutionResultEvent,
+    RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
 )
@@ -17,9 +21,14 @@ from agentscope.message import (
     Msg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
+from agentscope.model import ChatResponse
+from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.pipeline import GoalPipeline
+from agentscope.tool import FunctionTool, Toolkit
 from agentscope.types import ReplyFinishedReason
 
 
@@ -537,3 +546,188 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                     confirm_results=[],
                 ),
             )
+
+    async def test_verifier_retry_after_hitl_resume_replaces_consumed_event(
+        self,
+    ) -> None:
+        """Retrying a resumed verifier replaces the consumed HITL event."""
+        tool_call = ToolCallBlock(
+            id="call-1",
+            name="check_tool",
+            input="{}",
+        )
+        cases = (
+            (
+                "user_confirm",
+                RequireUserConfirmEvent(
+                    reply_id="verifier-reply",
+                    tool_calls=[tool_call],
+                ),
+                UserConfirmResultEvent(
+                    reply_id="verifier-reply",
+                    confirm_results=[
+                        ConfirmResult(confirmed=True, tool_call=tool_call),
+                    ],
+                ),
+            ),
+            (
+                "external_execution",
+                RequireExternalExecutionEvent(
+                    reply_id="verifier-reply",
+                    tool_calls=[tool_call],
+                ),
+                ExternalExecutionResultEvent(
+                    reply_id="verifier-reply",
+                    execution_results=[
+                        ToolResultBlock(
+                            id="call-1",
+                            name="check_tool",
+                            output="ok",
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                ),
+            ),
+        )
+        incomplete_msg = Msg(
+            name="verifier",
+            content=[],
+            role="assistant",
+            finished_reason=ReplyFinishedReason.EXCEED_MAX_ITERS,
+        )
+
+        for label, park_event, resume_event in cases:
+            with self.subTest(event_type=label):
+                executor = StubAgent("executor", [[_report()]])
+                verifier = StubAgent(
+                    "verifier",
+                    [
+                        [park_event],
+                        [incomplete_msg],
+                        [_verdict("pass")],
+                    ],
+                )
+                pipe = GoalPipeline(executor, verifier, max_retries=2)
+
+                await self._run(pipe, self.query)
+                await self._run(pipe, resume_event)
+
+                self.assertEqual(len(verifier.received), 3)
+                self.assertIs(verifier.received[1], resume_event)
+                retry_msg = verifier.received[2]
+                self.assertIsInstance(retry_msg, Msg)
+                self.assertEqual(retry_msg.role, "user")
+                retry_text = retry_msg.get_text_content()
+                self.assertIn("GenerateStructuredOutput", retry_text)
+                self.assertIn("写一个爬虫", retry_text)
+
+    async def test_real_agent_verifier_retries_after_hitl_resume_max_iters(
+        self,
+    ) -> None:
+        """A real verifier resumed from HITL can retry after max_iters."""
+
+        async def check_tool() -> str:
+            """Return a dummy verification output."""
+            return "checked"
+
+        ex_model = MockModel(context_size=100_000)
+        ex_model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="g1",
+                                name="GenerateStructuredOutput",
+                                input=json.dumps({"report": "done"}),
+                            ),
+                        ],
+                        is_last=True,
+                    ),
+                ],
+            ],
+        )
+        vf_model = MockModel(context_size=100_000)
+        vf_model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="v1",
+                                name="check_tool",
+                                input="{}",
+                            ),
+                        ],
+                        is_last=True,
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="forgot structured output")],
+                        is_last=True,
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="g2",
+                                name="GenerateStructuredOutput",
+                                input=json.dumps(
+                                    {"result": "pass", "message": ""},
+                                ),
+                            ),
+                        ],
+                        is_last=True,
+                    ),
+                ],
+            ],
+        )
+
+        executor = Agent(
+            name="ex",
+            system_prompt="s",
+            model=ex_model,
+            toolkit=Toolkit(),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        verifier = Agent(
+            name="vf",
+            system_prompt="s",
+            model=vf_model,
+            toolkit=Toolkit(
+                tools=[
+                    FunctionTool(
+                        check_tool,
+                        name="check_tool",
+                        permission=PermissionDecision(
+                            behavior=PermissionBehavior.ASK,
+                            message="ok?",
+                        ),
+                    ),
+                ],
+            ),
+            react_config=ReActConfig(
+                max_iters=1,
+                structured_output_grace_iters=1,
+            ),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+        pipe = GoalPipeline(executor, verifier, max_retries=2)
+        await self._run(pipe, UserMsg("user", "do task"))
+        parked_call = verifier.state.get_awaiting_tool_calls("vf")[0]
+        confirm = UserConfirmResultEvent(
+            reply_id=verifier.state.reply_id,
+            confirm_results=[
+                ConfirmResult(confirmed=True, tool_call=parked_call),
+            ],
+        )
+        await self._run(pipe, confirm)
+
+        self.assertEqual(vf_model.cnt, 3)
+        self.assertEqual(
+            verifier.state.reply_context.structured_output,
+            {"result": "pass", "message": ""},
+        )

@@ -109,6 +109,27 @@ class GoalPipeline:
                 f"{output_name} after {self.max_retries} retries.",
             )
 
+    def _verifier_retry_instruction(self) -> Msg:
+        """Build the reminder used to ask the verifier for a valid verdict."""
+        return UserMsg(
+            name="system",
+            content=[
+                TextBlock(
+                    text=(
+                        "<system-reminder>You have failed to "
+                        "generate valid verification result. "
+                        "You should call the "
+                        "'GenerateStructuredOutput' tool with "
+                        "a valid structured output that matches "
+                        "the schema. Recall the verification "
+                        "requirements as follows:\n<goal>"
+                    ),
+                ),
+                *(self._goal or []),
+                TextBlock(text="</goal></system-reminder>"),
+            ],
+        )
+
     async def reply_stream(
         self,
         inputs: Msg
@@ -301,12 +322,22 @@ class GoalPipeline:
                     # Escape the loop for hitl events
                     break
                 if final_msg is None:
-                    # Retry without changing the current instruction.
                     self._verifier_retries += 1
                     self._check_retry_budget(
                         self._verifier_retries,
                         "verifier",
                     )
+                    # A HITL resumption event is consumed on the first call;
+                    # replaying it fails because the verifier is no longer
+                    # parked.
+                    if isinstance(
+                        instruction,
+                        (
+                            UserConfirmResultEvent,
+                            ExternalExecutionResultEvent,
+                        ),
+                    ):
+                        instruction = self._verifier_retry_instruction()
                     continue
                 if final_msg.structured_output is None:
                     self._verifier_retries += 1
@@ -316,24 +347,7 @@ class GoalPipeline:
                     )
                     # Update the instruction for valid verification result
                     final_msg = None
-                    instruction = UserMsg(
-                        name="system",
-                        content=[
-                            TextBlock(
-                                text=(
-                                    "<system-reminder>You have failed to "
-                                    "generate valid verification result. "
-                                    "You should call the "
-                                    "'GenerateStructuredOutput' tool with "
-                                    "a valid structured output that matches "
-                                    "the schema. Recall the verification "
-                                    "requirements as follows:\n<goal>"
-                                ),
-                            ),
-                            *(self._goal or []),
-                            TextBlock(text="</goal></system-reminder>"),
-                        ],
-                    )
+                    instruction = self._verifier_retry_instruction()
                 elif final_msg.structured_output.get("result") in (
                     "pass",
                     "impossible",
