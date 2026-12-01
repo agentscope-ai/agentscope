@@ -3,7 +3,7 @@
 
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -125,6 +125,59 @@ class ASRRouterTest(TestCase):
             audio=b"audio bytes",
             filename="speech.webm",
         )
+
+    def test_provider_failures_are_not_reported_as_500(self) -> None:
+        """Provider-side ASR failures keep their own status (401/429)
+        or become a 502 bad gateway, never a 500."""
+        import openai
+
+        cases = [
+            (
+                openai.AuthenticationError(
+                    message="invalid api key",
+                    response=MagicMock(status_code=401),
+                    body=None,
+                ),
+                401,
+            ),
+            (
+                openai.RateLimitError(
+                    message="rate limit",
+                    response=MagicMock(status_code=429),
+                    body=None,
+                ),
+                429,
+            ),
+            (
+                RuntimeError("DashScope ASR API error: <status 400>"),
+                502,
+            ),
+        ]
+        for error, expected_status in cases:
+            with self.subTest(error=type(error).__name__):
+                model = SimpleNamespace(
+                    transcribe=AsyncMock(side_effect=error),
+                )
+                with patch(
+                    "agentscope.app._router._asr.get_asr_model",
+                    new=AsyncMock(return_value=model),
+                ):
+                    response = self.client.post(
+                        "/asr/transcriptions",
+                        data={
+                            "credential_id": "credential-1",
+                            "model": "asr-1",
+                            "parameters": "{}",
+                        },
+                        files={
+                            "file": (
+                                "speech.webm",
+                                b"audio bytes",
+                                "audio/webm",
+                            ),
+                        },
+                    )
+                self.assertEqual(response.status_code, expected_status)
 
     def test_rejects_unsupported_audio_format(self) -> None:
         """A filename the model cannot encode is the caller's error, not an
