@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,12 @@ from ...tool import BackendBase, ExecResult
 
 if TYPE_CHECKING:
     from opensandbox.sandbox import Sandbox
+
+
+class SandboxLeaseLost(RuntimeError):
+    """The sandbox was reclaimed before the operation."""
+
+    status_code = 404
 
 
 class _WriteEntry:
@@ -46,7 +53,13 @@ class OpenSandboxBackend(BackendBase):
             sandbox.
     """
 
-    def __init__(self, sandbox: "Sandbox", workdir: str) -> None:
+    def __init__(
+        self,
+        sandbox: "Sandbox",
+        workdir: str,
+        *,
+        prepare_for_reuse: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         """Initialize the OpenSandbox backend.
 
         Args:
@@ -56,9 +69,23 @@ class OpenSandboxBackend(BackendBase):
             workdir (`str`):
                 Default working directory for ``exec_shell`` calls inside
                 the sandbox.
+            prepare_for_reuse (`Callable | None`, optional):
+                Optional lease check before each sandbox operation.
         """
         self._sandbox = sandbox
         self._workdir = workdir
+        self._prepare_for_reuse = prepare_for_reuse
+
+    async def _ensure_lease(self) -> None:
+        """Raise SandboxLeaseLost if the lease check confirms expiry."""
+        if self._prepare_for_reuse is None:
+            return
+        if await self._prepare_for_reuse():
+            return
+        raise SandboxLeaseLost(
+            "OpenSandbox sandbox is gone "
+            "(lease renewal returned not found)",
+        )
 
     # ---- exec ---------------------------------------------------------
 
@@ -92,7 +119,12 @@ class OpenSandboxBackend(BackendBase):
                 command exit is returned as a normal result; transport
                 errors, and an exit code the provider leaves unset, yield
                 an ``exit_code`` of ``-1``.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If the attached lease hook reports the sandbox is gone.
         """
+        await self._ensure_lease()
         command_line = " ".join(shlex.quote(arg) for arg in command)
         opts = self._make_run_opts(cwd=cwd or self._workdir, timeout=timeout)
         try:
@@ -127,7 +159,10 @@ class OpenSandboxBackend(BackendBase):
         Raises:
             `FileNotFoundError`:
                 If the path does not exist inside the sandbox.
+            `SandboxLeaseLost`:
+                If the attached lease hook reports the sandbox is gone.
         """
+        await self._ensure_lease()
         try:
             data = await self._sandbox.files.read_bytes(path)
         except FileNotFoundError:
@@ -154,7 +189,12 @@ class OpenSandboxBackend(BackendBase):
                 Destination path inside the sandbox.
             data (`bytes`):
                 The raw bytes to write.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If the attached lease hook reports the sandbox is gone.
         """
+        await self._ensure_lease()
         parent = posixpath.dirname(path)
         if parent:
             await self.exec_shell(["mkdir", "-p", parent])
