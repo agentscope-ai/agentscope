@@ -1233,3 +1233,34 @@ class DashScopeDisconnectTest(IsolatedAsyncioTestCase):
                 "websocket": None,
             },
         )
+
+
+class DashScopeConnectCancellationTest(IsolatedAsyncioTestCase):
+    """A cancelled setup releases what it opened."""
+
+    async def test_cancel_during_setup_releases_the_socket(self) -> None:
+        """The socket and the reader do not outlive a cancelled setup."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-plus-realtime", CRED)
+        socket = AsyncMock()
+        started = asyncio.Event()
+
+        async def keep_reading(*_args: object, **_kwargs: object) -> None:
+            """Hold the reader open until it is cancelled."""
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch(
+            "websockets.connect",
+            new=AsyncMock(return_value=socket),
+        ), patch.object(model, "_read", keep_reading):
+            task = asyncio.create_task(model.connect(instructions="test"))
+            await started.wait()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            self.assertIsNotNone(model._ws)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        socket.close.assert_awaited_once_with()
+        self.assertIsNone(model._ws)
