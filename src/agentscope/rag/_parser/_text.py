@@ -28,6 +28,7 @@ class TextParser(ParserBase):
         "text/x-rst",
         "application/json",
         "application/xml",
+        "text/xml",
         "application/yaml",
         "application/x-yaml",
     ]
