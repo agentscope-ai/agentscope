@@ -13,7 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from agentscope.tool import LocalBackend
+from agentscope.tool import ExecResult, LocalBackend
 from agentscope.workspace._k8s._k8s_backend import K8sBackend
 from agentscope.workspace._overwrite import WriteUnconfirmedError
 
@@ -126,3 +126,56 @@ class TestK8sBackendReadFile(unittest.IsolatedAsyncioTestCase):
         """A missing option-like filename still reports not found."""
         with self.assertRaises(FileNotFoundError):
             await self.backend.read_file(str(self.root / "--missing"))
+
+
+class TestK8sReadErrorMapping(unittest.IsolatedAsyncioTestCase):
+    """Report why ``tar`` refused to read, not just that it did."""
+
+    def setUp(self) -> None:
+        """Bind a backend whose exec transport is replaced per test."""
+        self.backend = K8sBackend(
+            api_client=None,
+            namespace="test",
+            pod_name="test",
+            container_name="test",
+            workdir="/workspace",
+        )
+
+    async def test_permission_denied_is_not_reported_as_missing(self) -> None:
+        """A root-owned file the Pod user cannot open is not "missing"."""
+        denied = ExecResult(
+            exit_code=2,
+            stdout=b"",
+            stderr=(
+                b"tar: data/report.txt: Cannot open: Permission denied\n"
+                b"tar: Exiting with failure status due to previous errors\n"
+            ),
+        )
+        with patch.object(
+            self.backend,
+            "exec_shell",
+            AsyncMock(return_value=denied),
+        ):
+            with self.assertRaises(PermissionError) as raised:
+                await self.backend.read_file("/workspace/data/report.txt")
+
+        self.assertIn("Permission denied", str(raised.exception))
+
+    async def test_other_tar_failures_are_not_reported_as_missing(
+        self,
+    ) -> None:
+        """A tar failure with another cause surfaces as a runtime error."""
+        failed = ExecResult(
+            exit_code=127,
+            stdout=b"",
+            stderr=b"error: unable to upgrade connection: container gone\n",
+        )
+        with patch.object(
+            self.backend,
+            "exec_shell",
+            AsyncMock(return_value=failed),
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                await self.backend.read_file("/workspace/data/report.txt")
+
+        self.assertIn("tar exit 127", str(raised.exception))
