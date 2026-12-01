@@ -19,6 +19,11 @@ from ..message import (
 )
 
 
+_UNKNOWN_TOOL_NAME = "unknown"
+"""The name the chat-model adapters record for a tool-call delta that carries
+no name; it is replaced as soon as a delta supplies the real one."""
+
+
 class _AccTextBlock(TextBlock):
     """The accumulating counterpart of ``TextBlock``, whose ``text`` field
     holds the incremental fragments until they are joined in ``build``."""
@@ -89,9 +94,12 @@ class _AccToolCallBlock(ToolCallBlock):
         """
         self.input.append(block.input)
         # Most providers carry ``name`` on the opening delta only, but some
-        # send an empty one first and fill the name in afterwards.
-        if not self.name and block.name:
-            self.name = block.name
+        # send an empty one first and fill the name in afterwards. The
+        # adapters record ``"unknown"`` for a delta without a name, so that
+        # placeholder must not win over a name that arrives later.
+        if block.name and block.name != _UNKNOWN_TOOL_NAME:
+            if not self.name or self.name == _UNKNOWN_TOOL_NAME:
+                self.name = block.name
 
     def build(self) -> ToolCallBlock:
         """Join the fragments into a plain ``ToolCallBlock``."""
