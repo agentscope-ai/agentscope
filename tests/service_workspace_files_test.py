@@ -2126,7 +2126,7 @@ class WorkspaceEditorLocalPathTests(_WorkspaceTextFixture):
         """Backend resolution neither interpolates paths nor uses host I/O."""
         backend = LocalBackend()
         # The mock sandbox returns POSIX paths on every host.
-        backend._path_module = posixpath
+        self.enterContext(patch.object(backend, "_path_module", posixpath))
         path = "/sandbox/中文 $(echo bad) #%.txt\n"
         paths = ["/sandbox", path]
         with patch.object(
