@@ -43,6 +43,7 @@ runtime sandbox handle.
 
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import shlex
 from typing import Any
@@ -293,6 +294,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             if self.auto_stop_interval is not None:
                 await self._sandbox.set_autostop_interval(
                     self.auto_stop_interval,
+                    request_timeout=self.timeout_seconds,
                 )
             return
 
@@ -383,11 +385,23 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         sandbox before bootstrap / gateway setup continues.
         """
         state = _state_value(self._sandbox.state)
+        if state == "pausing":
+            async with asyncio.timeout(self.timeout_seconds or None):
+                while state == "pausing":
+                    await self._sandbox.refresh_data()
+                    state = _state_value(self._sandbox.state)
+                    if state == "pausing":
+                        await asyncio.sleep(0.1)
+            if not self._is_candidate_usable(self._sandbox):
+                raise RuntimeError(
+                    f"Cannot reattach Daytona sandbox in state {state!r}.",
+                )
+
         if state == "error":
             await self._sandbox.recover(timeout=self.timeout_seconds)
         elif state in {"stopped", "paused"}:
             await self._sandbox.start(timeout=self.timeout_seconds)
-        elif state in {"stopping", "pausing"}:
+        elif state == "stopping":
             await self._sandbox.wait_for_sandbox_stop(
                 timeout=self.timeout_seconds,
             )

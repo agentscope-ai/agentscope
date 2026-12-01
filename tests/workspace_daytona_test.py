@@ -165,6 +165,7 @@ class _FakeSandbox:
         self.recovered = False
         self.stopped: list[dict[str, object]] = []
         self.waited_for_stop = False
+        self.autostop_request_timeout: float | None = None
         self.auto_stop_interval = 15
         self.lifecycle_events: list[str] = []
 
@@ -221,10 +222,17 @@ class _FakeSandbox:
     async def refresh_data(self) -> None:
         """Record provider data refresh."""
         self.lifecycle_events.append("refresh")
+        if self.state == "pausing":
+            self.state = "paused"
 
-    async def set_autostop_interval(self, interval: int) -> None:
+    async def set_autostop_interval(
+        self,
+        interval: int,
+        request_timeout: float | None = None,
+    ) -> None:
         """Update the provider auto-stop policy."""
         self.lifecycle_events.append("set_autostop")
+        self.autostop_request_timeout = request_timeout
         self.auto_stop_interval = interval
 
 
@@ -692,7 +700,7 @@ class TestDaytonaAutoStopInterval(_DaytonaWorkspaceMockBase):
             ),
             (
                 "pausing",
-                ["wait_stop", "start", "refresh", "set_autostop"],
+                ["refresh", "start", "refresh", "set_autostop"],
             ),
             ("starting", ["wait_start", "refresh", "set_autostop"]),
             ("resuming", ["wait_start", "refresh", "set_autostop"]),
@@ -712,12 +720,14 @@ class TestDaytonaAutoStopInterval(_DaytonaWorkspaceMockBase):
                     workspace = DaytonaWorkspace(
                         workspace_id="wid-policy",
                         auto_stop_interval=interval,
+                        timeout_seconds=7,
                     )
 
                     await workspace.initialize()
 
                     self.assertIs(workspace._sandbox, candidate)
                     self.assertEqual(candidate.auto_stop_interval, interval)
+                    self.assertEqual(candidate.autostop_request_timeout, 7)
                     self.assertEqual(
                         candidate.lifecycle_events,
                         expected_events,
@@ -864,20 +874,26 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
         self.assertTrue(candidate.waited_for_stop)
         self.assertTrue(candidate.started)
 
-    async def test_initialize_waits_for_pausing_candidate_then_starts_it(
+    async def test_pausing_candidate_times_out_before_policy_update(
         self,
     ) -> None:
-        """Pausing candidates are waited to stopped before start."""
+        """A stalled pause must not start the sandbox or change its policy."""
         candidate = _FakeSandbox("sandbox-pausing", state="pausing")
         candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-pausing"}
         _FakeDaytona.list_result[:] = [candidate]
+        workspace = DaytonaWorkspace(
+            workspace_id="wid-pausing",
+            auto_stop_interval=0,
+            timeout_seconds=1,
+        )
 
-        workspace = DaytonaWorkspace(workspace_id="wid-pausing")
-        await workspace.initialize()
+        with patch.object(candidate, "refresh_data") as refresh:
+            with self.assertRaises(TimeoutError):
+                await workspace.initialize()
 
-        self.assertIs(workspace._sandbox, candidate)
-        self.assertTrue(candidate.waited_for_stop)
-        self.assertTrue(candidate.started)
+        self.assertGreater(refresh.await_count, 1)
+        self.assertEqual(candidate.lifecycle_events, [])
+        self.assertEqual(candidate.auto_stop_interval, 15)
         self.assertEqual(_FakeDaytona.created_params, [])
 
     async def test_initialize_derives_all_paths_from_sdk_values(self) -> None:
