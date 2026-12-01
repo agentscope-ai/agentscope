@@ -4,7 +4,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
@@ -58,6 +58,17 @@ class DeepSeekChatModel(ChatModelBase):
                 "xhigh maps to max."
             ),
         )
+
+        @field_validator("reasoning_effort", mode="before")
+        @classmethod
+        def _normalize_reasoning_effort(cls, value: Any) -> Any:
+            """Normalize compatibility values to the values DeepSeek
+            accepts: low/medium map to high, xhigh maps to max."""
+            if value in ("low", "medium"):
+                return "high"
+            if value == "xhigh":
+                return "max"
+            return value
 
         temperature: float | None = Field(
             default=None,

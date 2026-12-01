@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 from utils import AnyString
 
+from pydantic import ValidationError
+
 from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock
 from agentscope.model import DeepSeekChatModel
 from agentscope.credential import DeepSeekCredential
@@ -306,6 +308,55 @@ class TestDeepSeekNonStream(IsolatedAsyncioTestCase):
                 "stream": False,
                 "extra_body": {"thinking": {"type": "enabled"}},
             },
+        )
+
+    async def test_reasoning_effort_low_sent_as_high(self) -> None:
+        """A legacy low value is normalized to high before the API call."""
+        model = DeepSeekChatModel(
+            credential=DeepSeekCredential(api_key="test"),
+            model="deepseek-v4-pro",
+            stream=False,
+            context_size=65_536,
+            parameters=DeepSeekChatModel.Parameters(reasoning_effort="low"),
+        )
+        mock_create = AsyncMock(
+            return_value=_mock_completion(text="Hello!"),
+        )
+        model.client = self.mock_client
+        self.mock_client.chat.completions.create = mock_create
+
+        await model([])
+
+        self.assertDictEqual(
+            mock_create.await_args.kwargs,
+            {
+                "model": "deepseek-v4-pro",
+                "messages": [],
+                "stream": False,
+                "reasoning_effort": "high",
+            },
+        )
+
+    async def test_reasoning_effort_xhigh_sent_as_max(self) -> None:
+        """A legacy xhigh value is normalized to max before the API call."""
+        model = DeepSeekChatModel(
+            credential=DeepSeekCredential(api_key="test"),
+            model="deepseek-v4-pro",
+            stream=False,
+            context_size=65_536,
+            parameters=DeepSeekChatModel.Parameters(reasoning_effort="xhigh"),
+        )
+        mock_create = AsyncMock(
+            return_value=_mock_completion(text="Hello!"),
+        )
+        model.client = self.mock_client
+        self.mock_client.chat.completions.create = mock_create
+
+        await model([])
+
+        self.assertEqual(
+            mock_create.await_args.kwargs["reasoning_effort"],
+            "max",
         )
 
     async def test_extra_body_is_not_mutated(self) -> None:
@@ -794,6 +845,34 @@ class TestDeepSeekModelParameters(unittest.TestCase):
             parameters=DeepSeekChatModel.Parameters(reasoning_effort="max"),
         )
         self.assertEqual(model.parameters.reasoning_effort, "max")
+
+    def test_reasoning_effort_low_medium_map_to_high(self) -> None:
+        """The documented compatibility mapping low/medium -> high."""
+        for value in ("low", "medium"):
+            with self.subTest(value=value):
+                params = DeepSeekChatModel.Parameters(
+                    reasoning_effort=value,
+                )
+                self.assertEqual(params.reasoning_effort, "high")
+
+    def test_reasoning_effort_xhigh_maps_to_max(self) -> None:
+        """The documented compatibility mapping xhigh -> max."""
+        params = DeepSeekChatModel.Parameters(reasoning_effort="xhigh")
+        self.assertEqual(params.reasoning_effort, "max")
+
+    def test_reasoning_effort_high_max_none_unchanged(self) -> None:
+        """Accepted values and None pass through unchanged."""
+        for value in ("high", "max", None):
+            with self.subTest(value=value):
+                params = DeepSeekChatModel.Parameters(
+                    reasoning_effort=value,
+                )
+                self.assertEqual(params.reasoning_effort, value)
+
+    def test_reasoning_effort_invalid_value_rejected(self) -> None:
+        """Values outside the documented mapping still raise."""
+        with self.assertRaises(ValidationError):
+            DeepSeekChatModel.Parameters(reasoning_effort="ultra")
 
 
 # ---------------------------------------------------------------------------
