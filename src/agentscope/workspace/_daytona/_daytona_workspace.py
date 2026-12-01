@@ -300,6 +300,14 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         Returns:
             The most recent usable Daytona sandbox object, or ``None``
             if no matching sandbox exists.
+
+        Raises:
+            Exception:
+                Whatever the provider raised while listing. A failed
+                listing says nothing about whether a sandbox exists, so
+                it must not be read as "no sandbox yet": the caller
+                would create a second one for the same workspace and
+                strand the first, data and billing included.
         """
         from daytona import ListSandboxesQuery, SandboxState
 
@@ -319,12 +327,8 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         )
 
         candidates: list[Any] = []
-        try:
-            async for sandbox in client.list(query):
-                candidates.append(sandbox)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("DaytonaWorkspace: list sandboxes failed: %s", e)
-            return None
+        async for sandbox in client.list(query):
+            candidates.append(sandbox)
 
         usable = [
             sandbox

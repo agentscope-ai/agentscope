@@ -328,6 +328,7 @@ class _FakeDaytona:
 
     instances: list["_FakeDaytona"] = []
     list_result: list[_FakeSandbox] = []
+    list_error: Exception | None = None
     created_params: list[object] = []
     configs: list[object] = []
 
@@ -361,6 +362,8 @@ class _FakeDaytona:
         query: object | None = None,
     ) -> AsyncIterator[_FakeSandbox]:
         """Return fake candidates, filtered by labels when possible."""
+        if _FakeDaytona.list_error is not None:
+            raise _FakeDaytona.list_error
         labels = getattr(query, "labels", None)
         if labels:
             candidates = (
@@ -597,6 +600,7 @@ class _DaytonaWorkspaceMockBase(IsolatedAsyncioTestCase):
         """Patch Daytona and gateway boundaries."""
         _FakeDaytona.instances.clear()
         _FakeDaytona.list_result.clear()
+        _FakeDaytona.list_error = None
         _FakeDaytona.created_params.clear()
         _FakeDaytona.configs.clear()
         _FakeGateway.instances.clear()
@@ -706,6 +710,21 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
 
         self.assertIs(workspace._sandbox, candidate)
         self.assertTrue(candidate.started)
+        self.assertEqual(_FakeDaytona.created_params, [])
+
+    async def test_list_failure_does_not_create_a_second_sandbox(
+        self,
+    ) -> None:
+        """A failed listing is not an empty workspace, so nothing is made."""
+        existing = _FakeSandbox("sandbox-existing", state="started")
+        existing.labels = {METADATA_WORKSPACE_ID_KEY: "wid-list-fails"}
+        _FakeDaytona.list_result[:] = [existing]
+        _FakeDaytona.list_error = RuntimeError("control plane returned 500")
+
+        workspace = DaytonaWorkspace(workspace_id="wid-list-fails")
+        with self.assertRaises(RuntimeError):
+            await workspace.initialize()
+
         self.assertEqual(_FakeDaytona.created_params, [])
 
     async def test_initialize_chooses_newest_duplicate_candidate(self) -> None:
