@@ -240,7 +240,40 @@ class TestMidTurnLease(IsolatedAsyncioTestCase):
 class TestRenewalFailureSemantics(IsolatedAsyncioTestCase):
     """Transient failures stay usable; a 404 does not."""
 
-    async def test_transient_failure_retries_on_the_next_interval(
+    async def test_transient_failure_retries_before_expiration(self) -> None:
+        """A failed mid-lease renewal leaves time for another attempt."""
+        clock = _Clock()
+        workspace, sandbox, backend = _workspace(clock)
+        with _patch_clock(clock):
+            self.assertTrue(await workspace.prepare_for_reuse())
+            sandbox.failures_left = 1
+            results = []
+            for moment in (30, 30, 45, 61):
+                clock.now = moment
+                result = await backend.exec_shell(["true"])
+                results.append((result.exit_code, sandbox.renew_count))
+
+        self.assertEqual(results, [(0, 2), (0, 2), (0, 3), (0, 3)])
+
+    async def test_transient_failure_near_expiration_retries_in_time(
+        self,
+    ) -> None:
+        """A short remaining lease takes precedence over retry backoff."""
+        clock = _Clock()
+        workspace, sandbox, backend = _workspace(clock)
+        with _patch_clock(clock):
+            self.assertTrue(await workspace.prepare_for_reuse())
+            clock.now = 59
+            sandbox.failures_left = 1
+            await workspace.prepare_for_reuse()
+            clock.advance(0.75)
+            result = await backend.exec_shell(["true"])
+        self.assertEqual(
+            (result.exit_code, sandbox.renew_count, sandbox.expires_at),
+            (0, 3, 119.75),
+        )
+
+    async def test_transient_failure_without_a_known_expiration(
         self,
     ) -> None:
         """One control-plane error does not end renewal or the turn."""
@@ -306,7 +339,7 @@ class TestRenewalFailureSemantics(IsolatedAsyncioTestCase):
         with _patch_clock(clock):
             with self.assertRaises(asyncio.CancelledError):
                 await workspace.prepare_for_reuse()
-            self.assertIsNone(workspace._last_renew_attempt_at)
+            self.assertIsNone(workspace._next_renew_at)
             self.assertFalse(workspace._lease_lost)
             sandbox.renew = renew_again  # type: ignore[method-assign]
             self.assertTrue(await workspace.prepare_for_reuse())
@@ -338,6 +371,21 @@ class TestLeaseLessBackends(IsolatedAsyncioTestCase):
 
 class TestLeaseConfiguration(IsolatedAsyncioTestCase):
     """The longer-lease escape hatch stays, and the default does not move."""
+
+    def test_explicit_interval_must_fit_in_lease(self) -> None:
+        """Both configuration entry points validate before provisioning."""
+        for factory in (OpenSandboxWorkspace, OpenSandboxWorkspaceManager):
+            for interval in (-1, 60, 61, float("nan")):
+                with self.subTest(factory=factory, interval=interval):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "renew_interval_seconds",
+                    ):
+                        factory(
+                            timeout_seconds=60,
+                            renew_interval_seconds=interval,
+                        )
+            factory(timeout_seconds=60, renew_interval_seconds=0)
 
     def test_default_timeout_is_unchanged(self) -> None:
         """The fix is renewal, not a longer default lease."""
@@ -462,11 +510,52 @@ class TestManagerReusesHook(IsolatedAsyncioTestCase):
         with _patch_clock(clock):
             await workspace._provision_backend()
         self.assertEqual(sandbox.renew_count, 0)
-        self.assertIsNotNone(workspace._last_renew_attempt_at)
+        self.assertEqual(workspace._next_renew_at, 30)
         self.assertEqual(
             workspace._backend._prepare_for_reuse,
             workspace.prepare_for_reuse,
         )
+
+    async def test_slow_create_counts_toward_lease(self) -> None:
+        """SDK readiness consumes time on an already running lease."""
+        clock = _Clock()
+        workspace, sandbox, _ = _workspace(clock)
+
+        async def slow_create() -> _LeaseSandbox:
+            clock.advance(40)
+            return sandbox
+
+        workspace._find_existing_sandbox = AsyncMock(return_value=None)
+        workspace._create_sandbox = slow_create
+        workspace._wait_until_running = AsyncMock()
+        with _patch_clock(clock):
+            await workspace._provision_backend()
+            result = await workspace.get_backend().exec_shell(["true"])
+
+        self.assertEqual(
+            (result.exit_code, sandbox.renew_count, sandbox.expires_at),
+            (0, 1, 100),
+        )
+
+    async def test_reattach_resets_previous_lease(self) -> None:
+        """Successful and lost leases both belong only to the old handle."""
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                clock = _Clock()
+                workspace, old, _ = _workspace(clock)
+                new = _LeaseSandbox(clock, 60)
+                old.reclaimed = lost
+                workspace._find_existing_sandbox = AsyncMock(return_value=new)
+                workspace._attach_existing_sandbox = AsyncMock(
+                    return_value=new,
+                )
+                workspace._wait_until_running = AsyncMock()
+                with _patch_clock(clock):
+                    await workspace.prepare_for_reuse()
+                    await workspace.close()
+                    closed = await workspace.prepare_for_reuse()
+                    await workspace._provision_backend()
+                self.assertEqual((closed, new.renew_count), (False, 1))
 
     async def test_reattach_not_found_fails_before_the_workspace_is_cached(
         self,

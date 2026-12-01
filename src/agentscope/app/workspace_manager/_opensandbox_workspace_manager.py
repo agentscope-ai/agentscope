@@ -47,6 +47,9 @@ from ...workspace._opensandbox._constants import (
     DEFAULT_TIMEOUT,
 )
 from ...workspace import OpenSandboxWorkspace, WorkspaceBase
+from ...workspace._opensandbox._opensandbox_workspace import (
+    _validate_renew_interval,
+)
 
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
@@ -115,9 +118,9 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
                 when one command, or the gap between tool calls, can
                 exceed the lease.
             renew_interval_seconds (`float | None`, optional):
-                Minimum time between lease renewal attempts, forwarded
-                to every workspace. ``None`` uses half of
-                ``timeout_seconds``.
+                Interval after a successful lease renewal. Must be
+                non-negative and shorter than ``timeout_seconds``.
+                ``None`` uses half the lease.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -155,6 +158,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
         self._protocol = protocol
         self._request_timeout_seconds = request_timeout_seconds
         self._timeout_seconds = timeout_seconds
+        _validate_renew_interval(timeout_seconds, renew_interval_seconds)
         self._renew_interval_seconds = renew_interval_seconds
         self._gateway_port = gateway_port
         self._env = dict(env or {})

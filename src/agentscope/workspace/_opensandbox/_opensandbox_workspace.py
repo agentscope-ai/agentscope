@@ -39,6 +39,21 @@ if TYPE_CHECKING:
     )
 
 
+def _validate_renew_interval(
+    timeout_seconds: int,
+    renew_interval_seconds: float | None,
+) -> None:
+    """An explicit renewal interval must fit within one sandbox lease."""
+    if (
+        renew_interval_seconds is not None
+        and not 0 <= renew_interval_seconds < timeout_seconds
+    ):
+        raise ValueError(
+            "renew_interval_seconds must be non-negative and shorter "
+            "than timeout_seconds",
+        )
+
+
 class OpenSandboxWorkspace(SandboxedWorkspaceBase):
     """Workspace backed by an OpenSandbox sandbox.
 
@@ -102,7 +117,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
                 Set it higher when one command, or the gap between
                 tool calls, can exceed the lease.
             renew_interval_seconds (`float | None`, optional):
-                Minimum time between lease renewal attempts. ``None``
+                Interval after a successful lease renewal. ``None``
                 uses half of ``timeout_seconds``. Must be shorter than
                 the lease so a later tool call still renews before
                 expiry. ``0`` renews on every round-trip.
@@ -143,9 +158,11 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         self.protocol = protocol
         self.request_timeout_seconds = request_timeout_seconds
         self.timeout_seconds = timeout_seconds
-        self.renew_interval_seconds = self._resolve_renew_interval(
-            timeout_seconds,
-            renew_interval_seconds,
+        _validate_renew_interval(timeout_seconds, renew_interval_seconds)
+        self.renew_interval_seconds = (
+            timeout_seconds * DEFAULT_RENEW_INTERVAL_RATIO
+            if renew_interval_seconds is None
+            else renew_interval_seconds
         )
         self.gateway_port = gateway_port
         self.env = dict(env or {})
@@ -159,11 +176,8 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         self._sandbox: Sandbox | None = None
         self._sandbox_created = False
         self._backend: OpenSandboxBackend | None = None
-        # Last time a renewal was attempted or a fresh lease was
-        # granted. ``None`` means the next use must try.
-        self._last_renew_attempt_at: float | None = None
-        # Set only when renewal proves the sandbox is gone. Transient
-        # failures leave this false so a later attempt can succeed.
+        self._lease_granted_at: float | None = None
+        self._next_renew_at: float | None = None
         self._lease_lost = False
         self._renew_lock = asyncio.Lock()
 
@@ -189,6 +203,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         existing = await self._find_existing_sandbox()
         if existing is not None:
             self._sandbox = await self._attach_existing_sandbox(existing)
+            self._set_lease(None)
             # connect/resume timeouts only bound readiness checks.
             # Reusing an existing sandbox also needs a fresh lease.
             if not await self.prepare_for_reuse():
@@ -198,10 +213,11 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
                     f"initialization (workspace_id={self.workspace_id!r})",
                 )
         else:
+            requested_at = time.monotonic()
             self._sandbox = await self._create_sandbox()
             self._sandbox_created = True
-            # create() already applied timeout_seconds as the lease.
-            self._note_lease_granted()
+            # The server starts the lease before the SDK waits for readiness.
+            self._set_lease(requested_at)
         await self._wait_until_running()
 
         self._backend = OpenSandboxBackend(
@@ -217,50 +233,32 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         :meth:`initialize` can reattach via metadata lookup and
         resume. Errors are swallowed.
         """
-        if self._sandbox is not None:
+        async with self._renew_lock:
+            sandbox = self._sandbox
+            if sandbox is None:
+                return
             try:
-                await self._sandbox.pause()
+                await sandbox.pause()
             except Exception as exc:
                 logger.warning("OpenSandboxWorkspace: pause failed: %s", exc)
             try:
-                await self._sandbox.close()
+                await sandbox.close()
             except Exception as exc:
                 logger.warning(
                     "OpenSandboxWorkspace: local close failed: %s",
                     exc,
                 )
             self._sandbox = None
+            self._set_lease(None)
 
-    @staticmethod
-    def _resolve_renew_interval(
-        timeout_seconds: int,
-        renew_interval_seconds: float | None,
-    ) -> float:
-        """Return the minimum gap between renewal attempts.
-
-        Args:
-            timeout_seconds (`int`):
-                Configured sandbox lease.
-            renew_interval_seconds (`float | None`):
-                Explicit gap, or ``None`` to use half the lease.
-
-        Returns:
-            `float`:
-                Seconds between attempts. Never negative.
-        """
-        if renew_interval_seconds is None:
-            interval = timeout_seconds * DEFAULT_RENEW_INTERVAL_RATIO
-        else:
-            interval = renew_interval_seconds
-        return max(0.0, float(interval))
-
-    def _note_lease_granted(self) -> None:
-        """Record that the sandbox already holds a fresh lease.
-
-        ``Sandbox.create`` applies ``timeout_seconds`` itself, so the
-        next tool call should not renew until the interval elapses.
-        """
-        self._last_renew_attempt_at = time.monotonic()
+    def _set_lease(self, granted_at: float | None) -> None:
+        """Reset lease state, using the request start for a known grant."""
+        self._lease_granted_at = granted_at
+        self._next_renew_at = (
+            None
+            if granted_at is None
+            else granted_at + self.renew_interval_seconds
+        )
         self._lease_lost = False
 
     def _renewal_not_found(self, exc: BaseException) -> bool:
@@ -282,69 +280,43 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         except (TypeError, ValueError):
             return False
 
-    async def _renew_once(self) -> bool:
-        """Try to renew the lease without tying availability to it.
-
-        Returns:
-            `bool`:
-                ``False`` only when the local sandbox handle is missing
-                or renewal reports HTTP 404. Other failures are logged
-                and return ``True`` so the existing connection stays in
-                use. This is not a health guarantee.
-        """
-        if self._sandbox is None:
-            return False
-        try:
-            await self._sandbox.renew(
-                timedelta(seconds=self.timeout_seconds),
-            )
-        except Exception as exc:
-            if self._renewal_not_found(exc):
-                return False
-            logger.warning(
-                "OpenSandboxWorkspace: lease renewal failed for "
-                "workspace_id=%r; keeping the existing connection: %s",
-                self.workspace_id,
-                exc,
-            )
-            return True
-        return True
-
     async def prepare_for_reuse(self) -> bool:
-        """Renew the lease when this workspace is used again.
+        """Renew on use, returning False for a missing or reclaimed sandbox.
 
-        At most one renewal attempt runs per
-        ``renew_interval_seconds``, including when many tool
-        round-trips overlap. A transient failure does not mark the
-        sandbox lost and does not stop a later attempt. ``False``
-        means the sandbox is conclusively gone.
-
-        Cancellation does not consume the interval budget.
-
-        Returns:
-            `bool`:
-                ``False`` when the sandbox handle is missing or
-                renewal returned 404. ``True`` when the lease was
-                renewed, a recent attempt is still inside the
-                interval, or a transient failure left the connection
-                in place.
+        Successful renewals use the configured interval. Transient failures
+        leave the handle usable and schedule an earlier retry. Cancellation
+        leaves the schedule unchanged.
         """
-        if self._lease_lost:
-            return False
         async with self._renew_lock:
-            if self._lease_lost:
+            if self._sandbox is None or self._lease_lost:
                 return False
             now = time.monotonic()
-            last = self._last_renew_attempt_at
-            if last is not None and now - last < self.renew_interval_seconds:
+            if self._next_renew_at is not None and now < self._next_renew_at:
                 return True
-            # A cancellation here skips the stamp below, so the next
-            # use still attempts a renewal.
-            renewed = await self._renew_once()
-            self._last_renew_attempt_at = time.monotonic()
-            if not renewed:
-                self._lease_lost = True
-            return renewed
+            try:
+                await self._sandbox.renew(
+                    timedelta(seconds=self.timeout_seconds),
+                )
+            except Exception as exc:
+                if self._renewal_not_found(exc):
+                    self._lease_lost = True
+                    return False
+                logger.warning(
+                    "Failed to renew OpenSandbox workspace %r: %s",
+                    self.workspace_id,
+                    exc,
+                )
+                # Retry on use within five seconds or half the remaining
+                # lease, whichever comes first. Zero still retries every use.
+                delay = min(5.0, self.renew_interval_seconds)
+                if self._lease_granted_at is not None:
+                    expires_at = self._lease_granted_at + self.timeout_seconds
+                    if expires_at > now:
+                        delay = min(delay, (expires_at - now) / 2)
+                self._next_renew_at = now + delay
+            else:
+                self._set_lease(now)
+            return True
 
     async def get_instructions(self) -> str:
         """Return the system-prompt fragment for this workspace.
