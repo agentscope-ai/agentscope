@@ -64,6 +64,14 @@ from ._e2b_backend import E2BBackend
 # ── the workspace ──────────────────────────────────────────────────
 
 
+def _is_not_found(error: Exception) -> bool:
+    """Recognize both SDK and HTTP sandbox-not-found errors."""
+    from e2b import NotFoundException
+
+    status = getattr(error, "status_code", None)
+    return isinstance(error, NotFoundException) or status in (404, "404")
+
+
 class E2BWorkspace(SandboxedWorkspaceBase):
     """Workspace backed by an E2B cloud sandbox.
 
@@ -183,8 +191,6 @@ class E2BWorkspace(SandboxedWorkspaceBase):
 
     async def _renew_lease(self, *, force: bool = False) -> bool:
         """Serialize SDK renewals across tools and active commands."""
-        from e2b import NotFoundException
-
         async with self._renew_lock:
             if self._sandbox is None or self._lease_lost:
                 return False
@@ -198,11 +204,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
             try:
                 await self._sandbox.set_timeout(self.timeout_seconds)
             except Exception as exc:
-                status = getattr(exc, "status_code", None)
-                if isinstance(exc, NotFoundException) or status in (
-                    404,
-                    "404",
-                ):
+                if _is_not_found(exc):
                     self._lease_lost = True
                     logger.warning("E2B sandbox %r is gone", self.sandbox_id)
                     return False
@@ -283,7 +285,13 @@ class E2BWorkspace(SandboxedWorkspaceBase):
                 try:
                     await self._sandbox.pause()
                 except Exception as e:
-                    logger.warning("E2BWorkspace: pause failed: %s", e)
+                    if self._lease_lost and _is_not_found(e):
+                        logger.debug(
+                            "E2B sandbox %r already gone",
+                            self.sandbox_id,
+                        )
+                    else:
+                        logger.warning("E2BWorkspace: pause failed: %s", e)
             self._sandbox = None
             self._lease_expires_at = None
             self._next_renew_at = None

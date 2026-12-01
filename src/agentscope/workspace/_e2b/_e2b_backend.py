@@ -91,6 +91,8 @@ class E2BBackend(BackendBase):
 
     async def _run_command(self, command: str, **kwargs: Any) -> Any:
         """Bound the lease monitor to the lifetime of this SDK call."""
+        from e2b import CommandExitException
+
         if self._maintain_command_lease is None:
             return await self._sandbox.commands.run(command, **kwargs)
 
@@ -103,6 +105,10 @@ class E2BBackend(BackendBase):
                 (run, monitor),
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if run in done:
+                error = run.exception()
+                if error is None or isinstance(error, CommandExitException):
+                    return run.result()
             if monitor in done:
                 monitor.result()
             return await run

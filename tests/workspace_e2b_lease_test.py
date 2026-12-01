@@ -293,6 +293,36 @@ class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
                 fresh,
             )
 
+    async def test_close_all_includes_uncached_build(self) -> None:
+        """Shutdown waits for a build and closes the workspace it produces."""
+        manager = E2BWorkspaceManager()
+        workspace, sandbox = _make_workspace()
+        building, release, closing = (asyncio.Event() for _ in range(3))
+
+        async def build(**_kwargs: str) -> E2BWorkspace:
+            building.set()
+            await release.wait()
+            return workspace
+
+        async def close_all() -> None:
+            closing.set()
+            await manager.close_all()
+
+        with patch.object(manager, "_build_and_start", side_effect=build):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                lookup = group.create_task(
+                    manager.get_workspace("u", "a", "s", "wid"),
+                )
+                await building.wait()
+                self.assertNotIn("wid", manager._cache)
+                shutdown = group.create_task(close_all())
+                await closing.wait()
+                self.assertFalse(shutdown.done())
+                release.set()
+        self.assertIs(lookup.result(), workspace)
+        self.assertEqual(manager._cache, {})
+        sandbox.pause.assert_awaited_once_with()
+
     def test_renew_interval_configuration(self) -> None:
         """Check renewal configuration at both entry points."""
         for factory in (E2BWorkspaceManager, E2BWorkspace):
@@ -317,6 +347,23 @@ class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
         await ws._teardown_backend()
         self.assertIsNone(ws._next_renew_at)
         self.assertFalse(ws._lease_lost)
+
+    async def test_pause_logs_only_expected_not_found_at_debug(self) -> None:
+        """A confirmed loss only lowers the level of a matching pause error."""
+        missing = _SANDBOX_NOT_FOUND("missing")
+        for lost, error, level in (
+            (True, missing, "DEBUG"),
+            (False, missing, "WARNING"),
+            (True, ConnectionError("unavailable"), "WARNING"),
+        ):
+            with self.subTest(lost=lost, error=error):
+                ws, sandbox = _make_workspace()
+                ws._lease_lost = lost
+                sandbox.pause.side_effect = error
+                with self.assertLogs("as", level="DEBUG") as logs:
+                    await ws._teardown_backend()
+                self.assertEqual([r.levelname for r in logs.records], [level])
+                sandbox.pause.assert_awaited_once_with()
 
 
 class _FakeCommandsSandbox(_FakeSandbox):
@@ -377,6 +424,7 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
         timeout: int,
         interval: float | None,
         expected: list[int],
+        transient_failures: int = 0,
     ) -> None:
         ws = E2BWorkspace(timeout_seconds=300, renew_interval_seconds=interval)
         clock = _Clock()
@@ -395,6 +443,8 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
             nonlocal expires
             self.assertLess(clock(), expires)
             renewals.append(clock())
+            if len(renewals) <= transient_failures:
+                raise ConnectionError("temporarily unavailable")
             expires = clock() + seconds
 
         async def run(_line: str, **kwargs: object) -> SimpleNamespace:
@@ -432,6 +482,54 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(command, return_exceptions=True)
         self.assertEqual((result.exit_code, result.stdout), (0, b"done"))
         self.assertEqual(renewals, expected)
+
+    async def test_command_retries_transient_renewals(self) -> None:
+        """Two failed renewals are retried while the same command runs."""
+        await self._check_command_lease(
+            start=149,
+            duration=200,
+            timeout=240,
+            interval=None,
+            expected=[150, 155, 160, 310],
+            transient_failures=2,
+        )
+
+    async def test_completed_exit_survives_simultaneous_loss(self) -> None:
+        """Preserve a known exit when renewal detects loss in the same tick."""
+        for code in (0, 2):
+            with self.subTest(exit_code=code):
+                sandbox = _FakeCommandsSandbox()
+                if code:
+                    error = e2b.CommandExitException(
+                        stderr="failed",
+                        stdout="ok",
+                        exit_code=code,
+                        error=None,
+                    )
+                    sandbox.commands.run.side_effect = error
+                monitor = AsyncMock(side_effect=SandboxLeaseLost("gone"))
+                backend = E2BBackend(
+                    sandbox,
+                    "/w",
+                    maintain_command_lease=monitor,
+                )
+                result = await backend.exec_shell(["job"])
+                self.assertEqual(
+                    (result.exit_code, result.stdout, result.stderr),
+                    (code, b"ok", b"failed" if code else b""),
+                )
+                monitor.assert_awaited_once_with()
+
+    async def test_transport_failure_with_simultaneous_lease_loss(
+        self,
+    ) -> None:
+        """An interrupted transport has no exit result to preserve."""
+        sandbox = _FakeCommandsSandbox()
+        sandbox.commands.run.side_effect = ConnectionError("disconnected")
+        monitor = AsyncMock(side_effect=SandboxLeaseLost("gone"))
+        backend = E2BBackend(sandbox, "/w", maintain_command_lease=monitor)
+        with self.assertRaises(SandboxLeaseLost):
+            await backend.exec_shell(["job"])
 
     async def test_command_cancellation_or_loss_drains_both_tasks(
         self,
