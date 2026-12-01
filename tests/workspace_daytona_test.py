@@ -21,7 +21,7 @@ from enum import Enum
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from _daytona_live_utils import (
     DAYTONA_API_KEY,
@@ -43,6 +43,7 @@ from agentscope.app.storage import (
     SessionConfig,
     SessionRecord,
 )
+from agentscope.app.workspace_manager import DaytonaWorkspaceManager
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
 from agentscope.message import (
     Base64Source,
@@ -739,33 +740,40 @@ class TestDaytonaAutoStopInterval(_DaytonaWorkspaceMockBase):
                     self.assertEqual(_FakeDaytona.created_params, [])
                     await workspace.close()
 
-    async def test_policy_failure_preserves_error_and_context(self) -> None:
-        """Rejected or stalled policy updates fail the reattachment."""
-        candidate = _FakeSandbox("sandbox-policy")
-        candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-policy"}
-        _FakeDaytona.list_result[:] = [candidate]
+    async def test_policy_failure_stops_reattached_sandbox(self) -> None:
+        """Policy failures stop the resumed sandbox and preserve the error."""
 
         async def stalled(_interval: int) -> None:
             await asyncio.Event().wait()
 
         denied = _FakeDaytonaError(403)
-        for failure, expected in (
-            (denied, _FakeDaytonaError),
-            (stalled, TimeoutError),
+        for state, failure, expected in (
+            ("stopped", denied, _FakeDaytonaError),
+            ("paused", stalled, TimeoutError),
         ):
             with self.subTest(expected=expected):
-                workspace = DaytonaWorkspace(
-                    workspace_id="wid-policy",
+                candidate = _FakeSandbox("sandbox-policy", state=state)
+                candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-policy"}
+                _FakeDaytona.list_result[:] = [candidate]
+                manager = DaytonaWorkspaceManager(
                     auto_stop_interval=0,
                     timeout_seconds=1,
                 )
-                with patch.object(
-                    candidate,
-                    "set_autostop_interval",
-                    side_effect=failure,
+                with (
+                    patch.object(
+                        candidate,
+                        "set_autostop_interval",
+                        side_effect=failure,
+                    ),
+                    patch.object(
+                        _FakeDaytona,
+                        "delete",
+                        create=True,
+                        new_callable=AsyncMock,
+                    ) as delete,
+                    self.assertRaises(expected) as raised,
                 ):
-                    with self.assertRaises(expected) as raised:
-                        await workspace.initialize()
+                    await manager.get_workspace("u", "a", "s", "wid-policy")
                 if failure is denied:
                     self.assertIs(raised.exception, denied)
                 self.assertEqual(
@@ -775,6 +783,18 @@ class TestDaytonaAutoStopInterval(_DaytonaWorkspaceMockBase):
                         "'sandbox-policy' during reattachment.",
                     ],
                 )
+                self.assertEqual(
+                    candidate.lifecycle_events,
+                    ["start", "refresh"],
+                )
+                self.assertEqual(
+                    candidate.stopped,
+                    [{"timeout": 1, "force": False}],
+                )
+                self.assertEqual(candidate.state, "stopped")
+                delete.assert_not_awaited()
+                self.assertTrue(_FakeDaytona.instances[-1].closed)
+                self.assertEqual(manager._cache, {})
                 self.assertEqual(_FakeDaytona.created_params, [])
 
     async def test_pause_refresh_retries_only_transient_errors(self) -> None:

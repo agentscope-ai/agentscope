@@ -299,9 +299,9 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
 
         for candidate in candidates:
             if await self._ensure_existing_sandbox_ready(candidate):
+                self._sandbox = candidate
                 if self.auto_stop_interval is not None:
                     await self._apply_auto_stop(candidate)
-                self._sandbox = candidate
                 return
 
         self._sandbox = await client.create(
