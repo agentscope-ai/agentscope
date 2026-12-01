@@ -19,9 +19,9 @@ from ..message import (
 )
 
 
+# The name the chat-model adapters record for a tool-call delta that carries
+# no name; it is replaced as soon as a delta supplies the real one.
 _UNKNOWN_TOOL_NAME = "unknown"
-"""The name the chat-model adapters record for a tool-call delta that carries
-no name; it is replaced as soon as a delta supplies the real one."""
 
 
 class _AccTextBlock(TextBlock):
