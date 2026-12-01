@@ -250,6 +250,40 @@ When using MongoDB, also export `MONGODB_URI` before running. When using
 Elasticsearch, export `ELASTICSEARCH_URL` and any required authentication or
 TLS environment variables.
 
+## Index multiple source documents
+
+In AgentScope 2, `KnowledgeBase.insert_document()` adds the chunks for one
+source document. Call it once per file on the same knowledge base. You can
+index a batch in a loop or append more files in later calls.
+
+Place `notes.txt` and a `report.pdf` with selectable text in your working
+directory. In [`index_and_search.py`](./index_and_search.py), replace the
+`build_index()` call inside `main()` with this snippet. It uses the existing
+`knowledge` and `chunker`. Update the sample search queries for your files.
+
+```python
+from agentscope.rag import PDFParser, TextParser
+
+document_ids = {}
+for filename, parser in (
+    ("notes.txt", TextParser()),
+    ("report.pdf", PDFParser()),
+):
+    sections = await parser.parse(file=filename, filename=filename)
+    chunks = await chunker.chunk(sections)
+    if not chunks:
+        continue
+    document_ids[filename] = await knowledge.insert_document(
+        chunks,
+        document_metadata={"filename": filename},
+    )
+```
+
+Each insertion with content returns its own document ID. Keep those IDs
+to inspect each file with `knowledge.list_chunks(document_id)` or remove
+it independently with `knowledge.delete_document(document_id)`. Combining
+both files' chunks in one call gives them a shared document ID.
+
 ## Service mode
 
 The two scripts above are library-mode — you drive the pipeline yourself in a single process. For the full service-mode experience (FastAPI endpoints for knowledge base CRUD, document upload, indexing workers, and search), see [`examples/agent_service`](../agent_service) for the backend and [`examples/web_ui`](../web_ui) for the chat-style UI.
