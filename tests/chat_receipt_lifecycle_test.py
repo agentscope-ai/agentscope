@@ -65,29 +65,15 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                 side_effect=lambda: self.now,
             ),
         )
-        # The recovery sweep is bounded by real-world latency budgets that
-        # assume production Redis round-trips. Every bus backend used below
-        # is in-memory/fakeredis and driven by the controlled clock, but a
-        # loaded CI runner can still lag the event loop past these budgets
-        # before the deterministic sweep finishes; the sweep then exits via
-        # the swallowed TimeoutError path and skips collection, failing the
-        # fake-clock assertions (observed on macos-26 runners). Pin the two
-        # budgets so assertions depend only on the controlled clock. The
-        # tests that exercise timeout behavior themselves read the constants
-        # and reschedule their own timeouts, so they stay value-agnostic.
-        # CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS keeps its real value on
-        # purpose: the busy-lock test relies on it yielding quickly.
-        for _budget in (
-            "CHAT_RECEIPT_COLLECTION_TIMEOUT_SECS",
-            "CHAT_RECEIPT_QUERY_TIMEOUT_SECS",
-        ):
-            self.enterContext(
-                patch.object(
-                    MessageBusKeys,
-                    _budget,
-                    60.0,
-                ),
-            )
+        # Allow for CI scheduling delays while the fake clock drives expiry.
+        self.enterContext(
+            patch.multiple(
+                MessageBusKeys,
+                CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS=60.0,
+                CHAT_RECEIPT_COLLECTION_TIMEOUT_SECS=60.0,
+                CHAT_RECEIPT_QUERY_TIMEOUT_SECS=60.0,
+            ),
+        )
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(redis.aclose)
         self.backends = [InMemoryMessageBus(), _make_bus(redis)]
@@ -679,17 +665,17 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         UserMsg("u", "ordinary"),
                     )
                     self.now = 2000
+                    recover = queue._recover_pending_chat_inputs_locked
                     async with bus.acquire_lock(
                         MessageBusKeys.chat_input_mutation_lock("s"),
                     ):
-                        self.assertEqual(
-                            await queue._recover_pending_chat_inputs_locked(),
-                            1,
-                        )
-                    self.assertEqual(
-                        await queue._recover_pending_chat_inputs_locked(),
-                        1,
-                    )
+                        with patch.object(
+                            MessageBusKeys,
+                            "CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS",
+                            0.1,
+                        ):
+                            self.assertEqual(await recover(), 1)
+                    self.assertEqual(await recover(), 1)
                     self.assertEqual(
                         await bus.registry_getall(
                             MessageBusKeys.chat_submissions("s"),
@@ -712,10 +698,7 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         "_receipt_input_result",
                         side_effect=ConnectionError,
                     ):
-                        self.assertEqual(
-                            await queue._recover_pending_chat_inputs_locked(),
-                            1,
-                        )
+                        self.assertEqual(await recover(), 1)
                     self.assertEqual(
                         [
                             p["id"]
@@ -853,8 +836,6 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         finished.set()
                         return {"state": "finished"}
 
-                    # Keep this 250 ms lookup beyond its per-query budget,
-                    # even though asyncSetUp widens that budget for the suite.
                     with patch.object(
                         MessageBusKeys,
                         "CHAT_RECEIPT_QUERY_TIMEOUT_SECS",
