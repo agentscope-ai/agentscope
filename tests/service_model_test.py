@@ -263,8 +263,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
             )
 
         self.assertIsInstance(model, OpenAIResponseModel)
-        self.assertEqual(1024, model.parameters.max_tokens)
-        self.assertEqual(0, model.parameters.temperature)
+        self.assertEqual(
+            {"max_tokens": 1024, "temperature": 0},
+            model.parameters.model_dump(exclude_unset=True),
+        )
 
     async def test_applies_shipped_card_defaults_to_empty_parameters(
         self,
@@ -272,10 +274,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
         """Selecting Opus without editing parameters enables its defaults."""
         model = await self._build_model({})
 
-        self.assertEqual("adaptive", model.parameters.thinking_mode)
-        self.assertEqual("summarized", model.parameters.thinking_display)
-        # A maximum in the card is a constraint, not a default.
-        self.assertIsNone(model.parameters.max_tokens)
+        self.assertEqual(
+            {"thinking_mode": "adaptive", "thinking_display": "summarized"},
+            model.parameters.model_dump(exclude_unset=True),
+        )
         self.assertEqual(1000000, model.context_size)
 
     async def test_partial_configuration_keeps_missing_card_defaults(
@@ -284,9 +286,46 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
         """Setting one parameter does not discard defaults for the others."""
         model = await self._build_model({"max_tokens": 1024})
 
-        self.assertEqual(1024, model.parameters.max_tokens)
-        self.assertEqual("adaptive", model.parameters.thinking_mode)
-        self.assertEqual("summarized", model.parameters.thinking_display)
+        self.assertEqual(
+            {
+                "max_tokens": 1024,
+                "thinking_mode": "adaptive",
+                "thinking_display": "summarized",
+            },
+            model.parameters.model_dump(exclude_unset=True),
+        )
+
+    async def test_audio_output_requires_an_explicit_voice(self) -> None:
+        """Audio-capable chat models request audio only for a chosen voice."""
+        for name, credential, voice in (
+            ("qwen3.5-omni-plus", "dashscope_credential", "Tina"),
+            ("gpt-audio-mini", "openai_credential", "alloy"),
+        ):
+            for selected_voice in (None, voice):
+                params = {"voice": selected_voice} if selected_voice else {}
+                with self.subTest(model=name, params=params):
+                    model = await self._build_model(params, name, credential)
+                    with patch.object(
+                        model.client.chat.completions,
+                        "create",
+                        new_callable=AsyncMock,
+                    ) as create:
+                        await model([])
+                    expected_request: dict = {
+                        "model": name,
+                        "messages": [],
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    }
+                    if credential == "dashscope_credential":
+                        expected_request["extra_body"] = {}
+                    if selected_voice is not None:
+                        expected_request["audio"] = {
+                            "voice": selected_voice,
+                            "format": "pcm16",
+                        }
+                        expected_request["modalities"] = ["text", "audio"]
+                    create.assert_awaited_once_with(**expected_request)
 
     async def test_explicit_values_override_card_defaults(self) -> None:
         """Users can disable thinking and omit summaries explicitly."""
@@ -294,8 +333,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
             {"thinking_mode": "disabled", "thinking_display": "omitted"},
         )
 
-        self.assertEqual("disabled", model.parameters.thinking_mode)
-        self.assertEqual("omitted", model.parameters.thinking_display)
+        self.assertEqual(
+            {"thinking_mode": "disabled", "thinking_display": "omitted"},
+            model.parameters.model_dump(exclude_unset=True),
+        )
 
     async def test_explicit_null_overrides_card_defaults(self) -> None:
         """A configured null is not treated as an omitted parameter."""
@@ -303,8 +344,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
             {"thinking_mode": None, "thinking_display": None},
         )
 
-        self.assertIsNone(model.parameters.thinking_mode)
-        self.assertIsNone(model.parameters.thinking_display)
+        self.assertEqual(
+            {"thinking_mode": None, "thinking_display": None},
+            model.parameters.model_dump(exclude_unset=True),
+        )
 
     async def test_falsy_defaults_are_applied_without_mutating_the_card(
         self,
@@ -335,9 +378,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
                 credential_type="deepseek_credential",
             )
 
-        self.assertEqual(0, model.parameters.temperature)
-        self.assertFalse(model.parameters.thinking_enable)
-        self.assertIsNone(model.parameters.max_tokens)
+        self.assertEqual(
+            {"temperature": 0, "thinking_enable": False},
+            model.parameters.model_dump(exclude_unset=True),
+        )
         self.assertEqual(overrides, card.parameters_overrides)
 
     async def test_unknown_model_preserves_explicit_parameters(self) -> None:
@@ -347,8 +391,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
             model_name="custom-model",
         )
 
-        self.assertEqual(1024, model.parameters.max_tokens)
-        self.assertIsNone(model.parameters.thinking_mode)
+        self.assertEqual(
+            {"max_tokens": 1024},
+            model.parameters.model_dump(exclude_unset=True),
+        )
         self.assertEqual(200000, model.context_size)
 
     async def test_card_lookup_failure_keeps_provider_defaults(self) -> None:
@@ -364,7 +410,10 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
                 credential_type="deepseek_credential",
             )
 
-        self.assertEqual(0, model.parameters.temperature)
+        self.assertEqual(
+            {"temperature": 0},
+            model.parameters.model_dump(exclude_unset=True),
+        )
         self.assertEqual(65536, model.context_size)
 
     async def test_card_defaults_are_validated_as_provider_parameters(

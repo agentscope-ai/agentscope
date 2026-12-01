@@ -22,7 +22,6 @@ parameter_overrides:
     hidden: true
   # Source: https://platform.openai.com/docs/guides/text-to-speech
   voice:
-    default: alloy
     enum:
       - alloy
       - echo

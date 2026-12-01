@@ -28,7 +28,6 @@ parameter_overrides:
     maximum: 65536
   # Source: https://help.aliyun.com/zh/model-studio/omni-voice-list
   voice:
-    default: Tina
     enum:
       - Tina
       - Cherry
