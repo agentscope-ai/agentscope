@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Test the goal pipeline."""
+# pylint: disable=too-many-public-methods
 import json
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator

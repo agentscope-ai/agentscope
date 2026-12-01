@@ -52,6 +52,14 @@ class _VerificationResult(BaseModel):
     )
 
 
+_VerifierInstruction = (
+    Msg
+    | UserConfirmResultEvent
+    | UserInterruptEvent
+    | ExternalExecutionResultEvent
+)
+
+
 class GoalPipeline:
     """The goal pipeline class that run an executor and verifier in a loop
     until the goal is achieved."""
@@ -129,6 +137,18 @@ class GoalPipeline:
                 TextBlock(text="</goal></system-reminder>"),
             ],
         )
+
+    def _next_verifier_retry_instruction(
+        self,
+        instruction: _VerifierInstruction,
+    ) -> _VerifierInstruction:
+        """Replace a consumed HITL event with a retry reminder."""
+        if isinstance(
+            instruction,
+            (UserConfirmResultEvent, ExternalExecutionResultEvent),
+        ):
+            return self._verifier_retry_instruction()
+        return instruction
 
     async def reply_stream(
         self,
@@ -330,14 +350,9 @@ class GoalPipeline:
                     # A HITL resumption event is consumed on the first call;
                     # replaying it fails because the verifier is no longer
                     # parked.
-                    if isinstance(
+                    instruction = self._next_verifier_retry_instruction(
                         instruction,
-                        (
-                            UserConfirmResultEvent,
-                            ExternalExecutionResultEvent,
-                        ),
-                    ):
-                        instruction = self._verifier_retry_instruction()
+                    )
                     continue
                 if final_msg.structured_output is None:
                     self._verifier_retries += 1
