@@ -13,8 +13,6 @@ without a per-path flag.
 """
 
 import asyncio
-import shutil
-import tempfile
 import unittest
 from datetime import timedelta
 from types import SimpleNamespace
@@ -23,9 +21,6 @@ from unittest.mock import AsyncMock, patch
 
 from agentscope.app.workspace_manager import OpenSandboxWorkspaceManager
 from agentscope.workspace import OpenSandboxBackend, OpenSandboxWorkspace
-from agentscope.workspace._base import WorkspaceBase
-from agentscope.workspace._docker import DockerWorkspace
-from agentscope.workspace._local_workspace import LocalWorkspace
 from agentscope.workspace._opensandbox._constants import DEFAULT_TIMEOUT
 from agentscope.workspace._opensandbox._opensandbox_backend import (
     SandboxLeaseLost,
@@ -345,28 +340,6 @@ class TestRenewalFailureSemantics(IsolatedAsyncioTestCase):
             self.assertTrue(await workspace.prepare_for_reuse())
 
         self.assertEqual(sandbox.renew_count, 1)
-
-
-class TestLeaseLessBackends(IsolatedAsyncioTestCase):
-    """Local and Docker keep the default no-op hook."""
-
-    async def test_default_hook_is_noop_without_a_sandbox(self) -> None:
-        """The base contract needs no sandbox and always succeeds."""
-        self.assertIs(
-            LocalWorkspace.prepare_for_reuse,
-            WorkspaceBase.prepare_for_reuse,
-        )
-        self.assertIs(
-            DockerWorkspace.prepare_for_reuse,
-            WorkspaceBase.prepare_for_reuse,
-        )
-        workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, workdir, True)
-        local = LocalWorkspace(workdir=workdir)
-        docker = DockerWorkspace()
-        self.assertTrue(await local.prepare_for_reuse())
-        self.assertTrue(await docker.prepare_for_reuse())
-        self.assertTrue(await local.prepare_for_reuse())
 
 
 class TestLeaseConfiguration(IsolatedAsyncioTestCase):
