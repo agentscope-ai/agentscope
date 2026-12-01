@@ -137,9 +137,7 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             return False
 
         for collection in (
-            record.data.version_collection_name
-            if record.data.owns_version_collection
-            else None,
+            record.data.version_collection_name,
             record.data.collection_name,
         ):
             if collection and await self._vector_store.has_collection(
@@ -220,5 +218,4 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             self._storage,
             user_id,
             knowledge_base_id,
-            self.message_bus,
         )

@@ -1241,8 +1241,13 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
     async def test_pending_reindex_query_and_document_batch(self) -> None:
         """JSON batch markers survive SQL writes and status transitions."""
         kb = _kb_record("user-1")
-        kb.data.reindex_id = "batch-1"
         kb.data.reindex_pending = True
+        with self.assertRaisesRegex(ValueError, "batch ID"):
+            await self.storage.upsert_knowledge_base("user-1", kb)
+        self.assertIsNone(
+            await self.storage.get_knowledge_base("user-1", kb.id),
+        )
+        kb.data.reindex_id = "batch-1"
         kb.data.chunker_config = ChunkerConfig(
             type="custom",
             parameters={"units": "2 tokens"},
@@ -1258,8 +1263,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                     "reindex_id",
                     "reindex_pending",
                     "version_collection_name",
-                    "owns_version_collection",
-                    "retired_vector_aliases",
                 },
             ),
         }
@@ -1418,8 +1421,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             ),
         )
         for token, expected in (
-            ("worker-B", ("pending", False, "legacy")),
-            ("worker-A", ("ready", True, "migrated")),
+            ("worker-B", ("pending", False)),
+            ("worker-A", ("ready", True)),
         ):
             await self.storage.update_knowledge_document_status(
                 "user-1",
@@ -1428,7 +1431,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 "ready",
                 expected_lease_token=token,
                 alternate_index=True,
-                migrate_vector_slot=True,
             )
             row = await self.storage.get_knowledge_document(
                 "user-1",
@@ -1436,7 +1438,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 doc.id,
             )
             self.assertEqual(
-                (row.status, row.data.alternate_index, row.data.slot_layout),
+                (row.status, row.data.alternate_index),
                 expected,
             )
 
@@ -1476,7 +1478,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         kb = _kb_record(owner)
         await self.storage.upsert_knowledge_base(owner, kb)
         doc = _kd_record(owner, kb.id)
-        doc.data.begin_reindex("batch")
+        doc.data.reindex_id = "batch"
         await self.storage.upsert_knowledge_document(owner, doc)
         key = (owner, kb.id, doc.id)
         now = datetime.now(timezone.utc)
@@ -1585,10 +1587,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         kb = _kb_record("user-1")
         legacy_payload = {"data": kb.data.model_dump(mode="json")}
         legacy_payload["data"].pop("version_collection_name")
-        legacy_payload["data"].pop("owns_version_collection")
         legacy_payload["data"]["name"] = "renamed"
         kb.data.version_collection_name = "companion"
-        kb.data.owns_version_collection = True
         await self.storage.upsert_knowledge_base(kb.user_id, kb)
         async with self.storage._session() as sess:
             await sess.execute(
@@ -1599,12 +1599,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             await sess.commit()
         record = await self.storage.get_knowledge_base(kb.user_id, kb.id)
         self.assertEqual(
-            (
-                record.data.name,
-                record.data.version_collection_name,
-                record.data.owns_version_collection,
-            ),
-            ("renamed", "companion", True),
+            (record.data.name, record.data.version_collection_name),
+            ("renamed", "companion"),
         )
 
     async def test_upsert_leased_document(self) -> None:
@@ -1655,8 +1651,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                     "reindex_id": None,
                     "pending_since": None,
                     "alternate_index": False,
-                    "slot_layout": "legacy",
-                    "legacy_alias_published": False,
                     "requires_configured_chunker": False,
                 },
             },
@@ -2061,10 +2055,10 @@ class AsyncSQLAlchemyStorageAutoMigrateTest(IsolatedAsyncioTestCase):
 
 
 class KnowledgeIndexMigrationTest(TestCase):
-    """Exercise both KB backfills at the same revision boundary."""
+    """Upgrade the formal 0006 schema and preserve its knowledge bases."""
 
     def test_upgrade_and_downgrade_0007(self) -> None:
-        """Upgrading from 0006 protects the address and the pending batch."""
+        """Upgrading from 0006 creates empty binding and batch tables."""
         with ExitStack() as stack:
             directory = stack.enter_context(TemporaryDirectory())
             path = str(Path(directory) / "migration.db")
@@ -2080,17 +2074,16 @@ class KnowledgeIndexMigrationTest(TestCase):
             command.upgrade(config, previous)
             engine = sa.create_engine(url.set(drivername="sqlite"))
             stack.callback(engine.dispose)
-            chunker = {
-                "type": "approx_token",
-                "parameters": {"chunk_size": 8},
-            }
-            data = {
-                "version_collection_name": "alternate",
-                "owns_version_collection": True,
-                "reindex_id": "batch",
-                "reindex_pending": True,
-                "chunker_config": chunker,
-            }
+            data = _kb_record("owner").data.model_dump(
+                mode="json",
+                include={
+                    "name",
+                    "description",
+                    "embedding_model_config",
+                    "collection_name",
+                    "chunker_config",
+                },
+            )
             with engine.begin() as conn:
                 conn.execute(
                     sa.insert(KnowledgeBaseRow.__table__).values(
@@ -2106,13 +2099,22 @@ class KnowledgeIndexMigrationTest(TestCase):
             for _ in range(2):
                 command.upgrade(config, revision)
                 with engine.connect() as conn:
+                    columns = sa.inspect(conn).get_columns(bindings.name)
+                    self.assertEqual(
+                        [column["name"] for column in columns],
+                        ["knowledge_base_id", "collection_name"],
+                    )
+                    self.assertEqual(
+                        conn.scalar(sa.select(KnowledgeBaseRow.payload)),
+                        {"data": data},
+                    )
                     self.assertEqual(
                         conn.execute(sa.select(bindings)).all(),
-                        [("kb", "alternate", True)],
+                        [],
                     )
                     self.assertEqual(
                         conn.execute(sa.select(batches)).all(),
-                        [("kb", "batch", True, chunker)],
+                        [],
                     )
                 command.downgrade(config, previous)
                 tables = sa.inspect(engine).get_table_names()

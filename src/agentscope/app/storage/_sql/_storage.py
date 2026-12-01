@@ -26,7 +26,6 @@ from .._model._session import _origin_kwargs
 from .._model._knowledge_document import (
     REINDEX_LEASE,
     RESERVED_DEADLINE,
-    STRICT_UPLOAD_ATTEMPT,
     reindex_holder,
 )
 from .._model._session_list import SessionListItem
@@ -420,10 +419,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         {
                             "knowledge_base_id": record.id,
                             "collection_name": binding_name,
-                            "owned": record.data.owns_version_collection,
                         },
                         ["knowledge_base_id"],
-                        ("collection_name", "owned"),
+                        ("collection_name",),
                     ),
                 )
             if isinstance(record, KnowledgeBaseRecord):
@@ -2022,7 +2020,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
     ) -> None:
         """Write the dispatch target in the parent record's transaction."""
         data = record.data
-        if data.reindex_id or data.reindex_pending:
+        if data.reindex_id:
             config = data.chunker_config
             await session.execute(
                 self._upsert_stmt(
@@ -2056,6 +2054,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             raise ValueError(
                 "record.user_id does not match the given user_id.",
             )
+        record.data.pending_batch_id()
         await self._write_row(KnowledgeBaseRow, record)
         return record
 
@@ -2257,7 +2256,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         *,
         expected_lease_token: str | None = None,
         alternate_index: bool | None = None,
-        migrate_vector_slot: bool = False,
     ) -> None:
         """Update status and payload with an optional atomic token guard."""
         async with self._session() as sess:
@@ -2275,9 +2273,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             if chunk_count is not None:
                 record.data.chunk_count = chunk_count
             if alternate_index is not None:
-                record.data.publish_index(alternate_index)
-            if migrate_vector_slot:
-                record.data.slot_layout = "migrated"
+                record.data.alternate_index = alternate_index
             record.updated_at = _utcnow()
             new_row = _from_record(KnowledgeDocumentRow, record)
             statement = sa.update(KnowledgeDocumentRow).where(
@@ -2349,7 +2345,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         deadline = now + lease_ttl
         row = KnowledgeDocumentRow
 
-        strict_upload = STRICT_UPLOAD_ATTEMPT.get() == processing_node
         async with self._session() as sess:
             result = await sess.execute(
                 update(KnowledgeDocumentRow)
@@ -2362,11 +2357,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     sa.or_(
                         allow_reindex,
                         sa.and_(
-                            sa.or_(
-                                strict_upload,
-                                row.lease_expires_at.is_distinct_from(
-                                    RESERVED_DEADLINE,
-                                ),
+                            row.lease_expires_at.is_distinct_from(
+                                RESERVED_DEADLINE,
                             ),
                             row.payload["data"]["reindex_id"]
                             .as_string()
@@ -2378,7 +2370,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         KnowledgeDocumentRow.lease_expires_at.is_(None),
                         KnowledgeDocumentRow.lease_expires_at < now,
                         sa.and_(
-                            allow_reindex or strict_upload,
+                            allow_reindex,
                             row.lease_expires_at == RESERVED_DEADLINE,
                             row.processing_node < reindex_holder(now, ""),
                         ),

@@ -33,6 +33,7 @@ from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
 from agentscope.app.rag.knowledge_base_manager._vector_slots import (
+    allocate_version_collection,
     version_knowledge,
 )
 from agentscope.app.storage import (
@@ -127,6 +128,18 @@ class _KnowledgeBaseServiceTestCase(IsolatedAsyncioTestCase):
         await self._redis.aclose()
         self._temporary_directory.cleanup()
 
+    async def _allocate_companion(
+        self,
+        primary: KnowledgeBase,
+    ) -> KnowledgeBase:
+        """Allocate the same private collection used by a rebuild."""
+        kb = await self._storage.get_knowledge_base(
+            "user-1",
+            self._knowledge_base_id,
+        )
+        name = await allocate_version_collection(primary, self._storage, kb)
+        return version_knowledge(primary, name)
+
     async def _store_document(
         self,
         document_id: str,
@@ -155,16 +168,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
     """Verify configuration persistence and reindex dispatch semantics."""
 
     # pylint: disable=too-many-public-methods
-
-    async def _record_existing_companion(self, name: str) -> None:
-        """Describe a companion already allocated by a previous worker."""
-        kb = await self._storage.get_knowledge_base(
-            "user-1",
-            self._knowledge_base_id,
-        )
-        kb.data.version_collection_name = name
-        kb.data.owns_version_collection = True
-        await self._storage.upsert_knowledge_base("user-1", kb)
 
     async def test_service_honors_collection_manager_read_override(
         self,
@@ -292,7 +295,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "unpublished",
             "ready",
             alternate_index=True,
-            migrate_vector_slot=True,
         )
         with patch.object(
             self._manager,
@@ -368,7 +370,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
         new = old.model_copy(update={"content": TextBlock(text="new")})
         await selected.insert_document([old], "note")
-        await version_knowledge(selected).insert_document([new], "note")
+        versions = await self._allocate_companion(selected)
+        await versions.insert_document([new], "note")
         await self._store_document("note", "ready")
         await self._storage.update_knowledge_document_status(
             owner,
@@ -376,7 +379,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "note",
             "ready",
             alternate_index=True,
-            migrate_vector_slot=True,
         )
         with patch.object(
             self._manager,
@@ -418,7 +420,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         new = old.model_copy(update={"content": TextBlock(text="published")})
         await raw.insert_document([new], "sdk")
         await raw.insert_document([old], "note")
-        await version_knowledge(raw).insert_document([new], "note")
+        versions = await self._allocate_companion(raw)
+        await versions.insert_document([new], "note")
         await self._store_document("note", "ready")
         await self._storage.update_knowledge_document_status(
             owner,
@@ -426,7 +429,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "note",
             "ready",
             alternate_index=True,
-            migrate_vector_slot=True,
         )
         expected = [
             VectorSearchResult(document_id=key, chunk=new, score=1)
@@ -521,7 +523,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             raw.collection,
             {"tenant": owner},
         )
-        versions = version_knowledge(selected)
+        versions = await self._allocate_companion(selected)
         query_filter = {"topic": "selected"}
 
         async def custom(queries: list, top_k: int) -> list:
@@ -565,7 +567,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 key,
                 "ready",
                 alternate_index=True,
-                migrate_vector_slot=True,
             )
             return hits
 
@@ -685,7 +686,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 raw.collection,
                 {"tenant": owner},
             )
-            versions = version_knowledge(plain)
+            versions = await self._allocate_companion(plain)
             await plain.ensure_collection()
 
             def record(
@@ -728,7 +729,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                             key,
                             "ready",
                             alternate_index=True,
-                            migrate_vector_slot=True,
                         )
                 for handle, winner in (
                     (plain, other),
@@ -831,7 +831,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 raw.collection,
                 {"tenant": owner},
             )
-            versions = version_knowledge(selected)
+            versions = await self._allocate_companion(selected)
             await selected.ensure_collection()
             rows = [record("a", 10), record("b", 9), record("c", 8)]
             await store.insert(
@@ -867,7 +867,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                             new.document_id,
                             "ready",
                             alternate_index=True,
-                            migrate_vector_slot=True,
                         )
                         rows = [
                             r for r in rows if r.document_id != new.document_id
@@ -1002,7 +1001,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 store,
                 raw.collection,
             )
-            versions = version_knowledge(selected)
+            versions = await self._allocate_companion(selected)
             await selected.ensure_collection()
             rows = [row(i, i + 1) for i in range(8)]
             await store.insert(selected.collection, rows)
@@ -1102,7 +1101,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                         record.document_id,
                         "ready",
                         alternate_index=True,
-                        migrate_vector_slot=True,
                     )
                 with self.subTest(stage="partial"):
                     await check_page(2)
@@ -1217,7 +1215,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                             "3",
                             "ready",
                             alternate_index=True,
-                            migrate_vector_slot=True,
                         )
                     return await native_query(
                         client,
@@ -1308,7 +1305,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     metadata_filter={},
                 )
 
-        versions = version_knowledge(raw)
+        versions = await self._allocate_companion(raw)
         published = []
         for key, count in (("changed.txt", 2), ("keep.txt", 1)):
             await self._store_document(key, "ready")
@@ -1332,7 +1329,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 key,
                 "ready",
                 alternate_index=True,
-                migrate_vector_slot=True,
             )
             published.extend(
                 VectorSearchResult(document_id=key, chunk=c, score=1)
@@ -1513,8 +1509,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual(without_revision, hits)
         self.assertEqual({tuple(v) for v in vectors}, {(99.0,)})
 
-    async def test_default_search_probes_missing_companion_once(self) -> None:
-        """One candidate window needs only one companion lookup."""
+    async def test_default_search_skips_unbound_companion(self) -> None:
+        """An unbound KB only checks its primary collection."""
         owner, kb = "user-1", self._knowledge_base_id
         await self._store_document("doc", "ready")
         primary = await self._manager.get_write_knowledge(owner, kb)
@@ -1540,8 +1536,12 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual([h.document_id for h in hits], ["doc"])
         lookup.assert_awaited_once_with(owner, kb)
         self.assertEqual(
-            exists.await_args_list.count(call(reader._versions.collection)),
-            1,
+            [
+                a
+                for a in exists.await_args_list
+                if a != call(primary.collection)
+            ],
+            [],
         )
 
     async def test_stable_search_and_listing_storage_calls(self) -> None:
@@ -1647,7 +1647,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         owner, kb, key = "user-1", self._knowledge_base_id, "doc"
         await self._store_document(key, "ready")
         row = await self._storage.get_knowledge_document(owner, kb, key)
-        row.data.slot_layout = "isolated"
         await self._storage.upsert_knowledge_document(owner, row)
         reader = await self._manager.get_published_knowledge(owner, kb)
         old = Chunk(
@@ -1657,12 +1656,13 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             total_chunks=1,
         )
         await reader._primary.insert_document([old], key)
-        await reader._versions.insert_document(
+        await self._allocate_companion(reader._primary)
+        versions = await reader._resolve_versions()
+        await versions.insert_document(
             [old.model_copy(update={"source": "B"})],
             key,
         )
-        read = reader._versions.list_documents
-        await self._record_existing_companion(reader._versions.collection)
+        read = versions.list_documents
 
         async def publish_after_read() -> list:
             docs = await read()
@@ -1676,7 +1676,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             return docs
 
         with patch.object(
-            reader._versions,
+            versions,
             "list_documents",
             publish_after_read,
         ):
@@ -1700,7 +1700,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             return docs
 
         with patch.object(
-            reader._versions,
+            versions,
             "list_documents",
             expire_after_read,
         ):
@@ -1771,7 +1771,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         owner, kb, key = "user-1", self._knowledge_base_id, "doc"
         await self._store_document(key, "ready")
         row = await self._storage.get_knowledge_document(owner, kb, key)
-        row.data.slot_layout = "isolated"
         row.data.alternate_index = True
         await self._storage.upsert_knowledge_document(owner, row)
         primary = await self._manager.get_write_knowledge(owner, kb)
@@ -1792,7 +1791,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             total_chunks=1,
         )
         await primary.insert_document(old, key)
-        await version_knowledge(primary).insert_document([new], key)
+        versions = await self._allocate_companion(primary)
+        await versions.insert_document([new], key)
         self.assertEqual([h.chunk for h in await reader.search(["q"])], [new])
         candidates = reader._candidates
         delete = primary.vector_store.delete
@@ -1844,7 +1844,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         owner, kb, key = "user-1", self._knowledge_base_id, "doc"
         await self._store_document(key, "ready")
         row = await self._storage.get_knowledge_document(owner, kb, key)
-        row.data.slot_layout = "isolated"
         row.data.alternate_index = True
         await self._storage.upsert_knowledge_document(owner, row)
         primary = await self._manager.get_write_knowledge(owner, kb)
@@ -1856,7 +1855,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             total_chunks=1,
         )
         await primary.insert_document([old], key)
-        await version_knowledge(primary).insert_document(
+        versions = await self._allocate_companion(primary)
+        await versions.insert_document(
             [old.model_copy(update={"source": "new"})],
             key,
         )
@@ -1887,186 +1887,58 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             (True, [sdk], [sdk]),
         )
 
-    async def test_expired_unknown_tilde_alias_is_quarantined(self) -> None:
-        """An expired old row has no evidence authorizing its primary alias."""
-        owner, kb, key = "user-1", self._knowledge_base_id, "legacy"
-        alias = f"~{key}"
+    async def test_expired_upload_preserves_independent_sdk_id(self) -> None:
+        """A main-era per-KB index reserves only the exact expired ID."""
+        owner, kb = "user-1", self._knowledge_base_id
         primary = await self._manager.get_write_knowledge(owner, kb)
-        old = Chunk(
-            content=TextBlock(text="expired"),
-            source="upload",
-            chunk_index=0,
-            total_chunks=1,
-        )
-        await primary.insert_document([old], alias)
-        # Only the old per-KB index survives. The old sweeper may already
-        # have removed the global entry, and an earlier migration may have run.
-        await self._redis.sadd(
-            self._storage._document_index_key(owner, kb),
-            key,
-        )
-        global_index = self._storage.key_config.knowledge_document_global_index
-        await self._redis.set(f"{global_index}:legacy_aliases_indexed", "1")
-        async with RedisStorage(
-            connection_pool=self._redis.connection_pool,
-            key_ttl=60,
-        ) as upgraded:
-            manager = _FakeKbManager(
-                storage=upgraded,
-                vector_store=primary.vector_store,
-            )
-            reader = await manager.get_published_knowledge(owner, kb)
-            versions = version_knowledge(primary)
-            for companion_exists in (False, True):
-                with self.subTest(companion_exists=companion_exists):
-                    if companion_exists:
-                        await versions.ensure_collection()
-                    self.assertEqual(
-                        (
-                            await reader.search(["q"]),
-                            await reader.list_documents(),
-                            await reader.list_chunks(alias),
-                            await primary.list_chunks(alias),
-                            await primary.vector_store.has_collection(
-                                versions.collection,
-                            ),
-                        ),
-                        ([], [], [], [old], companion_exists),
-                    )
-
-    async def test_upgrade_retains_primary_sdk_layout_after_expiry(
-        self,
-    ) -> None:
-        """A live isolated layout preserves its primary SDK tilde ID."""
-        owner, kb, key = "user-1", self._knowledge_base_id, "doc"
-        self._storage.key_ttl = 60
-        await self._store_document(key, "ready")
-        doc = await self._storage.get_knowledge_document(owner, kb, key)
-        doc.data.slot_layout = "isolated"
-        await self._storage.upsert_knowledge_document(owner, doc)
-        await self._redis.delete(self._storage._primary_sdk_index(owner, kb))
-        primary = await self._manager.get_write_knowledge(owner, kb)
-        sdk = Chunk(
-            content=TextBlock(text="SDK"),
+        chunk = Chunk(
+            content=TextBlock(text="sdk"),
             source="sdk",
             chunk_index=0,
             total_chunks=1,
         )
-        alias = f"~{key}"
-        await primary.insert_document([sdk], alias)
-        async with RedisStorage(
-            connection_pool=self._redis.connection_pool,
-        ) as upgraded:
-            manager = _FakeKbManager(
-                storage=upgraded,
-                vector_store=primary.vector_store,
-            )
-            reader = await manager.get_published_knowledge(owner, kb)
-            await self._redis.expire(
-                self._storage._document_key(owner, kb, key),
-                0,
-            )
-            self.assertEqual(
-                (
-                    [hit.chunk for hit in await reader.search(["q"])],
-                    await reader.list_documents(),
-                    await reader.list_chunks(alias),
-                ),
-                (
-                    [sdk],
-                    [
-                        DocumentSummary(
-                            document_id=alias,
-                            source="sdk",
-                            chunk_count=1,
-                        ),
-                    ],
-                    [sdk],
-                ),
-            )
-
-    async def test_expired_legacy_alias_preserves_sdk_shadow(self) -> None:
-        """Backfill a live pre-upgrade record before its TTL elapses."""
-        await self._check_legacy_alias_upgrade(expire_first=False)
-
-    async def test_upgrade_after_legacy_alias_expired(self) -> None:
-        """Recover the companion SDK copy when the upload row is gone."""
-        await self._check_legacy_alias_upgrade(expire_first=True)
-
-    async def _check_legacy_alias_upgrade(self, expire_first: bool) -> None:
-        """Exercise both orders of expiration and migration."""
-        owner, kb, key = "user-1", self._knowledge_base_id, "legacy"
-        self._storage.key_ttl = 60
-        await self._store_document(key, "ready")
-        await self._storage.update_knowledge_document_status(
-            owner,
-            kb,
-            key,
-            "ready",
-            alternate_index=True,
+        for key in ("id", "~id"):
+            await primary.insert_document([chunk], key)
+        await self._redis.sadd(
+            self._storage._document_index_key(owner, kb),
+            "id",
         )
-        primary = await self._manager.get_write_knowledge(owner, kb)
-        reader = await self._manager.get_published_knowledge(owner, kb)
-        old = Chunk(
-            content=TextBlock(text="upload"),
-            source="old",
-            chunk_index=0,
-            total_chunks=1,
-        )
-        sdk = old.model_copy(
-            update={"content": TextBlock(text="SDK"), "source": "sdk"},
-        )
-        alias = f"~{key}"
-        await primary.insert_document([old], alias)
-        await reader.insert_document([sdk], alias)
-        self.assertEqual(await reader.list_chunks(key), [old])
-        await self._redis.delete(self._storage._primary_sdk_index(owner, kb))
-        record_key = self._storage._document_key(owner, kb, key)
-        if expire_first:
-            await self._redis.expire(record_key, 0)
-        async with RedisStorage(
-            connection_pool=self._redis.connection_pool,
-            key_ttl=60,
-        ) as upgraded:
-            manager = _FakeKbManager(
-                storage=upgraded,
-                vector_store=primary.vector_store,
-            )
-            reader = await manager.get_published_knowledge(owner, kb)
-            if not expire_first:
-                await self._redis.expire(record_key, 0)
-            self.assertEqual(
-                (
-                    [
-                        (h.document_id, h.chunk.content.text)
-                        for h in await reader.search(["query"])
-                    ],
-                    [
-                        (d.document_id, d.source)
-                        for d in await reader.list_documents()
-                    ],
-                    await reader.list_chunks(key),
-                    await reader.list_chunks(alias),
-                ),
-                ([(alias, "SDK")], [(alias, "sdk")], [], [sdk]),
-            )
-            await reader.delete_document(alias)
-            self.assertEqual(
-                (await reader.list_chunks(alias), await reader.search(["q"])),
-                ([], []),
-            )
-            await upgraded.delete_knowledge_base(owner, kb)
-            self.assertEqual(
-                await upgraded.get_knowledge_vector_ownership(owner, kb, None),
-                (set(), set()),
-            )
+        with (
+            patch("redis.asyncio.Redis.scan_iter") as scan,
+            patch("redis.asyncio.Redis.sscan") as sscan,
+        ):
+            async with RedisStorage(
+                connection_pool=self._redis.connection_pool,
+            ) as upgraded:
+                manager = _FakeKbManager(
+                    storage=upgraded,
+                    vector_store=primary.vector_store,
+                )
+                reader = await manager.get_published_knowledge(owner, kb)
+                self.assertEqual(
+                    (
+                        await reader.list_chunks("id"),
+                        await reader.list_chunks("~id"),
+                        [
+                            doc.document_id
+                            for doc in await reader.list_documents()
+                        ],
+                        [
+                            hit.document_id
+                            for hit in await reader.search(["sdk"])
+                        ],
+                    ),
+                    ([], [chunk], ["~id"], ["~id"]),
+                )
+            scan.assert_not_called()
+            sscan.assert_not_called()
 
     async def test_page_and_total_follow_the_same_publication(self) -> None:
         """Both populated and empty pages follow a switch between reads."""
         owner, kb = "user-1", self._knowledge_base_id
         reader = await self._manager.get_published_knowledge(owner, kb)
         primary = await self._manager.get_write_knowledge(owner, kb)
-        target = version_knowledge(primary)
+        target = await self._allocate_companion(primary)
         chunk = Chunk(
             content=TextBlock(text="new"),
             source="note",
@@ -2095,7 +1967,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     kb,
                     "doc",
                 )
-                row.data.begin_reindex("batch")
+                row.data.reindex_id = "batch"
                 row.data.chunk_count = 4
                 await self._storage.upsert_knowledge_document(owner, row)
                 with patch.object(
@@ -2140,6 +2012,26 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ("new", "edited"),
         )
 
+    async def test_rebuild_checks_capabilities_without_enumerating(
+        self,
+    ) -> None:
+        """Only the sweeper enumerates other KBs' unfinished batches."""
+        owner, kb = "user-1", self._knowledge_base_id
+        await self._store_document("doc", "ready")
+        with patch.object(
+            self._storage,
+            "list_pending_knowledge_base_reindexes",
+            wraps=self._storage.list_pending_knowledge_base_reindexes,
+        ) as scan:
+            await self._service.update_knowledge_base(
+                owner,
+                kb,
+                chunker_config=ChunkerConfig(type="alternate_approx_token"),
+            )
+            scan.assert_not_awaited()
+            await IndexSweeper(self._storage, self._bus)._sweep_once()
+            scan.assert_awaited_once()
+
     async def test_rebuild_requires_batch_recovery_before_save(self) -> None:
         """An unsupported scanner must not strand a saved reindex batch."""
         owner, kb = "user-1", self._knowledge_base_id
@@ -2153,10 +2045,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 kb,
                 chunker_config=ChunkerConfig(type="alternate_approx_token"),
             )
-            self.assertEqual(
-                (before.data.reindex_id, before.data.reindex_pending),
-                (None, False),
-            )
+            self.assertIsNotNone(before.data.reindex_id)
+            self.assertFalse(before.data.reindex_pending)
             await self._store_document("doc", "ready")
             docs = await self._storage.list_knowledge_documents(owner, kb)
             with self.assertRaises(HTTPException) as error:
@@ -2212,10 +2102,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     parameters={"chunk_size": 128, "overlap": 16},
                 ),
             )
-            self.assertEqual(
-                (updated.data.reindex_id, updated.data.reindex_pending),
-                (None, False),
-            )
+            self.assertIsNotNone(updated.data.reindex_id)
+            self.assertFalse(updated.data.reindex_pending)
             worker = IndexWorker(
                 self._storage,
                 self._service._blob_store,
@@ -2300,6 +2188,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             )
             for queue in (
                 MessageBusKeys.index_tasks_queue(),
+                MessageBusKeys.configured_uploads_queue(),
                 MessageBusKeys.reindex_tasks_queue(),
             ):
                 self.assertEqual(await self._bus.queue_drain(queue), [])
@@ -2336,13 +2225,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await writer.delete_document("doc")
             return await search_excluding(*args, **kwargs)
 
-        for layout, top_k in (
-            ("legacy", 1),
-            ("legacy", 2),
-            ("isolated", 1),
-            ("isolated", 2),
-        ):
-            with self.subTest(layout=layout, top_k=top_k):
+        target = await self._allocate_companion(writer)
+        for top_k in (1, 2):
+            with self.subTest(top_k=top_k):
                 await writer.delete_document("other")
                 await writer.insert_document([chunk], "other")
                 await self._store_document("doc", "ready")
@@ -2351,18 +2236,11 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     kb,
                     "doc",
                 )
-                row.data.reindex_id = "legacy-batch"
-                row.data.slot_layout = layout
+                row.data.reindex_id = "batch"
                 await self._storage.upsert_knowledge_document(owner, row)
-                await writer.delete_document("~doc")
-                target, key = (
-                    (writer, "~doc")
-                    if layout == "legacy"
-                    else (version_knowledge(writer), "doc")
-                )
-                await target.delete_document(key)
+                await target.delete_document("doc")
                 await writer.insert_document([chunk], "doc")
-                await target.insert_document([chunk], key)
+                await target.insert_document([chunk], "doc")
                 with patch.object(
                     store,
                     "search",
@@ -2382,7 +2260,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """Refresh a destination window that predates publication."""
         owner, kb = "user-1", self._knowledge_base_id
         primary = await self._manager.get_write_knowledge(owner, kb)
-        versions = version_knowledge(primary)
+        versions = await self._allocate_companion(primary)
         reader = await self._manager.get_published_knowledge(owner, kb)
         chunk = Chunk(
             content=TextBlock(text="note"),
@@ -2393,7 +2271,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         for key, alternate in (("best", False), ("other", True)):
             await self._store_document(key, "ready")
             row = await self._storage.get_knowledge_document(owner, kb, key)
-            row.data.slot_layout = "isolated"
             row.data.alternate_index = alternate
             await self._storage.upsert_knowledge_document(owner, row)
             handle = versions if alternate else primary
@@ -2435,12 +2312,11 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """A cached hit for A cannot represent C at the same rank."""
         owner, kb = "user-1", self._knowledge_base_id
         primary = await self._manager.get_write_knowledge(owner, kb)
-        versions = version_knowledge(primary)
+        versions = await self._allocate_companion(primary)
         reader = await self._manager.get_published_knowledge(owner, kb)
         await self._store_document("doc", "ready")
         row = await self._storage.get_knowledge_document(owner, kb, "doc")
-        row.data.begin_reindex("batch-C")
-        await self._record_existing_companion(versions.collection)
+        row.data.reindex_id = "batch-C"
         await self._storage.upsert_knowledge_document(owner, row)
 
         async def write(handle: Any, text: str) -> None:
@@ -2567,7 +2443,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         owner, kb = "user-1", self._knowledge_base_id
         reader = await self._manager.get_published_knowledge(owner, kb)
         primary = reader._primary
-        companion = version_knowledge(primary)
+        companion = await self._allocate_companion(primary)
 
         def chunks(texts: list[str]) -> list[Chunk]:
             return [
@@ -2588,7 +2464,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 kb,
                 key,
             )
-            row.data.slot_layout = "isolated"
             await self._storage.upsert_knowledge_document(owner, row)
             initial, final = chunks(old), chunks(new)
             await primary.delete_document(key)
@@ -2603,8 +2478,8 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                         ("B", companion),
                         ("C", primary),
                     ):
-                        row.data.begin_reindex(batch)
-                        row.data.publish_index(target is companion)
+                        row.data.reindex_id = batch
+                        row.data.alternate_index = target is companion
                         await target.delete_document(key)
                         await target.insert_document(final, key)
                         await self._storage.upsert_knowledge_document(
@@ -3090,9 +2965,10 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 parameters={"chunk_size": 64, "overlap": 0},
             ),
         )
-        target = store._col(version_knowledge(reader).collection)
+        target = store._col(
+            (await self._allocate_companion(reader)).collection,
+        )
         target.search_snapshot = {}
-        await self._record_existing_companion(target._name)
         generations = []
         write = target.bulk_write
 
@@ -3201,7 +3077,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """An equally scoring retired copy cannot displace the active hit."""
         owner, kb = "user-1", self._knowledge_base_id
         primary = await self._manager.get_write_knowledge(owner, kb)
-        versions = version_knowledge(primary)
+        versions = await self._allocate_companion(primary)
         reader = await self._manager.get_published_knowledge(owner, kb)
         sdk = Chunk(
             content=TextBlock(text="SDK"),
@@ -3214,7 +3090,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             key = f"doc-{index}"
             await self._store_document(key, "ready")
             row = await self._storage.get_knowledge_document(owner, kb, key)
-            row.data.slot_layout = "isolated"
             row.data.alternate_index = True
             await self._storage.upsert_knowledge_document(owner, row)
             chunk = Chunk(
@@ -3225,7 +3100,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             )
             await primary.insert_document([chunk], key)
             await versions.insert_document([chunk], key)
-        await self._record_existing_companion(versions.collection)
         store = primary.vector_store
         with patch.object(
             store,
@@ -3339,99 +3213,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         manager = CollectionPerKbManager(self._storage, reader.vector_store)
         self.assertTrue(await manager.delete_knowledge_base(owner, kb))
         self.assertEqual(reader.vector_store._collections, {})
-
-    async def test_legacy_published_alias_and_sdk_shadow(self) -> None:
-        """Keep an old published slot readable alongside an SDK document."""
-        owner, kb = "user-1", self._knowledge_base_id
-        writer = await self._manager.get_write_knowledge(owner, kb)
-        reader = await self._manager.get_published_knowledge(owner, kb)
-        await self._store_document("doc", "ready")
-        row = await self._storage.get_knowledge_document(owner, kb, "doc")
-        row.data.alternate_index = True
-        row.data.reindex_id = "old-batch"
-        row.data.blob_uri = await self._service._blob_store.write_stream(
-            key="doc",
-            stream=BytesIO(b"updated"),
-        )
-        await self._storage.upsert_knowledge_document(owner, row)
-        old = Chunk(
-            content=TextBlock(text="old"),
-            source="old",
-            chunk_index=0,
-            total_chunks=1,
-        )
-        sdk = old.model_copy(update={"content": TextBlock(text="SDK")})
-        await writer.insert_document([old], "~doc")
-        await reader.insert_document([sdk], "~doc")
-        self.assertEqual(await reader.list_chunks("doc"), [old])
-        self.assertEqual(await reader.list_chunks("~doc"), [sdk])
-        await reader.delete_document("~doc")
-        self.assertEqual(await reader.list_chunks("doc"), [old])
-        await reader.insert_document([sdk], "~doc")
-
-        worker = IndexWorker(
-            self._storage,
-            self._service._blob_store,
-            self._manager,
-            [TextParser()],
-            "worker",
-            message_bus=self._bus,
-        )
-        for size in (64, 32):
-            await self._service.update_knowledge_base(
-                owner,
-                kb,
-                chunker_config=ChunkerConfig(
-                    type="approx_token",
-                    parameters={"chunk_size": size, "overlap": 0},
-                ),
-            )
-            await worker.process(owner, kb, "doc")
-            self.assertEqual(
-                {
-                    h.document_id: h.chunk.content.text
-                    for h in await reader.search(["query"])
-                },
-                {"doc": "updated", "~doc": "SDK"},
-            )
-        await self._service.delete_document(owner, kb, "doc")
-        self.assertEqual(await writer.list_chunks("~doc"), [])
-        self.assertEqual(await reader.list_chunks("~doc"), [sdk])
-        self.assertEqual(
-            [d.document_id for d in await reader.list_documents()],
-            ["~doc"],
-        )
-        await reader.delete_document("~doc")
-        self.assertEqual(await reader.search(["query"]), [])
-
-    async def test_delete_legacy_alias_by_recorded_ownership(self) -> None:
-        """Only the upload's known primary alias is eligible for deletion."""
-        owner, kb = "user-1", self._knowledge_base_id
-        writer = await self._manager.get_write_knowledge(owner, kb)
-        reader = await self._manager.get_published_knowledge(owner, kb)
-        for layout in ("legacy", "migrated"):
-            key = layout
-            alias = f"~{key}"
-            await self._store_document(key, "ready")
-            row = await self._storage.get_knowledge_document(owner, kb, key)
-            row.data.slot_layout = layout
-            row.data.alternate_index = True
-            await self._storage.upsert_knowledge_document(owner, row)
-            old = Chunk(
-                content=TextBlock(text="old"),
-                source=key,
-                chunk_index=0,
-                total_chunks=1,
-            )
-            sdk = old.model_copy(update={"content": TextBlock(text="SDK")})
-            await writer.insert_document([old], alias)
-            await reader.insert_document([sdk], alias)
-            await self._service.delete_document(owner, kb, key)
-            self.assertEqual(await reader.list_chunks(alias), [sdk])
-            self.assertEqual(
-                await writer.list_chunks(alias),
-                [] if layout == "legacy" else [old],
-            )
 
     async def test_partial_replacement_keeps_both_documents_searchable(
         self,
@@ -3595,8 +3376,15 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             MessageBusKeys.index_tasks_queue(),
         )
 
-        self.assertEqual(updated.data.chunker_config, requested)
-        self.assertEqual(queued, [])
+        self.assertIsNotNone(updated.data.reindex_id)
+        self.assertEqual(
+            (
+                updated.data.chunker_config,
+                updated.data.reindex_pending,
+                queued,
+            ),
+            (requested, False, []),
+        )
 
     async def test_changed_chunker_resets_and_queues_terminal_documents(
         self,
@@ -4350,7 +4138,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 )
                 chunks = await self._manager._vector_store.list_chunks(
                     "kb_collection",
-                    final.data.vector_id(document.id),
+                    document.id,
                 )
                 self.assertEqual(
                     (
@@ -4416,6 +4204,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """Assert the complete dispatch payload and recovery marker."""
         queued = await self._bus.queue_drain(
             MessageBusKeys.index_tasks_queue(),
+        )
+        queued += await self._bus.queue_drain(
+            MessageBusKeys.configured_uploads_queue(),
         )
         queued += await self._bus.queue_drain(
             MessageBusKeys.reindex_tasks_queue(),
@@ -4665,30 +4456,50 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             [],
         )
 
-    async def test_recovery_without_batch_id_leaves_documents_alone(
+    async def test_recovery_reports_invalid_batch_and_continues(
         self,
     ) -> None:
-        """Clear an orphaned dispatch marker without resetting live rows."""
+        """Invalid writes fail and recovery preserves a corrupt batch."""
         owner, kb = "user-1", self._knowledge_base_id
-        await self._store_document("doc", "ready")
-        doc = await self._storage.get_knowledge_document(owner, kb, "doc")
-        doc.data.reindex_id = "previous-batch"
-        await self._storage.upsert_knowledge_document(owner, doc)
         record = await self._storage.get_knowledge_base(owner, kb)
         record.data.reindex_pending = True
-        await self._storage.upsert_knowledge_base(owner, record)
-
-        await IndexSweeper(self._storage, self._bus)._sweep_once()
+        with self.assertRaisesRegex(ValueError, "batch ID"):
+            await self._storage.upsert_knowledge_base(owner, record)
         current = await self._storage.get_knowledge_base(owner, kb)
         self.assertEqual(
             (current.data.reindex_id, current.data.reindex_pending),
             (None, False),
         )
-        self.assertEqual(
-            await self._storage.get_knowledge_document(owner, kb, "doc"),
-            doc,
+
+        # Inject a damaged dispatch record outside the normal write path.
+        key = self._storage._key(
+            self._storage.key_config.knowledge_base,
+            user_id=owner,
+            knowledge_base_id=kb,
         )
-        await self._assert_dispatched([])
+        await self._redis.set(
+            f"{key}:dispatch",
+            record.data.model_dump_json(
+                include={"reindex_id", "reindex_pending", "chunker_config"},
+            ),
+        )
+        await self._redis.sadd(
+            self._storage.key_config.knowledge_base_reindex_index,
+            key,
+        )
+        other = record.model_copy(deep=True, update={"id": "healthy"})
+        other.data.reindex_id = "batch"
+        await self._storage.upsert_knowledge_base(owner, other)
+        with patch(
+            "agentscope.app._service._index_sweeper.logger.exception",
+        ) as error:
+            await IndexSweeper(self._storage, self._bus)._sweep_once()
+        error.assert_called_once_with("Failed to resume KB reindex %s", kb)
+        current.data.reindex_pending = True
+        self.assertEqual(
+            await self._storage.list_pending_knowledge_base_reindexes(),
+            [current],
+        )
 
     async def test_completed_batch_recovers_failed_final_commit(self) -> None:
         """A lost completion write does not redo already indexed work."""

@@ -560,8 +560,13 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         return cls._INDEX_TASKS_QUEUE
 
     @classmethod
+    def configured_uploads_queue(cls) -> str:
+        """Uploads that require a worker with configured-chunker leases."""
+        return "agentscope:index:configured_uploads"
+
+    @classmethod
     def reindex_tasks_queue(cls) -> str:
-        """Rebuilds and strict uploads that require upgraded consumers."""
+        """Rebuilds that require a worker able to publish replacement slots."""
         return "agentscope:index:rebuilds"
 
     @classmethod

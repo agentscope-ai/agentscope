@@ -153,6 +153,15 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 consumption.
         """
 
+    @property
+    def supports_queue_deduplication(self) -> bool:
+        """Whether recovery can check queue membership or append atomically."""
+        return (
+            type(self).queue_read is not MessageBus.queue_read
+            or type(self).queue_push_missing
+            is not MessageBus.queue_push_missing
+        )
+
     async def queue_push_missing(
         self,
         key: str,
@@ -162,14 +171,11 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         """Append entries whose string identity fields are absent.
 
         Serialize competing producers and check the live queue so a removed
-        entry can be submitted again. Legacy write-only buses retain their
-        original delivery semantics until they implement this primitive.
+        entry can be submitted again. Write-only buses need a native
+        implementation to support deduplication.
         """
         async with self.acquire_lock(f"{key}:push_missing"):
-            try:
-                entries = await self.queue_read(key, max_count=sys.maxsize)
-            except NotImplementedError:
-                entries = []
+            entries = await self.queue_read(key, max_count=sys.maxsize)
 
             def identity(payload: dict) -> str:
                 return json.dumps([payload.get(f) for f in identity_fields])

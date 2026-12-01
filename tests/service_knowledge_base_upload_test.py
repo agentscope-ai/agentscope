@@ -886,7 +886,7 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                     self._kb_id,
                     None,
                 ),
-                ({records[0].id}, set()),
+                {records[0].id},
             )
 
     async def _assert_persisted_blob(

@@ -27,7 +27,6 @@ from ._published_knowledge import PublishedKnowledge
 
 if TYPE_CHECKING:
     from types import TracebackType
-    from ...message_bus import MessageBus
 
     from ...storage import (
         ChunkerConfig,
@@ -66,7 +65,6 @@ class KnowledgeBaseManagerBase(ABC):
         """
         self._storage = storage
         self._vector_store = vector_store
-        self.message_bus: "MessageBus | None" = None
 
     # ------------------------------------------------------------------
     # Lifecycle hooks
@@ -213,6 +211,7 @@ class KnowledgeBaseManagerBase(ABC):
         description: str | None = None,
         chunker_config: "ChunkerConfig | None" = None,
         reindex_id: str | None = None,
+        reindex_pending: bool = True,
     ) -> "KnowledgeBaseRecord | None":
         """Update mutable fields on an existing knowledge base record.
 
@@ -234,7 +233,9 @@ class KnowledgeBaseManagerBase(ABC):
             chunker_config (`ChunkerConfig | None`, optional):
                 New chunker configuration; ``None`` leaves it unchanged.
             reindex_id (`str | None`, optional):
-                New batch to persist atomically with its configuration.
+                ID of the configuration change to persist atomically.
+            reindex_pending (`bool`, defaults to `True`):
+                Whether this change has existing documents to dispatch.
 
         Returns:
             `KnowledgeBaseRecord | None`:
@@ -255,7 +256,7 @@ class KnowledgeBaseManagerBase(ABC):
             record.data.chunker_config = chunker_config
         if reindex_id is not None:
             record.data.reindex_id = reindex_id
-            record.data.reindex_pending = True
+            record.data.reindex_pending = reindex_pending
         return await self._storage.upsert_knowledge_base(user_id, record)
 
     @abstractmethod
@@ -314,7 +315,6 @@ class KnowledgeBaseManagerBase(ABC):
             self._storage,
             user_id,
             knowledge_base_id,
-            self.message_bus,
         )
 
     @abstractmethod

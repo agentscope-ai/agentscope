@@ -172,7 +172,7 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
     ) -> None:
         """Repair missing indexes before filtering a new or existing slot."""
         primary = _knowledge_base(self.store, {"tenant": "one"})
-        versions = version_knowledge(primary)
+        versions = version_knowledge(primary, "private_companion")
         client = self.store.get_client()
         info = client.get_collection
         scroll = client.scroll
@@ -354,7 +354,7 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
                         [hit.document_id for hit in filtered],
                         ["exact", "near"],
                     )
-                    versions = version_knowledge(kb)
+                    versions = version_knowledge(kb, "private_companion")
                     await versions.write_document_records(
                         [
                             VectorRecord(
@@ -370,7 +370,6 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
                             filename="far",
                             size=1,
                             blob_uri="local://far",
-                            slot_layout="isolated",
                             alternate_index=True,
                         ),
                     )
@@ -380,10 +379,7 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
                             version_collection_name=versions.collection,
                         ),
                     )
-                    storage.get_knowledge_vector_ownership.return_value = (
-                        set(),
-                        set(),
-                    )
+                    storage.get_knowledge_vector_ownership.return_value = set()
                     storage.get_knowledge_documents.side_effect = (
                         lambda _owner, _kb, ids, row=far: (
                             [row] if row.id in ids else []
@@ -413,7 +409,7 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
     ) -> None:
         """An existing companion with the wrong dimension stays intact."""
         primary = _knowledge_base(self.store, None)
-        companion = version_knowledge(primary)
+        companion = version_knowledge(primary, "private_companion")
         await self.store.create_collection(primary.collection, dimensions=3)
         await self.store.create_collection(companion.collection, dimensions=2)
         record = _make_record("saved", [1.0, 0.0], "saved")

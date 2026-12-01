@@ -5,7 +5,6 @@
 import json
 import warnings
 from datetime import datetime, timedelta
-from functools import partial
 from itertools import islice
 from uuid import uuid4
 from typing import Any, TYPE_CHECKING, Self
@@ -13,7 +12,6 @@ from typing import Any, TYPE_CHECKING, Self
 from pydantic import BaseModel
 
 from ._base import StorageBase
-from ._model._knowledge_document import STRICT_UPLOAD_ATTEMPT
 from ._model._session import _origin_kwargs
 from ._model import (
     AgentRecord,
@@ -256,9 +254,6 @@ class RedisStorage(StorageBase):
             pool = self._owned_pool
 
         self._client = aioredis.Redis(connection_pool=pool)
-        # Previously written rows may expire even if new writes have no TTL.
-        await self._backfill_document_aliases()
-        await self._backfill_knowledge_base_state()
         return self
 
     async def aclose(self) -> None:
@@ -2062,35 +2057,14 @@ class RedisStorage(StorageBase):
     # Knowledge base persistence
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _save_vector_binding(
-        pipe: Any,
-        key: str,
-        data: KnowledgeBaseData,
-    ) -> None:
-        """Keep the binding across an old API refresh of the KB TTL."""
-        if data.version_collection_name:
-            pipe.set(
-                f"{key}:vector_binding",
-                json.dumps(
-                    [
-                        data.version_collection_name,
-                        data.owns_version_collection,
-                    ],
-                ),
-                nx=True,
-            )
-
     def _save_dispatch(
         self,
         pipe: Any,
         key: str,
         data: KnowledgeBaseData,
-        *,
-        backfill: bool = False,
     ) -> None:
         """Commit the target configuration and dispatch index together."""
-        if data.reindex_id or data.reindex_pending:
+        if data.reindex_id:
             pipe.set(
                 f"{key}:dispatch",
                 data.model_dump_json(
@@ -2100,7 +2074,6 @@ class RedisStorage(StorageBase):
                         "chunker_config",
                     },
                 ),
-                nx=backfill,
             )
         else:
             pipe.delete(f"{key}:dispatch")
@@ -2109,56 +2082,6 @@ class RedisStorage(StorageBase):
             pipe.sadd(index, key)
         else:
             pipe.srem(index, key)
-
-    async def _backfill_knowledge_base_state(self) -> None:
-        """Preserve addresses and interrupted batches across old API writes."""
-        template = self.key_config.knowledge_base_index
-        prefix, _, suffix = template.partition("{user_id}")
-        dispatch_index = self.key_config.knowledge_base_reindex_index
-        marker = f"{dispatch_index}:bindings_and_dispatch_v1"
-        if await self._client.exists(marker):
-            return
-
-        async def copy_state(pipe: Any, keys: list[str]) -> None:
-            rows = await pipe.mget(keys)
-            pipe.multi()
-            for key, raw in zip(keys, rows, strict=True):
-                if raw:
-                    data = KnowledgeBaseRecord.model_validate_json(raw).data
-                    self._save_vector_binding(pipe, key, data)
-                    if data.reindex_id or data.reindex_pending:
-                        self._save_dispatch(pipe, key, data, backfill=True)
-
-        async for index in self._client.scan_iter(
-            match=f"{prefix}*{suffix}",
-            _type="set",
-        ):
-            user = (
-                _index_member(index).removeprefix(prefix).removesuffix(suffix)
-            )
-            cursor = 0
-            while True:
-                cursor, ids = await self._client.sscan(
-                    index,
-                    cursor,
-                    count=256,
-                )
-                keys = [
-                    self._key(
-                        self.key_config.knowledge_base,
-                        user_id=user,
-                        knowledge_base_id=_index_member(kb_id),
-                    )
-                    for kb_id in ids
-                ]
-                if keys:
-                    await self._client.transaction(
-                        partial(copy_state, keys=keys),
-                        *keys,
-                    )
-                if not cursor:
-                    break
-        await self._client.set(marker, "1")
 
     async def upsert_knowledge_base(
         self,
@@ -2184,6 +2107,7 @@ class RedisStorage(StorageBase):
             raise ValueError(
                 "record.user_id does not match the given user_id.",
             )
+        record.data.pending_batch_id()
 
         key = self._key(
             self.key_config.knowledge_base,
@@ -2206,7 +2130,13 @@ class RedisStorage(StorageBase):
                 uuid4().hex,
                 ex=self.key_ttl,
             )
-            self._save_vector_binding(pipe, key, record.data)
+            if record.data.version_collection_name:
+                # An old API can rename the KB and refresh its JSON TTL.
+                pipe.set(
+                    f"{key}:vector_binding",
+                    record.data.version_collection_name,
+                    nx=True,
+                )
             pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
             pipe.sadd(index_key, record.id)
             self._save_dispatch(pipe, key, record.data)
@@ -2253,10 +2183,7 @@ class RedisStorage(StorageBase):
         if dispatch:
             record.data.restore_dispatch(**json.loads(dispatch))
         if binding:
-            (
-                record.data.version_collection_name,
-                record.data.owns_version_collection,
-            ) = json.loads(binding)
+            record.data.version_collection_name = _index_member(binding)
         return record
 
     async def list_knowledge_bases(
@@ -2433,98 +2360,34 @@ class RedisStorage(StorageBase):
             return None
         return _index_member(revision)
 
-    def _primary_sdk_index(self, user_id: str, kb: str) -> str:
-        """Upload IDs whose primary tilde slot is available to SDK callers."""
-        return f"{self._document_index_key(user_id, kb)}:primary_sdk_ids"
-
-    def _record_alias_layout(
+    def _record_publication(
         self,
         pipe: Any,
         doc: KnowledgeDocumentRecord,
     ) -> None:
-        """Commit layout evidence in the same transaction as the upload."""
+        """Invalidate cached publication reads in the document transaction."""
         pipe.set(
             self._publication_revision_key(doc.user_id, doc.knowledge_base_id),
             uuid4().hex,
             ex=self.key_ttl,
         )
-        index = self._primary_sdk_index(doc.user_id, doc.knowledge_base_id)
-        if doc.data.has_legacy_alias:
-            pipe.srem(index, doc.id)
-        else:
-            pipe.sadd(index, doc.id)
-
-    async def _backfill_document_aliases(self) -> None:
-        """Preserve known layouts before live pre-upgrade rows expire."""
-        index = self.key_config.knowledge_document_global_index
-        checkpoint = f"{index}:primary_sdk_layouts_and_revisions_indexed"
-        if await self._client.exists(checkpoint):
-            return
-
-        async def backfill(pipe: Any, keys: list[str]) -> None:
-            rows = await pipe.mget(keys)
-            pipe.multi()
-            for raw in rows:
-                if raw:
-                    doc = KnowledgeDocumentRecord.model_validate_json(raw)
-                    self._record_alias_layout(pipe, doc)
-
-        cursor = 0
-        while True:
-            cursor, tokens = await self._client.sscan(index, cursor, count=256)
-            keys = [
-                self._document_key(*parts)
-                for token in tokens
-                if len(parts := _index_member(token).rsplit(":", 2)) == 3
-            ]
-            if keys:
-                await self._client.transaction(
-                    partial(backfill, keys=keys),
-                    *keys,
-                )
-            if not cursor:
-                break
-        await self._client.set(checkpoint, "1")
 
     async def get_knowledge_vector_ownership(
         self,
         user_id: str,
         knowledge_base_id: str,
         ids: set[str] | None,
-    ) -> tuple[set[str], set[str]]:
-        """Reserve historical aliases without a known SDK layout."""
+    ) -> set[str]:
+        """Return exact managed IDs retained in the per-KB document index."""
         index = self._document_index_key(user_id, knowledge_base_id)
-        sdk = self._primary_sdk_index(user_id, knowledge_base_id)
+        if ids is None:
+            return set(map(_index_member, await self._client.smembers(index)))
+        keys = sorted(ids)
         async with self._client.pipeline(transaction=True) as pipe:
-            if ids is None:
-                pipe.smembers(index)
-                pipe.sdiff(index, sdk)
-                owned, reserved = await pipe.execute()
-                return set(map(_index_member, owned)), {
-                    f"~{_index_member(key)}" for key in reserved
-                }
-            parents = sorted(key[1:] for key in ids if key.startswith("~"))
-            keys = sorted(ids.union(parents))
             for key in keys:
                 pipe.sismember(index, key)
-            for key in parents:
-                pipe.sismember(sdk, key)
-            result = await pipe.execute()
-        owned = {
-            key
-            for key, hit in zip(keys, result[: len(keys)], strict=True)
-            if hit
-        }
-        reserved = {
-            f"~{key}"
-            for key, free in zip(
-                parents,
-                result[len(keys) :],
-                strict=True,
-            )
-            if key in owned and not free
-        }
-        return owned & ids, reserved
+            matches = await pipe.execute()
+        return {key for key, hit in zip(keys, matches, strict=True) if hit}
 
     async def upsert_knowledge_document(
         self,
@@ -2573,7 +2436,7 @@ class RedisStorage(StorageBase):
                 ex=self.key_ttl,
             )
             pipe.sadd(self._document_index_key(user_id, kb), record.id)
-            self._record_alias_layout(pipe, record)
+            self._record_publication(pipe, record)
             pipe.sadd(
                 self.key_config.knowledge_document_global_index,
                 self._document_global_token(user_id, kb, record.id),
@@ -2679,10 +2542,6 @@ class RedisStorage(StorageBase):
                 document_id,
             )
             pipe.srem(
-                self._primary_sdk_index(user_id, knowledge_base_id),
-                document_id,
-            )
-            pipe.srem(
                 self.key_config.knowledge_document_global_index,
                 self._document_global_token(
                     user_id,
@@ -2704,7 +2563,6 @@ class RedisStorage(StorageBase):
         *,
         expected_lease_token: str | None = None,
         alternate_index: bool | None = None,
-        migrate_vector_slot: bool = False,
     ) -> None:
         """Atomically update status, optionally requiring lease ownership."""
         key = self._document_key(user_id, knowledge_base_id, document_id)
@@ -2729,12 +2587,10 @@ class RedisStorage(StorageBase):
                     if chunk_count is not None:
                         record.data.chunk_count = chunk_count
                     if alternate_index is not None:
-                        record.data.publish_index(alternate_index)
-                    if migrate_vector_slot:
-                        record.data.slot_layout = "migrated"
+                        record.data.alternate_index = alternate_index
                     record.updated_at = datetime.now()
                     pipe.multi()
-                    self._record_alias_layout(pipe, record)
+                    self._record_publication(pipe, record)
                     pipe.set(key, record.for_storage().model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
@@ -2788,12 +2644,8 @@ class RedisStorage(StorageBase):
                         and deadline is not None
                         and deadline > now
                     )
-                    can_claim = allow_reindex or (
-                        record.data.reindex_id is None
-                        and STRICT_UPLOAD_ATTEMPT.get() == processing_node
-                    )
                     if (
-                        (record.data.requires_new_worker and not can_claim)
+                        (record.data.requires_new_worker and not allow_reindex)
                         or record.status in {"ready", "error"}
                         or lease_active
                     ):

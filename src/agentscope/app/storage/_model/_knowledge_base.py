@@ -85,19 +85,21 @@ class KnowledgeBaseData(BaseModel):
     """The vector store collection name (e.g. ``kb_<uuid_hex>``)."""
 
     reindex_id: str | None = None
-    """Latest chunker-change batch, shared with its document records."""
+    """Latest chunker change, including changes to an empty KB."""
 
     version_collection_name: str | None = None
-    """Physical companion reserved by the hosted indexing service."""
-
-    owns_version_collection: bool = False
-    """Whether the entire companion may be dropped when deleting this KB."""
+    """Private companion allocated for this KB by the indexing service."""
 
     reindex_pending: bool = False
     """Whether documents still need to be dispatched for this batch."""
 
-    retired_vector_aliases: set[str] = Field(default_factory=set)
-    """Ambiguous legacy IDs kept out of reads after their upload is gone."""
+    def pending_batch_id(self) -> str | None:
+        """Return the dispatch target, rejecting incomplete pending state."""
+        if not self.reindex_pending:
+            return None
+        if not self.reindex_id:
+            raise ValueError("Pending reindex requires a batch ID.")
+        return self.reindex_id
 
     def restore_dispatch(
         self,

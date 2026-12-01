@@ -34,9 +34,8 @@ from ...message import DataBlock
 from ...rag import ApproxTokenChunker, KnowledgeBase
 from ...rag._vdb._vector_store import _stage_document_write
 from ..message_bus import MessageBusKeys
-from ..storage._model._knowledge_document import STRICT_UPLOAD_ATTEMPT
 from ..rag.knowledge_base_manager._vector_slots import (
-    resolve_version_collection,
+    allocate_version_collection,
     version_knowledge,
 )
 from ._knowledge_reindex import (
@@ -260,6 +259,16 @@ class IndexWorker:
         self._renew_interval = lease_ttl / 2
 
     @property
+    def supports_configured_uploads(self) -> bool:
+        """Whether this worker can explicitly claim protected leases."""
+        return supports_reindex_leases(self._storage)
+
+    @property
+    def supports_rebuilds(self) -> bool:
+        """Whether this worker can claim and publish a replacement."""
+        return supports_index_publication(self._storage)
+
+    @property
     def max_concurrency(self) -> int:
         """Return the number of processing slots on this worker."""
         return self._max_concurrency
@@ -306,13 +315,29 @@ class IndexWorker:
     ) -> None:
         """Hold the lease and heartbeat for one admitted document."""
         lease_token = uuid.uuid4().hex
-        options: _LeaseOptions = (
-            {"allow_reindex": True}
-            if supports_reindex_leases(self._storage)
-            else {}
-        )
-        attempt = STRICT_UPLOAD_ATTEMPT.set(lease_token)
-        try:
+        configured = self.supports_configured_uploads
+        options: _LeaseOptions = {"allow_reindex": True} if configured else {}
+        upload_only = configured and not self.supports_rebuilds
+        # A delayed upload can now refer to a rebuild. Serialize the check
+        # and lease claim with the API that assigns the document's batch.
+        async with (
+            self._bus.acquire_lock(
+                MessageBusKeys.knowledge_base_mutation_lock(
+                    user_id,
+                    knowledge_base_id,
+                ),
+            )
+            if upload_only
+            else contextlib.nullcontext()
+        ):
+            if upload_only:
+                record = await self._storage.get_knowledge_document(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                )
+                if record is None or record.data.reindex_id is not None:
+                    return
             acquired = await self._storage.acquire_knowledge_document_lease(
                 user_id=user_id,
                 knowledge_base_id=knowledge_base_id,
@@ -321,8 +346,6 @@ class IndexWorker:
                 lease_ttl=self._lease_ttl,
                 **options,
             )
-        finally:
-            STRICT_UPLOAD_ATTEMPT.reset(attempt)
         if not acquired:
             logger.debug(
                 "Skipping %s — document is not eligible for processing.",
@@ -465,7 +488,7 @@ class IndexWorker:
         data = record.data
         replacing = data.reindex_id is not None
         chunker = self._resolve_chunker_from_record(kb_record)
-        if replacing and not supports_index_publication(self._storage):
+        if replacing and not self.supports_rebuilds:
             raise RuntimeError("Storage cannot publish a replacement index.")
         status_options: dict[str, Any] = {}
         if "expected_lease_token" in status_update_keywords(self._storage):
@@ -584,12 +607,6 @@ class IndexWorker:
                 for index, chunk in enumerate(text_chunks)
             ]
         alternate = replacing and not data.alternate_index
-        if alternate and data.slot_layout == "legacy":
-            if "migrate_vector_slot" not in status_update_keywords(
-                self._storage,
-            ):
-                raise RuntimeError("Retry to allocate an isolated slot.")
-            status_options["migrate_vector_slot"] = True
         metadata = {
             "filename": data.filename,
             "media_type": media_type,
@@ -649,11 +666,10 @@ class IndexWorker:
                 return
             chunk_count = len(chunks)
             if replacing:
-                name = await resolve_version_collection(
+                name = await allocate_version_collection(
                     knowledge,
                     self._storage,
                     current_kb,
-                    allocate=True,
                 )
                 chunk_count = await _write_replacement(
                     knowledge,

@@ -217,6 +217,9 @@ class _RecordingWorker:
     narrow on purpose.
     """
 
+    supports_configured_uploads = True
+    supports_rebuilds = True
+
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.started = asyncio.Event()

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ..._logging import logger
-from .._bus_ops import enqueue_index_tasks
+from .._bus_ops import enqueue_index_tasks, index_task_queue
 from ..message_bus import MessageBusKeys
 from ._knowledge_reindex import resume_knowledge_base_reindex
 
@@ -130,14 +130,18 @@ class IndexSweeper:
             if await self._bus.is_locked(lock):
                 skip_pending.add((owner, kb))
 
-        queues: dict[bool, list[tuple[str, str, str, str | None]]] = {}
+        queues: dict[str, list[tuple[str, str, str, str | None]]] = {}
         for record in (*stuck, *orphans):
             if (
                 record.status == "pending"
                 and (record.user_id, record.knowledge_base_id) in skip_pending
             ):
                 continue
-            queues.setdefault(record.data.requires_new_worker, []).append(
+            queue = index_task_queue(
+                record.data.requires_new_worker,
+                record.data.reindex_id,
+            )
+            queues.setdefault(queue, []).append(
                 (
                     record.user_id,
                     record.knowledge_base_id,
@@ -146,12 +150,17 @@ class IndexSweeper:
                 ),
             )
         added = 0
-        for requires_new_worker, tasks in queues.items():
+        for queue, tasks in queues.items():
+            if (
+                queue != MessageBusKeys.index_tasks_queue()
+                and not self._bus.supports_queue_deduplication
+            ):
+                continue
             try:
                 added += await enqueue_index_tasks(
                     self._bus,
                     tasks,
-                    requires_new_worker=requires_new_worker,
+                    queue=queue,
                 )
             except Exception:  # noqa: BLE001 — continue with the other queue
                 logger.exception("Failed to recover queued index tasks.")
@@ -161,6 +170,11 @@ class IndexSweeper:
     async def _resume_reindexes(self) -> set[tuple[str, str]]:
         """Return KBs whose pending rows were dispatched or deferred."""
         skip_pending: set[tuple[str, str]] = set()
+        if not (
+            self._storage.supports_reindex_recovery
+            and self._bus.supports_queue_deduplication
+        ):
+            return skip_pending
         try:
             records = (
                 await self._storage.list_pending_knowledge_base_reindexes()

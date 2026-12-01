@@ -157,7 +157,7 @@ def _to_record(
                 row.dispatch.chunker_config,
             )
         if row.vector_binding is not None:
-            binding = row.vector_binding
-            record.data.version_collection_name = binding.collection_name
-            record.data.owns_version_collection = binding.owned
+            record.data.version_collection_name = (
+                row.vector_binding.collection_name
+            )
     return record

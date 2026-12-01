@@ -1177,7 +1177,7 @@ class StorageBase(ABC):
 
         Return None if any previously observed live row has since expired.
         Backends providing this shortcut must invalidate the revision when
-        upload ownership, publication routing or retired KB aliases change.
+        upload ownership or publication routing changes.
         """
         del user_id, knowledge_base_id, live_ids
         return None
@@ -1187,14 +1187,18 @@ class StorageBase(ABC):
         user_id: str,
         knowledge_base_id: str,
         ids: set[str] | None,
-    ) -> tuple[set[str], set[str]]:
-        """Return upload IDs and reserved primary aliases retained after TTL.
-
-        Restrict both sets to the physical IDs requested, or return all
-        for a bulk exclusion. Stores without expiring rows need no markers.
-        """
+    ) -> set[str]:
+        """Return exact managed IDs retained after their records expire."""
         del user_id, knowledge_base_id, ids
-        return set(), set()
+        return set()
+
+    @property
+    def supports_reindex_recovery(self) -> bool:
+        """Whether this backend can enumerate unfinished dispatches."""
+        return (
+            type(self).list_pending_knowledge_base_reindexes
+            is not StorageBase.list_pending_knowledge_base_reindexes
+        )
 
     async def list_pending_knowledge_base_reindexes(
         self,
@@ -1354,7 +1358,6 @@ class StorageBase(ABC):
         *,
         expected_lease_token: str | None = None,
         alternate_index: bool | None = None,
-        migrate_vector_slot: bool = False,
     ) -> None:
         """Update only the status-related fields of a document record.
 
@@ -1386,9 +1389,6 @@ class StorageBase(ABC):
                 ``None`` leaves the existing value unchanged.
             alternate_index (`bool | None`, optional):
                 Publish this vector slot atomically with the ready status.
-            migrate_vector_slot (`bool`, optional):
-                Switch a legacy record to the isolated alternate collection
-                atomically with publication.
             expected_lease_token (`str | None`, optional):
                 Atomically update only if ``processing_node`` matches
                 this token. A missing record or mismatched token is a

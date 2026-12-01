@@ -29,7 +29,6 @@ from pydantic import ValidationError
 from ..access import ResourceKind
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._vector_slots import (
-    resolve_version_collection,
     version_knowledge,
 )
 from ..rag.knowledge_base_manager import (
@@ -132,7 +131,6 @@ class KnowledgeBaseService:
         self._enable_chunker_updates = enable_chunker_updates
         self._storage = storage
         self._manager = knowledge_base_manager
-        self._manager.message_bus = message_bus
         self._blob_store = blob_store
         self._bus = message_bus
         self._access = resource_access_service
@@ -369,10 +367,7 @@ class KnowledgeBaseService:
                         status.HTTP_409_CONFLICT,
                         detail="Chunker updates are disabled.",
                     )
-                self._upload_requires_new_worker(
-                    chunker_config,
-                    current.data.reindex_id,
-                )
+                self._require_protected_upload()
                 if current.data.reindex_pending:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -398,14 +393,16 @@ class KnowledgeBaseService:
                         ),
                     )
                 if documents:
-                    await self._require_recoverable_reindex()
-                    reindex_id = uuid.uuid4().hex
+                    self._require_recoverable_reindex()
+                reindex_id = uuid.uuid4().hex
 
         options = {}
         if chunker_config is not None:
             options["chunker_config"] = chunker_config
         if reindex_id is not None:
             options["reindex_id"] = reindex_id
+            if not documents:
+                options["reindex_pending"] = False
         record = await self._manager.update_knowledge_base(
             user_id=owner_id,
             knowledge_base_id=knowledge_base_id,
@@ -434,16 +431,14 @@ class KnowledgeBaseService:
                 detail="Storage cannot safely isolate and publish a rebuild.",
             )
 
-    async def _require_recoverable_reindex(self) -> None:
+    def _require_recoverable_reindex(self) -> None:
         """Check both publication and crash recovery before saving a batch."""
         self._require_index_publication()
-        try:
-            await self._storage.list_pending_knowledge_base_reindexes()
-        except NotImplementedError as exc:
+        if not self._storage.supports_reindex_recovery:
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="Storage cannot recover reindex batches.",
-            ) from exc
+            )
 
     def _validate_chunker_config(
         self,
@@ -498,31 +493,18 @@ class KnowledgeBaseService:
             return False
         return current_parameters == requested_parameters
 
-    def _upload_requires_new_worker(
-        self,
-        config: ChunkerConfig | None,
-        reindex_id: str | None,
-    ) -> bool:
-        """Select a queue whose consumers can honor the saved configuration."""
-        capable = supports_reindex_leases(self._storage)
-        if reindex_id is None:
-            if config is None:
-                return False
-            registered = self._chunkers_by_type.get(config.type)
-            if registered is ApproxTokenChunker:
-                if not self._enable_chunker_updates:
-                    # Legacy workers can construct this built-in with the
-                    # saved parameters, but fall back on validation errors.
-                    self._validate_chunker_config(config)
-                    return False
-                if not capable and self._chunker_configs_match(None, config):
-                    return False
-        if capable:
-            return True
-        raise HTTPException(
-            status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Storage cannot reserve uploads for this chunker.",
-        )
+    def _require_protected_upload(self) -> None:
+        """Require a claimable, recoverable route after a chunker change."""
+        if not supports_reindex_leases(self._storage):
+            raise HTTPException(
+                status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Storage cannot reserve uploads for this chunker.",
+            )
+        if not self._bus.supports_queue_deduplication:
+            raise HTTPException(
+                status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Message bus cannot deduplicate recovered index tasks.",
+            )
 
     def _default_chunker_config(self) -> ChunkerConfig:
         """Build the configured default chunker payload."""
@@ -641,7 +623,6 @@ class KnowledgeBaseService:
             user_id=owner_id,
             knowledge_base_id=knowledge_base_id,
             data=KnowledgeDocumentData(
-                slot_layout="isolated",
                 filename=filename,
                 size=size,
                 content_type=content_type,
@@ -665,13 +646,10 @@ class KnowledgeBaseService:
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail="The knowledge base no longer exists.",
                     )
-                record.data.requires_configured_chunker = (
-                    self._upload_requires_new_worker(
-                        knowledge_base.data.chunker_config,
-                        knowledge_base.data.reindex_id,
-                    )
-                )
                 batch = knowledge_base.data.reindex_id
+                if batch is not None:
+                    self._require_protected_upload()
+                    record.data.requires_configured_chunker = True
                 if (
                     batch
                     and knowledge_base.data.reindex_pending
@@ -1046,15 +1024,17 @@ class KnowledgeBaseService:
             if kb is None:
                 raise HTTPException(404, detail="Knowledge base not found.")
             doc.data.requires_configured_chunker = (
-                self._upload_requires_new_worker(
-                    kb.data.chunker_config,
-                    kb.data.reindex_id,
-                )
+                kb.data.reindex_id is not None
             )
+            if doc.data.requires_new_worker:
+                self._require_protected_upload()
             if doc.data.reindex_id is not None:
                 self._require_index_publication()
-            if supports_index_publication(self._storage):
-                doc.data.begin_reindex(kb.data.reindex_id or uuid.uuid4().hex)
+            if (
+                self._bus.supports_queue_deduplication
+                and supports_index_publication(self._storage)
+            ):
+                doc.data.reindex_id = kb.data.reindex_id or uuid.uuid4().hex
             doc.status = "pending"
             doc.data.error = None
             doc.data.pending_since = datetime.now(timezone.utc)
@@ -1146,42 +1126,23 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
-        primary_ids = [document_id]
-        if record.data.has_legacy_alias:
-            # Keep SDK reads routed to the companion after removing the row.
-            kb = await self._storage.get_knowledge_base(
-                owner_id,
-                knowledge_base_id,
-            )
-            if kb is not None:
-                kb.data.retired_vector_aliases.add(f"~{document_id}")
-                await self._storage.upsert_knowledge_base(owner_id, kb)
-            if record.data.owns_legacy_alias:
-                primary_ids.append(f"~{document_id}")
-        targets = [(knowledge, primary_ids)]
+        targets = [knowledge]
         kb = await self._storage.get_knowledge_base(
             owner_id,
             knowledge_base_id,
         )
-        if kb:
-            name = await resolve_version_collection(
-                knowledge,
-                self._storage,
-                kb,
+        if kb and kb.data.version_collection_name:
+            targets.insert(
+                0,
+                version_knowledge(knowledge, kb.data.version_collection_name),
             )
-            if name:
-                targets.insert(
-                    0,
-                    (version_knowledge(knowledge, name), [document_id]),
-                )
-        for target, ids in targets:
+        for target in targets:
             store = target.vector_store
             if not await store.has_collection(target.collection):
                 continue
             # A snapshot-based delete must see even unrefreshed uploads.
             await store.refresh_search(target.collection)
-            for key in ids:
-                await target.delete_document(key)
+            await target.delete_document(document_id)
             # Once the upload record is gone, residual hits look like SDK rows.
             await store.refresh_search(target.collection)
         await self._storage.delete_knowledge_document(

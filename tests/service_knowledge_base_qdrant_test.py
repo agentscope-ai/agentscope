@@ -7,9 +7,6 @@ from unittest.mock import Mock, patch
 
 from service_knowledge_base_update_test import _KnowledgeBaseServiceTestCase
 
-from agentscope.app.rag.knowledge_base_manager._vector_slots import (
-    version_knowledge,
-)
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
@@ -109,7 +106,7 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                 store,
                 raw.collection,
             )
-            versions = version_knowledge(primary)
+            versions = await self._allocate_companion(primary)
             await versions.ensure_collection()
             reference = "rrf-published-reference"
             await store.create_collection(reference, dimensions=1)
@@ -128,7 +125,6 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                         str(i),
                         "ready",
                         alternate_index=True,
-                        migrate_vector_slot=True,
                     )
 
             async def compare(
@@ -275,7 +271,6 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                             "4",
                             "ready",
                             alternate_index=False,
-                            migrate_vector_slot=True,
                         )
                     return await native_query(
                         client,
@@ -293,7 +288,7 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                     await compare(["5", "4"])
                     self.assertTrue(switched)
 
-                with self.subTest(stage="coexisting physical point IDs"):
+                with self.subTest(stage="independent SDK and managed IDs"):
                     await self._store_document("legacy", "ready")
                     legacy = await self._storage.get_knowledge_document(
                         owner,
@@ -308,15 +303,8 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                     )
                     upload, sdk = row("legacy", 60), row("~legacy", 50)
                     await store.insert(reference, [upload, sdk])
-                    await store.insert(
-                        primary.collection,
-                        [
-                            upload.model_copy(
-                                update={"document_id": "~legacy"},
-                            ),
-                        ],
-                    )
-                    await store.insert(versions.collection, [sdk])
+                    await store.insert(primary.collection, [sdk])
+                    await store.insert(versions.collection, [upload])
                     sources[1] = qdrant_models.Prefetch(query=[2.0], limit=3)
                     native = await store.search(reference, [1.0], top_k=2)
                     hits = await self._service.search(owner, kb, "omit", 2)
@@ -326,7 +314,7 @@ class QdrantFusionTest(_KnowledgeBaseServiceTestCase):
                     )
                     self.assertEqual(hits, native)
                     first, second = pages[-1]
-                    self.assertEqual(first.id, second.id)
+                    self.assertNotEqual(first.id, second.id)
 
 
 class QdrantMmrTest(_KnowledgeBaseServiceTestCase):
@@ -420,7 +408,7 @@ class QdrantMmrTest(_KnowledgeBaseServiceTestCase):
                 store,
                 raw.collection,
             )
-            versions = version_knowledge(primary)
+            versions = await self._allocate_companion(primary)
             reference = "mmr-published-reference"
             await store.create_collection(reference, dimensions=2)
             await primary.ensure_collection()
@@ -459,7 +447,6 @@ class QdrantMmrTest(_KnowledgeBaseServiceTestCase):
                         row.document_id,
                         "ready",
                         alternate_index=True,
-                        migrate_vector_slot=True,
                     )
                 with self.subTest(stage="split across collections"):
                     await compare(2, ["lead", "different"])

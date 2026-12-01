@@ -1900,9 +1900,12 @@ async def abandon_inbox_consumer(
 # ── enqueue_index_task ─────────────────────────────────────────────────
 
 
-def _index_queue(requires_new_worker: bool) -> str:
-    if requires_new_worker:
+def index_task_queue(requires_new_worker: bool, reindex_id: str | None) -> str:
+    """Route each task to workers able to finish its publication."""
+    if reindex_id is not None:
         return MessageBusKeys.reindex_tasks_queue()
+    if requires_new_worker:
+        return MessageBusKeys.configured_uploads_queue()
     return MessageBusKeys.index_tasks_queue()
 
 
@@ -1929,9 +1932,10 @@ async def enqueue_index_task(
     first_upload: bool = False,
 ) -> None:
     """Append a fresh upload directly; check for duplicates on recovery."""
+    queue = index_task_queue(requires_new_worker, reindex_id)
     if first_upload:
         await bus.queue_push(
-            _index_queue(requires_new_worker),
+            queue,
             _index_payload(
                 user_id,
                 knowledge_base_id,
@@ -1944,7 +1948,7 @@ async def enqueue_index_task(
     await enqueue_index_tasks(
         bus,
         [(user_id, knowledge_base_id, document_id, reindex_id)],
-        requires_new_worker=requires_new_worker,
+        queue=queue,
     )
 
 
@@ -1952,13 +1956,24 @@ async def enqueue_index_tasks(
     bus: "MessageBus",
     tasks: list[tuple[str, str, str, str | None]],
     *,
-    requires_new_worker: bool,
+    queue: str,
 ) -> int:
     """Append missing tasks in order and retry the wake even on duplicates."""
-    added = await bus.queue_push_missing(
-        _index_queue(requires_new_worker),
-        [_index_payload(*task) for task in tasks],
-        ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
-    )
+    if bus.supports_queue_deduplication:
+        added = await bus.queue_push_missing(
+            queue,
+            [_index_payload(*task) for task in tasks],
+            ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
+        )
+    elif queue != MessageBusKeys.index_tasks_queue():
+        raise NotImplementedError(
+            "Protected tasks require queue deduplication.",
+        )
+    else:
+        # Ordinary uploads retain at-least-once recovery on write-only buses.
+        unique = dict.fromkeys(tasks)
+        for task in unique:
+            await bus.queue_push(queue, _index_payload(*task))
+        added = len(unique)
     await bus.publish(MessageBusKeys.index_tasks_signal(), {})
     return added

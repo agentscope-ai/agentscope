@@ -43,10 +43,11 @@ class IndexTaskConsumer:
         self._task: asyncio.Task | None = None
         self._dispatcher: asyncio.Task | None = None
         self._wake = asyncio.Event()
-        self._queues = (
-            MessageBusKeys.index_tasks_queue(),
-            MessageBusKeys.reindex_tasks_queue(),
-        )
+        self._queues = [MessageBusKeys.index_tasks_queue()]
+        if getattr(worker, "supports_configured_uploads", False):
+            self._queues.append(MessageBusKeys.configured_uploads_queue())
+        if getattr(worker, "supports_rebuilds", False):
+            self._queues.append(MessageBusKeys.reindex_tasks_queue())
         # In-flight ``worker.process`` calls. Tracked so ``__aexit__``
         # can cancel + drain them; otherwise the event-loop teardown
         # would swallow exceptions raised inside the worker.
@@ -137,16 +138,16 @@ class IndexTaskConsumer:
 
     async def _drain_and_dispatch(self) -> None:
         """Leave work in the shared queues once this worker is full."""
-        for queue in self._queues:
+        for queue in tuple(self._queues):
             free = self._max_concurrency - len(self._inflight)
             limit = min(free, self._max_batch)
             if limit <= 0:
                 return
             count = await self._drain_queue(queue, limit)
             if count:
-                # Give the other queue first access to the next free slot.
-                if queue == self._queues[0]:
-                    self._queues = self._queues[::-1]
+                # Give the other queues first access to the next free slot.
+                self._queues.remove(queue)
+                self._queues.append(queue)
                 if count == limit:
                     self._wake.set()
 

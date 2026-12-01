@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from .._bus_ops import enqueue_index_tasks
+from ..message_bus import MessageBusKeys
 
 if TYPE_CHECKING:
     from ...rag import ChunkerBase
@@ -87,15 +88,13 @@ async def resume_knowledge_base_reindex(
     Keep the batch pending until both enqueue and wake succeed. On retry,
     submit only documents still pending in this batch.
     """
-    if not record.data.reindex_pending:
-        return record
-    # Without a batch ID there is no dispatch to resume. Legacy writers
-    # could only start empty batches, independent of later uploads.
-    batch = record.data.reindex_id
+    batch = record.data.pending_batch_id()
     if batch is None:
-        record.data.reindex_pending = False
-        return await storage.upsert_knowledge_base(record.user_id, record)
-    if not supports_index_publication(storage):
+        return record
+    if not (
+        message_bus.supports_queue_deduplication
+        and supports_index_publication(storage)
+    ):
         return record
     if documents is None:
         documents = await storage.list_knowledge_documents(
@@ -110,11 +109,15 @@ async def resume_knowledge_base_reindex(
             document.processing_node = None
             document.lease_expires_at = None
             document.data.error = None
-            document.data.begin_reindex(batch)
+            document.data.reindex_id = batch
             await storage.upsert_knowledge_document(record.user_id, document)
         if document.status == "pending":
             tasks.append((record.user_id, record.id, document.id, batch))
     if tasks:
-        await enqueue_index_tasks(message_bus, tasks, requires_new_worker=True)
+        await enqueue_index_tasks(
+            message_bus,
+            tasks,
+            queue=MessageBusKeys.reindex_tasks_queue(),
+        )
     record.data.reindex_pending = False
     return await storage.upsert_knowledge_base(record.user_id, record)

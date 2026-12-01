@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Resolve hosted document IDs to their last fully published vectors."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -19,11 +18,9 @@ from ....rag._vdb._vector_store import (
     _ReadWindow,
     _StoreQuery,
 )
-from ._vector_slots import resolve_version_collection, version_knowledge
-from ...message_bus import MessageBusKeys
+from ._vector_slots import version_knowledge
 
 if TYPE_CHECKING:
-    from ...message_bus import MessageBus
     from ....rag import Chunk
     from ...storage import KnowledgeDocumentRecord, StorageBase
 
@@ -44,7 +41,6 @@ class _DocumentAddress:
     """Physical page location and the upload generation that selected it."""
 
     handle: KnowledgeBase | None
-    physical_id: str
     upload_created_at: datetime | None = None
     reindex_id: str | None = None
 
@@ -55,41 +51,28 @@ class _Publications:
 
     records: dict[str, "KnowledgeDocumentRecord"]
     expired: set[str]
-    retired: set[str]
     queried: set[str] | None
 
-    def visible_id(self, alternate: bool, key: str) -> str | None:
-        """Resolve a physical hit using the upload's publication record."""
+    def is_visible(self, alternate: bool, key: str) -> bool:
+        """Check that the hit belongs to the published collection."""
         if key in self.expired:
-            return None
+            return False
         record = self.records.get(key)
-        if record:
-            data = record.data
-            if (
-                data.vector_id(key) == key
-                and data.alternate_index == alternate
-            ):
-                return key
-            return None
-        if key.startswith("~"):
-            owner = self.records.get(key[1:])
-            if owner and owner.data.has_legacy_alias:
-                if not alternate and owner.data.vector_id(owner.id) == key:
-                    return owner.id
-                return key if alternate else None
-        return key if alternate == (key in self.retired) else None
+        published_alternate = (
+            record is not None and record.data.alternate_index
+        )
+        return alternate == published_alternate
 
     def confirms_hit(
         self,
         previous: "_Publications | None",
         lane: bool,
         key: str,
-        logical: str,
         *,
         require_prior: bool = False,
     ) -> bool:
         """Check ownership on both sides of a reusable or SDK slot read."""
-        row = self.records.get(logical)
+        row = self.records.get(key)
         if (
             not require_prior
             and row
@@ -101,56 +84,38 @@ class _Publications:
             previous.queried is not None and key not in previous.queried
         ):
             return False
-        if previous.visible_id(lane, key) != logical:
+        if not previous.is_visible(lane, key):
             return False
-        prior = previous.records.get(logical)
+        prior = previous.records.get(key)
         if require_prior:
             return prior == row
         if row and prior:
             return row.data.reindex_id == prior.data.reindex_id
         return row is None and prior is None
 
-    def physical_ids(self) -> set[str]:
-        """Return physical IDs whose default SDK routing can be overridden."""
-        return (
-            self.records.keys()
-            | self.expired
-            | self.retired
-            | {
-                f"~{row.id}"
-                for row in self.records.values()
-                if row.data.has_legacy_alias
-            }
-        )
-
     def summary_versions(
         self,
         alternate: bool,
-    ) -> dict[str, tuple[str, str | None] | None]:
-        """Track publication changes that invalidate collection summaries."""
-        versions: dict[str, tuple[str, str | None] | None] = {}
-        for key in self.physical_ids():
-            logical = self.visible_id(alternate, key)
-            if logical is None:
-                if not alternate:
-                    versions[key] = None
-            else:
-                row = self.records.get(logical)
-                if row or alternate:
-                    versions[key] = (
-                        logical,
-                        row.data.reindex_id if row else None,
-                    )
+    ) -> dict[str, tuple[bool, str | None]]:
+        """Track visible generations and IDs hidden from primary summaries."""
+        versions = {
+            key: (True, row.data.reindex_id)
+            for key, row in self.records.items()
+            if row.data.alternate_index == alternate
+        }
+        if not alternate:
+            for key in (self.records.keys() | self.expired) - versions.keys():
+                versions[key] = (False, None)
         return versions
 
     def inactive_slots(self, collections: set[bool]) -> set[tuple[bool, str]]:
         """Exclude all inactive or expired uploads in a single refill."""
-        ids = self.physical_ids()
+        ids = self.records.keys() | self.expired
         return {
             (lane, key)
             for lane in collections
             for key in ids
-            if self.visible_id(lane, key) is None
+            if not self.is_visible(lane, key)
         }
 
 
@@ -163,7 +128,6 @@ class PublishedKnowledge(KnowledgeBase):
         storage: "StorageBase",
         user_id: str,
         knowledge_base_id: str,
-        message_bus: "MessageBus | None" = None,
     ) -> None:
         """Keep the runtime scope and resolve versions on each read."""
         super().__init__(
@@ -177,30 +141,22 @@ class PublishedKnowledge(KnowledgeBase):
         self._storage = storage
         self._owner = user_id
         self._kb_id = knowledge_base_id
-        self._bus = message_bus
         self._primary = knowledge
-        self._versions = version_knowledge(knowledge)
-        self._version_address_known = False
+        self._versions: KnowledgeBase | None = None
 
-    async def _resolve_versions(self, *, allocate: bool = False) -> bool:
+    async def _resolve_versions(self) -> KnowledgeBase | None:
         """Follow the persisted allocation, including on long-lived handles."""
-        if self._version_address_known:
-            return True
-        kb = await self._storage.get_knowledge_base(self._owner, self._kb_id)
-        if kb is None:
-            return False
-        name = await resolve_version_collection(
-            self._primary,
-            self._storage,
-            kb,
-            allocate=allocate,
-        )
-        if name and name != self._versions.collection:
-            self._versions = version_knowledge(self._primary, name)
-        self._version_address_known = (
-            kb.data.version_collection_name is not None
-        )
-        return name is not None
+        if self._versions is None:
+            kb = await self._storage.get_knowledge_base(
+                self._owner,
+                self._kb_id,
+            )
+            if kb and kb.data.version_collection_name:
+                self._versions = version_knowledge(
+                    self._primary,
+                    kb.data.version_collection_name,
+                )
+        return self._versions
 
     @property
     def primary(self) -> KnowledgeBase:
@@ -249,9 +205,12 @@ class PublishedKnowledge(KnowledgeBase):
             collection: str,
             query: _StoreQuery,
         ) -> list[VectorSearchResult]:
-            if collection not in (self.collection, self._versions.collection):
+            alternate = (
+                self._versions is not None
+                and collection == self._versions.collection
+            )
+            if not alternate and collection != self.collection:
                 return await query.read()
-            alternate = collection == self._versions.collection
             if alternate or not query.is_vector_search:
                 return snapshot(
                     await self._published_physical_hits(alternate, query.read),
@@ -292,12 +251,11 @@ class PublishedKnowledge(KnowledgeBase):
                         {key for _, key in observed},
                     )
                     if all(
-                        (logical := current.visible_id(lane, key)) is not None
+                        current.is_visible(lane, key)
                         and current.confirms_hit(
                             prior,
                             lane,
                             key,
-                            logical,
                             require_prior=True,
                         )
                         for (lane, key), prior in observed.items()
@@ -402,11 +360,12 @@ class PublishedKnowledge(KnowledgeBase):
                 return hits
             ids = {hit.document_id for hit in hits}
             view = await self._publications(ids)
-            visible = []
-            for hit in hits:
-                logical = view.visible_id(alternate, hit.document_id)
-                if logical is not None and matches(hit.chunk):
-                    visible.append((logical, hit))
+            visible = [
+                hit
+                for hit in hits
+                if view.is_visible(alternate, hit.document_id)
+                and matches(hit.chunk)
+            ]
             if revision is not None:
                 stable = revision == (
                     await self._storage.get_knowledge_publication_revision(
@@ -421,17 +380,14 @@ class PublishedKnowledge(KnowledgeBase):
                     prior is not None
                     and (prior.queried is None or ids <= prior.queried)
                     and all(
-                        prior.visible_id(alternate, hit.document_id) == logical
-                        and prior.records.get(logical)
-                        == view.records.get(logical)
-                        for logical, hit in visible
+                        prior.is_visible(alternate, hit.document_id)
+                        and prior.records.get(hit.document_id)
+                        == view.records.get(hit.document_id)
+                        for hit in visible
                     )
                 )
             if stable:
-                return [
-                    hit.model_copy(update={"document_id": logical})
-                    for logical, hit in visible
-                ]
+                return visible
             # Bracket a reusable slot or SDK hit with publication reads. A
             # tied winner may change between calls even with the same vector.
             prior = (
@@ -440,47 +396,23 @@ class PublishedKnowledge(KnowledgeBase):
                 else view
             )
 
-    async def _address(
-        self,
-        document_id: str,
-        *,
-        for_insert: bool = False,
-    ) -> _DocumentAddress:
+    async def _address(self, document_id: str) -> _DocumentAddress:
         view = await self._publications({document_id})
         if document_id in view.expired:
-            return _DocumentAddress(None, document_id)
+            return _DocumentAddress(None)
         record = view.records.get(document_id)
-        if record:
-            data = record.data
-            alternate = data.alternate_index and data.slot_layout != "legacy"
-            if alternate and not await self._resolve_versions():
-                return _DocumentAddress(None, document_id)
-            return _DocumentAddress(
-                self._versions if alternate else self._primary,
-                data.vector_id(document_id),
-                record.created_at,
-                data.reindex_id,
-            )
-        if view.visible_id(True, document_id) is not None:
-            if not await self._resolve_versions():
-                if not for_insert:
-                    return _DocumentAddress(None, document_id)
-                # SDK writes can be the first user of a legacy shadow slot.
-                lock = (
-                    self._bus.acquire_lock(
-                        MessageBusKeys.knowledge_base_mutation_lock(
-                            self._owner,
-                            self._kb_id,
-                        ),
-                    )
-                    if self._bus
-                    else nullcontext()
-                )
-                async with lock:
-                    if not await self._resolve_versions(allocate=True):
-                        return _DocumentAddress(None, document_id)
-            return _DocumentAddress(self._versions, document_id)
-        return _DocumentAddress(self._primary, document_id)
+        if record is None:
+            return _DocumentAddress(self._primary)
+        handle = (
+            await self._resolve_versions()
+            if record.data.alternate_index
+            else self._primary
+        )
+        return _DocumentAddress(
+            handle,
+            record.created_at,
+            record.data.reindex_id,
+        )
 
     async def _candidates(
         self,
@@ -520,17 +452,16 @@ class PublishedKnowledge(KnowledgeBase):
             return hits
 
         candidates = {}
-        for alternate, handle in (
-            (True, self._versions),
-            (False, self._primary),
-        ):
+        for alternate in (True, False):
             if alternate not in collections:
                 continue
-            if alternate and not await self._resolve_versions():
-                candidates[alternate] = []
-                continue
+            handle = self._primary
             if alternate:
-                handle = self._versions
+                versions = await self._resolve_versions()
+                if versions is None:
+                    candidates[alternate] = []
+                    continue
+                handle = versions
                 if not await self.vector_store.has_collection(
                     handle.collection,
                 ):
@@ -538,7 +469,10 @@ class PublishedKnowledge(KnowledgeBase):
                     continue
                 if not await self.vector_store.is_search_index_ready(
                     handle.collection,
-                ) and not await self._has_published_versions(metadata_filter):
+                ) and not await self._has_published_versions(
+                    handle.collection,
+                    metadata_filter,
+                ):
                     candidates[alternate] = []
                     continue
                 await handle.ensure_collection()
@@ -565,18 +499,19 @@ class PublishedKnowledge(KnowledgeBase):
 
     async def _has_published_versions(
         self,
+        collection: str,
         metadata_filter: dict | None,
     ) -> bool:
         """Check whether an unavailable companion holds any visible rows."""
         docs = await self.vector_store.list_documents(
-            self._versions.collection,
+            collection,
             metadata_filter=metadata_filter,
         )
         ids = {doc.document_id for doc in docs}
         if not ids:
             return False
         view = await self._publications(ids)
-        return any(view.visible_id(True, key) is not None for key in ids)
+        return any(view.is_visible(True, key) for key in ids)
 
     async def _publications(
         self,
@@ -593,36 +528,22 @@ class PublishedKnowledge(KnowledgeBase):
             records = {row.id: row for row in rows}
             missing = None
         else:
-            logical = ids | {key[1:] for key in ids if key.startswith("~")}
             rows = await self._storage.get_knowledge_documents(
                 self._owner,
                 self._kb_id,
-                logical,
+                ids,
             )
             records = {row.id: row for row in rows}
-            missing = logical - records.keys()
-        owned, retired = set(), set()
+            missing = ids - records.keys()
+        expired: set[str] = set()
         if missing is None or missing:
-            (
-                owned,
-                retired,
-            ) = await self._storage.get_knowledge_vector_ownership(
+            owned = await self._storage.get_knowledge_vector_ownership(
                 self._owner,
                 self._kb_id,
                 missing,
             )
-        # Live rows describe their own layout. An unclassified expired
-        # upload reserves its primary tilde slot just like a known old alias.
-        retired = {key for key in retired if key[1:] not in records}
-        if bulk or any(key.startswith("~") for key in ids):
-            kb = await self._storage.get_knowledge_base(
-                self._owner,
-                self._kb_id,
-            )
-            if kb:
-                retired = retired | kb.data.retired_vector_aliases
-        expired = owned - records.keys()
-        return _Publications(records, expired, retired, None if bulk else ids)
+            expired = owned - records.keys()
+        return _Publications(records, expired, None if bulk else ids)
 
     async def _search_vector(
         self,
@@ -667,11 +588,9 @@ class PublishedKnowledge(KnowledgeBase):
             keys = {key for key, _ in candidates} | excluded
             ids = {key for _, key in keys}
             view = await self._publications(ids, bulk=bulk)
-            visible = {addr: view.visible_id(*addr) for addr in keys}
-            hidden = {addr for addr, _ in candidates if visible[addr] is None}
-            published = {
-                addr for addr in excluded if visible[addr] is not None
-            }
+            visible = {addr for addr in keys if view.is_visible(*addr)}
+            hidden = {addr for addr, _ in candidates if addr not in visible}
+            published = excluded & visible
             if published and not retried_publication:
                 # A published exclusion may outrank even a full window.
                 excluded.clear()
@@ -683,7 +602,7 @@ class PublishedKnowledge(KnowledgeBase):
             # On equal scores the version collection comes first. Within a
             # collection the backend's order is already best-first.
             ranked = sorted(
-                (item for item in candidates if visible[item[0]] is not None),
+                (item for item in candidates if item[0] in visible),
                 key=lambda item: (item[1].score, item[0][0]),
                 reverse=True,
             )[:top_k]
@@ -703,19 +622,16 @@ class PublishedKnowledge(KnowledgeBase):
             destinations = {
                 not lane
                 for lane, key in hidden
-                if view.visible_id(not lane, key) is not None
+                if view.is_visible(not lane, key)
             } - refreshed_destinations
             refill.update(destinations)
             refreshed_destinations.update(destinations)
             for (lane, key), _ in ranked:
-                logical = visible[lane, key]
-                assert logical is not None
                 prior = before_read[lane]
                 if not view.confirms_hit(
                     prior,
                     lane,
                     key,
-                    logical,
                     require_prior=read_window is not None,
                 ):
                     refill.add(lane)
@@ -730,10 +646,7 @@ class PublishedKnowledge(KnowledgeBase):
                 if observed is not None:
                     for address, _ in ranked:
                         observed.setdefault(address, view)
-                return [
-                    hit.model_copy(update={"document_id": visible[addr]})
-                    for addr, hit in ranked
-                ]
+                return [hit for _, hit in ranked]
 
             # If the score bound is insufficient, exclude known inactive
             # uploads together after the first targeted refill misses.
@@ -760,7 +673,7 @@ class PublishedKnowledge(KnowledgeBase):
                 await self.vector_store.has_collection(handle.collection)
             ):
                 chunks = await handle.list_chunks(
-                    address.physical_id,
+                    document_id,
                     offset=offset,
                     limit=limit,
                 )
@@ -783,14 +696,14 @@ class PublishedKnowledge(KnowledgeBase):
                 None,
                 document_metadata,
             )
-        address = await self._address(document_id, for_insert=True)
+        address = await self._address(document_id)
         if address.handle is None:
             raise ValueError(
                 f"Document ID {document_id!r} belongs to an expired upload.",
             )
         await address.handle.insert_document(
             chunks,
-            address.physical_id,
+            document_id,
             document_metadata,
         )
         return document_id
@@ -799,7 +712,7 @@ class PublishedKnowledge(KnowledgeBase):
         """Delete the published chunks of a logical document."""
         address = await self._address(document_id)
         if address.handle is not None:
-            await address.handle.delete_document(address.physical_id)
+            await address.handle.delete_document(document_id)
 
     async def list_documents(self) -> list[DocumentSummary]:
         """Expose one summary per published logical document."""
@@ -816,12 +729,11 @@ class PublishedKnowledge(KnowledgeBase):
                 if not alternate:
                     docs[False] = await self._primary.list_documents()
                 elif (
-                    await self._resolve_versions()
-                    and await self.vector_store.has_collection(
-                        self._versions.collection,
-                    )
+                    versions := await self._resolve_versions()
+                ) is not None and await self.vector_store.has_collection(
+                    versions.collection,
                 ):
-                    docs[True] = await self._versions.list_documents()
+                    docs[True] = await versions.list_documents()
                 else:
                     docs[True] = []
             if revision is not None:
@@ -844,12 +756,9 @@ class PublishedKnowledge(KnowledgeBase):
             ]
             view = current
 
-        summaries = []
-        for lane, documents in docs.items():
-            for doc in documents:
-                logical = view.visible_id(lane, doc.document_id)
-                if logical is not None:
-                    summaries.append(
-                        doc.model_copy(update={"document_id": logical}),
-                    )
-        return summaries
+        return [
+            doc
+            for lane, documents in docs.items()
+            for doc in documents
+            if view.is_visible(lane, doc.document_id)
+        ]
