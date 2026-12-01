@@ -225,16 +225,32 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
 
         ``sandbox.pause()`` — not ``kill()`` — so the next
         :meth:`initialize` can reattach via metadata lookup and
-        resume. Errors are swallowed.
+        resume. A sandbox created by an initialization that then failed
+        is the exception: nothing was ever handed out from it, so it is
+        killed instead of parked, and the next start builds a clean one.
+        Errors are swallowed.
         """
         async with self._renew_lock:
             sandbox = self._sandbox
             if sandbox is None:
                 return
-            try:
-                await sandbox.pause()
-            except Exception as exc:
-                logger.warning("OpenSandboxWorkspace: pause failed: %s", exc)
+            if self._init_failed and self._sandbox_created:
+                try:
+                    await sandbox.kill()
+                except Exception as exc:
+                    logger.warning(
+                        "OpenSandboxWorkspace: kill of an unclaimed "
+                        "sandbox failed: %s",
+                        exc,
+                    )
+            else:
+                try:
+                    await sandbox.pause()
+                except Exception as exc:
+                    logger.warning(
+                        "OpenSandboxWorkspace: pause failed: %s",
+                        exc,
+                    )
             try:
                 await sandbox.close()
             except Exception as exc:

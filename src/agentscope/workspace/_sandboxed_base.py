@@ -67,6 +67,14 @@ class SandboxedWorkspaceBase(WorkspaceBase):
     _mcp_specs: dict[tuple[str, str], list[MCPClient]]
     """Inherited MCP declarations, repeated for file-scoped type checks."""
 
+    _init_failed: bool = False
+    """True while :meth:`initialize` rolls a failed attempt back.
+
+    Set before the rollback's :meth:`close` runs and reset afterwards.
+    A backend whose teardown normally parks the sandbox for reattach can
+    use it to destroy a sandbox that was created but never handed out.
+    """
+
     _bootstrap_cmd_timeout: float = 1800.0
     """Per-command timeout applied to every :meth:`_setup_mcp_gateway`
     bootstrap step. Subclasses lower this for lighter base images
@@ -214,6 +222,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
             # whatever was provisioned before letting the error surface.
             # ``shield`` keeps the teardown running when the failure is a
             # cancellation of this task.
+            self._init_failed = True
             try:
                 await asyncio.shield(self.close())
             except BaseException:
@@ -222,6 +231,8 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                     "(id=%s) failed.",
                     self.workspace_id,
                 )
+            finally:
+                self._init_failed = False
             raise
 
         self.is_alive = True
