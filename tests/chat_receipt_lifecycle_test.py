@@ -853,7 +853,13 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         finished.set()
                         return {"state": "finished"}
 
+                    # Keep this 250 ms lookup beyond its per-query budget,
+                    # even though asyncSetUp widens that budget for the suite.
                     with patch.object(
+                        MessageBusKeys,
+                        "CHAT_RECEIPT_QUERY_TIMEOUT_SECS",
+                        0.01,
+                    ), patch.object(
                         queue,
                         "_receipt_input_result",
                         side_effect=lookup,
