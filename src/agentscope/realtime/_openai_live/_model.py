@@ -205,18 +205,24 @@ class OpenAILiveModel(RealtimeModelBase):
         if self._ws is None and self._reader is None:
             return
         self._closing = True
-        if self._ws is not None and self._session_id and not self._finalized:
-            try:
-                await self._send({"type": "session.close"})
-                await asyncio.wait_for(
-                    self._closed.wait(),
-                    timeout=self.parameters.close_timeout_s,
-                )
-            except (asyncio.TimeoutError, ModelDisconnectedError):
-                logger.warning(
-                    "OpenAILiveModel: session close was not finalized",
-                )
-        await self._abort()
+        try:
+            if (
+                self._ws is not None
+                and self._session_id
+                and not self._finalized
+            ):
+                try:
+                    await self._send({"type": "session.close"})
+                    await asyncio.wait_for(
+                        self._closed.wait(),
+                        timeout=self.parameters.close_timeout_s,
+                    )
+                except (asyncio.TimeoutError, ModelDisconnectedError):
+                    logger.warning(
+                        "OpenAILiveModel: session close was not finalized",
+                    )
+        finally:
+            await self._abort()
 
     async def events(self) -> AsyncIterator[me.ModelEvent]:
         """Yield normalized Live events until the connection ends."""
@@ -370,11 +376,12 @@ class OpenAILiveModel(RealtimeModelBase):
         """Send one ordered JSON command."""
         from websockets.exceptions import ConnectionClosed
 
-        if self._ws is None:
-            raise ModelDisconnectedError("GPT-Live is not connected.")
         try:
             async with self._send_lock:
-                await self._ws.send(
+                ws = self._ws
+                if ws is None:
+                    raise ModelDisconnectedError("GPT-Live is not connected.")
+                await ws.send(
                     json.dumps(payload, ensure_ascii=False),
                 )
         except ConnectionClosed as exc:
@@ -514,15 +521,23 @@ class OpenAILiveModel(RealtimeModelBase):
                 started.exception()
         ws = self._ws
         self._ws = None
-        if ws is not None:
-            await ws.close()
         reader = self._reader
         self._reader = None
-        if reader is not None and reader is not asyncio.current_task():
-            if not reader.done():
-                reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
         self._session_id = ""
+        try:
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "OpenAILiveModel: WebSocket close failed: %s",
+                        exc,
+                    )
+        finally:
+            if reader is not None and reader is not asyncio.current_task():
+                if not reader.done():
+                    reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
 
     def _drain_queue(self) -> None:
         """Discard terminal events left by a previous connection."""
