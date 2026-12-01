@@ -23,12 +23,7 @@ Differences from the Docker manager:
   ``workspace_id``.
 * Idle workspaces are evicted by a background sweeper task started in
   :meth:`__aenter__` and cancelled in :meth:`__aexit__`.
-* Cached workspaces renew their sandbox lease on access through
-  :meth:`OpenSandboxWorkspace.prepare_for_reuse`. Tool round-trips
-  call that same hook, so a turn longer than the lease does not wait
-  for the next ``get_workspace``. A renewal 404 evicts the stale
-  connection so the sandbox can be recreated. Transient renewal
-  failures do not.
+* Cache reuse and tool calls renew the sandbox lease when due.
 * ``close_all`` fans calls out with :func:`asyncio.gather` because
   ``sandbox.pause()`` is a remote round-trip per sandbox.
 """
@@ -112,11 +107,8 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
                 SDK HTTP streaming layer is not shorter than bootstrap
                 command timeout.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Sandbox expiration lease and create/connect/resume
-                timeout. Renewed on cache access and during tool
-                round-trips, not by a background task. Set it higher
-                when one command, or the gap between tool calls, can
-                exceed the lease.
+                Sandbox lease and create/connect/resume timeout in seconds.
+                Allow enough time for long commands and gaps between calls.
             renew_interval_seconds (`float | None`, optional):
                 Interval after a successful lease renewal. Must be
                 non-negative and shorter than ``timeout_seconds``.
@@ -175,8 +167,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
 
         # workspace_id -> (workspace, last_access_monotonic)
         self._cache: dict[str, tuple[OpenSandboxWorkspace, float]] = {}
-        # Keep only locks referenced by active operations. Idle cached
-        # workspaces do not need a permanent lock entry.
+        # Weak references release idle workspace locks.
         self._workspace_locks: WeakValueDictionary[
             str,
             asyncio.Lock,
@@ -185,11 +176,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
         self._sweep_task: asyncio.Task | None = None
 
     async def _get_workspace_lock(self, workspace_id: str) -> asyncio.Lock:
-        """Return the serialization lock for one workspace id.
-
-        The manager-wide lock only protects the weak lock registry.
-        Callers must release it before waiting for the returned lock.
-        """
+        """Look up the workspace lock under the manager lock."""
         async with self._lock:
             workspace_lock = self._workspace_locks.get(workspace_id)
             if workspace_lock is None:
@@ -281,14 +268,8 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
     ) -> OpenSandboxWorkspace:
         """Return an initialized workspace, reattaching on cache miss.
 
-        Cached workspaces renew their lease via
-        :meth:`OpenSandboxWorkspace.prepare_for_reuse` before reuse.
-        A renewal 404 replaces the workspace under the same id. Other
-        renewal failures are logged inside the hook and keep the
-        cached workspace. On a miss, initialization connects or
-        resumes an existing sandbox found by metadata, or creates a
-        fresh one. Recreation cannot recover ephemeral data lost with
-        the previous sandbox.
+        A renewal 404 evicts the cached handle. Cache misses reattach or
+        create a sandbox. Recreation cannot recover ephemeral files.
 
         Idle eviction is not performed here; the background sweeper
         started by :meth:`__aenter__` handles that.
@@ -322,9 +303,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
                 session_id="",
             )
 
-        # Serialize reuse and recovery per workspace id. Remote
-        # renewal must not hold the manager-wide cache lock, otherwise
-        # one slow sandbox blocks unrelated workspaces.
+        # Keep remote calls outside the manager-wide lock.
         workspace_lock = await self._get_workspace_lock(workspace_id)
         async with workspace_lock:
             async with self._lock:
@@ -370,8 +349,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
 
         ``sandbox.pause()`` is a remote round-trip per sandbox; doing
         it sequentially on shutdown would produce unnecessary latency.
-        In-flight reuse is included so a workspace being renewed is
-        not left running after shutdown.
+        Include workspaces with in-flight operations.
         """
         async with self._lock:
             workspace_ids = list(
@@ -442,12 +420,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
         workspace_id: str,
         cutoff: float,
     ) -> None:
-        """Close a candidate only if it is still idle after serialization.
-
-        A renewal that started after the sweep snapshot refreshes the
-        access time under the same lock, so an active workspace is not
-        paused out from under the turn that is renewing it.
-        """
+        """Recheck the idle cutoff under the workspace lock before closing."""
         workspace_lock = await self._get_workspace_lock(workspace_id)
         async with workspace_lock:
             async with self._lock:

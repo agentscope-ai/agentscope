@@ -24,11 +24,7 @@ if TYPE_CHECKING:
 
 
 class SandboxLeaseLost(RuntimeError):
-    """Renewal proved the OpenSandbox sandbox is gone.
-
-    ``status_code`` mirrors the control-plane 404 so callers can tell a
-    reclaimed sandbox from a command that merely failed.
-    """
+    """The sandbox was reclaimed before the operation."""
 
     status_code = 404
 
@@ -74,21 +70,14 @@ class OpenSandboxBackend(BackendBase):
                 Default working directory for ``exec_shell`` calls inside
                 the sandbox.
             prepare_for_reuse (`Callable | None`, optional):
-                Lease hook invoked before each sandbox round-trip.
-                ``None`` skips renewal. The workspace passes
-                :meth:`OpenSandboxWorkspace.prepare_for_reuse`.
+                Optional lease check before each sandbox operation.
         """
         self._sandbox = sandbox
         self._workdir = workdir
         self._prepare_for_reuse = prepare_for_reuse
 
     async def _ensure_lease(self) -> None:
-        """Renew before a tool round-trip when a hook is attached.
-
-        A conclusive loss is raised so the call does not run against a
-        reclaimed sandbox. Transient renewal failures stay inside the
-        hook and do not surface here.
-        """
+        """Raise SandboxLeaseLost if the lease check confirms expiry."""
         if self._prepare_for_reuse is None:
             return
         if await self._prepare_for_reuse():

@@ -1,16 +1,6 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Lease renewal for long OpenSandbox turns (issue #3208).
-
-The lease is modeled with a fake clock. No OpenSandbox SDK, network,
-or real sandbox is required.
-
-Entry renewal alone matches the previous cache-access behavior: a
-turn that outlasts the lease loses the sandbox. Piggyback renewal
-runs on the backend round-trip every builtin tool and gateway call
-already makes, so chat, scheduled tasks, and channels share it
-without a per-path flag.
-"""
+"""OpenSandbox lease renewal tests with a simulated clock."""
 
 import asyncio
 import unittest
@@ -52,12 +42,7 @@ class _Clock:
 
 
 class _LeaseSandbox:
-    """Server-side lease: ``renew`` restores it, expiry reclaims it.
-
-    The call that observes ``clock >= expires_at`` fails. A renewal
-    that arrives before that moment sets a fresh expiration of
-    ``timeout`` from now, matching ``Sandbox.renew``.
-    """
+    """Fake sandbox that expires at a deadline advanced by renewal."""
 
     def __init__(self, clock: _Clock, lease: float) -> None:
         self.clock = clock
@@ -147,11 +132,7 @@ class TestMidTurnLease(IsolatedAsyncioTestCase):
     """A turn longer than the lease, with and without piggyback."""
 
     async def test_entry_renewal_alone_dies_mid_turn(self) -> None:
-        """Five calls, 60s lease: calls after expiry fail.
-
-        Only the entry renewal runs. That is the gap when tool
-        round-trips do not renew.
-        """
+        """Renewing only at turn entry leaves later calls exposed to expiry."""
         clock = _Clock()
         workspace, sandbox, _backend = _workspace(clock)
         bare = OpenSandboxBackend(sandbox, "/workspace")
@@ -186,8 +167,7 @@ class TestMidTurnLease(IsolatedAsyncioTestCase):
                 self.assertEqual(result.exit_code, 0, moment)
 
         self.assertFalse(sandbox.reclaimed)
-        # Entry at t=0, then tool calls at t=40 and t=70. The calls
-        # at t=10, t=25, and t=90 are inside the 30s interval.
+        # Renewals occur at t=0, 40, and 70.
         self.assertEqual(sandbox.renew_count, 3)
         self.assertLess(sandbox.renew_count, 1 + len(_TURN_TIMES))
 
@@ -201,8 +181,6 @@ class TestMidTurnLease(IsolatedAsyncioTestCase):
                 self.assertEqual(result.exit_code, 0)
             await backend.write_file("/workspace/note.txt", b"hello")
 
-        # The burst and the write (mkdir exec + write) share the
-        # first attempt. Nothing else is due until t=30.
         self.assertEqual(sandbox.renew_count, 1)
         self.assertFalse(sandbox.reclaimed)
 

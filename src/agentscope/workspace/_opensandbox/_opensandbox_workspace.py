@@ -111,16 +111,11 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
                 SDK HTTP request timeout. ``None`` leaves the SDK
                 default in effect.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Sandbox expiration lease and create/connect/resume
-                timeout. Cache reuse and in-turn tool round-trips
-                renew this lease; there is no background renewal.
-                Set it higher when one command, or the gap between
-                tool calls, can exceed the lease.
+                Sandbox lease and create/connect/resume timeout in seconds.
+                Renewal runs on access. Allow for long commands and idle gaps.
             renew_interval_seconds (`float | None`, optional):
-                Interval after a successful lease renewal. ``None``
-                uses half of ``timeout_seconds``. Must be shorter than
-                the lease so a later tool call still renews before
-                expiry. ``0`` renews on every round-trip.
+                Seconds between renewals, shorter than the lease. ``None``
+                uses half the lease. ``0`` renews on every call.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -204,8 +199,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         if existing is not None:
             self._sandbox = await self._attach_existing_sandbox(existing)
             self._set_lease(None)
-            # connect/resume timeouts only bound readiness checks.
-            # Reusing an existing sandbox also needs a fresh lease.
+            # Connecting or resuming does not extend the lease.
             if not await self.prepare_for_reuse():
                 await self._teardown_backend()
                 raise RuntimeError(
@@ -262,13 +256,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         self._lease_lost = False
 
     def _renewal_not_found(self, exc: BaseException) -> bool:
-        """Return whether ``exc`` means the sandbox is gone.
-
-        OpenSandbox reports a missing sandbox as HTTP 404 on
-        ``SandboxApiException.status_code``. A status carried on the
-        response object is accepted too, so a transport wrapper is not
-        mistaken for a healthy sandbox.
-        """
+        """Check for a 404 on the SDK exception or its HTTP response."""
         status_code = getattr(exc, "status_code", None)
         if status_code is None:
             response = getattr(exc, "response", None)
@@ -283,9 +271,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
     async def prepare_for_reuse(self) -> bool:
         """Renew on use, returning False for a missing or reclaimed sandbox.
 
-        Successful renewals use the configured interval. Transient failures
-        leave the handle usable and schedule an earlier retry. Cancellation
-        leaves the schedule unchanged.
+        Transient errors keep the handle usable and schedule an earlier retry.
         """
         async with self._renew_lock:
             if self._sandbox is None or self._lease_lost:
