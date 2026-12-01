@@ -4,7 +4,10 @@ retry / accumulation / interrupt wrapper around ``_call_api``."""
 import asyncio
 import base64
 import struct
+import subprocess
+import sys
 from typing import Any, AsyncGenerator
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString, MockModel
@@ -30,6 +33,37 @@ from agentscope.exception import (
     StructuredOutputError,
 )
 from agentscope.tool import ToolChoice
+
+
+class ChatModelImportTest(TestCase):
+    """Check the chat-model import boundary in a fresh interpreter."""
+
+    def test_import_without_loading_mcp(self) -> None:
+        """The model API can use ToolChoice without loading the toolkit."""
+        script = """
+import sys
+from typing import get_args, get_type_hints
+
+from agentscope.model import ChatModelBase
+
+assert "mcp" not in sys.modules
+assert "agentscope.tool" not in sys.modules
+
+from agentscope.tool import ToolChoice
+from agentscope.tool._types import ToolChoice as LegacyToolChoice
+
+assert LegacyToolChoice is ToolChoice
+hints = get_type_hints(ChatModelBase.__call__)
+assert ToolChoice in get_args(hints["tool_choice"])
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class _BadRequestError(Exception):

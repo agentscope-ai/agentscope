@@ -32,7 +32,7 @@ from ..message import (
     DataBlock,
     HintBlock,
 )
-from ..tool import ToolChoice
+from ..types._tool_choice import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
