@@ -205,6 +205,32 @@ class GeminiTextCallTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_text_cache_ignores_http_options(self) -> None:
+        """A cache hit must not depend on transport options."""
+        model = self._make_text_model()
+        model.client = MagicMock()
+        sdk = AsyncMock(
+            return_value=MagicMock(
+                embeddings=[MagicMock(values=[0.1, 0.2])],
+            ),
+        )
+        model.client.aio.models.embed_content = sdk
+
+        with TemporaryDirectory() as directory:
+            model.embedding_cache = FileEmbeddingCache(cache_dir=directory)
+            first = await model(
+                ["hello"],
+                http_options=types.HttpOptions(timeout=10000),
+            )
+            second = await model(
+                ["hello"],
+                http_options=types.HttpOptions(timeout=20000),
+            )
+
+        self.assertEqual(first.source, "api")
+        self.assertEqual(second.source, "cache")
+        sdk.assert_awaited_once()
+
     async def test_sdk_async(self) -> None:
         """Text embedding awaits the asynchronous SDK call."""
         model = self._make_text_model()

@@ -347,7 +347,15 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         cache_key = {
             "model": self.model,
             "contents": texts,
-            **config_kwargs,
+            # Serialize the config the way the multimodal path does:
+            # a pydantic option such as ``HttpOptions`` is not JSON
+            # serializable, and transport options do not affect the
+            # embedding values, so they must not split the cache either.
+            **config.model_dump(
+                mode="json",
+                exclude_none=True,
+                exclude={"http_options"},
+            ),
         }
 
         if self.embedding_cache:
