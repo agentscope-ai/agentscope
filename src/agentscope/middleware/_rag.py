@@ -419,7 +419,7 @@ async def _search_across(
     queries_list = list(queries)
 
     async def _search_one(
-        kb: "KnowledgeBase",
+        kb: "KnowledgeBaseBase",
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
@@ -445,7 +445,7 @@ async def _search_across(
             await group
         raise
 
-    failures: list[tuple["KnowledgeBase", Exception]] = []
+    failures: list[tuple["KnowledgeBaseBase", Exception]] = []
     successful: list[list["VectorSearchResult"]] = []
     for kb, hits in zip(knowledge_bases, per_kb):
         if isinstance(hits, Exception):
