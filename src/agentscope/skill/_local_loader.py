@@ -13,21 +13,28 @@ from .._utils._common import _normalize_local_path
 from ..skill import Skill
 
 
-def _find_skill_md(directory: str) -> str | None:
+def _find_skill_md(
+    directory: str,
+    filenames: list[str] | None = None,
+) -> str | None:
     """Locate the SKILL.md file in *directory*, case-insensitively.
 
     Returns the path of the actual file, or ``None`` when the directory
     contains no skill manifest under any casing of ``SKILL.md``.
     """
-    try:
-        entries = os.listdir(directory)
-    except OSError:
-        return None
-    for entry in entries:
-        if entry.lower() == "skill.md" and os.path.isfile(
-            os.path.join(directory, entry),
-        ):
-            return os.path.join(directory, entry)
+    if filenames is None or "SKILL.md" in filenames:
+        path = os.path.join(directory, "SKILL.md")
+        if os.path.isfile(path):
+            return path
+    if filenames is None:
+        try:
+            filenames = os.listdir(directory)
+        except OSError:
+            return None
+    for name in sorted(n for n in filenames if n.lower() == "skill.md"):
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            return path
     return None
 
 
@@ -48,21 +55,16 @@ class LocalSkillLoader(SkillLoaderBase):
         self.scan_subdir = scan_subdir
         self._cache: dict[str, Skill] = {}
 
-    async def _load_single_skill(self, skill_root: str) -> Skill | None:
-        """Load a single skill from a skill root directory.
+    async def _load_single_skill(self, skill_md_path: str) -> Skill | None:
+        """Load a single skill from its discovered manifest.
 
         Args:
-            skill_root (`str`): The skill root directory containing SKILL.md.
+            skill_md_path (`str`): The path to the skill manifest.
 
         Returns:
             `Skill | None`: A Skill object or None if loading failed.
         """
-        # Resolve the manifest case-insensitively so a skill written as
-        # ``skill.md`` on a case-insensitive filesystem still loads on a
-        # case-sensitive one.
-        skill_md_path = _find_skill_md(skill_root)
-        if skill_md_path is None:
-            return None
+        skill_root = os.path.dirname(skill_md_path)
 
         try:
             # Get file modification time
@@ -70,8 +72,8 @@ class LocalSkillLoader(SkillLoaderBase):
 
             # Check cache: if cached skill exists and updated_at matches,
             # return cached
-            if skill_root in self._cache:
-                cached_skill = self._cache[skill_root]
+            if skill_md_path in self._cache:
+                cached_skill = self._cache[skill_md_path]
                 if cached_skill.updated_at == updated_at:
                     return cached_skill
 
@@ -107,7 +109,7 @@ class LocalSkillLoader(SkillLoaderBase):
             )
 
             # Update cache
-            self._cache[skill_root] = skill
+            self._cache[skill_md_path] = skill
 
             return skill
 
@@ -139,26 +141,24 @@ class LocalSkillLoader(SkillLoaderBase):
                 )
                 return []
 
-            # Find all directories containing SKILL.md
-            def _find_skill_dirs() -> list[str]:
-                """Find all directories containing SKILL.md file."""
-                dirs = []
-
-                if _find_skill_md(self.directory):
-                    dirs.append(self.directory)
+            def _find_manifests() -> list[str]:
+                """Find manifest paths before starting concurrent reads."""
+                root_manifest = _find_skill_md(self.directory)
+                paths = [root_manifest] if root_manifest else []
 
                 if self.scan_subdir:
-                    for root, _, _filenames in os.walk(self.directory):
+                    for root, _, filenames in os.walk(self.directory):
                         if root == self.directory:
                             continue
-                        if _find_skill_md(root):
-                            dirs.append(root)
+                        manifest = _find_skill_md(root, filenames)
+                        if manifest:
+                            paths.append(manifest)
 
-                return dirs
+                return paths
 
-            skill_dirs = await asyncio.to_thread(_find_skill_dirs)
+            manifests = await asyncio.to_thread(_find_manifests)
 
-            if not skill_dirs:
+            if not manifests:
                 logger.info(
                     "No SKILL.md files found in %s",
                     self.directory,
@@ -166,9 +166,7 @@ class LocalSkillLoader(SkillLoaderBase):
                 return []
 
             # Load all skills concurrently
-            tasks = [
-                self._load_single_skill(skill_dir) for skill_dir in skill_dirs
-            ]
+            tasks = [self._load_single_skill(path) for path in manifests]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
             # Filter out None results and exceptions
@@ -177,7 +175,7 @@ class LocalSkillLoader(SkillLoaderBase):
                 if isinstance(result, Exception):
                     logger.warning(
                         "Failed to load skill from %s: %s",
-                        skill_dirs[i],
+                        manifests[i],
                         str(result),
                     )
                 elif result is not None:
