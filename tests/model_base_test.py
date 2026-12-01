@@ -24,6 +24,7 @@ from agentscope.model import (
     FinishedReason,
     StructuredResponse,
 )
+from agentscope.model._openai_chat._model import OpenAIChatModel
 from agentscope.exception import (
     ContentBlockedError,
     ContentBlockedPhase,
@@ -1473,6 +1474,70 @@ class _TrackedCleanupModel(MockModel):
                 cleanup_finished.set()
 
         return _inner()
+
+
+class ToolChoiceEmptyWhitelistTest(IsolatedAsyncioTestCase):
+    """An explicitly empty ToolChoice.tools whitelist must behave as
+    "no tools allowed", not as "no restriction"."""
+
+    def setUp(self) -> None:
+        """Build a small tool list for validation and formatting."""
+        self.tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": "",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+            for name in ("get_weather", "get_time")
+        ]
+        self.model = OpenAIChatModel.__new__(OpenAIChatModel)
+
+    def test_empty_whitelist_filters_all_tools(self) -> None:
+        """auto + tools=[] forwards an empty schema list."""
+        fmt_tools, fmt_choice = self.model._format_tools(
+            self.tools,
+            ToolChoice(mode="auto", tools=[]),
+        )
+        self.assertEqual(fmt_tools, [])
+        self.assertEqual(fmt_choice, "auto")
+
+    def test_empty_whitelist_rejects_forced_tool_name(self) -> None:
+        """A forced mode name must appear in the whitelist, even when
+        the whitelist is empty."""
+        with self.assertRaises(ValueError):
+            self.model._validate_tool_choice(
+                ToolChoice(mode="get_weather", tools=[]),
+                self.tools,
+            )
+
+    def test_empty_whitelist_rejects_required_mode(self) -> None:
+        """required + tools=[] cannot call any tool."""
+        with self.assertRaises(ValueError):
+            self.model._validate_tool_choice(
+                ToolChoice(mode="required", tools=[]),
+                self.tools,
+            )
+
+    def test_absent_whitelist_still_means_all_tools(self) -> None:
+        """tools=None keeps the old behavior: no filtering, and a
+        forced mode is validated against all available tools."""
+        fmt_tools, fmt_choice = self.model._format_tools(
+            self.tools,
+            ToolChoice(mode="auto"),
+        )
+        self.assertEqual(
+            [tool["function"]["name"] for tool in fmt_tools],
+            ["get_weather", "get_time"],
+        )
+        self.assertEqual(fmt_choice, "auto")
+        # No error: get_weather is among the available tools.
+        self.model._validate_tool_choice(
+            ToolChoice(mode="get_weather"),
+            self.tools,
+        )
 
 
 class StreamDelegatedCloseTest(IsolatedAsyncioTestCase):
