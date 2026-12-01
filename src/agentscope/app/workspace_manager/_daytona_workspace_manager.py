@@ -83,8 +83,8 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
             target (`str`, defaults to `""`):
                 Optional Daytona target / region.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Timeout forwarded to workspace create/start/recover/stop
-                operations.
+                Timeout for create, start, recover, stop, waiting for a pause,
+                and applying the auto-stop interval on reattachment.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -108,8 +108,11 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
                 Minutes of inactivity before Daytona automatically stops
                 a sandbox. ``None`` preserves the provider's policy;
                 ``0`` disables auto-stop and a positive integer sets the
-                interval. Forwarded to newly created and reattached
-                workspaces, independently of ``ttl``.
+                interval. Cache hits return the workspace without checking
+                sandbox state. Daytona tracks provider activity, while
+                ``ttl`` tracks workspace access. For long tasks, set
+                ``auto_stop_interval=0`` to disable provider auto-stop.
+                Reattachment fails if the requested policy cannot be applied.
             ttl (`float`, defaults to `3600.0`):
                 Seconds before an idle cached workspace is evicted and
                 its sandbox stopped.

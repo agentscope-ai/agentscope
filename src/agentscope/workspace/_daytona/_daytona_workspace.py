@@ -114,8 +114,8 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
                 Optional Daytona target / region. Empty string defers
                 to SDK defaults.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Timeout forwarded to Daytona create/start/recover/stop
-                calls.
+                Timeout for create, start, recover, stop, waiting for a pause,
+                and applying the auto-stop interval on reattachment.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -142,7 +142,9 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
                 the sandbox. ``None`` preserves the provider's policy;
                 ``0`` disables auto-stop and a positive integer sets the
                 interval. Applies to newly created and reattached
-                sandboxes, independently of the manager's cache TTL.
+                sandboxes. Initialization fails if the requested policy
+                cannot be applied. For long-running tasks, set this to
+                ``0`` to disable provider auto-stop.
 
         Raises:
             TypeError:
@@ -285,26 +287,35 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         created from the constructor config captured during
         ``__init__``.
         """
-        existing = await self._find_existing_sandbox()
+        candidates = await self._find_existing_sandboxes()
         client = await self._get_daytona_client()
 
-        if existing is not None:
-            self._sandbox = existing
-            await self._ensure_existing_sandbox_ready()
-            if self.auto_stop_interval is not None:
-                await self._sandbox.set_autostop_interval(
-                    self.auto_stop_interval,
-                    request_timeout=self.timeout_seconds,
-                )
-            return
+        for candidate in candidates:
+            if await self._ensure_existing_sandbox_ready(candidate):
+                if self.auto_stop_interval is not None:
+                    await self._apply_auto_stop(candidate)
+                self._sandbox = candidate
+                return
 
         self._sandbox = await client.create(
             self._create_params(),
             timeout=self.timeout_seconds,
         )
 
-    async def _find_existing_sandbox(self) -> Any:
-        """Find the most recent usable Daytona sandbox for this workspace.
+    async def _apply_auto_stop(self, sandbox: Any) -> None:
+        """Apply an explicit policy within the workspace timeout."""
+        try:
+            async with asyncio.timeout(self.timeout_seconds or None):
+                await sandbox.set_autostop_interval(self.auto_stop_interval)
+        except Exception as exc:
+            exc.add_note(
+                f"Applying auto_stop_interval={self.auto_stop_interval} "
+                f"to Daytona sandbox {sandbox.id!r} during reattachment.",
+            )
+            raise
+
+    async def _find_existing_sandboxes(self) -> list[Any]:
+        """List usable Daytona sandboxes for this workspace, newest first.
 
         Daytona may return started, stopped, paused, transitional, or
         error-state sandboxes. Candidate filtering is intentionally
@@ -312,8 +323,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         paused and pausing sandboxes can be resumed again.
 
         Returns:
-            The most recent usable Daytona sandbox object, or ``None``
-            if no matching sandbox exists.
+            Matching sandbox objects ordered by provider timestamp.
         """
         from daytona import ListSandboxesQuery, SandboxState
 
@@ -332,21 +342,11 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             ],
         )
 
-        candidates: list[Any] = []
-        try:
-            async for sandbox in client.list(query):
-                candidates.append(sandbox)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("DaytonaWorkspace: list sandboxes failed: %s", e)
-            return None
-
         usable = [
             sandbox
-            for sandbox in candidates
+            async for sandbox in client.list(query)
             if self._is_candidate_usable(sandbox)
         ]
-        if not usable:
-            return None
         if len(usable) > 1:
             logger.warning(
                 "DaytonaWorkspace: %d sandboxes match workspace_id=%r; "
@@ -355,7 +355,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
                 self.workspace_id,
             )
         usable.sort(key=_candidate_sort_key, reverse=True)
-        return usable[0]
+        return usable
 
     def _is_candidate_usable(self, sandbox: Any) -> bool:
         """Return whether a listed sandbox can be attached.
@@ -376,42 +376,68 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             "resuming",
         }
 
-    async def _ensure_existing_sandbox_ready(self) -> None:
-        """Start or recover an existing sandbox when needed.
+    async def _ensure_existing_sandbox_ready(self, sandbox: Any) -> bool:
+        """Start or recover the candidate, returning False if it was deleted.
 
         Daytona exposes different state transitions for stopped,
         paused, pausing, stopping, starting, resuming and recoverable error
         sandboxes. This method normalizes those states into a running
         sandbox before bootstrap / gateway setup continues.
         """
-        state = _state_value(self._sandbox.state)
+        from daytona import DaytonaNotFoundError
+
+        state = _state_value(sandbox.state)
         if state == "pausing":
-            async with asyncio.timeout(self.timeout_seconds or None):
-                while state == "pausing":
-                    await self._sandbox.refresh_data()
-                    state = _state_value(self._sandbox.state)
-                    if state == "pausing":
-                        await asyncio.sleep(0.1)
-            if not self._is_candidate_usable(self._sandbox):
+            state = await self._wait_for_pause(sandbox)
+            if state == "destroyed":
+                return False
+            if not self._is_candidate_usable(sandbox):
                 raise RuntimeError(
                     f"Cannot reattach Daytona sandbox in state {state!r}.",
                 )
 
         if state == "error":
-            await self._sandbox.recover(timeout=self.timeout_seconds)
+            await sandbox.recover(timeout=self.timeout_seconds)
         elif state in {"stopped", "paused"}:
-            await self._sandbox.start(timeout=self.timeout_seconds)
+            await sandbox.start(timeout=self.timeout_seconds)
         elif state == "stopping":
-            await self._sandbox.wait_for_sandbox_stop(
+            await sandbox.wait_for_sandbox_stop(
                 timeout=self.timeout_seconds,
             )
-            await self._sandbox.start(timeout=self.timeout_seconds)
+            if _state_value(sandbox.state) == "destroyed":
+                return False
+            await sandbox.start(timeout=self.timeout_seconds)
         elif state in {"starting", "resuming"}:
-            await self._sandbox.wait_for_sandbox_start(
+            await sandbox.wait_for_sandbox_start(
                 timeout=self.timeout_seconds,
             )
 
-        await self._sandbox.refresh_data()
+        try:
+            await sandbox.refresh_data()
+        except DaytonaNotFoundError:
+            return False
+        return _state_value(sandbox.state) != "destroyed"
+
+    async def _wait_for_pause(self, sandbox: Any) -> str:
+        """Poll until pausing finishes or the workspace timeout expires."""
+        from daytona import DaytonaError, DaytonaNotFoundError
+
+        delay = 0.2
+        async with asyncio.timeout(self.timeout_seconds or None):
+            while True:
+                try:
+                    await sandbox.refresh_data()
+                except DaytonaNotFoundError:
+                    return "destroyed"
+                except DaytonaError as exc:
+                    if exc.status_code not in (429, 502, 503, 504):
+                        raise
+                else:
+                    state = _state_value(sandbox.state)
+                    if state != "pausing":
+                        return state
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2.0)
 
     def _create_params(self) -> Any:
         """Build Daytona create params from initialized workspace config.
