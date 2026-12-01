@@ -63,6 +63,7 @@ from .._service import (
     KnowledgeBaseView,
     ResourceAccessService,
 )
+from .._service._knowledge_base import chunker_parameter_schema
 from ...middleware import RAGMiddleware
 from ...rag import ChunkerBase, ParserBase
 
@@ -176,7 +177,7 @@ async def list_chunkers(
         chunkers=[
             ChunkerInfo(
                 type=cls.chunker_type,
-                parameter_schema=cls.Parameters.model_json_schema(),
+                parameter_schema=chunker_parameter_schema(cls.Parameters),
             )
             for cls in chunker_classes
         ],
@@ -424,7 +425,13 @@ async def update_knowledge_base(
     # Only reachable via ``_require_edit`` inside the service, so the
     # caller definitionally has edit permission.
     return KnowledgeBaseView.model_validate(
-        {**record.model_dump(), "editable": True},
+        {
+            **record.model_dump(),
+            "editable": True,
+            "editable_chunker_parameters": service.editable_chunker_parameters(
+                record.data.chunker_config,
+            ),
+        },
     )
 
 

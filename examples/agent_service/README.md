@@ -70,12 +70,25 @@ During a rolling upgrade, keep `enable_chunker_updates` at its default
 of `False`. Uploads and renames remain available. A PATCH that changes
 an existing knowledge base's chunker returns HTTP 409.
 
-Once all upload traffic is routed to upgraded API instances and in-flight
-requests on older instances have drained, set `enable_chunker_updates=True`
-in `create_app(...)` on the API instances. Run an upgraded index worker
-with the target chunker registered to process the resulting tasks. Keep
-upload traffic on upgraded instances for knowledge bases whose chunker
-has changed, including during a rollback.
+Before enabling chunker changes for a knowledge base:
+
+1. Route its uploads, retries, searches, chat retrieval, document and chunk
+   browsing, and document and knowledge-base deletions to upgraded instances.
+   Include chat processes that retrieve from the knowledge base directly.
+   Drain in-flight requests on older instances.
+2. Start an upgraded index worker with the target chunker registered and
+   storage that supports publishing replacement indexes.
+3. Set `enable_chunker_updates=True` in `create_app(...)` on the upgraded API
+   instances. Only enable changes for knowledge bases covered by this routing.
+
+During a rollback, set the flag to `False` to block further changes. Keep the
+upgraded routes and workers for affected knowledge bases. Disabling the flag
+preserves both the configured chunker and the published collection for each
+document. Older instances read only the primary collection and can serve stale
+or missing chunks. Deleting a knowledge base through an older instance leaves
+its private collection behind. A full rollback requires restoring consistent,
+old-version-compatible knowledge-base records and indexes before sending this
+traffic back to older instances.
 
 ## What Next
 

@@ -42,7 +42,6 @@ from ._knowledge_reindex import (
     status_update_keywords,
     supports_index_publication,
     supports_reindex_leases,
-    validate_chunker_parameters,
 )
 
 if TYPE_CHECKING:
@@ -762,8 +761,7 @@ class IndexWorker:
             )
         try:
             return chunker_cls(
-                parameters=validate_chunker_parameters(
-                    chunker_cls,
+                parameters=chunker_cls.Parameters.model_validate(
                     cfg.parameters,
                 ),
             )

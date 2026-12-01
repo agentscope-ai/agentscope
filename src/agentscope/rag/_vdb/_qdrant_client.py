@@ -280,24 +280,9 @@ class _QdrantClient(AsyncQdrantClient):
             return list(await self._rank_points(call, store, window, distance))
 
         hits = await publish(rank, bool(options["prefetch"]))
-        points = []
-        for hit in hits:
-            point = cast(_PointHit, hit).point
-            if (
-                point.payload
-                and "document_id" in point.payload
-                and point.payload["document_id"] != hit.document_id
-            ):
-                point = point.model_copy(
-                    update={
-                        "payload": {
-                            **point.payload,
-                            "document_id": hit.document_id,
-                        },
-                    },
-                )
-            points.append(point)
-        return models.QueryResponse(points=points)
+        return models.QueryResponse(
+            points=[cast(_PointHit, hit).point for hit in hits],
+        )
 
     async def _rank_points(
         self,
@@ -448,17 +433,28 @@ class _QdrantClient(AsyncQdrantClient):
                     shard_key_selector=options["shard_key_selector"],
                 )
                 payloads = {r.id: r.payload for r in records}
-            return [
-                _PointHit(
-                    point=p,
-                    collection=target,
-                    score=sign * p.score,
-                    document_id=payloads[p.id]["document_id"],
-                    chunk=Chunk.model_validate(payloads[p.id]["chunk"]),
+            hits: list[VectorSearchResult] = []
+            for point in points:
+                payload = payloads.get(point.id)
+                if not payload or "document_id" not in payload:
+                    continue
+                document_id = payload["document_id"]
+                # A projected point can change owners before retrieval.
+                if point.payload and (
+                    point.payload.get("document_id", document_id)
+                    != document_id
+                ):
+                    continue
+                hits.append(
+                    _PointHit(
+                        point=point,
+                        collection=target,
+                        score=sign * point.score,
+                        document_id=document_id,
+                        chunk=Chunk.model_validate(payload["chunk"]),
+                    ),
                 )
-                for p in points
-                if payloads.get(p.id)
-            ]
+            return hits
 
         candidate_offset = offset
         rank_offset = 0

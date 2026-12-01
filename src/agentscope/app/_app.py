@@ -223,7 +223,8 @@ def create_app(
             ``__aexit__``) is managed by the app lifespan.
         enable_chunker_updates (`bool`, defaults to ``False``):
             Allow changing an existing knowledge base's chunker. Enable
-            after every upload writer has switched to the upgraded API.
+            after its indexing workers, read and write traffic, and chat
+            retrieval have moved to upgraded instances.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an

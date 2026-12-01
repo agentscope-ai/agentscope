@@ -925,6 +925,43 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 )
                 self.assertEqual(limits, [None])
 
+    async def _assert_changed_points_skipped(
+        self,
+        store: QdrantStore,
+        pages: list[list[str]],
+    ) -> None:
+        """Drop points whose projected owner differs on the second read."""
+        retrieve = store.get_client().retrieve
+
+        async def changed_payload(
+            *args: Any,
+            **kwargs: Any,
+        ) -> list:
+            records = await retrieve(*args, **kwargs)
+            for record in records:
+                if record.payload["document_id"] == "7":
+                    record.payload = {
+                        **record.payload,
+                        "document_id": "changed",
+                    }
+                elif record.payload["document_id"] == "6":
+                    record.payload = {"chunk": record.payload["chunk"]}
+            return records
+
+        with patch.object(
+            store.get_client(),
+            "retrieve",
+            changed_payload,
+        ):
+            pages.clear()
+            await self._service.search(
+                "user-1",
+                self._knowledge_base_id,
+                "explicit",
+                8,
+            )
+            self.assertEqual(pages, [list("543210")])
+
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_direct_qdrant_client_omitted_limit(self) -> None:
         """Apply the backend's Qdrant limit to the merged published page."""
@@ -1084,6 +1121,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ):
                 with self.subTest(stage="original"):
                     await check_page(7)
+                await self._assert_changed_points_skipped(store, pages)
                 with self.subTest(stage="prefetch before rebuild"):
                     await check_prefetch(
                         7,

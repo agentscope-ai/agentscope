@@ -455,6 +455,8 @@ export interface ListBackgroundTasksResponse {
  * hint we add via `json_schema_extra` for multi-line strings.
  */
 export interface JSONSchemaProperty {
+	/** Pydantic lookup order for a field that accepts nested input. */
+	'x-input-paths'?: (string | number)[][];
 	type?: string;
 	format?: string;
 	description?: string;
@@ -474,6 +476,7 @@ export interface JSONSchema {
 	title?: string;
 	type?: string;
 	properties: Record<string, JSONSchemaProperty>;
+	additionalProperties?: boolean | Record<string, unknown>;
 	required?: string[];
 }
 
@@ -1015,6 +1018,7 @@ export interface KnowledgeBaseView {
 	description: string;
 	embedding_model_config: EmbeddingModelConfig;
 	chunker_config?: ChunkerConfig;
+	editable_chunker_parameters?: Record<string, unknown> | null;
 	created_at: string;
 	updated_at: string;
 	/**

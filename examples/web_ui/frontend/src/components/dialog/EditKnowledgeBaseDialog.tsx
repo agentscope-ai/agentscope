@@ -27,6 +27,7 @@ import { useChunkers } from '@/hooks/useChunkers';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
 import { useTranslation } from '@/i18n/useI18n.ts';
 import { formatApiErrorForAlert } from '@/lib/api-error.ts';
+import { chunkerFormValues, chunkerRequestParameters } from '@/lib/chunker-parameters';
 
 interface Props {
 	open: boolean;
@@ -37,10 +38,6 @@ interface Props {
 
 const NO_SKIP = new Set<string>();
 const HORIZONTAL_FIELD_WIDTH = '[&>[data-orientation=horizontal]>:last-child]:w-48';
-
-function formValues(parameters: Record<string, unknown>): Record<string, SchemaFormValue> {
-	return parameters as Record<string, SchemaFormValue>;
-}
 
 function canonicalize(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(canonicalize);
@@ -74,6 +71,33 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 	const [errorKey, setErrorKey] = useState<string | null>(null);
 	const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+	const currentConfig = knowledgeBase?.chunker_config;
+	const currentType = currentConfig?.type ?? (chunkers.length ? 'approx_token' : '');
+	const currentSchema = chunkers.find(
+		(chunker) => chunker.type === currentType,
+	)?.parameter_schema;
+	const currentDefaults = useMemo(
+		() => (currentSchema ? defaultValuesFromSchema(currentSchema, NO_SKIP) : {}),
+		[currentSchema],
+	);
+	const editableParameters = knowledgeBase?.editable_chunker_parameters;
+	const savedParameters = useMemo(() => {
+		if (editableParameters != null) {
+			return editableParameters;
+		}
+		const saved = Object.entries(currentConfig?.parameters ?? {}).filter(
+			([key]) =>
+				!currentSchema ||
+				currentSchema.additionalProperties ||
+				Object.hasOwn(currentSchema.properties ?? {}, key),
+		);
+		return Object.fromEntries(saved);
+	}, [currentConfig, currentSchema, editableParameters]);
+	const initialParameters = useMemo(
+		() => chunkerFormValues(currentSchema, savedParameters),
+		[currentSchema, savedParameters],
+	);
+
 	const selectedChunker = useMemo<ChunkerInfo | null>(
 		() => chunkers.find((chunker) => chunker.type === selectedChunkerType) ?? null,
 		[chunkers, selectedChunkerType],
@@ -87,10 +111,14 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 	const handleSelectChunker = useCallback(
 		(type: string) => {
 			setSelectedChunkerType(type);
+			if (type === currentType) {
+				setChunkerParams(initialParameters);
+				return;
+			}
 			const schema = chunkers.find((chunker) => chunker.type === type)?.parameter_schema;
 			setChunkerParams(schema ? defaultValuesFromSchema(schema, NO_SKIP) : {});
 		},
-		[chunkers],
+		[chunkers, currentType, initialParameters],
 	);
 
 	const handleChunkerParamChange = useCallback((key: string, value: SchemaFormValue) => {
@@ -108,52 +136,33 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 
 	useEffect(() => {
 		if (!open || !knowledgeBase || chunkersLoading) return;
-		const current = knowledgeBase.chunker_config;
-		if (current) {
-			const schema = chunkers.find(
-				(chunker) => chunker.type === current.type,
-			)?.parameter_schema;
-			setSelectedChunkerType(current.type);
-			setChunkerParams({
-				...(schema ? defaultValuesFromSchema(schema, NO_SKIP) : {}),
-				...formValues(current.parameters),
-			});
-		} else if (chunkers.length > 0) {
-			handleSelectChunker('approx_token');
-		} else {
-			setSelectedChunkerType('');
-			setChunkerParams({});
-		}
-	}, [open, knowledgeBase, chunkers, chunkersLoading, handleSelectChunker]);
+		setSelectedChunkerType(currentType);
+		setChunkerParams(initialParameters);
+	}, [open, knowledgeBase, chunkersLoading, currentType, initialParameters]);
 
-	const submittedParameters = useMemo<Record<string, unknown>>(() => {
-		const parameters: Record<string, unknown> = {};
-		for (const [key, value] of Object.entries(chunkerParams)) {
-			if (value !== undefined) parameters[key] = value;
-		}
-		return parameters;
-	}, [chunkerParams]);
+	const submittedParameters = useMemo(
+		() =>
+			Object.fromEntries(
+				Object.entries(chunkerParams).filter(([, value]) => value !== undefined),
+			),
+		[chunkerParams],
+	);
 
 	const chunkerChanged = useMemo(() => {
 		if (!knowledgeBase || !selectedChunkerType) return false;
-		const current = knowledgeBase.chunker_config;
-		const currentType = current?.type ?? 'approx_token';
-		const currentSchema = chunkers.find(
-			(chunker) => chunker.type === currentType,
-		)?.parameter_schema;
-		const defaultParameters = currentSchema
-			? defaultValuesFromSchema(currentSchema, NO_SKIP)
-			: {};
-		const currentParameters = {
-			...defaultParameters,
-			...(current?.parameters ?? {}),
-		};
 		return (
 			currentType !== selectedChunkerType ||
-			stableParameters(currentParameters) !==
-				stableParameters({ ...defaultParameters, ...submittedParameters })
+			stableParameters({ ...currentDefaults, ...initialParameters }) !==
+				stableParameters({ ...currentDefaults, ...submittedParameters })
 		);
-	}, [chunkers, knowledgeBase, selectedChunkerType, submittedParameters]);
+	}, [
+		knowledgeBase,
+		currentType,
+		selectedChunkerType,
+		initialParameters,
+		currentDefaults,
+		submittedParameters,
+	]);
 
 	const handleSubmit = async () => {
 		if (!knowledgeBase) return;
@@ -177,7 +186,11 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 					? {
 							chunker_config: {
 								type: selectedChunkerType,
-								parameters: submittedParameters,
+								parameters: chunkerRequestParameters(
+									chunkerParamSchema,
+									selectedChunkerType === currentType ? savedParameters : {},
+									chunkerParams,
+								),
 							},
 						}
 					: {}),
@@ -263,7 +276,11 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 							{chunkerParamSchema && (
 								<SchemaForm
 									schema={chunkerParamSchema}
-									values={chunkerParams}
+									values={
+										selectedChunkerType === currentType
+											? { ...currentDefaults, ...chunkerParams }
+											: chunkerParams
+									}
 									onChange={handleChunkerParamChange}
 									skipFields={NO_SKIP}
 									idPrefix="edit-chunker-param"

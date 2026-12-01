@@ -9,27 +9,11 @@ from .._bus_ops import enqueue_index_tasks
 from ..message_bus import MessageBusKeys
 
 if TYPE_CHECKING:
-    from ...rag import ChunkerBase
     from ..message_bus import MessageBus
     from ..storage import (
         KnowledgeBaseRecord,
         KnowledgeDocumentRecord,
         StorageBase,
-    )
-
-
-def validate_chunker_parameters(
-    chunker: "type[ChunkerBase]",
-    parameters: dict,
-) -> "ChunkerBase.Parameters":
-    """Apply the same explicit parameter schema on the API and the worker."""
-    return chunker.Parameters.model_validate(
-        parameters,
-        extra=(
-            "allow"
-            if chunker.Parameters.model_config.get("extra") == "allow"
-            else "forbid"
-        ),
     )
 
 

@@ -21,10 +21,13 @@ import asyncio
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import IO, TYPE_CHECKING, AsyncIterator
 
 from fastapi import HTTPException, status
-from pydantic import ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict
+from pydantic import ValidationError, create_model
+from pydantic_core import PydanticUndefined
 
 from ..access import ResourceKind
 from ..message_bus import MessageBusKeys
@@ -52,7 +55,6 @@ from ._knowledge_reindex import (
     resume_knowledge_base_reindex,
     supports_index_publication,
     supports_reindex_leases,
-    validate_chunker_parameters,
 )
 
 
@@ -73,6 +75,48 @@ if TYPE_CHECKING:
         StorageBase,
     )
     from ...rag import ChunkerBase, VectorSearchResult
+
+
+@lru_cache
+def _request_parameters(schema: type[BaseModel]) -> type[BaseModel]:
+    """Forbid ignored top-level inputs without changing child schemas."""
+    if schema.model_config.get("extra") in {"allow", "forbid"}:
+        return schema
+    return create_model(
+        f"{schema.__name__}Request",
+        __base__=schema,
+        __config__=ConfigDict(extra="forbid"),
+    )
+
+
+def _chunker_input_paths(
+    schema: type[BaseModel],
+    name: str,
+) -> list[AliasPath]:
+    """Return accepted input paths in Pydantic validation order."""
+    alias = schema.model_fields[name].validation_alias
+    if alias is None or not schema.model_config.get("validate_by_alias", True):
+        return [AliasPath(name)]
+    aliases = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    if schema.model_config.get("validate_by_name") and name not in aliases:
+        aliases = [*aliases, name]
+    return [AliasPath(a) if isinstance(a, str) else a for a in aliases]
+
+
+def chunker_parameter_schema(schema: type[BaseModel]) -> dict:
+    """Expose ordered input paths for fields that accept nested input."""
+    result = schema.model_json_schema(
+        by_alias=schema.model_config.get("validate_by_alias", True),
+    )
+    properties = result.get("properties", {})
+    for name in schema.model_fields:
+        paths = _chunker_input_paths(schema, name)
+        if any(len(path.path) > 1 for path in paths):
+            # Pydantic labels the control with the first flat alias, if any.
+            key = next((p.path[0] for p in paths if len(p.path) == 1), name)
+            if key in properties:
+                properties[key]["x-input-paths"] = [p.path for p in paths]
+    return result
 
 
 class KnowledgeBaseService:
@@ -278,6 +322,11 @@ class KnowledgeBaseService:
 
         credential_names: dict[tuple[str, str], str | None] = {}
         for view in page_views:
+            view.editable_chunker_parameters = (
+                self.editable_chunker_parameters(
+                    view.chunker_config,
+                )
+            )
             documents = await self._storage.list_knowledge_documents(
                 view.owner_id,
                 view.id,
@@ -455,8 +504,7 @@ class KnowledgeBaseService:
                 ),
             )
         try:
-            validate_chunker_parameters(
-                chunker_cls,
+            _request_parameters(chunker_cls.Parameters).model_validate(
                 chunker_config.parameters,
             )
         except (TypeError, ValueError, ValidationError) as exc:
@@ -466,6 +514,35 @@ class KnowledgeBaseService:
             ) from exc
 
         return chunker_config
+
+    def editable_chunker_parameters(
+        self,
+        config: ChunkerConfig | None,
+    ) -> dict | None:
+        """Project saved input keys without serializing parsed field values."""
+        if config is None or config.type not in self._chunkers_by_type:
+            return None
+        schema = self._chunkers_by_type[config.type].Parameters
+        raw = config.parameters
+        extras = (
+            dict(raw) if schema.model_config.get("extra") == "allow" else {}
+        )
+        editable = {}
+        for name in schema.model_fields:
+            paths = _chunker_input_paths(schema, name)
+            for path in paths:
+                value = path.search_dict_for_path(raw)
+                if value is PydanticUndefined:
+                    continue
+                root = path.path[0]
+                extras.pop(root, None)
+                if any(len(p.path) > 1 for p in paths):
+                    # Keep the matched wire path, including shared siblings.
+                    editable[root] = raw[root]
+                else:
+                    editable[paths[0].path[0]] = value
+                break
+        return {**extras, **editable}
 
     def _chunker_configs_match(
         self,
@@ -481,14 +558,11 @@ class KnowledgeBaseService:
         if chunker_cls is None:
             return False
         try:
-            current_parameters = validate_chunker_parameters(
-                chunker_cls,
-                current.parameters,
-            )
-            requested_parameters = validate_chunker_parameters(
-                chunker_cls,
-                requested.parameters,
-            )
+            # Older APIs persisted raw inputs, including ignored fields.
+            # The incoming request has already passed strict validation.
+            schema = chunker_cls.Parameters
+            current_parameters = schema.model_validate(current.parameters)
+            requested_parameters = schema.model_validate(requested.parameters)
         except (TypeError, ValueError, ValidationError):
             return False
         return current_parameters == requested_parameters
@@ -1026,15 +1100,15 @@ class KnowledgeBaseService:
             doc.data.requires_configured_chunker = (
                 kb.data.reindex_id is not None
             )
+            # A retry racing interrupted dispatch already belongs to its
+            # pending batch, even if dispatch has not reset this row yet.
+            batch = kb.data.pending_batch_id()
+            if batch is not None:
+                doc.data.reindex_id = batch
             if doc.data.requires_new_worker:
                 self._require_protected_upload()
             if doc.data.reindex_id is not None:
                 self._require_index_publication()
-            if (
-                self._bus.supports_queue_deduplication
-                and supports_index_publication(self._storage)
-            ):
-                doc.data.reindex_id = kb.data.reindex_id or uuid.uuid4().hex
             doc.status = "pending"
             doc.data.error = None
             doc.data.pending_since = datetime.now(timezone.utc)

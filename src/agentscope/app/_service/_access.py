@@ -115,6 +115,10 @@ class KnowledgeBaseView(BaseModel):
             "legacy records created before per-KB chunker support."
         ),
     )
+    editable_chunker_parameters: dict | None = Field(
+        default=None,
+        description="Saved inputs keyed for the chunker's parameter form.",
+    )
     created_at: datetime = Field(description="Creation timestamp.")
     updated_at: datetime = Field(description="Last-update timestamp.")
     editable: bool = Field(

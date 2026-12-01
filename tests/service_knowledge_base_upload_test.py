@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, patch
 import fakeredis.aioredis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import AliasChoices, AliasPath, Field
 
 from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
@@ -50,7 +51,7 @@ from agentscope.app.storage import (
 )
 from agentscope.app.workspace_manager._base import WorkspaceManagerBase
 from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
-from agentscope.rag import KnowledgeBase, VectorStoreBase
+from agentscope.rag import ApproxTokenChunker, KnowledgeBase, VectorStoreBase
 from agentscope.rag._vdb._vector_store import (
     DocumentSummary,
     VectorRecord,
@@ -326,7 +327,7 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
         storage._client = None
         self._kb_id = kb_record.id
 
-    def _create_app(self, **options: bool) -> FastAPI:
+    def _create_app(self, **options: Any) -> FastAPI:
         storage = _make_storage(self._fr)
         message_bus = _make_bus(self._fr)
 
@@ -451,6 +452,134 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.json()["items"], [])
+
+    async def test_path_alias_edit_round_trip(self) -> None:
+        """Describe the accepted wire paths and retain their siblings."""
+
+        class WindowChunker(ApproxTokenChunker):
+            """Accept overlap inside either a window or a legacy array."""
+
+            chunker_type = "window"
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Locate the overlap using the first matching path."""
+
+                overlap: int = Field(
+                    0,
+                    validation_alias=AliasChoices(
+                        AliasPath("window", "overlap"),
+                        AliasPath("windows", 1, "overlap"),
+                    ),
+                )
+
+        app = self._create_app(
+            enable_chunker_updates=True,
+            knowledge_chunkers=[WindowChunker],
+        )
+        with TestClient(app, headers={"X-User-ID": "user-1"}) as client:
+            [chunker] = client.get("/knowledge_bases/chunkers").json()[
+                "chunkers"
+            ]
+            paths = chunker["parameter_schema"]["properties"]["overlap"][
+                "x-input-paths"
+            ]
+            self.assertEqual(
+                paths,
+                [["window", "overlap"], ["windows", 1, "overlap"]],
+            )
+            for container in ("window", "windows"):
+                window = {"overlap": 5, "unit": "tokens"}
+                params = {
+                    "chunk_size": 16,
+                    container: window
+                    if container == "window"
+                    else [None, window],
+                }
+                for overlap in (5, 7):
+                    window["overlap"] = overlap
+                    cfg = {"type": "window", "parameters": params}
+                    updated = client.patch(
+                        f"/knowledge_bases/{self._kb_id}",
+                        json={"chunker_config": cfg},
+                    )
+                    self.assertEqual(updated.status_code, 200, updated.text)
+                    [saved] = client.get(
+                        "/knowledge_bases/",
+                        params={"id": self._kb_id},
+                    ).json()["knowledge_bases"]
+                    self.assertEqual(
+                        (
+                            updated.json()["editable_chunker_parameters"],
+                            saved["chunker_config"],
+                        ),
+                        (params, cfg),
+                    )
+
+    async def test_mixed_alias_preserves_shared_window(self) -> None:
+        """Edit overlap at its saved path and keep the sibling size."""
+
+        class WindowChunker(ApproxTokenChunker):
+            """Accept nested or flat overlap alongside a nested chunk size."""
+
+            chunker_type = "mixed_window"
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Prefer the nested input when resolving overlap."""
+
+                chunk_size: int = Field(
+                    validation_alias=AliasPath("window", "size"),
+                )
+                overlap: int = Field(
+                    validation_alias=AliasChoices(
+                        AliasPath("window", "overlap"),
+                        "input_overlap",
+                        "overlap",
+                    ),
+                )
+
+        app = self._create_app(
+            enable_chunker_updates=True,
+            knowledge_chunkers=[WindowChunker],
+        )
+        with TestClient(app, headers={"X-User-ID": "user-1"}) as client:
+            [chunker] = client.get("/knowledge_bases/chunkers").json()[
+                "chunkers"
+            ]
+            fields = chunker["parameter_schema"]["properties"]
+            for location in ("nested", "input_overlap", "overlap"):
+                with self.subTest(location=location):
+                    params: dict[str, Any] = {"window": {"size": 16}}
+                    for overlap in (5, 7):
+                        if location == "nested":
+                            params["window"]["overlap"] = overlap
+                        else:
+                            params[location] = overlap
+                        cfg = {"type": chunker["type"], "parameters": params}
+                        updated = client.patch(
+                            f"/knowledge_bases/{self._kb_id}",
+                            json={"chunker_config": cfg},
+                        )
+                        self.assertEqual(
+                            updated.status_code,
+                            200,
+                            updated.text,
+                        )
+                        [saved] = client.get(
+                            "/knowledge_bases/",
+                            params={"id": self._kb_id},
+                        ).json()["knowledge_bases"]
+                        self.assertEqual(
+                            (
+                                updated.json()["editable_chunker_parameters"],
+                                saved["editable_chunker_parameters"],
+                                saved["chunker_config"],
+                            ),
+                            (params, params, cfg),
+                        )
+            self.assertEqual(
+                fields["input_overlap"]["x-input-paths"],
+                [["window", "overlap"], ["input_overlap"], ["overlap"]],
+            )
 
     async def test_chunker_update_disabled_during_rollout(self) -> None:
         """A disabled PATCH leaves empty and populated KBs on their chunker."""
