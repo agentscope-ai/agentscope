@@ -1131,18 +1131,23 @@ class ChatService:
     ) -> None:
         """Interrupt an in-progress reply for a session.
 
-        Two paths, chosen by session liveness:
+        Three paths, chosen by session liveness:
 
         - **Running** (lock held): publish on the interrupt channel so
           the local :class:`~agentscope.app._manager.CancelDispatcher`
           cancels its chat-run task; the agent's ``CancelledError``
           cleanup runs (fake tool results for pending calls, fallback
           message, ``ReplyEndEvent(INTERRUPTED)``).
-        - **Not running**: enqueue a ``resume`` trigger carrying a
-          :class:`UserInterruptEvent`. If the session is parked on
-          HITL, the agent short-circuits into the same cleanup path;
-          if it is idle, the agent silently no-ops. Callers do not
-          need to distinguish the two — the operation is idempotent.
+        - **Parked** (no lock, but awaiting tool calls): enqueue a
+          ``resume`` trigger carrying a :class:`UserInterruptEvent`.
+          The agent short-circuits into the same cleanup path.
+        - **Idle** (no lock, no awaiting tool calls): true no-op —
+          no trigger is enqueued and no run is spawned, so the
+          ``ChatRunRegistry`` slot stays free for the caller's next
+          ``spawn``.
+
+        Callers do not need to distinguish the three — the operation
+        is idempotent.
 
         Args:
             user_id (`str`):
@@ -1175,6 +1180,20 @@ class ChatService:
                     "session_id": session_id,
                     **({"reply_id": reply_id} if reply_id is not None else {}),
                 },
+            )
+            return
+
+        # Idle session: no lock held and no awaiting tool calls to
+        # clean up.  Skip the resume trigger entirely so the
+        # ChatRunRegistry slot stays free for the caller's next
+        # spawn.  Previously this enqueued a full resume-run whose
+        # cleanup work (acquire lock, process UserInterruptEvent,
+        # release lock) raced an immediately-following spawn.
+        if not session.state.has_awaiting_tool_calls():
+            logger.info(
+                "Interrupt for session %s is a no-op: session is "
+                "idle (no active run and no awaiting tool calls).",
+                session_id,
             )
             return
 
