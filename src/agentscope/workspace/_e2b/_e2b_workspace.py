@@ -44,6 +44,7 @@ from typing import Any
 
 from ..._logging import logger
 from ...mcp import MCPClient
+from .._lease import SandboxLeaseLost, validate_renew_interval
 from .._sandboxed_base import SandboxedWorkspaceBase
 from .._utils import (
     UV_VERSION,
@@ -84,6 +85,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         api_key: str = "",
         domain: str = "",
         timeout_seconds: int = DEFAULT_TIMEOUT,
+        renew_interval_seconds: float | None = None,
         gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         sandbox_metadata: dict[str, str] | None = None,
@@ -108,8 +110,12 @@ class E2BWorkspace(SandboxedWorkspaceBase):
             domain (`str`, defaults to `""`):
                 Optional custom E2B domain.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Sandbox lease in seconds. Renewal runs on access. Choose a
-                lease long enough for individual commands and idle gaps.
+                Sandbox lease in seconds. Commands renew while running.
+                Idle gaps between accesses must fit within the lease.
+            renew_interval_seconds (`float | None`, optional):
+                Seconds between renewals. Defaults to half the lease.
+                Zero renews on each access and halfway through the lease
+                while a command is running.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -151,7 +157,12 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         # ── runtime state (E2B-only) ────────────────────────────
         self._sandbox: Any = None  # e2b.AsyncSandbox
         self._backend: E2BBackend | None = None
-        self.renew_interval_seconds = max(0.0, timeout_seconds * 0.5)
+        validate_renew_interval(timeout_seconds, renew_interval_seconds)
+        self.renew_interval_seconds = (
+            max(0.0, timeout_seconds * 0.5)
+            if renew_interval_seconds is None
+            else renew_interval_seconds
+        )
         self._lease_expires_at: float | None = None
         self._next_renew_at: float | None = None
         self._lease_lost = False
@@ -161,17 +172,28 @@ class E2BWorkspace(SandboxedWorkspaceBase):
     async def prepare_for_reuse(self) -> bool:
         """Renew on access, returning False if the sandbox is gone.
 
-        Transient errors keep the handle available and schedule an earlier
-        retry. Commands already running and gaps between accesses must fit
-        within the remaining lease.
+        Transient errors keep the handle available for a later retry.
         """
+        return await self._renew_lease(force=self.renew_interval_seconds == 0)
+
+    @property
+    def lease_lost(self) -> bool:
+        """Whether renewal has confirmed that the sandbox is gone."""
+        return self._lease_lost
+
+    async def _renew_lease(self, *, force: bool = False) -> bool:
+        """Serialize SDK renewals across tools and active commands."""
         from e2b import NotFoundException
 
         async with self._renew_lock:
             if self._sandbox is None or self._lease_lost:
                 return False
             now = self._clock()
-            if self._next_renew_at is not None and now < self._next_renew_at:
+            if (
+                not force
+                and self._next_renew_at is not None
+                and now < self._next_renew_at
+            ):
                 return True
             try:
                 await self._sandbox.set_timeout(self.timeout_seconds)
@@ -190,7 +212,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
                     exc,
                 )
                 now = self._clock()
-                delay = min(5.0, self.renew_interval_seconds)
+                delay = min(5.0, self._command_renew_interval)
                 if self._lease_expires_at is not None:
                     remaining = self._lease_expires_at - now
                     if remaining > 0:
@@ -203,8 +225,27 @@ class E2BWorkspace(SandboxedWorkspaceBase):
     def _note_lease_granted(self, requested_at: float) -> None:
         """Count the lease from the request, including SDK readiness waits."""
         self._lease_expires_at = requested_at + self.timeout_seconds
-        self._next_renew_at = requested_at + self.renew_interval_seconds
+        self._next_renew_at = requested_at + self._command_renew_interval
         self._lease_lost = False
+
+    @property
+    def _command_renew_interval(self) -> float:
+        """Keep zero-interval access checks from busy-looping mid-command."""
+        return self.renew_interval_seconds or max(
+            0.1,
+            self.timeout_seconds / 2,
+        )
+
+    async def _maintain_command_lease(self) -> None:
+        """Renew until the backend finishes or cancels its command."""
+        sandbox = self._sandbox
+        while sandbox is self._sandbox and not self._lease_lost:
+            deadline = self._next_renew_at
+            if deadline is not None:
+                await asyncio.sleep(max(0.0, deadline - self._clock()))
+            if sandbox is not self._sandbox or not await self._renew_lease():
+                break
+        raise SandboxLeaseLost("E2B sandbox is unavailable during command")
 
     # ── lifecycle hooks ─────────────────────────────────────────
 
@@ -226,7 +267,8 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         self._backend = E2BBackend(
             self._sandbox,
             workdir=SANDBOX_WORKDIR,
-            renew_hook=self.prepare_for_reuse,
+            prepare_for_reuse=self.prepare_for_reuse,
+            maintain_command_lease=self._maintain_command_lease,
         )
 
     async def _teardown_backend(self) -> None:
@@ -237,7 +279,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         auto-resume. Errors are swallowed.
         """
         async with self._renew_lock:
-            if self._sandbox is not None and not self._lease_lost:
+            if self._sandbox is not None:
                 try:
                     await self._sandbox.pause()
                 except Exception as e:
@@ -321,9 +363,9 @@ class E2BWorkspace(SandboxedWorkspaceBase):
                 Hard ceiling in seconds. Raises :class:`RuntimeError`
                 if envd is still not routable after this long.
         """
-        deadline = asyncio.get_event_loop().time() + timeout
+        deadline = self._clock() + timeout
         delay = 0.1
-        while asyncio.get_event_loop().time() < deadline:
+        while self._clock() < deadline:
             try:
                 if await self._sandbox.is_running():
                     return

@@ -35,6 +35,7 @@ class _FakeWorkspace:
 
     created: list["_FakeWorkspace"] = []
     fail_initialize = False
+    lease_lost = False
 
     def __init__(self, **kwargs: object) -> None:
         self.kwargs = kwargs
@@ -85,6 +86,7 @@ class TestE2BWorkspaceManagerPrewarm(IsolatedAsyncioTestCase):
         ``get_workspace`` then answers from the cache."""
         manager = E2BWorkspaceManager(
             isolation=IsolationPolicy.PER_SESSION,
+            renew_interval_seconds=12,
             prewarm=PrewarmConfig(size=1),
         )
         manager._start_prewarm()
@@ -101,6 +103,7 @@ class TestE2BWorkspaceManagerPrewarm(IsolatedAsyncioTestCase):
 
         self.assertEqual(workspace_id, prewarmed.workspace_id)
         self.assertIs(ws, prewarmed)
+        self.assertEqual(prewarmed.kwargs["renew_interval_seconds"], 12)
         self.assertFalse(prewarmed.sandbox.killed)
         # One replacement build, nothing built for the request itself.
         self.assertEqual(len(_FakeWorkspace.created), 2)

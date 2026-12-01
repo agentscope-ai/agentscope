@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from agentscope.app.workspace_manager import E2BWorkspaceManager
+from agentscope.workspace import SandboxLeaseLost
 from agentscope.workspace._e2b._e2b_backend import E2BBackend
 from agentscope.workspace._e2b._e2b_workspace import E2BWorkspace
 
@@ -32,6 +33,7 @@ class _FakeSandbox:
         self.sandbox_id = sandbox_id
         self.set_timeout = AsyncMock()
         self.pause = AsyncMock()
+        self.is_running = AsyncMock(return_value=True)
 
     def fail_with_not_found(self) -> None:
         """Raise the SDK exception produced by a missing sandbox."""
@@ -167,6 +169,18 @@ class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
                 await ws.prepare_for_reuse()
                 sandbox.set_timeout.assert_awaited_once_with(30)
 
+    async def test_readiness_uses_workspace_clock(self) -> None:
+        """The readiness deadline uses the same clock as lease accounting."""
+        clock = _Clock()
+        ws, sandbox = _make_workspace(clock=clock)
+        sandbox.is_running.return_value = False
+        with (
+            patch.object(asyncio, "sleep", side_effect=clock.advance),
+            self.assertRaisesRegex(RuntimeError, "did not become ready"),
+        ):
+            await ws._wait_until_running(timeout=0.1)
+        sandbox.is_running.assert_awaited_once_with()
+
     async def test_construct_without_an_event_loop(self) -> None:
         """Applications can construct a workspace from synchronous threads."""
         ws = await asyncio.to_thread(E2BWorkspace, workspace_id="wid")
@@ -202,7 +216,100 @@ class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
         self.assertIs(manager._cache["wid"][0], replacement)
         sandbox.set_timeout.assert_awaited_once_with(3)
         self.assertIsNone(old._sandbox)
-        sandbox.pause.assert_not_awaited()
+        sandbox.pause.assert_awaited_once_with()
+
+    async def test_cached_workspace_survives_success_and_retry(self) -> None:
+        """Keep the cached workspace across a transient renewal failure."""
+        manager = E2BWorkspaceManager()
+        ws, sandbox = _make_workspace()
+        manager._cache["wid"] = (ws, 0)
+        clock = _Clock()
+        ws._clock = clock
+        sandbox.set_timeout.side_effect = [ConnectionError(), None]
+        with patch.object(manager, "_build_and_start") as build:
+            first = await manager.get_workspace("u", "a", "s", "wid")
+            clock.advance(2)
+            second = await manager.get_workspace("u", "a", "s", "wid")
+        self.assertEqual((first, second), (ws, ws))
+        self.assertEqual(sandbox.set_timeout.await_count, 2)
+        build.assert_not_awaited()
+
+    async def test_slow_recovery_only_locks_its_own_id(self) -> None:
+        """Other cache hits, close and sweeping can finish during a rebuild."""
+        manager = E2BWorkspaceManager()
+        lost, missing = _make_workspace()
+        healthy, _ = _make_workspace()
+        closing, _ = _make_workspace()
+        fresh, _ = _make_workspace()
+        manager._cache.update(
+            lost=(lost, float("inf")),
+            healthy=(healthy, float("inf")),
+            closing=(closing, float("inf")),
+        )
+        missing.fail_with_not_found()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def build(**_kwargs: str) -> E2BWorkspace:
+            entered.set()
+            await release.wait()
+            return fresh
+
+        with patch.object(manager, "_build_and_start", side_effect=build):
+            recovery = asyncio.create_task(
+                manager.get_workspace("u", "a", "s", "lost"),
+            )
+            try:
+                async with asyncio.timeout(2):
+                    await entered.wait()
+                    results = await asyncio.gather(
+                        manager.get_workspace("u", "a", "s", "healthy"),
+                        manager.close("closing"),
+                        manager._sweep_once(),
+                    )
+                    self.assertEqual(results, [healthy, None, None])
+            finally:
+                release.set()
+                await recovery
+        self.assertIs(recovery.result(), fresh)
+        self.assertNotIn("closing", manager._cache)
+
+    async def test_manager_rechecks_known_loss(self) -> None:
+        """A loss observed after the access check forces replacement."""
+        ws, _ = _make_workspace()
+        fresh, _ = _make_workspace()
+        manager = E2BWorkspaceManager()
+        manager._cache["wid"] = (ws, 0)
+
+        async def stale_check() -> bool:
+            ws._lease_lost = True
+            return True
+
+        with (
+            patch.object(ws, "prepare_for_reuse", side_effect=stale_check),
+            patch.object(manager, "_build_and_start", return_value=fresh),
+        ):
+            self.assertIs(
+                await manager.get_workspace("u", "a", "s", "wid"),
+                fresh,
+            )
+
+    def test_renew_interval_configuration(self) -> None:
+        """Check renewal configuration at both entry points."""
+        for factory in (E2BWorkspaceManager, E2BWorkspace):
+            for interval in (-1, 10, float("nan")):
+                with self.subTest(factory=factory, interval=interval):
+                    with self.assertRaises(ValueError):
+                        factory(
+                            timeout_seconds=10,
+                            renew_interval_seconds=interval,
+                        )
+        manager = E2BWorkspaceManager(
+            timeout_seconds=10,
+            renew_interval_seconds=2,
+        )
+        self.assertEqual(manager._renew_interval_seconds, 2)
+        workspace = E2BWorkspace(timeout_seconds=10, renew_interval_seconds=0)
+        self.assertEqual(workspace.renew_interval_seconds, 0)
 
     async def test_teardown_resets_renewal_state(self) -> None:
         """After teardown the bookkeeping is clean for a fresh attach."""
@@ -233,7 +340,7 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
         return E2BBackend(
             _FakeCommandsSandbox(),
             workdir="/w",
-            renew_hook=hook,
+            prepare_for_reuse=hook,
         )
 
     async def test_primitives_invoke_renew_hook(self) -> None:
@@ -248,12 +355,140 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hook.call_count, 3)
         backend._sandbox.commands.run.assert_awaited()
 
+    async def test_active_command_crosses_lease_boundaries(self) -> None:
+        """Renew at the actual deadline until the SDK call finishes."""
+        for start, duration, timeout, interval, expected in (
+            (149, 200, 240, None, [150, 300]),
+            (0, 550, 600, 0, [0, 150, 300, 450]),
+        ):
+            with self.subTest(start=start):
+                await self._check_command_lease(
+                    start,
+                    duration,
+                    timeout,
+                    interval,
+                    expected,
+                )
+
+    async def _check_command_lease(
+        self,
+        start: int,
+        duration: int,
+        timeout: int,
+        interval: float | None,
+        expected: list[int],
+    ) -> None:
+        ws = E2BWorkspace(timeout_seconds=300, renew_interval_seconds=interval)
+        clock = _Clock()
+        clock.now = 0
+        ws._clock = clock
+        sandbox = _FakeCommandsSandbox()
+        ws._sandbox = sandbox
+        ws._note_lease_granted(0)
+        clock.advance(start)
+        renewals: list[float] = []
+        expires = 300.0
+        finished = asyncio.Event()
+        timers: asyncio.Queue = asyncio.Queue()
+
+        async def renew(seconds: int) -> None:
+            nonlocal expires
+            self.assertLess(clock(), expires)
+            renewals.append(clock())
+            expires = clock() + seconds
+
+        async def run(_line: str, **kwargs: object) -> SimpleNamespace:
+            self.assertEqual(kwargs["timeout"], timeout)
+            await finished.wait()
+            self.assertLess(clock(), expires)
+            return SimpleNamespace(exit_code=0, stdout="done", stderr="")
+
+        async def sleep(delay: float) -> None:
+            wake = asyncio.Event()
+            timers.put_nowait((clock() + delay, wake))
+            await wake.wait()
+
+        sandbox.set_timeout.side_effect = renew
+        sandbox.commands.run.side_effect = run
+        with patch.object(ws, "_attach_or_create_sandbox", new=AsyncMock()):
+            await ws._provision_backend()
+        with patch.object(asyncio, "sleep", side_effect=sleep):
+            command = asyncio.create_task(
+                ws._backend.exec_shell(["long-command"], timeout=timeout),
+            )
+            try:
+                async with asyncio.timeout(2):
+                    while True:
+                        due, wake = await timers.get()
+                        if due >= start + duration:
+                            break
+                        clock.now = due
+                        wake.set()
+                    clock.now = start + duration
+                    finished.set()
+                    result = await command
+            finally:
+                command.cancel()
+                await asyncio.gather(command, return_exceptions=True)
+        self.assertEqual((result.exit_code, result.stdout), (0, b"done"))
+        self.assertEqual(renewals, expected)
+
+    async def test_command_cancellation_or_loss_drains_both_tasks(
+        self,
+    ) -> None:
+        """Neither the local command waiter nor its monitor outlives exec."""
+        for lost in (True, False):
+            with self.subTest(lost=lost):
+                await self._check_command_cleanup(lost)
+
+    async def _check_command_cleanup(self, lost: bool) -> None:
+        started, stopped = asyncio.Event(), asyncio.Event()
+        monitoring, drained = asyncio.Event(), asyncio.Event()
+        sandbox = _FakeCommandsSandbox()
+
+        async def run(*_args: object, **_opts: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def monitor() -> None:
+            monitoring.set()
+            try:
+                await started.wait()
+                if lost:
+                    raise SandboxLeaseLost("sandbox reclaimed")
+                await asyncio.Event().wait()
+            finally:
+                drained.set()
+
+        sandbox.commands.run.side_effect = run
+        backend = E2BBackend(
+            sandbox,
+            "/w",
+            maintain_command_lease=monitor,
+        )
+        command = asyncio.create_task(backend.exec_shell(["sleep"]))
+        async with asyncio.timeout(2):
+            await monitoring.wait()
+            if lost:
+                with self.assertRaises(SandboxLeaseLost) as raised:
+                    await command
+                self.assertEqual(raised.exception.status_code, 404)
+            else:
+                command.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await command
+        self.assertTrue(stopped.is_set())
+        self.assertTrue(drained.is_set())
+
     async def test_exec_fails_fast_when_lease_lost(self) -> None:
         """Hook reporting False raises instead of hitting a dead sandbox."""
         hook = AsyncMock(return_value=False)
         backend = self._make_backend(hook)
 
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(SandboxLeaseLost):
             await backend.exec_shell(["echo", "hi"])
         backend._sandbox.commands.run.assert_not_called()
 
@@ -264,7 +499,7 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
 
         await ws._provision_backend()
 
-        self.assertEqual(ws._backend._renew_hook, ws.prepare_for_reuse)
+        self.assertEqual(ws._backend._prepare_for_reuse, ws.prepare_for_reuse)
 
 
 if __name__ == "__main__":
