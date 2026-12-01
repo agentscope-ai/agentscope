@@ -281,16 +281,10 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
     async def _attach_or_create_sandbox(self) -> None:
         """Reattach to an existing sandbox by label, or create one.
 
-        Resolution rule: a single sandbox is expected per
-        ``workspace_id``. If multiple usable candidates are returned
-        (for example after an unclean shutdown), attach to the newest
-        one by provider timestamps and log a warning — manual cleanup
-        is left to the operator.
-
-        Existing candidates are normalized to a ready state before the
-        caller derives paths or starts the gateway. New sandboxes are
-        created from the constructor config captured during
-        ``__init__``.
+        Try matching candidates in order of provider timestamp, newest
+        first. Track the current candidate during readiness and policy
+        updates so the manager can stop it if initialization fails.
+        Skip confirmed deletions and create a sandbox if none remain.
         """
         # Only resources created by this attempt may be deleted on failure.
         self._sandbox_created = False
@@ -298,11 +292,12 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         client = await self._get_daytona_client()
 
         for candidate in candidates:
+            self._sandbox = candidate
             if await self._ensure_existing_sandbox_ready(candidate):
-                self._sandbox = candidate
                 if self.auto_stop_interval is not None:
                     await self._apply_auto_stop(candidate)
                 return
+            self._sandbox = None
 
         self._sandbox = await client.create(
             self._create_params(),
@@ -358,7 +353,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         if len(usable) > 1:
             logger.warning(
                 "DaytonaWorkspace: %d sandboxes match workspace_id=%r; "
-                "attaching to most recent",
+                "will try newest first",
                 len(usable),
                 self.workspace_id,
             )

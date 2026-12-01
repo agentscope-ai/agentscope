@@ -740,6 +740,34 @@ class TestDaytonaAutoStopInterval(_DaytonaWorkspaceMockBase):
                     self.assertEqual(_FakeDaytona.created_params, [])
                     await workspace.close()
 
+    async def test_refresh_failure_stops_restarted_sandbox(self) -> None:
+        """Stop the sandbox if its readiness refresh fails after start."""
+        candidate = _FakeSandbox("sandbox-ready", state="stopped")
+        candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-ready"}
+        _FakeDaytona.list_result[:] = [candidate]
+        manager = DaytonaWorkspaceManager(timeout_seconds=1)
+        unavailable = _FakeDaytonaError(503)
+
+        with (
+            patch.object(candidate, "refresh_data", side_effect=unavailable),
+            patch.object(
+                _FakeDaytona,
+                "delete",
+                create=True,
+                new_callable=AsyncMock,
+            ) as delete,
+            self.assertRaises(_FakeDaytonaError) as raised,
+        ):
+            await manager.get_workspace("u", "a", "s", "wid-ready")
+
+        self.assertIs(raised.exception, unavailable)
+        self.assertEqual(candidate.lifecycle_events, ["start"])
+        self.assertEqual(candidate.stopped, [{"timeout": 1, "force": False}])
+        self.assertEqual(candidate.state, "stopped")
+        delete.assert_not_awaited()
+        self.assertTrue(_FakeDaytona.instances[-1].closed)
+        self.assertEqual(manager._cache, {})
+
     async def test_policy_failure_stops_reattached_sandbox(self) -> None:
         """Policy failures stop the resumed sandbox and preserve the error."""
 
