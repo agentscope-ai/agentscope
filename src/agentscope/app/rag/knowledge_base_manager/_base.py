@@ -20,7 +20,8 @@ The manager is created once at application startup and stored on
 :func:`~agentscope.app.create_app` for the wiring.
 """
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Self
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, NamedTuple, Self
 
 from ._dimension_policy import DimensionPolicy
 
@@ -33,7 +34,14 @@ if TYPE_CHECKING:
         KnowledgeBaseRecord,
         StorageBase,
     )
-    from ....rag import KnowledgeBase, VectorStoreBase
+    from ....rag import Chunk, KnowledgeBase, VectorStoreBase
+
+
+class DocumentOperations(NamedTuple):
+    """Operations bound to one knowledge base's stored documents."""
+
+    list_chunks: Callable[..., Awaitable[list["Chunk"]]]
+    delete_document: Callable[[str], Awaitable[None]]
 
 
 class KnowledgeBaseManagerBase(ABC):
@@ -274,6 +282,18 @@ class KnowledgeBaseManagerBase(ABC):
     # ------------------------------------------------------------------
     # KnowledgeBase runtime
     # ------------------------------------------------------------------
+
+    async def get_document_operations(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> DocumentOperations:
+        """Resolve document operations within this strategy's scope."""
+        knowledge = await self.get_knowledge(user_id, knowledge_base_id)
+        return DocumentOperations(
+            knowledge.list_chunks,
+            knowledge.delete_document,
+        )
 
     @abstractmethod
     async def get_knowledge(

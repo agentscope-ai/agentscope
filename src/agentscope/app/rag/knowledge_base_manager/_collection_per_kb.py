@@ -14,9 +14,10 @@ dimension supported by their embedding model.
 The collection name is generated as ``kb_<uuid_hex>`` (no user id is
 encoded, since storage does the user-scoped authorisation).
 """
+from functools import partial
 from typing import TYPE_CHECKING
 
-from ._base import KnowledgeBaseManagerBase
+from ._base import DocumentOperations, KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import KnowledgeBaseNotFoundError
 from ...._logging import logger
@@ -147,6 +148,52 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             knowledge_base_id,
         )
 
+    async def _require_record(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> KnowledgeBaseRecord:
+        """Look up the owner's knowledge base and its collection."""
+        record = await self._storage.get_knowledge_base(
+            user_id,
+            knowledge_base_id,
+        )
+        if record is None:
+            raise KnowledgeBaseNotFoundError(
+                f"Knowledge base {knowledge_base_id!r} not found.",
+            )
+        return record
+
+    async def get_document_operations(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> DocumentOperations:
+        """Bind document operations using the stored collection settings."""
+        # A subclass's runtime may apply a metadata filter or a different
+        # collection. Keep its binding for document operations as well.
+        default_runtime = CollectionPerKbManager.get_knowledge
+        if type(self).get_knowledge is not default_runtime:
+            return await super().get_document_operations(
+                user_id,
+                knowledge_base_id,
+            )
+        record = await self._require_record(user_id, knowledge_base_id)
+        collection = record.data.collection_name
+        if not await self._vector_store.has_collection(collection):
+            await self._vector_store.create_collection(
+                collection,
+                dimensions=record.data.embedding_model_config.dimensions,
+            )
+        return DocumentOperations(
+            partial(
+                self._vector_store.list_chunks,
+                collection,
+                metadata_filter=None,
+            ),
+            partial(self._vector_store.delete, collection),
+        )
+
     async def get_knowledge(
         self,
         user_id: str,
@@ -175,15 +222,7 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 If the record does not exist or does not belong to
                 the authenticated user.
         """
-        record = await self._storage.get_knowledge_base(
-            user_id,
-            knowledge_base_id,
-        )
-        if record is None:
-            raise KnowledgeBaseNotFoundError(
-                f"Knowledge base {knowledge_base_id!r} not found.",
-            )
-
+        record = await self._require_record(user_id, knowledge_base_id)
         # KB manager is an owner-internal path: the credential lives
         # under the same owner as the knowledge base, so we read it
         # directly from storage rather than routing through the access
