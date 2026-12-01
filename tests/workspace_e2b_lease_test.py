@@ -1,48 +1,43 @@
-"""Lease renewal for long E2B turns (issue #3208, E2B backend wiring).
-
-A turn longer than ``timeout_seconds`` previously lost its sandbox
-mid-turn: E2B's SDK provides ``set_timeout()`` to extend the server-side
-lease, but AgentScope never called it. These tests verify the new
-``prepare_for_reuse`` hook: the first use after create/connect renews,
-back-to-back uses inside the interval are bounded to one SDK call, a
-conclusive ``NotFoundException`` marks the workspace unavailable, and
-transient failures keep the existing connection.
-"""
+# -*- coding: utf-8 -*-
+"""E2B lease renewal and recovery on workspace access."""
 # pylint: disable=protected-access
 
+import asyncio
 import unittest
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+import pytest
+
+from agentscope.app.workspace_manager import E2BWorkspaceManager
 from agentscope.workspace._e2b._e2b_backend import E2BBackend
 from agentscope.workspace._e2b._e2b_workspace import E2BWorkspace
 
 
-def _fake_api_404() -> Exception:
-    """Build the SDK's not-found exception shape without importing e2b."""
-    exc = Exception("sandbox not found")
-    exc.status_code = 404  # type: ignore[attr-defined]
-    return exc
+e2b = pytest.importorskip("e2b", reason="Requires the workspace-e2b extra")
+
+
+_SANDBOX_NOT_FOUND = getattr(
+    e2b,
+    "SandboxNotFoundException",
+    e2b.NotFoundException,
+)
 
 
 class _FakeSandbox:
-    """Minimal stand-in for ``e2b.AsyncSandbox``.
-
-    Only the members the renewal path touches are modeled:
-    ``set_timeout`` (the lease primitive) and ``sandbox_id``.
-    """
+    """Offline sandbox exposing the SDK lease and pause methods."""
 
     def __init__(self, sandbox_id: str = "sbx-test") -> None:
         self.sandbox_id = sandbox_id
         self.set_timeout = AsyncMock()
+        self.pause = AsyncMock()
 
     def fail_with_not_found(self) -> None:
-        """Make the next ``set_timeout`` raise the SDK's 404 shape."""
-        self.set_timeout = AsyncMock(side_effect=_fake_api_404())
-
-    def fail_transiently(self) -> None:
-        """Make the next ``set_timeout`` raise a non-404 error."""
-        self.set_timeout = AsyncMock(side_effect=Exception("network down"))
+        """Raise the SDK exception produced by a missing sandbox."""
+        self.set_timeout.side_effect = _SANDBOX_NOT_FOUND(
+            self.sandbox_id,
+        )
 
 
 class _Clock:
@@ -76,21 +71,21 @@ def _make_workspace(
         ws._clock = clock
     ws._sandbox = _FakeSandbox()
     if stamp_lease:
-        ws._note_lease_granted()
+        ws._note_lease_granted(ws._clock())
     return ws, ws._sandbox
 
 
 class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
     """The piggyback contract on the E2B backend."""
 
-    async def test_first_use_after_create_renews(self) -> None:
-        """With the lease freshly stamped, the first use skips renewal;
-        the second use (interval advanced) renews via set_timeout."""
+    async def test_first_use_after_create_skips_renewal(self) -> None:
+        """Only renew a fresh lease once its interval elapses."""
         clock = _Clock()
         ws, sandbox = _make_workspace(
-            lease_units=3, clock=clock, stamp_lease=True
+            lease_units=3,
+            clock=clock,
+            stamp_lease=True,
         )
-        ws._clock = clock
 
         await ws.prepare_for_reuse()  # interval not elapsed → skipped
         self.assertEqual(sandbox.set_timeout.await_count, 0)
@@ -103,16 +98,14 @@ class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
         """No fresh-lease stamp → the first use renews immediately."""
         clock = _Clock()
         ws, sandbox = _make_workspace(clock=clock)
-        ws._clock = clock
 
         self.assertTrue(await ws.prepare_for_reuse())
         sandbox.set_timeout.assert_awaited_once_with(3)
 
     async def test_not_found_marks_lease_lost(self) -> None:
-        """A 404-shaped failure is conclusive: no SDK retry, hook False."""
+        """A missing sandbox stays unavailable across subsequent uses."""
         clock = _Clock()
         ws, sandbox = _make_workspace(clock=clock)
-        ws._clock = clock
         sandbox.fail_with_not_found()
 
         self.assertFalse(await ws.prepare_for_reuse())
@@ -121,25 +114,101 @@ class TestE2BLeaseRenewal(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await ws.prepare_for_reuse())
         self.assertEqual(sandbox.set_timeout.await_count, 1)
 
+    async def test_http_404_marks_lease_lost(self) -> None:
+        """A structured HTTP 404 also identifies a reclaimed sandbox."""
+        ws, sandbox = _make_workspace()
+        error = Exception("sandbox missing")
+        error.status_code = 404  # type: ignore[attr-defined]
+        sandbox.set_timeout.side_effect = error
+        self.assertFalse(await ws.prepare_for_reuse())
+        self.assertTrue(ws._lease_lost)
+
     async def test_transient_failure_keeps_connection(self) -> None:
         """A non-404 failure is not conclusive: hook True, retry allowed."""
         clock = _Clock()
-        ws, sandbox = _make_workspace(clock=clock)
-        ws._clock = clock
-        sandbox.fail_transiently()
+        ws, sandbox = _make_workspace(30, clock, stamp_lease=True)
+        clock.advance(26)
+        sandbox.set_timeout.side_effect = [ConnectionError(), None]
 
         self.assertTrue(await ws.prepare_for_reuse())
-        self.assertFalse(ws._lease_lost)
-        # A later attempt is not blocked by the interval.
-        clock.advance(ws.renew_interval_seconds + 1)
+        clock.advance(1)
+        self.assertTrue(await ws.prepare_for_reuse())
+        self.assertEqual(sandbox.set_timeout.await_count, 1)
+        clock.advance(1)
         self.assertTrue(await ws.prepare_for_reuse())
         self.assertEqual(sandbox.set_timeout.await_count, 2)
+
+    async def test_slow_readiness_counts_toward_first_renewal(self) -> None:
+        """A slow initial health check consumes part of the granted lease."""
+        for method in ("create", "connect"):
+            with self.subTest(method=method):
+                clock = _Clock()
+                ws, sandbox = _make_workspace(30, clock)
+                existing = sandbox if method == "connect" else None
+
+                with (
+                    patch.object(
+                        e2b.AsyncSandbox,
+                        method,
+                        new=AsyncMock(return_value=sandbox),
+                    ),
+                    patch.object(
+                        ws,
+                        "_find_existing_sandbox",
+                        new=AsyncMock(return_value=existing),
+                    ),
+                    patch.object(
+                        ws,
+                        "_wait_until_running",
+                        side_effect=partial(clock.advance, 20),
+                    ),
+                ):
+                    await ws._provision_backend()
+                await ws.prepare_for_reuse()
+                sandbox.set_timeout.assert_awaited_once_with(30)
+
+    async def test_construct_without_an_event_loop(self) -> None:
+        """Applications can construct a workspace from synchronous threads."""
+        ws = await asyncio.to_thread(E2BWorkspace, workspace_id="wid")
+        self.assertEqual(ws.workspace_id, "wid")
+
+    async def test_manager_replaces_lost_cached_workspace_once(self) -> None:
+        """Concurrent callers receive the same replacement for a lost ID."""
+        manager = E2BWorkspaceManager()
+        old, sandbox = _make_workspace()
+        replacement, _ = _make_workspace()
+        manager._cache["wid"] = (old, 0)
+
+        async def missing(_timeout: int) -> None:
+            await asyncio.sleep(0)
+            raise _SANDBOX_NOT_FOUND(sandbox.sandbox_id)
+
+        sandbox.set_timeout.side_effect = missing
+        with patch.object(
+            manager,
+            "_build_and_start",
+            return_value=replacement,
+        ) as build:
+            results = await asyncio.gather(
+                manager.get_workspace("u", "a", "s", "wid"),
+                manager.get_workspace("u", "a", "s", "wid"),
+            )
+        self.assertEqual(results, [replacement, replacement])
+        build.assert_awaited_once_with(
+            user_id="u",
+            agent_id="a",
+            workspace_id="wid",
+        )
+        self.assertIs(manager._cache["wid"][0], replacement)
+        sandbox.set_timeout.assert_awaited_once_with(3)
+        self.assertIsNone(old._sandbox)
+        sandbox.pause.assert_not_awaited()
 
     async def test_teardown_resets_renewal_state(self) -> None:
         """After teardown the bookkeeping is clean for a fresh attach."""
         ws, _ = _make_workspace()
         await ws._teardown_backend()
-        self.assertIsNone(ws._last_renew_attempt_at)
+        self.assertIsNone(ws._next_renew_at)
         self.assertFalse(ws._lease_lost)
 
 
@@ -162,7 +231,9 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _make_backend(hook: AsyncMock) -> E2BBackend:
         return E2BBackend(
-            _FakeCommandsSandbox(), workdir="/w", renew_hook=hook
+            _FakeCommandsSandbox(),
+            workdir="/w",
+            renew_hook=hook,
         )
 
     async def test_primitives_invoke_renew_hook(self) -> None:

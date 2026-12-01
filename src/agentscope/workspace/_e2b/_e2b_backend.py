@@ -78,7 +78,8 @@ class E2BBackend(BackendBase):
         if not await self._renew_hook():
             raise RuntimeError(
                 "E2B sandbox lease is lost (sandbox reclaimed by the "
-                "provider); re-initialize the workspace",
+                "provider); get the workspace again from the manager, or "
+                "close and initialize it before direct reuse",
             )
 
     # ── exec ───────────────────────────────────────────────────────

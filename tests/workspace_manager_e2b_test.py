@@ -50,6 +50,10 @@ class _FakeWorkspace:
         if _FakeWorkspace.fail_initialize:
             raise RuntimeError("gateway bootstrap failed")
 
+    async def prepare_for_reuse(self) -> bool:
+        """Keep a live prewarmed workspace available."""
+        return self._sandbox is not None
+
     async def close(self) -> None:
         """Pause the sandbox — never kill it."""
         if self._sandbox is not None:

@@ -34,7 +34,7 @@ Differences from the Docker manager:
 
 import asyncio
 import time
-from typing import Self
+from typing import Self, cast
 
 from typing_extensions import deprecated
 
@@ -98,6 +98,7 @@ class E2BWorkspaceManager(
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
                 Sandbox keep-alive timeout passed to
                 ``AsyncSandbox.create`` / ``AsyncSandbox.connect``.
+                Allow for long commands and gaps between workspace accesses.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -275,6 +276,10 @@ class E2BWorkspaceManager(
         ``connect`` to it (auto-resuming if paused) — or to ``create``
         a fresh sandbox otherwise.
 
+        Cached workspaces renew their lease when due. A confirmed missing
+        sandbox is replaced under the same workspace ID. Files from the
+        expired sandbox may be lost.
+
         Eviction of idle workspaces is *not* performed here — the
         background sweeper started by :meth:`__aenter__` handles that.
 
@@ -309,30 +314,31 @@ class E2BWorkspaceManager(
                 session_id="",
             )
 
-        async with self._lock:
-            cached = self._cache.get(workspace_id)
-            if cached is not None:
+        workspace_id = cast(str, workspace_id)
+        while True:
+            async with self._lock:
+                cached = self._cache.get(workspace_id)
+                if cached is None:
+                    ws = await self._build_and_start(
+                        workspace_id=workspace_id,
+                        user_id=user_id,
+                        agent_id=agent_id,
+                    )
+                    self._cache[workspace_id] = (ws, time.monotonic())
+                    return ws
                 ws, _ = cached
-                self._cache[workspace_id] = (ws, time.monotonic())
-                return ws
 
-        # Cache miss: build under the lock to prevent two concurrent
-        # get_workspace(workspace_id=X) calls from creating two
-        # workspaces (and thus two sandboxes) for the same id.
-        async with self._lock:
-            cached = self._cache.get(workspace_id)
-            if cached is not None:
-                ws, _ = cached
-                self._cache[workspace_id] = (ws, time.monotonic())
-                return ws
-
-            ws = await self._build_and_start(
-                workspace_id=workspace_id,
-                user_id=user_id,
-                agent_id=agent_id,
-            )
-            self._cache[workspace_id] = (ws, time.monotonic())
-            return ws
+            reusable = await ws.prepare_for_reuse()
+            async with self._lock:
+                # A close, sweep or concurrent recovery may have won the race.
+                current = self._cache.get(workspace_id)
+                if current is None or current[0] is not ws:
+                    continue
+                if reusable:
+                    self._cache[workspace_id] = (ws, time.monotonic())
+                    return ws
+                del self._cache[workspace_id]
+            await self._safe_close(ws)
 
     @deprecated(
         "E2BWorkspaceManager.create_workspace is deprecated; "

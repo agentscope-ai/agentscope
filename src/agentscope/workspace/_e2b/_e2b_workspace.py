@@ -39,6 +39,7 @@ manager handles cache, TTL eviction and metadata-based reattachment.
 
 import asyncio
 import shlex
+import time
 from typing import Any
 
 from ..._logging import logger
@@ -107,7 +108,8 @@ class E2BWorkspace(SandboxedWorkspaceBase):
             domain (`str`, defaults to `""`):
                 Optional custom E2B domain.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Sandbox keep-alive timeout.
+                Sandbox lease in seconds. Renewal runs on access. Choose a
+                lease long enough for individual commands and idle gaps.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -149,83 +151,59 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         # ── runtime state (E2B-only) ────────────────────────────
         self._sandbox: Any = None  # e2b.AsyncSandbox
         self._backend: E2BBackend | None = None
-        # Lease renewal window: half the lease, so a call arriving just
-        # before expiry still renews in time. ``0`` renews every call.
-        self.renew_interval_seconds = max(
-            0.0,
-            float(timeout_seconds) * 0.5,
-        )
-        # Lease renewal bookkeeping. ``None`` means the next use must
-        # renew; a set timestamp means the lease is inside its window.
-        self._last_renew_attempt_at: float | None = None
+        self.renew_interval_seconds = max(0.0, timeout_seconds * 0.5)
+        self._lease_expires_at: float | None = None
+        self._next_renew_at: float | None = None
         self._lease_lost = False
         self._renew_lock = asyncio.Lock()
-        # Injectable clock: tests advance it instead of sleeping.
-        self._clock = asyncio.get_event_loop().time
+        self._clock = time.monotonic
 
     async def prepare_for_reuse(self) -> bool:
-        """Renew the sandbox lease before this workspace is used again.
+        """Renew on access, returning False if the sandbox is gone.
 
-        Long turns can outlive ``timeout_seconds``: without renewal, the
-        provider reclaims the sandbox mid-turn and every later tool call
-        fails against a dead handle. Renewal rides the existing usage —
-        at most one attempt per ``renew_interval_seconds`` (half the
-        lease by default), so bursts of calls do not produce a renewal
-        storm. Cancellation does not consume the interval.
-
-        Returns:
-            `bool`:
-                ``False`` only when the sandbox handle is missing or the
-                SDK reports the sandbox as gone (``NotFoundException``).
-                Transient failures keep the existing connection and
-                return ``True`` — this is not a health guarantee.
+        Transient errors keep the handle available and schedule an earlier
+        retry. Commands already running and gaps between accesses must fit
+        within the remaining lease.
         """
-        if self._sandbox is None:
-            return False
-        if self._lease_lost:
-            return False
+        from e2b import NotFoundException
+
         async with self._renew_lock:
-            if self._lease_lost:
+            if self._sandbox is None or self._lease_lost:
                 return False
             now = self._clock()
-            last = self._last_renew_attempt_at
-            if last is not None and now - last < self.renew_interval_seconds:
+            if self._next_renew_at is not None and now < self._next_renew_at:
                 return True
             try:
                 await self._sandbox.set_timeout(self.timeout_seconds)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 status = getattr(exc, "status_code", None)
-                if status is not None and int(status) == 404:
-                    # Conclusive: the provider says the sandbox is gone.
-                    # Duck-typed on status_code (mirrors NotFound) so the
-                    # check is testable without importing the SDK.
+                if isinstance(exc, NotFoundException) or status in (
+                    404,
+                    "404",
+                ):
                     self._lease_lost = True
-                    logger.warning(
-                        "E2BWorkspace: sandbox %r is gone "
-                        "(lease renewal returned not found); marking "
-                        "the workspace unavailable",
-                        self.sandbox_id,
-                    )
+                    logger.warning("E2B sandbox %r is gone", self.sandbox_id)
                     return False
-                # Transient failure — keep the existing connection and
-                # let the next call retry after the interval.
                 logger.warning(
-                    "E2BWorkspace: lease renewal failed for "
-                    "workspace_id=%r; keeping the existing connection: %s",
+                    "Failed to renew E2B workspace %r: %s",
                     self.workspace_id,
                     exc,
                 )
-            self._last_renew_attempt_at = self._clock()
+                now = self._clock()
+                delay = min(5.0, self.renew_interval_seconds)
+                if self._lease_expires_at is not None:
+                    remaining = self._lease_expires_at - now
+                    if remaining > 0:
+                        delay = min(delay, remaining / 2)
+                self._next_renew_at = now + delay
+            else:
+                self._note_lease_granted(now)
             return True
 
-    def _note_lease_granted(self) -> None:
-        """Record that create/connect just granted a fresh lease.
-
-        ``create`` applies ``timeout_seconds`` itself and ``connect``
-        resumes with the remaining lease, so the first tool call should
-        not renew until the interval elapses.
-        """
-        self._last_renew_attempt_at = self._clock()
+    def _note_lease_granted(self, requested_at: float) -> None:
+        """Count the lease from the request, including SDK readiness waits."""
+        self._lease_expires_at = requested_at + self.timeout_seconds
+        self._next_renew_at = requested_at + self.renew_interval_seconds
         self._lease_lost = False
 
     # ── lifecycle hooks ─────────────────────────────────────────
@@ -245,7 +223,6 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         so an interrupted bootstrap re-runs cleanly.
         """
         await self._attach_or_create_sandbox()
-        self._note_lease_granted()
         self._backend = E2BBackend(
             self._sandbox,
             workdir=SANDBOX_WORKDIR,
@@ -259,14 +236,16 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         :meth:`initialize` can reattach via metadata lookup and
         auto-resume. Errors are swallowed.
         """
-        if self._sandbox is not None:
-            try:
-                await self._sandbox.pause()
-            except Exception as e:
-                logger.warning("E2BWorkspace: pause failed: %s", e)
+        async with self._renew_lock:
+            if self._sandbox is not None and not self._lease_lost:
+                try:
+                    await self._sandbox.pause()
+                except Exception as e:
+                    logger.warning("E2BWorkspace: pause failed: %s", e)
             self._sandbox = None
-        self._last_renew_attempt_at = None
-        self._lease_lost = False
+            self._lease_expires_at = None
+            self._next_renew_at = None
+            self._lease_lost = False
 
     # ── instructions ────────────────────────────────────────────
 
@@ -301,6 +280,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         existing = await self._find_existing_sandbox()
 
         api_opts = self._api_opts()
+        requested_at = self._clock()
         if existing is not None:
             self._sandbox = await AsyncSandbox.connect(
                 sandbox_id=existing.sandbox_id,
@@ -323,6 +303,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
 
             self._sandbox = await AsyncSandbox.create(**create_kwargs)
 
+        self._note_lease_granted(requested_at)
         await self._wait_until_running()
 
     async def _wait_until_running(self, timeout: float = 30.0) -> None:
