@@ -9,6 +9,7 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 import anyio
+from mcp.client import stdio
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
 from agentscope.workspace import LocalWorkspace
@@ -451,9 +452,11 @@ server.run(transport="stdio")
                 exc: BaseException | None,
                 traceback: TracebackType | None,
             ) -> bool:
-                await asyncio.sleep(0)
-                await super().__aexit__(exc_type, exc, traceback)
-                transport_closed.set()
+                # Match the real STDIO transport's shielded shutdown.
+                with anyio.CancelScope(shield=True):
+                    await asyncio.sleep(0)
+                    await super().__aexit__(exc_type, exc, traceback)
+                    transport_closed.set()
                 return False
 
         class _BlockingClient(_FakeClient):
@@ -525,6 +528,81 @@ server.run(transport="stdio")
 
         self.assertEqual(len(transports), 2)
         self.assertTrue(all(_.enter_count == 1 for _ in transports))
+
+    async def test_close_during_stdio_process_cleanup(self) -> None:
+        """A concurrent close lets the SDK finish reaping the child."""
+        await self._assert_stdio_cleanup(cancel_connect=False)
+
+    async def test_cancel_connect_during_stdio_process_cleanup(self) -> None:
+        """Caller cancellation also respects the SDK shutdown shield."""
+        await self._assert_stdio_cleanup(cancel_connect=True)
+
+    async def _assert_stdio_cleanup(self, *, cancel_connect: bool) -> None:
+        """Interrupt a failed handshake during the child's exit grace."""
+        server = """import json
+import sys
+import time
+
+for line in sys.stdin:
+    request = json.loads(line)
+    error = {"code": -32601, "message": "handshake rejected"}
+    response = {"jsonrpc": "2.0", "id": request["id"], "error": error}
+    print(json.dumps(response), flush=True)
+time.sleep(30)
+"""
+        client = MCPClient(
+            name="failed_stdio",
+            is_stateful=True,
+            mcp_config=StdioMCPConfig(
+                command=sys.executable,
+                args=["-u", "-c", server],
+            ),
+        )
+        loop = asyncio.get_running_loop()
+        stopping: asyncio.Future[Any] = loop.create_future()
+        # Observe the real grace period after the SDK closes stdin.
+        # pylint: disable-next=protected-access
+        wait_for_exit = stdio._wait_for_process_exit
+
+        async def observe_wait(process: Any, timeout: float) -> bool:
+            if not stopping.done():
+                stopping.set_result(process)
+            return await wait_for_exit(process, timeout)
+
+        with patch.object(
+            stdio,
+            "_wait_for_process_exit",
+            side_effect=observe_wait,
+        ):
+            connecting = asyncio.create_task(client.connect())
+            tasks = [connecting]
+            try:
+                process = await asyncio.wait_for(asyncio.shield(stopping), 10)
+                if cancel_connect:
+                    connecting.cancel()
+                else:
+                    tasks.append(asyncio.create_task(client.close()))
+                _, pending = await asyncio.wait(tasks, timeout=8)
+                self.assertEqual(pending, set())
+                self.assertIsNotNone(process.returncode)
+                if cancel_connect:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await connecting
+                else:
+                    await tasks[1]
+                    with self.assertRaises(Exception) as error:
+                        await connecting
+                    # AnyIO may wrap the SDK error in nested groups.
+                    self.assertIn(
+                        "handshake rejected",
+                        repr(error.exception),
+                    )
+            finally:
+                if not stopping.done():
+                    connecting.cancel()
+                elif stopping.result().returncode is None:
+                    stopping.result().kill()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def test_close_interrupts_workspace_registration(self) -> None:
         """A silent handshake is cleaned up without registering the client."""
@@ -626,8 +704,9 @@ server.run(transport="stdio")
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError as exc:
-                unwinding.set()
-                await finish_cleanup.wait()
+                with anyio.CancelScope(shield=True):
+                    unwinding.set()
+                    await finish_cleanup.wait()
                 raise RuntimeError("handshake failed") from exc
 
         old, new = AsyncMock(), AsyncMock()
