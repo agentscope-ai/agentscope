@@ -9,6 +9,7 @@ import base64
 import copy
 import json
 import os
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, Annotated, Callable, Literal
 import unittest
@@ -2268,3 +2269,59 @@ class TestGeminiStreamClosesSDKStream(IsolatedAsyncioTestCase):
         await gen.aclose()
 
         self.assertEqual(stream.aclose_count, 1)
+
+
+class TestGeminiHTTPStreamCleanup(IsolatedAsyncioTestCase):
+    """Closing one stream should release only its own HTTP response."""
+
+    async def test_close_one_stream_and_finish_another(self) -> None:
+        """One consumer can stop while another finishes on the same client."""
+        responses: list[httpx2.Response] = []
+
+        async def body() -> AsyncIterator[bytes]:
+            for text in ("Hello", " world"):
+                content = {"parts": [{"text": text}]}
+                data = json.dumps({"candidates": [{"content": content}]})
+                yield f"data: {data}\n\n".encode()
+
+        def handle(_request: httpx2.Request) -> httpx2.Response:
+            response = httpx2.Response(200, content=body())
+            responses.append(response)
+            return response
+
+        model = GeminiChatModel(
+            credential=GeminiCredential(api_key="test"),
+            model="gemini-2.5-flash",
+            stream=True,
+            client_kwargs={
+                "http_options": {
+                    "async_client_args": {
+                        "transport": httpx2.MockTransport(handle),
+                    },
+                },
+            },
+        )
+        self.addCleanup(model.client.close)
+        self.addAsyncCleanup(model.client.aio.aclose)
+        messages = [UserMsg(name="user", content="Hi")]
+        first = await model(messages)
+        second = await model(messages)
+        self.addAsyncCleanup(first.aclose)
+        self.addAsyncCleanup(second.aclose)
+        await anext(first)
+        await anext(second)
+        both_open = [r.is_closed for r in responses]
+
+        await first.aclose()
+        after_close = [r.is_closed for r in responses]
+
+        remaining = [chunk async for chunk in second]
+        self.assertEqual(
+            (
+                both_open,
+                after_close,
+                [r.is_closed for r in responses],
+                remaining[-1].content[0].text,
+            ),
+            ([False, False], [True, False], [True, True], "Hello world"),
+        )
