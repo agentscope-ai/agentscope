@@ -314,6 +314,61 @@ class UnderscoreParametersTest(IsolatedAsyncioTestCase):
         )
 
 
+class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
+    """Keep tool parameter names that collide with BaseModel members."""
+
+    async def test_model_dump_parameter(self) -> None:
+        """Preserve the original keyword without overwriting other fields."""
+
+        def read_dump(model_dump: str, argmodel_dump: int = 2) -> str:
+            """Repeat serialized text.
+
+            Args:
+                model_dump: The serialized text.
+                argmodel_dump: The number of repetitions.
+            """
+            return model_dump * argmodel_dump
+
+        tool = FunctionTool(read_dump)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "model_dump": {
+                        "type": "string",
+                        "description": "The serialized text.",
+                    },
+                    "argmodel_dump": {
+                        "type": "integer",
+                        "description": "The number of repetitions.",
+                        "default": 2,
+                    },
+                },
+                "required": ["model_dump"],
+            },
+        )
+        result = await tool.call(model_dump="ab", argmodel_dump=3)
+        self.assertEqual(
+            result.model_dump(),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "ababab",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "state": "running",
+                "is_last": True,
+                "metadata": {},
+                "id": AnyString(),
+            },
+        )
+
+
 class LazyAnnotationsTest(TestCase):
     """Schema extraction must work with stringized annotations."""
 
