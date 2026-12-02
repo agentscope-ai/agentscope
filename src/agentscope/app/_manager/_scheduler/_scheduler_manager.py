@@ -124,15 +124,38 @@ class SchedulerManager:
         # notification published in between would otherwise be lost, and
         # the schedule behind it would wait for the periodic pass.
         ready = asyncio.Event()
-        self._tasks = [
-            asyncio.create_task(
-                self._listen(ready),
-                name="schedule-lifecycle",
-            ),
-            asyncio.create_task(self._periodic(), name="schedule-reconcile"),
-        ]
-        await ready.wait()
-        await self.reconcile()
+        listener = asyncio.create_task(
+            self._listen(ready),
+            name="schedule-lifecycle",
+        )
+        ready_waiter = asyncio.create_task(ready.wait())
+        self._tasks = [listener]
+        try:
+            done, _ = await asyncio.wait(
+                {listener, ready_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if listener in done:
+                await listener
+                raise RuntimeError(
+                    "Schedule lifecycle subscription ended during startup.",
+                )
+            await self.reconcile()
+            self._tasks.append(
+                asyncio.create_task(
+                    self._periodic(),
+                    name="schedule-reconcile",
+                ),
+            )
+        except BaseException:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+            self._tasks.clear()
+            self._scheduler.shutdown()
+            raise
+        finally:
+            ready_waiter.cancel()
+            await asyncio.gather(ready_waiter, return_exceptions=True)
         logger.info("SchedulerManager APScheduler started")
         return self
 
@@ -532,6 +555,8 @@ class SchedulerManager:
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
             except Exception:  # pylint: disable=broad-except
+                if not ready.is_set():
+                    raise
                 logger.warning("schedule lifecycle subscription lost")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)

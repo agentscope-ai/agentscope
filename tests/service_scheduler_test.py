@@ -495,6 +495,51 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
 class TestSchedulerOwnership(_SchedulerOwnershipTestBase):
     """Only the enabled node holds timers; every node can notify."""
 
+    async def test_initial_subscription_failure_aborts_startup(self) -> None:
+        """Fail startup instead of waiting forever for subscription."""
+
+        class FailingSubscription:
+            """An async iterator that fails before yielding a signal."""
+
+            def __aiter__(self) -> "FailingSubscription":
+                """Return this subscription iterator."""
+                return self
+
+            async def __anext__(self) -> dict:
+                """Fail the initial subscription read."""
+                raise RuntimeError("subscription unavailable")
+
+        def fail_subscribe(
+            *_args: object,
+            **_kwargs: object,
+        ) -> FailingSubscription:
+            """Return a subscription that fails before readiness."""
+            return FailingSubscription()
+
+        owner = SchedulerManager(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=FakeWorkspaceManager(),
+        )
+        with patch.object(self.bus, "subscribe", new=fail_subscribe):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "subscription unavailable",
+            ):
+                async with asyncio.timeout(1), owner:
+                    self.fail("Scheduler startup must fail")
+
+        self.assertDictEqual(
+            {
+                "scheduler_running": owner._scheduler.running,
+                "tasks": owner._tasks,
+            },
+            {
+                "scheduler_running": False,
+                "tasks": [],
+            },
+        )
+
     async def test_disabled_node_holds_no_timers(self) -> None:
         """Entering a disabled manager starts nothing, however many
         enabled schedules are persisted."""
