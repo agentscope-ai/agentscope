@@ -16,8 +16,8 @@ persistence of knowledge-base records all belong one layer up
 (service-side :class:`KnowledgeBaseManagerBase` for hosted
 deployments; the caller directly otherwise).
 
-The backing collection is created on first use. Search also prepares
-the vector index. Each step is memoised after its first success.
+The backing collection is created on first use. The first document write
+can start a vector index build. Search checks that the index is usable.
 
 ``metadata_filter`` is the defense-in-depth scoping mechanism for
 co-locating multiple logical knowledge bases inside the same physical
@@ -32,6 +32,7 @@ import asyncio
 
 from ._document import Chunk
 from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
+from .._logging import logger
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
@@ -124,7 +125,7 @@ class KnowledgeBase:
         self._collection = collection
         self._metadata_filter = metadata_filter
         self._collection_ready = False
-        self._search_index_ready = False
+        self._index_submission_attempted = False
         self._collection_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -157,16 +158,11 @@ class KnowledgeBase:
 
     async def ensure_collection(self) -> None:
         """Prepare the collection and vector index for search."""
-        if self._search_index_ready:
-            return
         await self._ensure_document_collection()
-        async with self._collection_lock:
-            if not self._search_index_ready:
-                await self._vector_store.ensure_search_index(
-                    self._collection,
-                    dimensions=lambda: self._embedding_model.dimensions,
-                )
-                self._search_index_ready = True
+        await self._vector_store.ensure_search_index(
+            self._collection,
+            dimensions=lambda: self._embedding_model.dimensions,
+        )
 
     async def _ensure_document_collection(self) -> None:
         """Prepare the backing collection for document reads and writes."""
@@ -368,6 +364,22 @@ class KnowledgeBase:
             for vector, chunk in zip(response.embeddings, chunks)
         ]
         await self._vector_store.insert(self._collection, records)
+        if not self._index_submission_attempted:
+            self._index_submission_attempted = True
+            try:
+                await self._vector_store.ensure_search_index(
+                    self._collection,
+                    dimensions=lambda: self._embedding_model.dimensions,
+                    wait=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Document %s was stored. Index setup for collection %s "
+                    "will be retried on search: %s",
+                    document_id,
+                    self._collection,
+                    exc,
+                )
         return document_id
 
     async def delete_document(self, document_id: str) -> None:

@@ -165,8 +165,10 @@ class VectorStoreBase(ABC):
         self,
         name: str,
         dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
     ) -> None:
-        """Prepare a separate search index if the backend requires one."""
+        """Submit a missing search index and optionally wait for readiness."""
 
     @abstractmethod
     async def create_collection(

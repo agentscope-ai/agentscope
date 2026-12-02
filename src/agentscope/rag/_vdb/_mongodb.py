@@ -174,8 +174,10 @@ class MongoDBStore(VectorStoreBase):
         self,
         name: str,
         dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
     ) -> None:
-        """Create a missing index and wait until it can serve queries.
+        """Submit a missing index and optionally wait until it is queryable.
 
         If the build fails, repair the index in MongoDB and retry.
         Existing definitions are managed by the index owner.
@@ -199,7 +201,8 @@ class MongoDBStore(VectorStoreBase):
         elif index.get("queryable"):
             return
 
-        await self._wait_for_index_ready(col, name)
+        if wait:
+            await self._wait_for_index_ready(col, name)
 
     async def _get_vector_index(self, col: Any) -> dict | None:
         """Return the named search index, or None if it is missing."""

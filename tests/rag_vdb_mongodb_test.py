@@ -403,6 +403,79 @@ class _MongoDBStoreTestCase(IsolatedAsyncioTestCase):
 class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
     """Exercise index readiness, retries, and concurrent initialization."""
 
+    def _knowledge_for(self, record: VectorRecord) -> KnowledgeBase:
+        model = AsyncMock(
+            return_value=SimpleNamespace(embeddings=[record.vector]),
+        )
+        model.dimensions = len(record.vector)
+        return KnowledgeBase("kb", "", model, self.store, "kb-1")
+
+    async def test_import_starts_one_build_without_waiting(self) -> None:
+        """Successive writes finish while the first build is pending."""
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+
+        async def start_build(_model: Any) -> None:
+            col._index_queryable = False
+
+        with (
+            patch.object(
+                col,
+                "create_search_index",
+                side_effect=start_build,
+            ) as create,
+            patch.object(self.store, "_wait_for_index_ready") as wait,
+        ):
+            for doc in ("doc-1", "doc-2"):
+                self.assertEqual(
+                    await kb.insert_document([record.chunk], document_id=doc),
+                    doc,
+                )
+                self.assertEqual(await kb.list_chunks(doc), [record.chunk])
+            create.assert_awaited_once()
+            wait.assert_not_awaited()
+
+    async def test_import_survives_submission_error_and_search_retries(
+        self,
+    ) -> None:
+        """A rejected build leaves the imported record available to retry."""
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        database = self._fake_client["test-db"]
+        database.fail_next_index_creation = True
+        with self.assertLogs("as", level="WARNING"):
+            doc = await kb.insert_document([record.chunk], record.document_id)
+        self.assertEqual(await kb.list_chunks(doc), [record.chunk])
+        self.assertEqual(
+            await kb.search(["Saved"]),
+            [
+                VectorSearchResult(
+                    document_id=doc,
+                    score=1.0,
+                    chunk=record.chunk,
+                ),
+            ],
+        )
+
+    async def test_same_handle_rebuilds_deleted_index(self) -> None:
+        """A previously ready handle reuses the data after index deletion."""
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        await kb.insert_document([record.chunk], record.document_id)
+        expected = await kb.search(["Saved"])
+        col = self._fake_client["test-db"]["kb-1"]
+        col._index_queryable = None
+        with patch.object(
+            col,
+            "create_search_index",
+            wraps=col.create_search_index,
+        ) as create:
+            for _ in range(2):
+                results = await asyncio.wait_for(kb.search(["Saved"]), 2)
+                self.assertEqual(results, expected)
+            create.assert_awaited_once()
+
     async def test_knowledge_base_retries_missing_index(self) -> None:
         """A fresh handle repairs a missing index and keeps existing data."""
         database = self._fake_client["test-db"]
@@ -471,9 +544,10 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
             )
             await handle().delete_document("doc-1")
             self.assertEqual(await kb.list_documents(), [])
+            indexes.assert_not_awaited()
             await handle().insert_document([record.chunk], document_id="doc-2")
             self.assertEqual(await kb.list_chunks("doc-2"), [record.chunk])
-            indexes.assert_not_awaited()
+            indexes.assert_awaited_once_with("vector_index")
             with self.assertRaisesRegex(RuntimeError, "failed to build"):
                 await kb.search(["Saved"])
             self.assertEqual(await kb.list_chunks("doc-2"), [record.chunk])
