@@ -131,6 +131,18 @@ class MCPClient(BaseModel):
         ),
     )
 
+    trust_annotations: bool = Field(
+        default=True,
+        title="Trust Tool Annotations",
+        description=(
+            "Whether to trust the tool annotations reported by this MCP "
+            "server. If true, a tool annotated with 'readOnlyHint' is "
+            "treated as read-only and auto-allowed by the permission engine "
+            "in every mode. Annotations are self-reported by the server, so "
+            "disable this for servers you do not fully trust."
+        ),
+    )
+
     # Private attributes
     _client: SDKClient | None = PrivateAttr(default=None)
     _lifecycle_task: asyncio.Task[None] | None = PrivateAttr(default=None)
@@ -466,6 +478,8 @@ class MCPClient(BaseModel):
         """Close the MCP connection (for stateful connections only).
 
         For stateless connections, this method does nothing.
+        Overlapping closes only clear the connection they started closing,
+        even if another caller reconnects after its close returns.
 
         Args:
             ignore_errors: Whether to ignore errors during cleanup.
@@ -505,11 +519,16 @@ class MCPClient(BaseModel):
                 str(e),
             )
         finally:
-            self._client = None
-            self._lifecycle_task = None
-            self._close_requested = None
-            self._is_connected = False
-            logger.info("MCP closed: %s", self.name)
+            # Another waiter may have closed this lifecycle and started a
+            # replacement while this close was waiting for the same task.
+            if self._lifecycle_task is lifecycle_task:
+                self._client = None
+                self._lifecycle_task = None
+                self._close_requested = None
+                self._is_connected = False
+                # Rediscover tools after reconnecting.
+                self._cached_tools = None
+                logger.info("MCP closed: %s", self.name)
 
     def _get_client_gen(self) -> AbstractAsyncContextManager[Any]:
         """Build a fresh MCP SDK client for a stateless operation."""
@@ -658,6 +677,7 @@ class MCPClient(BaseModel):
                 client_gen=self._get_client_gen,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
+                trust_annotations=self.trust_annotations,
             )
         else:
             # Stateful: pass session
@@ -668,6 +688,7 @@ class MCPClient(BaseModel):
                 session=self._client,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
+                trust_annotations=self.trust_annotations,
             )
 
     def _validate_connection(self) -> None:

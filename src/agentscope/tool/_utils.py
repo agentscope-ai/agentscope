@@ -38,6 +38,23 @@ def _get_callable_docstring(tool_func: Callable) -> str:
 
         documented_func = documented_func.func
 
+    if not (
+        inspect.isroutine(documented_func) or inspect.isclass(documented_func)
+    ):
+        # Prefer instance docs, then __call__ docs, then class docs.
+        own_attrs = getattr(documented_func, "__dict__", None) or {}
+        if "__doc__" not in own_attrs:
+            call_doc = getattr(
+                type(documented_func).__call__,
+                "__doc__",
+                None,
+            )
+            if inspect.ismemberdescriptor(type(documented_func).__doc__):
+                # An unset slot falls back; an explicitly stored None wins.
+                return getattr(documented_func, "__doc__", call_doc) or ""
+            if call_doc:
+                return call_doc
+
     return documented_func.__doc__ or ""
 
 
@@ -100,18 +117,31 @@ def _resolve_type_hints(tool_func: Callable) -> dict[str, Any]:
         partial_funcs.append(annotated_func)
         annotated_func = annotated_func.func
 
+    annotation_sources = [annotated_func]
+    if not (
+        inspect.isroutine(annotated_func) or inspect.isclass(annotated_func)
+    ):
+        # Use call hints as defaults, preserving explicit instance hints
+        # such as those copied by functools.update_wrapper.
+        annotated_func = getattr(annotated_func, "__call__", annotated_func)
+        annotation_sources.insert(0, annotated_func)
+
     globalns = getattr(annotated_func, "__globals__", None)
 
-    try:
-        type_hints = typing.get_type_hints(
-            annotated_func,
-            include_extras=True,
-        )
-    except Exception:
-        # One unresolvable annotation (e.g. a `TYPE_CHECKING`-only import
-        # used by `_agent_state` or the return type) must not discard the
-        # hints of every other parameter.
-        type_hints = _resolve_partial_type_hints(annotated_func, globalns)
+    type_hints = {}
+    for source in annotation_sources:
+        try:
+            hints = typing.get_type_hints(source, include_extras=True)
+        except Exception:
+            # An unresolved hint must not discard other valid hints or
+            # override hints already resolved from the call method.
+            source_globals = getattr(
+                inspect.unwrap(source),
+                "__globals__",
+                globalns,
+            )
+            hints = _resolve_partial_type_hints(source, source_globals)
+        type_hints.update(hints)
 
     for partial_func in reversed(partial_funcs):
         type_hints.update(
@@ -182,13 +212,22 @@ def _extract_func_description(docstring: str) -> str:
     return "\n".join(descriptions)
 
 
-def _build_param_field(description: str | None, default: Any) -> Any:
+def _build_param_field(
+    description: str | None,
+    default: Any,
+    alias: str | None = None,
+) -> Any:
     """Build the pydantic ``Field`` for a parameter, omitting an absent
     description so it doesn't override metadata carried by
     ``Annotated[..., Field(...)]`` annotations."""
-    if description is None:
+    if description is None and alias is None:
         return Field(default=default)
-    return Field(description=description, default=default)
+    kwargs = {}
+    if description is not None:
+        kwargs["description"] = description
+    if alias is not None:
+        kwargs["alias"] = alias
+    return Field(default=default, **kwargs)
 
 
 def _extract_input_schema(
@@ -220,20 +259,30 @@ def _extract_input_schema(
     type_hints = _resolve_type_hints(tool_func)
 
     # Create a dynamic model with the function signature
+    signature = inspect.signature(tool_func)
+    all_names = set(signature.parameters)
     fields = {}
-    for name, param in inspect.signature(tool_func).parameters.items():
+    for name, param in signature.parameters.items():
         # Skip `self`, `cls` and the toolkit-injected `_agent_state`
         if name in ["self", "cls", "_agent_state"]:
             continue
 
         annotation = type_hints.get(name, param.annotation)
 
+        # Use a unique Pydantic field name and preserve the parameter as alias.
+        model_name = name
+        if name.startswith("_"):
+            model_name = f"arg{name}"
+            while model_name in all_names or model_name in fields:
+                model_name += "_"
+        alias = name if model_name != name else None
+
         # Handle `**kwargs`
         if param.kind == inspect.Parameter.VAR_KEYWORD:
             if not include_var_keyword:
                 continue
 
-            fields[name] = (
+            fields[model_name] = (
                 Dict[str, Any]
                 if annotation == inspect.Parameter.empty
                 else Dict[str, annotation],  # type: ignore
@@ -245,6 +294,7 @@ def _extract_input_schema(
                     default={}
                     if param.default is param.empty
                     else param.default,
+                    alias=alias,
                 ),
             )
 
@@ -252,7 +302,7 @@ def _extract_input_schema(
             if not include_var_positional:
                 continue
 
-            fields[name] = (
+            fields[model_name] = (
                 list[Any]
                 if annotation == inspect.Parameter.empty
                 else list[annotation],  # type: ignore
@@ -264,17 +314,19 @@ def _extract_input_schema(
                     default=[]
                     if param.default is param.empty
                     else param.default,
+                    alias=alias,
                 ),
             )
 
         else:
-            fields[name] = (
+            fields[model_name] = (
                 Any if annotation == inspect.Parameter.empty else annotation,
                 _build_param_field(
                     description=params_docstring.get(name, None),
                     default=...
                     if param.default is param.empty
                     else param.default,
+                    alias=alias,
                 ),
             )
 
