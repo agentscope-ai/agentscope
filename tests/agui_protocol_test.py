@@ -44,6 +44,7 @@ from agentscope.event import (
 )
 from agentscope.message import ToolCallBlock, ToolResultBlock, ToolResultState
 from agentscope.model import FinishedReason
+from agentscope.types import ErrorInfo, ErrorType
 
 
 async def _collect_stream(
@@ -221,6 +222,34 @@ class AGUIProtocolLifecycleTest(IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], "RUN_FINISHED")
         self.assertEqual(result["threadId"], "sess_1")
         self.assertEqual(result["runId"], "reply_1")
+
+    async def test_failed_reply_to_run_error(self) -> None:
+        """Report failed replies even when older events lack details."""
+        event = ReplyEndEvent(
+            session_id="sess_1",
+            reply_id="reply_1",
+            finished_reason=ReplyFinishedReason.ERROR,
+        )
+        self.assertEqual(
+            self.mw._convert_to_protocol(event),
+            {
+                "type": "RUN_ERROR",
+                "code": "agent_reply_error",
+                "message": "Agent reply failed",
+            },
+        )
+        event.error = ErrorInfo(
+            type=ErrorType.RATE_LIMIT,
+            message="Quota exceeded",
+        )
+        self.assertEqual(
+            self.mw._convert_to_protocol(event),
+            {
+                "type": "RUN_ERROR",
+                "code": "rate_limit",
+                "message": "Quota exceeded",
+            },
+        )
 
     async def test_exceed_max_iters_to_run_error(self) -> None:
         """Test ReplyEndEvent with EXCEED_MAX_ITERS -> RUN_ERROR."""

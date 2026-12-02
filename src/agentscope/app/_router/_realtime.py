@@ -2,6 +2,7 @@
 """Realtime voice model discovery and WebRTC negotiation endpoints."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -123,7 +124,7 @@ async def _create_realtime_offer(
     realtime_service: RealtimeService,
 ) -> RealtimeOfferResponse:
     """Create one offer while this process serializes session starts."""
-    await access.resolve_agent(user_id, body.agent_id)
+    agent_record = await access.resolve_agent(user_id, body.agent_id)
     session = await storage.get_session(
         user_id,
         body.agent_id,
@@ -175,6 +176,28 @@ async def _create_realtime_offer(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    card = getattr(model, "card", None)
+    uses_session_chat = (
+        getattr(card, "delegation_backend", "none") == "session_chat"
+    )
+    if uses_session_chat and session.state.has_awaiting_tool_calls(
+        agent_record.data.name,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Complete the pending Chat confirmation or "
+                "external execution before starting GPT Live."
+            ),
+        )
+    if (
+        uses_session_chat
+        and getattr(session.config, "chat_model_config", None) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Configure a chat model before starting GPT Live.",
+        )
 
     lock_key = MessageBusKeys.session_lock(session_id)
     if await message_bus.is_locked(lock_key):
@@ -246,12 +269,15 @@ async def _create_realtime_offer(
         if local_description is None:
             raise RuntimeError("WebRTC negotiation produced no answer.")
 
+        workspace_lease = AsyncExitStack()
+
         async def _create_agent() -> RealtimeAgent:
             return await realtime_service.create_agent(
                 user_id=user_id,
                 agent_id=body.agent_id,
                 session_id=session_id,
                 model=model,
+                workspace_lease=workspace_lease,
             )
 
         def _remove_closed(closed: WebRTCSession) -> None:
@@ -262,13 +288,13 @@ async def _create_realtime_offer(
             peer_connection=peer_connection,
             transport=transport,
             agent_factory=_create_agent,
+            workspace_lease=workspace_lease,
             storage=storage,
             message_bus=message_bus,
             user_id=user_id,
             agent_id=body.agent_id,
             session_id=session_id,
             on_closed=_remove_closed,
-            workspace_manager=realtime_service.workspace_manager,
         )
         transport.on_disconnect = runner.request_close
         connections[connection_key] = runner

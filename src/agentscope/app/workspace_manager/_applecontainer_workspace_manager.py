@@ -141,7 +141,13 @@ class AppleContainerWorkspaceManager(WorkspaceManagerBase):
             default_mcps=self._default_mcps,
             skill_paths=self._skill_paths,
         )
-        await ws.initialize()
+        try:
+            await ws.initialize()
+        except BaseException:
+            # The container may already be running, but this workspace
+            # never entered the cache, so nothing else would remove it.
+            await self._dispose_uninitialized(ws)
+            raise
         return ws
 
     # ── public API ────────────────────────────────────────────────
@@ -189,7 +195,7 @@ class AppleContainerWorkspaceManager(WorkspaceManagerBase):
                 return ws
 
         # Cache miss: build under the lock.
-        async with self._lock:
+        async with self._workspace_lock(workspace_id), self._lock:
             cached = self._cache.get(workspace_id)
             if cached is not None:
                 ws, _ = cached
@@ -266,20 +272,12 @@ class AppleContainerWorkspaceManager(WorkspaceManagerBase):
                 )
 
     async def _sweep_once(self) -> None:
-        """One sweeper tick: evict expired entries and close them."""
-        now = time.monotonic()
-        async with self._lock:
-            expired_ids = [
-                wid
-                for wid, (_, ts) in self._cache.items()
-                if now - ts > self._ttl and not self._is_held(wid)
-            ]
-            evicted = [self._cache.pop(wid)[0] for wid in expired_ids]
-        if not evicted:
-            return
-        await asyncio.gather(
-            *(self._safe_close(ws) for ws in evicted),
-            return_exceptions=True,
+        """Evict idle workspaces that no run holds."""
+        await self._sweep_expired(
+            self._cache,
+            self._lock,
+            time.monotonic() - self._ttl,
+            self._safe_close,
         )
 
     @staticmethod
