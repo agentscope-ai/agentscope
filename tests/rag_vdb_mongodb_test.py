@@ -377,8 +377,8 @@ class _FakeMongoClient:
         self._databases.clear()
 
 
-class MongoDBStoreTest(IsolatedAsyncioTestCase):
-    """The test cases for the MongoDBStore class."""
+class _MongoDBStoreTestCase(IsolatedAsyncioTestCase):
+    """Share the in-memory MongoDB store fixture."""
 
     async def asyncSetUp(self) -> None:
         """Create a MongoDB store with a mocked pymongo client."""
@@ -399,19 +399,9 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         await self._exit_stack.aclose()
         self._client_patcher.stop()
 
-    async def test_collection_lifecycle(self) -> None:
-        """Collections can be created, checked, and deleted."""
-        self.assertEqual(await self.store.has_collection("kb-1"), False)
 
-        await self.store.create_collection("kb-1", dimensions=3)
-        self.assertEqual(await self.store.has_collection("kb-1"), True)
-
-        # Creating an existing collection is a no-op
-        await self.store.create_collection("kb-1", dimensions=3)
-        self.assertEqual(await self.store.has_collection("kb-1"), True)
-
-        await self.store.delete_collection("kb-1")
-        self.assertEqual(await self.store.has_collection("kb-1"), False)
+class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
+    """Exercise index readiness, retries, and concurrent initialization."""
 
     async def test_knowledge_base_retries_missing_index(self) -> None:
         """A fresh handle repairs a missing index and keeps existing data."""
@@ -663,6 +653,24 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     await self.store.ensure_collection("kb-1", 3)
             update.assert_not_awaited()
             drop.assert_not_awaited()
+
+
+class MongoDBStoreTest(_MongoDBStoreTestCase):
+    """The test cases for the MongoDBStore class."""
+
+    async def test_collection_lifecycle(self) -> None:
+        """Collections can be created, checked, and deleted."""
+        self.assertEqual(await self.store.has_collection("kb-1"), False)
+
+        await self.store.create_collection("kb-1", dimensions=3)
+        self.assertEqual(await self.store.has_collection("kb-1"), True)
+
+        # Creating an existing collection is a no-op
+        await self.store.create_collection("kb-1", dimensions=3)
+        self.assertEqual(await self.store.has_collection("kb-1"), True)
+
+        await self.store.delete_collection("kb-1")
+        self.assertEqual(await self.store.has_collection("kb-1"), False)
 
     async def test_insert_and_search(self) -> None:
         """Inserted records are searchable, ordered by similarity."""
