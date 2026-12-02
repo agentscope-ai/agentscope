@@ -65,6 +65,15 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                 side_effect=lambda: self.now,
             ),
         )
+        # Allow for CI scheduling delays while the fake clock drives expiry.
+        self.enterContext(
+            patch.multiple(
+                MessageBusKeys,
+                CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS=60.0,
+                CHAT_RECEIPT_COLLECTION_TIMEOUT_SECS=60.0,
+                CHAT_RECEIPT_QUERY_TIMEOUT_SECS=60.0,
+            ),
+        )
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(redis.aclose)
         self.backends = [InMemoryMessageBus(), _make_bus(redis)]
@@ -656,17 +665,17 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         UserMsg("u", "ordinary"),
                     )
                     self.now = 2000
+                    recover = queue._recover_pending_chat_inputs_locked
                     async with bus.acquire_lock(
                         MessageBusKeys.chat_input_mutation_lock("s"),
                     ):
-                        self.assertEqual(
-                            await queue._recover_pending_chat_inputs_locked(),
-                            1,
-                        )
-                    self.assertEqual(
-                        await queue._recover_pending_chat_inputs_locked(),
-                        1,
-                    )
+                        with patch.object(
+                            MessageBusKeys,
+                            "CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS",
+                            0.1,
+                        ):
+                            self.assertEqual(await recover(), 1)
+                    self.assertEqual(await recover(), 1)
                     self.assertEqual(
                         await bus.registry_getall(
                             MessageBusKeys.chat_submissions("s"),
@@ -689,10 +698,7 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         "_receipt_input_result",
                         side_effect=ConnectionError,
                     ):
-                        self.assertEqual(
-                            await queue._recover_pending_chat_inputs_locked(),
-                            1,
-                        )
+                        self.assertEqual(await recover(), 1)
                     self.assertEqual(
                         [
                             p["id"]
@@ -831,6 +837,10 @@ class ChatReceiptLifecycleTest(IsolatedAsyncioTestCase):
                         return {"state": "finished"}
 
                     with patch.object(
+                        MessageBusKeys,
+                        "CHAT_RECEIPT_QUERY_TIMEOUT_SECS",
+                        0.01,
+                    ), patch.object(
                         queue,
                         "_receipt_input_result",
                         side_effect=lookup,

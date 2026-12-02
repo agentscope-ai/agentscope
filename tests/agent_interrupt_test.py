@@ -12,6 +12,7 @@
   loop.
 """
 import asyncio
+from contextlib import suppress
 from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
 
@@ -19,7 +20,10 @@ from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
+    EventBase,
     ReplyEndEvent,
+    RequireExternalExecutionEvent,
+    RequireUserConfirmEvent,
     ToolResultStartEvent,
     UserInterruptEvent,
 )
@@ -42,11 +46,6 @@ from agentscope.tool import (
     Toolkit,
 )
 
-# Sleep the too long enough that a ``task.cancel()`` scheduled a few
-# milliseconds later is guaranteed to land while the tool is still inside
-# its ``asyncio.sleep``.
-_SLOW = 5.0
-
 _INTERRUPT_MSG = (
     "<system-reminder>The tool call has been interrupted by "
     "the user.</system-reminder>"
@@ -62,33 +61,34 @@ _CONFIRM_SUGGESTED_RULES = [
 ]
 
 
-def _tool_input_schema() -> dict[str, Any]:
-    return {
-        "type": "object",
-        "properties": {
-            "input": {"type": "string"},
-            "timeout": {"type": "number"},
-        },
-        "required": [],
-    }
-
-
 class _TimeoutConcurrentTool(ToolBase):
-    """Concurrent tool that sleeps ``timeout`` seconds before finishing."""
+    """Concurrent test tool that signals entry and waits for cancellation."""
 
     name: str = "timeout_concurrent"
-    description: str = "Sleeps and returns."
-    input_schema: dict[str, Any] = _tool_input_schema()
+    description: str = "Waits for cancellation."
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"input": {"type": "string"}},
+        "required": [],
+    }
     is_concurrency_safe: bool = True
     is_read_only: bool = True
     is_external_tool: bool = False
     is_mcp: bool = False
+
+    def __init__(self, expected_calls: int = 1) -> None:
+        """Signal readiness once the expected calls have entered the tool."""
+        super().__init__()
+        self.started = asyncio.Event()
+        self._calls_until_ready = expected_calls
 
     async def check_permissions(
         self,
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
+        """Allow the blocking fixture to run."""
+        del tool_input, context
         return PermissionDecision(
             behavior=PermissionBehavior.ALLOW,
             decision_reason="ok",
@@ -97,11 +97,13 @@ class _TimeoutConcurrentTool(ToolBase):
 
     async def __call__(
         self,
-        timeout: float = _SLOW,
         input: str = "",
         **kwargs: Any,
     ) -> AsyncGenerator[ToolChunk, None]:
-        await asyncio.sleep(timeout)
+        self._calls_until_ready -= 1
+        if self._calls_until_ready == 0:
+            self.started.set()
+        await asyncio.Event().wait()
         yield ToolChunk(
             content=[TextBlock(text=f"done:{input}")],
             is_last=True,
@@ -251,23 +253,32 @@ def _interrupted_tool_result_dict(
 async def _run_and_cancel(
     agent: Agent,
     inputs: Any,
-    cancel_after: float = 0.05,
+    tool_started: asyncio.Event,
+    park_events: tuple[type[EventBase], ...] = (),
 ) -> list[Any]:
-    """Drive ``agent.reply_stream(inputs)`` in a background task, cancel
-    after ``cancel_after`` seconds, and return the collected events."""
+    """Cancel once the running tool has entered and the HITL calls park."""
     events: list[Any] = []
+    remaining_park_events = set(park_events)
+    parked = asyncio.Event()
+    if not remaining_park_events:
+        parked.set()
 
     async def _drive() -> None:
         async for evt in agent.reply_stream(inputs):
             events.append(evt)
+            remaining_park_events.discard(type(evt))
+            if not remaining_park_events:
+                parked.set()
 
     task = asyncio.create_task(_drive())
-    await asyncio.sleep(cancel_after)
-    task.cancel()
     try:
-        await task
-    except asyncio.CancelledError:
-        pass
+        async with asyncio.timeout(5):
+            await tool_started.wait()
+            await parked.wait()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
     return events
 
 
@@ -334,6 +345,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                 next_handler: Callable[..., AsyncGenerator],
             ) -> AsyncGenerator:
                 """Wait on the first entry only."""
+                del agent
                 if not waiting.is_set():
                     waiting.set()
                     await asyncio.Event().wait()
@@ -432,10 +444,12 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                 events.append(evt)
 
         task = asyncio.create_task(_drive())
-        await asyncio.sleep(0.05)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
+        try:
+            await asyncio.wait_for(tool.started.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
 
         _assert_interrupted_end(
             self,
@@ -450,11 +464,12 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
 
     async def test_sequential_tool_cancelled_mid_execution(self) -> None:
         """Sequential batch: model emits one slow sequential tool call,
-        ``task.cancel()`` fires while it sleeps, the tool call is patched
+        ``task.cancel()`` fires after it starts, the tool call is patched
         to FINISHED with an INTERRUPTED result (produced via the toolkit
         cancel path, so ``output`` is a ``list[TextBlock]``) and the
         reply ends with INTERRUPTED."""
-        agent, model = self._make_agent([_TimeoutSequentialTool()])
+        tool = _TimeoutSequentialTool()
+        agent, model = self._make_agent([tool])
         model.set_responses(
             [
                 [
@@ -476,6 +491,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         events = await _run_and_cancel(
             agent,
             UserMsg(name="user", content="Hi"),
+            tool.started,
         )
 
         _assert_interrupted_end(
@@ -521,7 +537,8 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         """Concurrent batch: two slow concurrent tool calls running in
         parallel, cancel patches both to INTERRUPTED via the toolkit
         cancel path."""
-        agent, model = self._make_agent([_TimeoutConcurrentTool()])
+        tool = _TimeoutConcurrentTool(expected_calls=2)
+        agent, model = self._make_agent([tool])
         model.set_responses(
             [
                 [
@@ -548,6 +565,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         events = await _run_and_cancel(
             agent,
             UserMsg(name="user", content="Hi"),
+            tool.started,
         )
 
         _assert_interrupted_end(
@@ -611,9 +629,8 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         The running tool's result is appended first (flushed from the
         concurrent queue), the ASKING tool's result is appended last
         by the agent cleanup."""
-        agent, model = self._make_agent(
-            [_UserConfirmConcurrentTool(), _TimeoutConcurrentTool()],
-        )
+        tool = _TimeoutConcurrentTool()
+        agent, model = self._make_agent([_UserConfirmConcurrentTool(), tool])
         model.set_responses(
             [
                 [
@@ -640,6 +657,8 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         events = await _run_and_cancel(
             agent,
             UserMsg(name="user", content="Hi"),
+            tool.started,
+            park_events=(RequireUserConfirmEvent,),
         )
 
         _assert_interrupted_end(
@@ -696,9 +715,8 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         """Concurrent batch mixes an external-execution tool (parks in
         SUBMITTED without running → ``str`` output on cleanup) and a
         slow running tool (toolkit cancel → ``list[TextBlock]``)."""
-        agent, model = self._make_agent(
-            [_ExternalConcurrentTool(), _TimeoutConcurrentTool()],
-        )
+        tool = _TimeoutConcurrentTool()
+        agent, model = self._make_agent([_ExternalConcurrentTool(), tool])
         model.set_responses(
             [
                 [
@@ -725,6 +743,8 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         events = await _run_and_cancel(
             agent,
             UserMsg(name="user", content="Hi"),
+            tool.started,
+            park_events=(RequireExternalExecutionEvent,),
         )
 
         _assert_interrupted_end(
@@ -780,11 +800,12 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Confirm + external + slow running, all three cancelled."""
+        tool = _TimeoutConcurrentTool()
         agent, model = self._make_agent(
             [
                 _UserConfirmConcurrentTool(),
                 _ExternalConcurrentTool(),
-                _TimeoutConcurrentTool(),
+                tool,
             ],
         )
         model.set_responses(
@@ -818,6 +839,11 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         events = await _run_and_cancel(
             agent,
             UserMsg(name="user", content="Hi"),
+            tool.started,
+            park_events=(
+                RequireUserConfirmEvent,
+                RequireExternalExecutionEvent,
+            ),
         )
 
         _assert_interrupted_end(
@@ -924,10 +950,11 @@ class AgentInterruptEventTest(IsolatedAsyncioTestCase):
             ],
         )
         events = []
-        async for event in agent.reply_stream(
-            UserMsg(name="user", content="Hi"),
-        ):
-            events.append(event)
+        async with asyncio.timeout(5):
+            async for event in agent.reply_stream(
+                UserMsg(name="user", content="Hi"),
+            ):
+                events.append(event)
         return events
 
     async def test_interrupt_event_on_idle_agent_is_noop(self) -> None:
