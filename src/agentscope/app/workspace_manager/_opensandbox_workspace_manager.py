@@ -31,7 +31,6 @@ Differences from the Docker manager:
 import asyncio
 import time
 from typing import Any, Literal, Self, cast
-from weakref import WeakValueDictionary
 
 from ..._logging import logger
 from ...mcp import MCPClient
@@ -167,22 +166,8 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
 
         # workspace_id -> (workspace, last_access_monotonic)
         self._cache: dict[str, tuple[OpenSandboxWorkspace, float]] = {}
-        # Weak references release idle workspace locks.
-        self._workspace_locks: WeakValueDictionary[
-            str,
-            asyncio.Lock,
-        ] = WeakValueDictionary()
         self._lock = asyncio.Lock()
         self._sweep_task: asyncio.Task | None = None
-
-    async def _get_workspace_lock(self, workspace_id: str) -> asyncio.Lock:
-        """Look up the workspace lock under the manager lock."""
-        async with self._lock:
-            workspace_lock = self._workspace_locks.get(workspace_id)
-            if workspace_lock is None:
-                workspace_lock = asyncio.Lock()
-                self._workspace_locks[workspace_id] = workspace_lock
-            return workspace_lock
 
     async def _build_and_start(
         self,
@@ -304,7 +289,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
             )
 
         # Keep remote calls outside the manager-wide lock.
-        workspace_lock = await self._get_workspace_lock(workspace_id)
+        workspace_lock = self._workspace_lock(workspace_id)
         async with workspace_lock:
             async with self._lock:
                 cached = self._cache.get(workspace_id)
@@ -335,7 +320,7 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
 
     async def close(self, workspace_id: str) -> None:
         """Close (= pause the sandbox) and evict a single workspace."""
-        workspace_lock = await self._get_workspace_lock(workspace_id)
+        workspace_lock = self._workspace_lock(workspace_id)
         async with workspace_lock:
             async with self._lock:
                 entry = self._cache.pop(workspace_id, None)
@@ -399,36 +384,13 @@ class OpenSandboxWorkspaceManager(WorkspaceManagerBase):
                 logger.exception("OpenSandbox workspace sweeper tick failed")
 
     async def _sweep_once(self) -> None:
-        """One sweeper tick: evict expired entries and close them."""
-        cutoff = time.monotonic() - self._ttl
-        async with self._lock:
-            expired_ids = [
-                wid for wid, (_, ts) in self._cache.items() if ts < cutoff
-            ]
-        if not expired_ids:
-            return
-        await asyncio.gather(
-            *(
-                self._close_if_expired(workspace_id, cutoff)
-                for workspace_id in expired_ids
-            ),
-            return_exceptions=True,
+        """Evict idle workspaces that no run holds."""
+        await self._sweep_expired(
+            self._cache,
+            self._lock,
+            time.monotonic() - self._ttl,
+            self._safe_close,
         )
-
-    async def _close_if_expired(
-        self,
-        workspace_id: str,
-        cutoff: float,
-    ) -> None:
-        """Recheck the idle cutoff under the workspace lock before closing."""
-        workspace_lock = await self._get_workspace_lock(workspace_id)
-        async with workspace_lock:
-            async with self._lock:
-                entry = self._cache.get(workspace_id)
-                if entry is None or entry[1] >= cutoff:
-                    return
-                ws, _ = self._cache.pop(workspace_id)
-            await self._safe_close(ws)
 
     @staticmethod
     async def _safe_close(ws: OpenSandboxWorkspace) -> None:
