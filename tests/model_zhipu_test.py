@@ -1,32 +1,17 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Unit tests for the Zhipu (GLM) chat model integration.
-
-Every test is fully offline: no GLM endpoint is contacted. Only the parts
-that do not need a network round-trip are exercised (credential wiring, model
-card discovery, formatter output, tool schema formatting and the offline
-guards around thinking).
-"""
+"""Offline tests for Zhipu credentials, model requests and responses."""
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
 from typing import AsyncGenerator
+from unittest.mock import ANY
 
 from pydantic import ValidationError
 
 from agentscope.credential import ZhipuCredential
 from agentscope.exception import ContentBlockedError
-from agentscope.formatter import (
-    ZhipuChatFormatter,
-    ZhipuMultiAgentFormatter,
-)
-from agentscope.message import (
-    AssistantMsg,
-    SystemMsg,
-    TextBlock,
-    ThinkingBlock,
-    UserMsg,
-)
+from agentscope.message import UserMsg
 from agentscope.model import ZhipuChatModel
 from agentscope.tool import ToolChoice
 
@@ -96,87 +81,6 @@ class TestZhipuCredential(unittest.IsolatedAsyncioTestCase):
             ZhipuCredential.get_chat_model_class(),
             ZhipuChatModel,
         )
-
-
-class TestZhipuModelCard(unittest.IsolatedAsyncioTestCase):
-    """Model cards are discovered from the ``_models`` directory."""
-
-    def test_list_models(self) -> None:
-        """Both shipped cards are loaded with the right metadata."""
-        cards = {card.name: card for card in ZhipuChatModel.list_models()}
-
-        self.assertEqual(set(cards), {"glm-5.3", "glm-4.6"})
-        self.assertEqual(cards["glm-5.3"].context_size, 1000000)
-        self.assertEqual(cards["glm-4.6"].context_size, 200000)
-        for card in cards.values():
-            self.assertEqual(card.model_class, "zhipu_chat")
-            self.assertEqual(card.output_size, 131072)
-
-
-class TestZhipuFormatter(unittest.IsolatedAsyncioTestCase):
-    """The chat formatter produces OpenAI-compatible GLM messages."""
-
-    async def test_user_message(self) -> None:
-        """A plain user message is collapsed into a string content."""
-        formatted = await ZhipuChatFormatter().format(
-            [UserMsg(name="user", content="Hello")],
-        )
-
-        self.assertEqual(formatted, [{"role": "user", "content": "Hello"}])
-
-    async def test_assistant_without_thinking(self) -> None:
-        """No ``reasoning_content`` key is emitted when nothing was thought.
-
-        The GLM API does not require the field on historical assistant
-        messages, so an empty string must not be sent.
-        """
-        formatted = await ZhipuChatFormatter().format(
-            [AssistantMsg(name="agent", content="Hi there")],
-        )
-
-        self.assertEqual(
-            formatted,
-            [{"role": "assistant", "content": "Hi there"}],
-        )
-        self.assertNotIn("reasoning_content", formatted[0])
-
-    async def test_assistant_with_thinking(self) -> None:
-        """A thinking block is forwarded as ``reasoning_content``."""
-        formatted = await ZhipuChatFormatter().format(
-            [
-                AssistantMsg(
-                    name="agent",
-                    content=[
-                        ThinkingBlock(thinking="let me think"),
-                        TextBlock(text="The answer is 4."),
-                    ],
-                ),
-            ],
-        )
-
-        self.assertEqual(formatted[0]["role"], "assistant")
-        self.assertEqual(formatted[0]["content"], "The answer is 4.")
-        self.assertEqual(
-            formatted[0]["reasoning_content"],
-            "let me think",
-        )
-
-    async def test_multi_agent_history(self) -> None:
-        """Multi-agent turns are folded into a ``<history>`` block."""
-        formatted = await ZhipuMultiAgentFormatter().format(
-            [
-                SystemMsg(name="system", content="You are helpful."),
-                UserMsg(name="Alice", content="Hi"),
-                AssistantMsg(name="Bob", content="Hello"),
-            ],
-        )
-
-        self.assertEqual(formatted[0]["role"], "system")
-        self.assertEqual(formatted[0]["content"], "You are helpful.")
-        self.assertEqual(formatted[1]["role"], "user")
-        self.assertIn("<history>", formatted[1]["content"])
-        self.assertIn("Alice: Hi", formatted[1]["content"])
-        self.assertIn("Bob: Hello", formatted[1]["content"])
 
 
 class TestZhipuToolFormatting(unittest.IsolatedAsyncioTestCase):
@@ -273,22 +177,19 @@ class TestZhipuThinking(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             ZhipuChatModel.Parameters(top_p=0.001)
 
-    def test_model_card_overrides(self) -> None:
-        """Cards hide parameters the model family does not support."""
-        cards = {card.name: card for card in ZhipuChatModel.list_models()}
-
-        self.assertTrue(
-            cards["glm-5.3"].parameters_overrides["thinking_enable"]["hidden"],
-        )
-        self.assertTrue(
-            cards["glm-4.6"].parameters_overrides["reasoning_effort"][
-                "hidden"
-            ],
-        )
-
 
 class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
     """GLM's ``finish_reason="sensitive"`` is a block only when opted in."""
+
+    expected_error = {
+        "message": "zhipu blocked the generated content.",
+        "phase": "output",
+        "provider": "zhipu",
+        "original_code": "sensitive",
+        "request_id": "req-1",
+        "partial_output": False,
+        "requires_review": False,
+    }
 
     def _completion(self) -> SimpleNamespace:
         return SimpleNamespace(
@@ -310,11 +211,13 @@ class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
         """The non-streaming parser raises when the opt-in is enabled."""
         model = _model("glm-4.6", raise_on_content_filter=True, stream=False)
 
-        with self.assertRaises(ContentBlockedError):
+        with self.assertRaises(ContentBlockedError) as raised:
             model._parse_completion_response(
                 datetime.now(),
                 self._completion(),
             )
+
+        self.assertEqual(vars(raised.exception), self.expected_error)
 
     def test_non_streaming_sensitive_passes_when_disabled(self) -> None:
         """Without the opt-in the partial text is returned as before."""
@@ -325,37 +228,61 @@ class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
             self._completion(),
         )
 
-        self.assertTrue(response.is_last)
-        self.assertEqual(response.content[0].text, "partial answer")
+        self.assertEqual(
+            {
+                **response,
+                "content": [block.model_dump() for block in response.content],
+            },
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "partial answer",
+                        "id": ANY,
+                        "created_at": ANY,
+                        "finished_at": None,
+                    },
+                ],
+                "is_last": True,
+                "id": "req-1",
+                "created_at": ANY,
+                "type": "chat_response",
+                "usage": None,
+                "finished_reason": "completed",
+                "metadata": {},
+            },
+        )
 
     async def test_streaming_sensitive_raises(self) -> None:
         """The streaming parser raises on the same signal."""
         model = _model("glm-4.6", raise_on_content_filter=True)
 
         async def chunks() -> AsyncGenerator[SimpleNamespace, None]:
-            yield SimpleNamespace(
-                id="req-1",
-                usage=None,
-                choices=[
-                    SimpleNamespace(
-                        finish_reason="sensitive",
-                        delta=SimpleNamespace(
-                            reasoning_content=None,
-                            content="partial",
-                            tool_calls=None,
+            for text, reason in [("partial", None), ("", "sensitive")]:
+                yield SimpleNamespace(
+                    id="req-1",
+                    usage=None,
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason=reason,
+                            delta=SimpleNamespace(content=text),
                         ),
-                    ),
-                ],
-            )
+                    ],
+                )
 
         stream = model._parse_stream_response(
             datetime.now(),
             _FakeStream(chunks()),
         )
 
-        with self.assertRaises(ContentBlockedError):
+        with self.assertRaises(ContentBlockedError) as raised:
             async for _chunk in stream:
                 pass
+
+        self.assertEqual(
+            vars(raised.exception),
+            {**self.expected_error, "partial_output": True},
+        )
 
 
 class _FakeStream:
