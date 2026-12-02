@@ -221,7 +221,7 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, remove, refetch } = useKnowledgeBases();
+	const { knowledgeBases, remove, refetch, update } = useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
@@ -230,7 +230,6 @@ export const KnowledgePage = () => {
 	const [editTarget, setEditTarget] = useState<KnowledgeBaseView | null>(null);
 	const [deleteTarget, setDeleteTarget] = useState<KnowledgeBaseView | null>(null);
 	const [testOpen, setTestOpen] = useState(false);
-	const [documentRefreshKey, setDocumentRefreshKey] = useState(0);
 
 	const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId);
 
@@ -374,7 +373,7 @@ export const KnowledgePage = () => {
 			</Sidebar>
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
 				<DetailPanel
-					key={`${selectedKb?.id}:${documentRefreshKey}`}
+					key={JSON.stringify([selectedKb?.id, selectedKb?.reindex_id])}
 					knowledgeBase={selectedKb}
 					onTest={() => setTestOpen(true)}
 					onEdit={selectedKb ? () => setEditTarget(selectedKb) : undefined}
@@ -398,10 +397,7 @@ export const KnowledgePage = () => {
 					if (!open) setEditTarget(null);
 				}}
 				knowledgeBase={editTarget}
-				onUpdated={() => {
-					setDocumentRefreshKey((key) => key + 1);
-					void refetch();
-				}}
+				update={update}
 			/>
 			<DeleteDialog
 				open={deleteTarget !== null}

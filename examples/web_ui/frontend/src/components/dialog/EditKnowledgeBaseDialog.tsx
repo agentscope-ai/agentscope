@@ -1,7 +1,7 @@
 import { CheckCircle, CircleAlert, Loader2, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import type { ChunkerInfo, JSONSchema, KnowledgeBaseView } from '@/api';
+import type { ChunkerInfo, JSONSchema, KnowledgeBaseView, UpdateKnowledgeBaseRequest } from '@/api';
 import {
 	type SchemaFormValue,
 	SchemaForm,
@@ -24,7 +24,6 @@ import { Input } from '@/components/ui/input.tsx';
 import { Separator } from '@/components/ui/separator.tsx';
 import { Textarea } from '@/components/ui/textarea.tsx';
 import { useChunkers } from '@/hooks/useChunkers';
-import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
 import { useTranslation } from '@/i18n/useI18n.ts';
 import { formatApiErrorForAlert } from '@/lib/api-error.ts';
 import { chunkerFormValues, chunkerRequestParameters } from '@/lib/chunker-parameters';
@@ -33,7 +32,7 @@ interface Props {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	knowledgeBase: KnowledgeBaseView | null;
-	onUpdated?: (view: KnowledgeBaseView) => void;
+	update: (id: string, body: UpdateKnowledgeBaseRequest) => Promise<KnowledgeBaseView>;
 }
 
 const NO_SKIP = new Set<string>();
@@ -59,9 +58,8 @@ function stableParameters(parameters: Record<string, unknown>): string {
  * Dialog to edit knowledge-base metadata and chunking. The embedding
  * model remains read-only because its dimension sizes the collection.
  */
-export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onUpdated }: Props) {
+export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, update }: Props) {
 	const { t } = useTranslation();
-	const { update } = useKnowledgeBases();
 	const { chunkers, updatesEnabled, loading: chunkersLoading } = useChunkers();
 	const canEditChunker = updatesEnabled && chunkers.length > 0;
 	const [name, setName] = useState('');
@@ -205,7 +203,6 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, onU
 				setErrorKey('dialog-knowledge-base-edit.errors.chunkerNotSaved');
 				return;
 			}
-			onUpdated?.(view);
 			onOpenChange(false);
 		} catch (error) {
 			setErrorMessage(formatApiErrorForAlert(error));

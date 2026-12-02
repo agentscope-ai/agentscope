@@ -2,6 +2,7 @@
 """Resolve hosted document IDs to their last fully published vectors."""
 
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -466,16 +467,19 @@ class PublishedKnowledge(KnowledgeBase):
         record = view.records.get(document_id)
         if record is None:
             return _DocumentAddress(self._primary)
-        handle = (
-            await self._resolve_versions()
-            if record.data.alternate_index
-            else self._primary
-        )
         return _DocumentAddress(
-            handle,
+            await self._record_handle(record),
             record.created_at,
             record.data.reindex_id,
         )
+
+    async def _record_handle(
+        self,
+        record: "KnowledgeDocumentRecord",
+    ) -> KnowledgeBase | None:
+        if record.data.alternate_index:
+            return await self._resolve_versions()
+        return self._primary
 
     async def _candidates(
         self,
@@ -526,28 +530,29 @@ class PublishedKnowledge(KnowledgeBase):
                     metadata_filter,
                 ):
                     return []
-            await self.vector_store.prepare_collection_search(
+            prepared = await self.vector_store.prepare_collection_search(
                 handle.collection,
                 self.embedding_model.dimensions,
                 source=self.collection if alternate else None,
             )
-            omit = {key for lane, key in excluded if lane == alternate}
-            if read_window is not None:
-                return await eligible(handle.collection, omit)
-            if omit:
-                return await self.vector_store.search_excluding(
-                    handle.collection,
-                    vector,
-                    top_k,
-                    metadata_filter,
-                    exclude_document_ids=omit,
+            with prepared or nullcontext():
+                omit = {key for lane, key in excluded if lane == alternate}
+                if read_window is not None:
+                    return await eligible(handle.collection, omit)
+                if omit:
+                    return await self.vector_store.search_excluding(
+                        handle.collection,
+                        vector,
+                        top_k,
+                        metadata_filter,
+                        exclude_document_ids=omit,
+                    )
+                return await self.vector_store.search(
+                    collection=handle.collection,
+                    query_vector=vector,
+                    top_k=top_k,
+                    metadata_filter=metadata_filter,
                 )
-            return await self.vector_store.search(
-                collection=handle.collection,
-                query_vector=vector,
-                top_k=top_k,
-                metadata_filter=metadata_filter,
-            )
 
         candidates = {}
         for alternate in (True, False):
@@ -727,6 +732,36 @@ class PublishedKnowledge(KnowledgeBase):
             if bulk:
                 excluded.update(view.inactive_slots(refill))
 
+    @staticmethod
+    async def _chunk_page(
+        handle: KnowledgeBase,
+        document_id: str,
+        offset: int,
+        limit: int,
+    ) -> list["Chunk"]:
+        return await _read_existing(
+            handle,
+            partial(
+                handle.list_chunks,
+                document_id,
+                offset=offset,
+                limit=limit,
+            ),
+        )
+
+    async def list_record_chunks(
+        self,
+        record: "KnowledgeDocumentRecord",
+        *,
+        offset: int,
+        limit: int,
+    ) -> list["Chunk"]:
+        """Read the slot of a record the service will recheck for its total."""
+        handle = await self._record_handle(record)
+        if handle is None:
+            return []
+        return await self._chunk_page(handle, record.id, offset, limit)
+
     async def list_chunks(
         self,
         document_id: str,
@@ -737,15 +772,11 @@ class PublishedKnowledge(KnowledgeBase):
         """Read the published page, retrying a concurrent slot switch."""
         address = await self._address(document_id)
         while address.handle is not None:
-            handle = address.handle
-            chunks = await _read_existing(
-                handle,
-                partial(
-                    handle.list_chunks,
-                    document_id,
-                    offset=offset,
-                    limit=limit,
-                ),
+            chunks = await self._chunk_page(
+                address.handle,
+                document_id,
+                offset,
+                limit,
             )
             current = await self._address(document_id)
             if current == address:

@@ -119,6 +119,10 @@ class KnowledgeBaseView(BaseModel):
         default=None,
         description="Saved inputs keyed for the chunker's parameter form.",
     )
+    reindex_id: str | None = Field(
+        default=None,
+        description="Latest chunker-change batch for this knowledge base.",
+    )
     created_at: datetime = Field(description="Creation timestamp.")
     updated_at: datetime = Field(description="Last-update timestamp.")
     editable: bool = Field(

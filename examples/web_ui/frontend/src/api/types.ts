@@ -1020,6 +1020,7 @@ export interface KnowledgeBaseView {
 	embedding_model_config: EmbeddingModelConfig;
 	chunker_config?: ChunkerConfig;
 	editable_chunker_parameters?: Record<string, unknown> | null;
+	reindex_id?: string | null;
 	created_at: string;
 	updated_at: string;
 	/**

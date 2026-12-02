@@ -724,6 +724,21 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 self.fail("Reindexing did not return a document.")
             self.assertEqual(rebuilt["status"], "ready", rebuilt)
             self.assertEqual(rebuilt["chunk_count"], 16)
+            batch = updated.json()["reindex_id"]
+            self.assertTrue(batch)
+            renamed = client.patch(
+                f"/knowledge_bases/{self._kb_id}",
+                json={"name": "renamed"},
+                headers=headers,
+            )
+            listed = client.get("/knowledge_bases/", headers=headers)
+            self.assertEqual(
+                (
+                    renamed.json()["reindex_id"],
+                    listed.json()["knowledge_bases"][0]["reindex_id"],
+                ),
+                (batch, batch),
+            )
 
     async def test_document_delete_missing_credential_returns_404(
         self,

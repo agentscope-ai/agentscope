@@ -19,7 +19,7 @@ automatically.
 """
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial, wraps
@@ -702,8 +702,10 @@ class VectorStoreBase(ABC):
         dimensions: int,
         *,
         source: str | None = None,
-    ) -> None:
-        """Prepare search on an existing slot without creating a collection."""
+    ) -> AbstractContextManager[None] | None:
+        """Prepare an existing slot, optionally scoping state to its search."""
+        del name, dimensions, source
+        return None
 
     async def is_search_index_ready(self, collection: str) -> bool:
         """Check an existing collection without waiting for an index build."""

@@ -2003,9 +2003,11 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             total_chunks=1,
         )
         await target.insert_document([chunk], "doc")
-        get_page = reader.list_chunks
+        await primary.ensure_collection()
+        get_page = reader.primary.list_chunks
 
         async def switched(*args: Any, **kwargs: Any) -> list:
+            chunks = await get_page(*args, **kwargs)
             await self._storage.update_knowledge_document_status(
                 owner,
                 kb,
@@ -2014,7 +2016,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 alternate_index=True,
                 chunk_count=1,
             )
-            return await get_page(*args, **kwargs)
+            return chunks
 
         for page in (1, 2):
             with self.subTest(page=page):
@@ -2031,7 +2033,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     self._service,
                     "_resolve_knowledge",
                     return_value=reader,
-                ), patch.object(reader, "list_chunks", switched):
+                ), patch.object(reader.primary, "list_chunks", switched):
                     result = await self._service.list_document_chunks(
                         owner,
                         kb,
@@ -2987,7 +2989,12 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
         await worker.process(owner, kb, doc.id)
         reader = await self._manager.get_published_knowledge(owner, kb)
-        before = await reader.search(["query"])
+        lookup = store._named_index
+        with patch.object(store, "_named_index", wraps=lookup) as indexes:
+            before = await reader.search(["query"])
+            indexes.assert_awaited_once_with(reader.collection)
+            await store.search(reader.collection, [1.0])
+            self.assertEqual(indexes.await_count, 2)
         self.assertEqual([h.document_id for h in before], [doc.id])
         await self._service.update_knowledge_base(
             owner,

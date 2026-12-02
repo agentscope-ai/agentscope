@@ -35,6 +35,9 @@ from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._errors import (
     KnowledgeDeletionUnconfirmedError,
 )
+from ..rag.knowledge_base_manager._published_knowledge import (
+    PublishedKnowledge,
+)
 from ..rag.knowledge_base_manager._vector_slots import (
     version_knowledge,
 )
@@ -938,16 +941,13 @@ class KnowledgeBaseService:
             user_id,
             knowledge_base_id,
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for document_id in document_ids:
-            record_doc = await self._storage.get_knowledge_document(
-                record.user_id,
-                knowledge_base_id,
-                document_id,
-            )
-            if record_doc is not None:
-                records.append(record_doc)
-        return records
+        rows = await self._storage.get_knowledge_documents(
+            record.user_id,
+            knowledge_base_id,
+            set(document_ids),
+        )
+        by_id = {row.id: row for row in rows}
+        return [by_id[key] for key in document_ids if key in by_id]
 
     async def get_document(
         self,
@@ -1037,14 +1037,26 @@ class KnowledgeBaseService:
             document_id,
         )
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
+        offset = (page - 1) * page_size
         while True:
             before = document.data.model_copy()
+            created_at = document.created_at
             try:
-                chunks = await knowledge.list_chunks(
-                    document_id,
-                    offset=(page - 1) * page_size,
-                    limit=page_size,
-                )
+                if (
+                    getattr(knowledge.list_chunks, "__func__", None)
+                    is PublishedKnowledge.list_chunks
+                ):
+                    chunks = await knowledge.list_record_chunks(
+                        document,
+                        offset=offset,
+                        limit=page_size,
+                    )
+                else:
+                    chunks = await knowledge.list_chunks(
+                        document_id,
+                        offset=offset,
+                        limit=page_size,
+                    )
             except NotImplementedError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_501_NOT_IMPLEMENTED,
@@ -1058,7 +1070,7 @@ class KnowledgeBaseService:
                 knowledge_base_id,
                 document_id,
             )
-            if document.data == before:
+            if document.created_at == created_at and document.data == before:
                 return chunks, document.data.chunk_count
 
     async def stream_document_content(

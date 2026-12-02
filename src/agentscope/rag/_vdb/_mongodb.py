@@ -18,7 +18,8 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -37,6 +38,24 @@ if TYPE_CHECKING:
 
 _PUBLICATION_FIELD = "_agentscope_publication_generation"
 _PUBLICATION_FILTER = {"type": "filter", "path": _PUBLICATION_FIELD}
+
+_prepared_index: ContextVar[
+    tuple["MongoDBStore", str, dict] | None
+] = ContextVar("mongodb_prepared_index", default=None)
+
+
+@contextmanager
+def _use_index(
+    store: "MongoDBStore",
+    name: str,
+    definition: dict,
+) -> Iterator[None]:
+    """Share a serving definition only with reads on this store and slot."""
+    token = _prepared_index.set((store, name, definition))
+    try:
+        yield
+    finally:
+        _prepared_index.reset(token)
 
 
 # Scope the generation to this hook's writes for the replacement document.
@@ -325,21 +344,22 @@ class MongoDBStore(VectorStoreBase):
         dimensions: int,
         *,
         source: str | None = None,
-    ) -> None:
+    ) -> AbstractContextManager[None]:
         """Prepare the search index on an existing collection."""
         if source is None:
-            await self._ensure_collection_index(
+            definition = await self._ensure_collection_index(
                 name,
                 self._index_definition(dimensions),
                 create=False,
             )
         else:
-            await self._prepare_companion(
+            definition = await self._prepare_companion(
                 name,
                 source,
                 dimensions,
                 create=False,
             )
+        return _use_index(self, name, definition)
 
     async def _prepare_companion(
         self,
@@ -348,7 +368,7 @@ class MongoDBStore(VectorStoreBase):
         dimensions: int,
         *,
         create: bool,
-    ) -> None:
+    ) -> dict:
         from pymongo.errors import OperationFailure
 
         if create:
@@ -373,14 +393,13 @@ class MongoDBStore(VectorStoreBase):
                 f"embedding dimension {dimensions}.",
             )
         if source == name:
-            return
-        actual = self._vector_field(
-            await self._ensure_collection_index(
-                name,
-                definition,
-                create=create,
-            ),
+            return definition
+        companion = await self._ensure_collection_index(
+            name,
+            definition,
+            create=create,
         )
+        actual = self._vector_field(companion)
         if any(
             primary[key] != actual[key]
             for key in ("numDimensions", "similarity")
@@ -389,6 +408,7 @@ class MongoDBStore(VectorStoreBase):
                 f"MongoDB vector index on {name!r} is incompatible with "
                 f"{source!r}: {actual!r} versus {primary!r}.",
             )
+        return companion
 
     async def delete_collection(self, name: str) -> None:
         """Delete a collection and all its data.
@@ -882,7 +902,11 @@ class MongoDBStore(VectorStoreBase):
                 "ANN limit",
             )
         filter_expr = self._build_metadata_filter(metadata_filter)
-        definition = await self._ensure_index_ready(collection)
+        prepared = _prepared_index.get()
+        if prepared and prepared[0] is self and prepared[1] == collection:
+            definition = prepared[2]
+        else:
+            definition = await self._ensure_index_ready(collection)
         if exclude_document_ids:
             if not any(
                 f.get("type") == "filter" and f.get("path") == "document_id"
