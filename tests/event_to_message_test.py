@@ -36,6 +36,7 @@ from agentscope.event import (
     DataBlockEndEvent,
     DataBlockStartEvent,
     ExternalExecutionResultEvent,
+    HintBlockEvent,
     ModelCallEndEvent,
     ReplyEndEvent,
     ReplyFinishedReason,
@@ -1085,6 +1086,26 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             original_dump,
             msg="Msg must not change when delta targets a missing block",
         )
+
+    async def test_hint_block_keeps_event_timestamp(self) -> None:
+        """A replayed HintBlock takes the event's timestamp, not playback."""
+        recorded_at = "2026-11-30T10:00:00+00:00"
+        event = HintBlockEvent(
+            reply_id=_REPLY_ID,
+            block_id="hint_1",
+            source="system",
+            hint="Saved hint",
+            created_at=recorded_at,
+        )
+        # Two replays at different playback times must agree: the block's
+        # timestamps come from the recorded event, not the replay clock.
+        for _ in range(2):
+            msg = AssistantMsg(id=_REPLY_ID, name="assistant", content=[])
+            msg.append_event(event)
+            block = msg.content[0]
+            self.assertEqual(block.id, "hint_1")
+            self.assertEqual(str(block.created_at), recorded_at)
+            self.assertEqual(str(block.finished_at), recorded_at)
 
     async def asyncTearDown(self) -> None:
         """No teardown needed."""

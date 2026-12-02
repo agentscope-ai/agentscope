@@ -390,8 +390,9 @@ class Msg(BaseModel):
                     id=event.block_id,
                     source=event.source,
                     hint=event.hint,
+                    created_at=event.created_at,
                 )
-                hint_block.finished_at = hint_block.created_at
+                hint_block.finished_at = event.created_at
                 self.content.append(hint_block)
 
             case EventType.TOOL_CALL_START:
