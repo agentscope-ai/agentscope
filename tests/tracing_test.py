@@ -6,6 +6,7 @@ import sys
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import StatusCode
@@ -37,6 +38,7 @@ from agentscope.message import (
     ToolResultState,
     UserMsg,
 )
+from agentscope.middleware._tracing import _trace
 from agentscope.middleware._tracing._attributes import SpanAttributes
 from agentscope.middleware._tracing._extractor import (
     _get_provider_name,
@@ -1074,11 +1076,23 @@ class TracingTest(IsolatedAsyncioTestCase):
     def _assert_cancelled_span(self, name: str) -> ReadableSpan:
         """Return the finished span after checking cancellation semantics."""
         spans = self._spans_by_name(name)
-        self.assertEqual(len(spans), 1)
-        span = spans[0]
-        self.assertEqual(span.status.status_code, StatusCode.UNSET)
-        self.assertEqual([event.name for event in span.events], [])
-        return span
+        self.assertEqual(
+            [(s.status.status_code, list(s.events)) for s in spans],
+            [(StatusCode.UNSET, [])],
+        )
+        return spans[0]
+
+    async def _cancel_started_task(
+        self,
+        task: asyncio.Future,
+        started: asyncio.Event,
+    ) -> None:
+        """Cancel a suspended task and check the caller's message."""
+        await started.wait()
+        task.cancel("caller cancelled")
+        with self.assertRaises(asyncio.CancelledError) as raised:
+            await task
+        self.assertEqual(raised.exception.args, ("caller cancelled",))
 
     async def test_on_reply_close_marks_span_not_error(self) -> None:
         """Closing a reply ends its span."""
@@ -1095,27 +1109,50 @@ class TracingTest(IsolatedAsyncioTestCase):
         await gen.aclose()
         self._assert_cancelled_span("invoke_agent")
 
-    async def test_on_reply_cancelled_task_marks_span_not_error(self) -> None:
-        """Cancellation reaches the caller while the reply span ends."""
+    async def test_cancel_with_failing_response_extractor(self) -> None:
+        """A trace extraction failure must preserve stream cancellation."""
+        middleware = TracingMiddleware()
         started = asyncio.Event()
 
-        async def next_handler(**_kwargs: Any) -> Any:
-            yield UserMsg(name="user", content="partial chunk")
+        async def stream(item: Any) -> Any:
+            yield item
             started.set()
             await asyncio.Event().wait()
 
-        gen = TracingMiddleware().on_reply(
+        msg = UserMsg(name="user", content="partial")
+        chunk = _make_text_response("partial")
+
+        async def model_handler(**_kwargs: Any) -> Any:
+            return stream(chunk)
+
+        reply = middleware.on_reply(
             self.agent,
-            {"inputs": UserMsg(name="user", content="hi")},
-            next_handler,
+            {"inputs": msg},
+            lambda **_: stream(msg),
         )
-        await anext(gen)
-        task = asyncio.ensure_future(anext(gen))
-        await started.wait()
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        self._assert_cancelled_span("invoke_agent")
+        model = await middleware.on_model_call(
+            self.agent,
+            {"current_model": self.model},
+            model_handler,
+        )
+        for name, gen, extractor in (
+            ("invoke_agent", reply, "_get_agent_response_attributes"),
+            ("chat", model, "_get_llm_response_attributes"),
+        ):
+            with self.subTest(span=name):
+                started.clear()
+                item = await anext(gen)
+                with patch.object(
+                    _trace,
+                    extractor,
+                    side_effect=ValueError,
+                ) as failed:
+                    await self._cancel_started_task(
+                        asyncio.ensure_future(anext(gen)),
+                        started,
+                    )
+                failed.assert_called_once_with(item)
+                self._assert_cancelled_span(name)
 
     async def test_on_acting_close_marks_span_not_error(self) -> None:
         """Only a final tool response supplies a result on early close."""
@@ -1181,14 +1218,9 @@ class TracingTest(IsolatedAsyncioTestCase):
                 if action == "close":
                     await gen.aclose()
                 else:
-                    task = asyncio.ensure_future(anext(gen))
-                    await started.wait()
-                    task.cancel("tool cancelled")
-                    with self.assertRaises(asyncio.CancelledError) as raised:
-                        await task
-                    self.assertEqual(
-                        raised.exception.args,
-                        ("tool cancelled",),
+                    await self._cancel_started_task(
+                        asyncio.ensure_future(anext(gen)),
+                        started,
                     )
 
                 span = self._assert_cancelled_span("execute_tool")
@@ -1219,18 +1251,28 @@ class TracingTest(IsolatedAsyncioTestCase):
         await anext(gen)
         await gen.aclose()
         attrs = self._assert_cancelled_span("chat").attributes
-        self.assertNotIn(SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS, attrs)
+        output_key = SpanAttributes.GEN_AI_OUTPUT_MESSAGES
+        prefixes = ("gen_ai.response.", "gen_ai.usage.", "agentscope.usage.")
+        response_attrs = {
+            key: value
+            for key, value in attrs.items()
+            if key.startswith(prefixes) or key == output_key
+        }
+        response_attrs[output_key] = json.loads(response_attrs[output_key])
         self.assertEqual(
-            json.loads(attrs[SpanAttributes.GEN_AI_OUTPUT_MESSAGES]),
-            [
-                {
-                    "role": "assistant",
-                    "parts": [{"type": "text", "content": "partial"}],
-                },
-            ],
+            response_attrs,
+            {
+                SpanAttributes.GEN_AI_RESPONSE_ID: response.id,
+                SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 8,
+                output_key: [
+                    {
+                        "role": "assistant",
+                        "parts": [{"type": "text", "content": "partial"}],
+                    },
+                ],
+            },
         )
-        self.assertEqual(attrs[SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS], 15)
-        self.assertEqual(attrs[SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS], 8)
 
     async def test_on_model_call_cancelled_marks_span_not_error(self) -> None:
         """Cancel the model call before it returns a response."""
@@ -1247,10 +1289,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                 next_handler,
             ),
         )
-        await started.wait()
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
+        await self._cancel_started_task(task, started)
         self._assert_cancelled_span("chat")
 
     async def test_real_exception_still_marks_span_error(self) -> None:

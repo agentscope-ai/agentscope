@@ -2,7 +2,7 @@
 """TracingMiddleware and supporting utilities for OpenTelemetry tracing."""
 import asyncio
 import json
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import (
     Any,
     AsyncGenerator,
@@ -100,7 +100,8 @@ async def _trace_async_generator_wrapper(
 
     except (GeneratorExit, asyncio.CancelledError):
         if last_chunk is not None:
-            span.set_attributes(_get_llm_response_attributes(last_chunk))
+            with suppress(Exception):
+                span.set_attributes(_get_llm_response_attributes(last_chunk))
         span.end()
         raise
     except BaseException as e:
@@ -232,33 +233,33 @@ class TracingMiddleware(MiddlewareBase):
             error_exc = e
             raise
         finally:
-            reply_id = observed_reply_id or agent.state.reply_id
-            if reply_id:
-                span.set_attribute(
-                    SpanAttributes.AGENTSCOPE_REPLY_ID,
-                    reply_id,
-                )
-            if hitl_pending:
-                span.set_attribute(
-                    SpanAttributes.AGENTSCOPE_HITL_PENDING_TOOLS,
-                    json.dumps(hitl_pending, ensure_ascii=False),
-                )
-            if external_pending:
-                span.set_attribute(
-                    SpanAttributes.AGENTSCOPE_EXTERNAL_EXECUTION_PENDING_TOOLS,  # noqa
-                    json.dumps(external_pending, ensure_ascii=False),
-                )
-            if error_exc is not None:
-                _set_span_error_status(span, error_exc)
-            else:
-                if last_msg is not None:
+            with suppress(Exception) if cancelled else nullcontext():
+                reply_id = observed_reply_id or agent.state.reply_id
+                if reply_id:
+                    span.set_attribute(
+                        SpanAttributes.AGENTSCOPE_REPLY_ID,
+                        reply_id,
+                    )
+                if hitl_pending:
+                    span.set_attribute(
+                        SpanAttributes.AGENTSCOPE_HITL_PENDING_TOOLS,
+                        json.dumps(hitl_pending, ensure_ascii=False),
+                    )
+                if external_pending:
+                    span.set_attribute(
+                        SpanAttributes.AGENTSCOPE_EXTERNAL_EXECUTION_PENDING_TOOLS,  # noqa
+                        json.dumps(external_pending, ensure_ascii=False),
+                    )
+                if error_exc is None and last_msg is not None:
                     span.set_attributes(
                         _get_agent_response_attributes(last_msg),
                     )
-                if cancelled:
-                    span.end()
-                else:
-                    _set_span_success_status(span)
+            if cancelled:
+                span.end()
+            elif error_exc is not None:
+                _set_span_error_status(span, error_exc)
+            else:
+                _set_span_success_status(span)
 
     # ------------------------------------------------------------------
     # on_model_call
