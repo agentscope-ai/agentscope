@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """The formatter module."""
 import base64
+import hashlib
 import mimetypes
 import os
 import tempfile
 from abc import abstractmethod
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable, List
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -35,6 +37,16 @@ _MEDIA_TYPE_EXTENSIONS = {
 
 # Used when neither the table above nor the host can name an extension.
 _DEFAULT_MEDIA_EXTENSION = ".bin"
+
+# Directory holding unsupported base64 tool results that had to be
+# persisted to disk so the model can reference them. Files are named by
+# the hash of their content (see
+# ``FormatterBase._convert_unsupported_data_block_to_string``), so
+# formatting the same block again reuses the file instead of leaking a
+# new random temp file on every call.
+_UNSUPPORTED_MEDIA_CACHE_DIR = (
+    Path(tempfile.gettempdir()) / "agentscope_unsupported_media"
+)
 
 
 def _normalize_media_type(media_type: str) -> str:
@@ -172,6 +184,11 @@ class FormatterBase(BaseModel):
         persisted to a temporary file so the model can still reference the
         result when the target API cannot carry that media type directly.
 
+        The file is named by the hash of the media type and the decoded
+        bytes and lives in a fixed cache directory, so formatting the
+        same block again reuses the file instead of leaking a new random
+        temp file on every call.
+
         Args:
             block (`DataBlock`):
                 The unsupported data block to convert.
@@ -190,16 +207,39 @@ class FormatterBase(BaseModel):
             )
 
         extension = _media_type_extension(block.source.media_type)
-        with tempfile.NamedTemporaryFile(
-            suffix=extension,
-            delete=False,
-        ) as temp_file:
-            decoded_data = base64.b64decode(block.source.data)
-            temp_file.write(decoded_data)
-            return (
-                f"<system-reminder>A(n) {main_type} file is returned and "
-                f"saved locally at: {temp_file.name}.</system-reminder>"
+        decoded_data = base64.b64decode(block.source.data)
+        # Bind the name to the media type as well as the bytes, so the
+        # same payload carried as two different types never shares a
+        # file (and its extension always matches the media type).
+        digest = hashlib.sha256(
+            block.source.media_type.encode("utf-8")
+            + b"\0"
+            + decoded_data,
+        ).hexdigest()
+        _UNSUPPORTED_MEDIA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        target = _UNSUPPORTED_MEDIA_CACHE_DIR / f"{digest}{extension}"
+        if not target.exists():
+            # Write to a sibling temp file and rename into place, so a
+            # concurrent format of the same content can never observe a
+            # half-written cache file.
+            fd, tmp_name = tempfile.mkstemp(
+                dir=_UNSUPPORTED_MEDIA_CACHE_DIR,
+                suffix=extension,
             )
+            try:
+                with os.fdopen(fd, "wb") as tmp_file:
+                    tmp_file.write(decoded_data)
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        return (
+            f"<system-reminder>A(n) {main_type} file is returned and "
+            f"saved locally at: {target}.</system-reminder>"
+        )
 
     def convert_tool_result_to_string(
         self,
