@@ -11,7 +11,7 @@ import jsonschema
 
 from pydantic import BaseModel
 
-from ..message import ToolResultState
+from ..message import MCPToolTarget, ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
 from ..permission import (
     PermissionContext,
@@ -135,6 +135,18 @@ class ToolBase(ABC):
     this tool is an MCP tool."""
     upstream_name: str | None = None
     """The raw MCP tool name used for upstream calls."""
+    mcp_group: str = "basic"
+
+    @property
+    def mcp_target(self) -> MCPToolTarget | None:
+        """The same identity used for dispatch and permission checks."""
+        if self.mcp_name is None or self.upstream_name is None:
+            return None
+        return MCPToolTarget(
+            self.mcp_group,
+            self.mcp_name,
+            self.upstream_name,
+        )
 
     # Class attributes for dangerous path checking
     dangerous_files: list[str] = DEFAULT_DANGEROUS_FILES
@@ -398,6 +410,7 @@ class ToolBase(ABC):
         return [
             PermissionRule(
                 tool_name=self.name,
+                mcp_target=self.mcp_target,
                 rule_content=None,
                 behavior=PermissionBehavior.ALLOW,
                 source="suggested",

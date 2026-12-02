@@ -2649,7 +2649,13 @@ class RealtimeAgent:
         if self._reply_id != reply_id:
             return False
         for rule in result.rules or []:
-            self._engine.add_rule(rule)
+            self._engine.add_rule(
+                rule.bind_to_tool(
+                    call.name,
+                    call.mcp_target,
+                    call.suggested_rules,
+                ),
+            )
         call.state = (
             ToolCallState.ALLOWED
             if result.confirmed

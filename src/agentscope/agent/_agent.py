@@ -2024,7 +2024,13 @@ class Agent:
                         # Update the permission rule if accepted
                         if confirmation.rules:
                             for rule in confirmation.rules:
-                                self._engine.add_rule(rule)
+                                self._engine.add_rule(
+                                    rule.bind_to_tool(
+                                        tool_call.name,
+                                        tool_call.mcp_target,
+                                        tool_call.suggested_rules,
+                                    ),
+                                )
 
                     else:
                         # Update the state to deny and handling
@@ -2621,7 +2627,9 @@ class Agent:
             )
             if kept_rules is not None and not is_safety_ask:
                 for rule in kept_rules:
-                    if rule.tool_name != tool.name:
+                    if rule.mcp_target != tool.mcp_target or (
+                        rule.mcp_target is None and rule.tool_name != tool.name
+                    ):
                         continue
                     if await _execute_async_or_sync_func(
                         tool.match_rule,

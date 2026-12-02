@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """The types for the tool module in AgentScope."""
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import (
     Literal,
@@ -43,6 +43,13 @@ class RegisteredTool:
 
     def __post_init__(self) -> None:
         """Validate the registered tool function after initialization."""
+        if (
+            self.tool.mcp_target is not None
+            and self.tool.mcp_group != self.group
+        ):
+            # A tool may also be registered in another group or toolkit.
+            self.tool = copy(self.tool)
+            self.tool.mcp_group = self.group
         # validate schema
         if self.tool.input_schema is not None:
             if not (
@@ -57,13 +64,7 @@ class RegisteredTool:
     @property
     def mcp_target(self) -> MCPToolTarget | None:
         """Return the identity independent of the provider-facing alias."""
-        if self.tool.mcp_name is None or self.tool.upstream_name is None:
-            return None
-        return MCPToolTarget(
-            self.group,
-            self.tool.mcp_name,
-            self.tool.upstream_name,
-        )
+        return self.tool.mcp_target
 
     def get_tool_schema(
         self,

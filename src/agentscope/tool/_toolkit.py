@@ -144,7 +144,7 @@ class Toolkit:
 
         # The stateful MCP clients should be initialized already
         for group in self.tool_groups:
-            for client in group.mcps:
+            for client in group.get_mcp_clients():
                 if client.is_stateful and not client.is_connected:
                     raise ValueError(
                         f"The MCP client '{client.name}' is stateful, but "
@@ -506,7 +506,7 @@ class Toolkit:
                 cache_tools.append(tool)
 
             # MCP tools
-            for client in group.mcps:
+            for client in group.get_mcp_clients():
                 try:
                     # Stabilize tool order for provider-side prompt caching.
                     cache_tools.extend(

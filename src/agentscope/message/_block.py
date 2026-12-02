@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """The content blocks of messages."""
 from enum import StrEnum
-from typing import Literal, List, NamedTuple, TypeAlias, Any
+from typing import Literal, List, TypeAlias, Any
 from pydantic import BaseModel, Field, AnyUrl, field_serializer, ConfigDict
 
 from .._utils._common import _generate_id, _generate_timestamp
+from .._utils._mcp_tool_names import MCPToolTarget
 from ..permission import PermissionRule
 
 
@@ -142,14 +143,6 @@ class ToolCallState(StrEnum):
     ALLOWED = "allowed"
     SUBMITTED = "submitted"
     FINISHED = "finished"
-
-
-class MCPToolTarget(NamedTuple):
-    """The upstream identity advertised for one model tool call."""
-
-    group: str
-    server: str
-    name: str
 
 
 class ToolCallBlock(BaseModel):

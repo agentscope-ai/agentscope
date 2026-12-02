@@ -19,8 +19,15 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.model import ChatResponse
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionEngine,
+    PermissionMode,
+    PermissionRule,
+)
 from agentscope.state import AgentState
-from agentscope.tool import Toolkit
+from agentscope.tool import ToolGroup, Toolkit
 from agentscope.workspace._gateway_client import GatewayClient, GatewayMCPTool
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
@@ -192,10 +199,169 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
             [((name,), {"path": "notes.txt"}) for name in names],
         )
 
+    async def test_mcp_rule_survives_alias_change_and_restore(self) -> None:
+        """A denied raw target stays denied after discovery and persistence."""
+        for client in (self.local, self.remote):
+            toolkit = Toolkit(mcps=[client])
+            self._set_catalog(["read.file"])
+            alias = "mcp__files__readxfile"
+            tool = await toolkit.get_tool(alias)
+            engine = PermissionEngine(PermissionContext())
+            engine.add_rule(
+                PermissionRule(
+                    tool_name=alias,
+                    rule_content=None,
+                    behavior=PermissionBehavior.DENY,
+                    source="userSettings",
+                    mcp_target=tool.mcp_target,
+                ),
+            )
+            engine = PermissionEngine(
+                PermissionContext.model_validate_json(
+                    engine.context.model_dump_json(),
+                ),
+            )
+            self._set_catalog(["readxfile", "read.file"])
+            decisions = {}
+            for wrapper in await client.list_tools():
+                resolved = await toolkit.get_tool(wrapper.name)
+                decision = await engine.check_permission(resolved, {})
+                decisions[wrapper.upstream_name] = decision.behavior
+            self.assertEqual(
+                decisions,
+                {
+                    "read.file": PermissionBehavior.DENY,
+                    "readxfile": PermissionBehavior.ASK,
+                },
+            )
+
+    async def test_legacy_rules_after_collision(self) -> None:
+        """Legacy restrictions survive and ambiguous grants require review."""
+        self._set_catalog(["read.file", "readxfile"])
+        for client in (self.local, self.remote):
+            for behavior in PermissionBehavior.ALLOW, PermissionBehavior.DENY:
+                engine = PermissionEngine(PermissionContext())
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name="mcp__files__readxfile",
+                        rule_content=None,
+                        behavior=behavior,
+                        source="userSettings",
+                    ),
+                )
+                decisions = [
+                    (await engine.check_permission(tool, {})).behavior
+                    for tool in await client.list_tools()
+                ]
+                expected = (
+                    PermissionBehavior.DENY
+                    if behavior == PermissionBehavior.DENY
+                    else PermissionBehavior.ASK
+                )
+                self.assertEqual(decisions, [expected, expected])
+
+    async def test_duplicate_client_registration(self) -> None:
+        """Reject duplicate service names at setup and after list mutation."""
+        other = MCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://other.example/mcp"),
+        )
+        with self.assertRaisesRegex(ValueError, "files.*basic"):
+            Toolkit(mcps=[self.local, other])
+        with self.assertRaisesRegex(ValueError, "files.*team"):
+            ToolGroup("team", "Team tools", mcps=[self.local, other])
+        group = ToolGroup("team", "Team tools", mcps=[self.local])
+        toolkit = Toolkit(tool_groups=[group])
+        group.mcps.append(other)
+        with self.assertRaisesRegex(ValueError, "files.*team"):
+            await toolkit.get_tool_schemas(["team"])
+        self.sdk.list_tools.assert_not_awaited()
+
+    async def test_legacy_aliases_in_all_modes(self) -> None:
+        """Old raw names, singletons and collision aliases remain covered."""
+        self._set_catalog(["read.file"])
+        tool = (await self.local.list_tools())[0]
+        for alias in (
+            "mcp__files__read.file",
+            tool.name,
+            "mcp__files__readxfile_dd32cdf5",
+            "mcp__files__readxfile_aaaaaaaa",
+        ):
+            for behavior in PermissionBehavior.DENY, PermissionBehavior.ALLOW:
+                context = PermissionContext()
+                engine = PermissionEngine(context)
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name=alias,
+                        rule_content=None,
+                        source="projectSettings",
+                        behavior=behavior,
+                    ),
+                )
+                for mode in PermissionMode:
+                    context.mode = mode
+                    with self.subTest(alias=alias, mode=mode, rule=behavior):
+                        decision = await engine.check_permission(tool, {})
+                        expected = (
+                            PermissionBehavior.DENY
+                            if behavior == PermissionBehavior.DENY
+                            or mode == PermissionMode.DONT_ASK
+                            else PermissionBehavior.ASK
+                        )
+                        self.assertEqual(decision.behavior, expected)
+
+    async def test_confirmed_rule_is_scoped_to_its_group(self) -> None:
+        """Registration of a shared wrapper must not change its other group."""
+        self._set_catalog(["write.file"])
+        for client in (self.local, self.remote):
+            raw = (await client.list_tools())[0]
+            toolkit = Toolkit(
+                tool_groups=[
+                    ToolGroup(name, name, tools=[raw])
+                    for name in ("first", "second")
+                ],
+            )
+            engine = PermissionEngine(PermissionContext())
+            first = await toolkit.check_tool_available(raw.name, ["first"])
+            second = await toolkit.check_tool_available(raw.name, ["second"])
+            prompt = await engine.check_permission(first, {})
+            grant = prompt.suggested_rules[0]
+            self.assertEqual(
+                grant.mcp_target,
+                ("first", "files", "write.file"),
+            )
+            legacy = grant.model_copy(update={"mcp_target": None})
+            engine.add_rule(legacy)
+            engine.add_rule(
+                legacy.bind_to_tool(
+                    "mcp__files__previous_alias",
+                    first.mcp_target,
+                    prompt.suggested_rules,
+                ),
+            )
+            self.assertEqual(
+                [
+                    (await engine.check_permission(tool, {})).behavior
+                    for tool in (first, second, raw)
+                ],
+                [
+                    PermissionBehavior.ALLOW,
+                    PermissionBehavior.ASK,
+                    PermissionBehavior.ASK,
+                ],
+            )
+
     async def test_model_call_keeps_its_upstream_after_refresh(self) -> None:
         """A new owner of the alias cannot receive an outstanding call."""
         for client in (self.local, self.remote):
-            for change in ("added", "removed", "disabled", "unadvertised"):
+            for change in (
+                "added",
+                "removed",
+                "disabled",
+                "unadvertised",
+                "denied",
+            ):
                 with self.subTest(client=type(client).__name__, change=change):
                     await self._check_refresh(client, change)
 
@@ -229,6 +395,15 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
             model=model,
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
+        if change == "denied":
+            PermissionEngine(agent.state.permission_context).add_rule(
+                PermissionRule(
+                    tool_name=call.name,
+                    rule_content=None,
+                    source="userSettings",
+                    behavior=PermissionBehavior.DENY,
+                ),
+            )
         with patch.object(model, "_call_api", refresh):
             states = [
                 event.state
@@ -238,11 +413,10 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
                 if isinstance(event, ToolResultEndEvent)
             ]
         calls = [c.args for c in self.sdk.call_tool.await_args_list]
-        expected = (
-            ([ToolResultState.SUCCESS], [("read.file",)])
-            if change == "added"
-            else ([ToolResultState.ERROR], [])
-        )
+        expected = {
+            "added": ([ToolResultState.SUCCESS], [("read.file",)]),
+            "denied": ([ToolResultState.DENIED], []),
+        }.get(change, ([ToolResultState.ERROR], []))
         self.assertEqual((states, calls), expected)
 
     async def test_pending_call_survives_state_round_trip(self) -> None:

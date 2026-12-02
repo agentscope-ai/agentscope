@@ -20,7 +20,7 @@ from mcp.client.streamable_http import (
 from pydantic import Field, BaseModel, PrivateAttr
 
 from ._config import StdioMCPConfig, HttpMCPConfig
-from ._tool_names import _mcp_tool_aliases
+from .._utils._mcp_tool_names import _mcp_tool_aliases
 from .._logging import logger
 
 if TYPE_CHECKING:

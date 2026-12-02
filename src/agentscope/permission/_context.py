@@ -26,6 +26,8 @@ class PermissionContext(BaseModel):
 
     Contains the permission mode, working directories, and all configured
     permission rules organized by behavior type (allow, deny, ask).
+    The dictionaries retain their display-name keys for persistence.
+    MCP rules are evaluated against their recorded upstream identities.
     """
 
     mode: PermissionMode = PermissionMode.DEFAULT

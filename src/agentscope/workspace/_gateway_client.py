@@ -41,7 +41,7 @@ from ..permission import (
     PermissionDecision,
 )
 from ..tool import ToolBase, ToolChunk
-from ..mcp._tool_names import _sanitize_mcp_tool_name
+from .._utils._mcp_tool_names import _sanitize_mcp_tool_name
 from ._gateway_shim import (
     BODY_INLINE_LIMIT,
     SANDBOX_TMP_DIR,

@@ -25,7 +25,7 @@ from ._utils import (
     _get_callable_name,
     _remove_title_field,
 )
-from ..mcp._tool_names import _sanitize_mcp_tool_name
+from .._utils._mcp_tool_names import _sanitize_mcp_tool_name
 from .._logging import logger
 from ..message import (
     Base64Source,

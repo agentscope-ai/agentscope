@@ -691,6 +691,31 @@ class PermissionEngine:
             )
         return None
 
+    @staticmethod
+    def _rules_for_tool(
+        tool: ToolBase,
+        rules: dict[str, list[PermissionRule]],
+    ) -> tuple[list[PermissionRule], list[PermissionRule]]:
+        """Separate applicable rules from MCP rules with unknown ownership."""
+        target = tool.mcp_target
+        if target is None:
+            named = [
+                r for r in rules.get(tool.name, []) if r.mcp_target is None
+            ]
+            return named, []
+
+        bound = []
+        legacy = []
+        for name, bucket in rules.items():
+            for rule in bucket:
+                if rule.mcp_target == target:
+                    bound.append(rule)
+                elif rule.mcp_target is None and (
+                    name == tool.name or target.may_have_alias(name)
+                ):
+                    legacy.append(rule)
+        return bound, legacy
+
     async def _check_deny_rules(
         self,
         tool: ToolBase,
@@ -708,8 +733,8 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 DENY decision if a rule matches, None otherwise
         """
-        rules = self.context.deny_rules.get(tool.name, [])
-        for rule in rules:
+        bound, legacy = self._rules_for_tool(tool, self.context.deny_rules)
+        for rule in bound + legacy:
             if await self._rule_matches(tool, rule, input_data):
                 return PermissionDecision(
                     behavior=PermissionBehavior.DENY,
@@ -735,14 +760,26 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 ASK decision if a rule matches, None otherwise
         """
-        rules = self.context.ask_rules.get(tool.name, [])
-        for rule in rules:
+        bound, legacy = self._rules_for_tool(tool, self.context.ask_rules)
+        for rule in bound + legacy:
             if await self._rule_matches(tool, rule, input_data):
                 return PermissionDecision(
                     behavior=PermissionBehavior.ASK,
                     message=f"Permission required for {tool.name}",
                     decision_reason=f"Rule: {rule.rule_content}",
                 )
+        if tool.mcp_target is not None:
+            _, grants = self._rules_for_tool(tool, self.context.allow_rules)
+            for grant in grants:
+                if await self._rule_matches(tool, grant, input_data):
+                    # A newly confirmed bound grant resolves the ambiguity.
+                    if await self._check_allow_rules(tool, input_data):
+                        break
+                    return PermissionDecision(
+                        behavior=PermissionBehavior.ASK,
+                        message=f"Confirm the MCP permission for {tool.name}.",
+                        decision_reason="Legacy grant has no MCP identity",
+                    )
         return None
 
     async def _check_allow_rules(
@@ -762,7 +799,7 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 ALLOW decision if a rule matches, None otherwise
         """
-        rules = self.context.allow_rules.get(tool.name, [])
+        rules, _ = self._rules_for_tool(tool, self.context.allow_rules)
         inputs = tool.get_permission_inputs(input_data)
         if not inputs:
             return None
@@ -871,7 +908,11 @@ class PermissionEngine:
         # ``_execute_async_or_sync_func`` keeps backward compatibility
         # with third-party tools that still override this method with
         # a sync ``def`` (the framework's signature is now ``async def``).
-        return await _execute_async_or_sync_func(
+        suggestions = await _execute_async_or_sync_func(
             tool.generate_suggestions,
             tool_input,
         )
+        return [
+            rule.bind_to_tool(tool.name, tool.mcp_target)
+            for rule in suggestions
+        ]
