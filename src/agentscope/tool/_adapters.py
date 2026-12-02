@@ -566,6 +566,19 @@ class MCPTool(ToolBase):
                             ),
                         ),
                     )
+                elif isinstance(
+                    content.resource,
+                    mcp.types.BlobResourceContents,
+                ):
+                    blocks.append(
+                        DataBlock(
+                            source=Base64Source(
+                                media_type=content.resource.mime_type
+                                or "application/octet-stream",
+                                data=content.resource.blob,
+                            ),
+                        ),
+                    )
                 else:
                     logger.error(
                         "Unsupported EmbeddedResource content type: %s.",
