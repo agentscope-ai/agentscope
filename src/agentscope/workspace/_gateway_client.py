@@ -764,13 +764,14 @@ class GatewayClient:
         if body is not None:
             body_file = f"{self.tmp_dir}/{uuid.uuid4().hex}.json"
             wrote_body_file = body_file
-            await self.backend.write_file(
-                body_file,
-                json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            )
 
         try:
             try:
+                if body is not None:
+                    await self.backend.write_file(
+                        body_file,
+                        json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    )
                 result: "ExecResult" = await self.backend.exec_shell(
                     [
                         "python3",
@@ -815,11 +816,13 @@ class GatewayClient:
 
             if "body_file" in env:
                 spilled = env["body_file"]
-                body_bytes = await self.backend.read_file(spilled)
                 try:
-                    await self.backend.delete_path(spilled)
-                except Exception:
-                    pass
+                    body_bytes = await self.backend.read_file(spilled)
+                finally:
+                    try:
+                        await self.backend.delete_path(spilled)
+                    except Exception:
+                        pass
             else:
                 body_bytes = base64.b64decode(env.get("body", ""))
 
