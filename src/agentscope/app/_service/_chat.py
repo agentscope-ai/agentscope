@@ -16,6 +16,7 @@ import base64
 import inspect
 import json
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Coroutine, Literal, Sequence, TYPE_CHECKING
 
@@ -99,6 +100,7 @@ from ._tts_model import (
     validate_tts_model_config,
 )
 from ._toolkit import get_toolkit
+from ._session import SessionService
 from ._session_projection import SessionProjection
 from ._sop import SOPService
 from ._projectors import SubagentHitlProjector
@@ -1275,9 +1277,12 @@ class ChatService:
         resumed_sop_run_id: str | None = None
         interrupted = False
 
-        async with self._message_bus.acquire_lock(
-            MessageBusKeys.session_lock(session_id),
-            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        async with (
+            self._message_bus.acquire_lock(
+                MessageBusKeys.session_lock(session_id),
+                ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+            ),
+            AsyncExitStack() as workspace_lease,
         ):
             # Bound before the try: an assembly failure reports through
             # them, and may happen before either is resolved.
@@ -1417,11 +1422,13 @@ class ChatService:
                         )
                     return
 
-                workspace = await self._workspace_manager.get_workspace(
-                    user_id,
-                    agent_id,
-                    session_id,
-                    session_record.config.workspace_id,
+                workspace = await workspace_lease.enter_async_context(
+                    self._workspace_manager.lease_workspace(
+                        user_id,
+                        agent_id,
+                        session_id,
+                        session_record.config.workspace_id,
+                    ),
                 )
 
                 # Add workspace working directory to the permission context
@@ -1759,6 +1766,12 @@ class ChatService:
 
                 agent_state = session_record.state
                 agent_state.session_id = session_id
+                # A previous run may have died mid-stream, persisting
+                # tool calls without matching results (#1888). Close
+                # them before the agent replays the history, or the
+                # provider rejects the unpaired calls and the session
+                # is bricked.
+                SessionService.repair_orphaned_tool_calls(agent_state)
                 chat_config = agent_record.data.chat_config
                 agent = self._agent_cls(
                     name=agent_record.data.name,
