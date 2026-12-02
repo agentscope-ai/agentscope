@@ -132,6 +132,15 @@ def cached_tool(catalog: str, query: str) -> str:
     return f"{catalog}:{query}"
 
 
+class SlottedCallableTool:
+    """A callable whose instances carry no own attribute storage."""
+
+    __slots__ = ()
+
+    def __call__(self, mode: Literal["fast", "full"]) -> str:
+        return mode
+
+
 def annotated_tool(
     query: Annotated[str, Field(description="The search query")],
     limit: int = 5,
@@ -746,6 +755,14 @@ class LazyAnnotationsTest(TestCase):
                 },
                 "required": ["query"],
             },
+        )
+
+    def test_slots_instance_keeps_call_hints(self) -> None:
+        """A callable instance without a ``__dict__`` still resolves its
+        call hints."""
+        self.assertEqual(
+            _extract_input_schema(SlottedCallableTool()),
+            MODE_SCHEMA,
         )
 
 
