@@ -2,18 +2,21 @@
 """The Zhipu (GLM) chat model implementation."""
 from collections import OrderedDict
 from datetime import datetime
+import re
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from pydantic import BaseModel, Field
 
 from .._base import ChatModelBase
 from .._content_block import (
+    _enum_name,
     _openai_compatible_response_block_error,
 )
 from .._model_response import ChatResponse
 from .._model_usage import ChatUsage
 from ..._utils._common import _generate_id
 from ...credential import ZhipuCredential
+from ...exception import ContentBlockedError, ContentBlockedPhase
 from ...formatter import FormatterBase, ZhipuChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -25,14 +28,57 @@ else:
     ChatCompletion = Any
     AsyncStream = Any
 
-# ``glm-5.3``, ``glm-5.3-flash``, ``glm-5.3-flashx`` and ``glm-4.7`` always
-# think; sending ``thinking.type="disabled"`` to them is an API error. See
+# ``glm-5.3``, ``glm-5.3-flash`` and ``glm-5.3-flashx`` always think; sending
+# ``thinking.type="disabled"`` to them is an API error. GLM-4.7 supports
+# turning thinking off for a single turn. See
 # https://docs.bigmodel.cn/cn/guide/capabilities/thinking
-_THINKING_FORCED_PREFIXES = ("glm-5.3", "glm-4.7")
+_THINKING_FORCED_PREFIXES = ("glm-5.3",)
 
-# ``reasoning_effort`` is accepted by GLM-5 series models only. Sending it to
-# older models such as ``glm-4.6`` is rejected by the API.
-_REASONING_EFFORT_PREFIXES = ("glm-5", "glm-4.7")
+# ``reasoning_effort`` support starts with GLM-5.2 in the standard API; older
+# models, including GLM-4.7, GLM-5 and GLM-5.1, reject the field.
+_REASONING_EFFORT_MIN_VERSION = (5, 2)
+
+
+def _supports_reasoning_effort(model: str) -> bool:
+    """Whether ``model`` accepts the ``reasoning_effort`` field."""
+    match = re.match(r"^glm-(\d+)(?:\.(\d+))?", model.lower())
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) >= (
+        _REASONING_EFFORT_MIN_VERSION
+    )
+
+
+def _zhipu_response_block_error(
+    choice: Any,
+    *,
+    request_id: str | None,
+    partial_output: bool = False,
+) -> ContentBlockedError | None:
+    """Build an output-block error for GLM's own filter signal.
+
+    GLM reports ``finish_reason="sensitive"``; the shared OpenAI-compatible
+    helper only recognizes ``content_filter``, so both are mapped here. The
+    caller decides whether filtering raises by checking
+    ``raise_on_content_filter`` first.
+    """
+    finish_reason = _enum_name(getattr(choice, "finish_reason", None))
+    if finish_reason == "SENSITIVE":
+        return ContentBlockedError(
+            "zhipu blocked the generated content.",
+            phase=ContentBlockedPhase.OUTPUT,
+            provider="zhipu",
+            original_code="sensitive",
+            request_id=request_id,
+            partial_output=partial_output,
+        )
+    return _openai_compatible_response_block_error(
+        choice,
+        provider="zhipu",
+        request_id=request_id,
+        partial_output=partial_output,
+        include_content_filter=True,
+    )
 
 
 class ZhipuChatModel(ChatModelBase):
@@ -59,9 +105,9 @@ class ZhipuChatModel(ChatModelBase):
             title="Thinking",
             description=(
                 "Whether to enable thinking mode. When unset, the provider "
-                "default for the model is used. Models in the GLM-5.3 and "
-                "GLM-4.7 families always think and raise ``ValueError`` when "
-                "this is set to False."
+                "default for the model is used. GLM-5.3 models always think "
+                "and raise ``ValueError`` when this is set to False; GLM-4.7 "
+                "and older models accept the toggle."
             ),
         )
 
@@ -69,11 +115,12 @@ class ZhipuChatModel(ChatModelBase):
             default=None,
             title="Reasoning Effort",
             description=(
-                "The thinking depth, forwarded only to GLM-5 series models. "
-                "``low`` is lightweight reasoning, ``high`` is enhanced "
-                "reasoning, and ``max`` is deep reasoning (the provider "
-                "default). GLM-4.6 and older models do not accept this "
-                "field, so it is silently skipped for them."
+                "The thinking depth, forwarded only to GLM-5.2 and newer "
+                "models. ``low`` is lightweight reasoning, ``high`` is "
+                "enhanced reasoning, and ``max`` is deep reasoning (the "
+                "provider default). Older models, including GLM-4.6, GLM-4.7 "
+                "and GLM-5.1, do not accept this field, so it is silently "
+                "skipped for them."
             ),
         )
 
@@ -82,14 +129,14 @@ class ZhipuChatModel(ChatModelBase):
             title="Temperature",
             description="The temperature for the LLM output.",
             ge=0,
-            le=2,
+            le=1,
         )
 
         top_p: float | None = Field(
             default=None,
             title="Top P",
             description="The top P value for the LLM output.",
-            gt=0,
+            ge=0.01,
             le=1,
         )
 
@@ -182,7 +229,7 @@ class ZhipuChatModel(ChatModelBase):
 
     def _accepts_reasoning_effort(self) -> bool:
         """Whether the configured model accepts ``reasoning_effort``."""
-        return self.model.lower().startswith(_REASONING_EFFORT_PREFIXES)
+        return _supports_reasoning_effort(self.model)
 
     def _accepts_thinking_toggle(self) -> bool:
         """Whether the configured model can have thinking disabled."""
@@ -362,15 +409,14 @@ class ZhipuChatModel(ChatModelBase):
                     continue
 
                 choice = chunk.choices[0]
-                blocked_error = _openai_compatible_response_block_error(
-                    choice,
-                    include_content_filter=self.raise_on_content_filter,
-                    provider="zhipu",
-                    request_id=response_id,
-                    partial_output=has_output,
-                )
-                if blocked_error is not None:
-                    raise blocked_error
+                if self.raise_on_content_filter:
+                    blocked_error = _zhipu_response_block_error(
+                        choice,
+                        request_id=response_id,
+                        partial_output=has_output,
+                    )
+                    if blocked_error is not None:
+                        raise blocked_error
                 delta = choice.delta
 
                 # Thinking block
@@ -436,14 +482,13 @@ class ZhipuChatModel(ChatModelBase):
 
         if response.choices:
             choice = response.choices[0]
-            blocked_error = _openai_compatible_response_block_error(
-                choice,
-                include_content_filter=self.raise_on_content_filter,
-                provider="zhipu",
-                request_id=getattr(response, "id", None),
-            )
-            if blocked_error is not None:
-                raise blocked_error
+            if self.raise_on_content_filter:
+                blocked_error = _zhipu_response_block_error(
+                    choice,
+                    request_id=getattr(response, "id", None),
+                )
+                if blocked_error is not None:
+                    raise blocked_error
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))

@@ -8,8 +8,14 @@ card discovery, formatter output, tool schema formatting and the offline
 guards around thinking).
 """
 import unittest
+from datetime import datetime
+from types import SimpleNamespace
+from typing import AsyncGenerator
+
+from pydantic import ValidationError
 
 from agentscope.credential import ZhipuCredential
+from agentscope.exception import ContentBlockedError
 from agentscope.formatter import (
     ZhipuChatFormatter,
     ZhipuMultiAgentFormatter,
@@ -236,14 +242,14 @@ class TestZhipuThinking(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_disable_kwargs(self) -> None:
-        """Only models that can stop thinking get a disable payload."""
+        """Only GLM-5.3 refuses to stop thinking; GLM-4.7 can."""
         self.assertEqual(
             _model("glm-5.3")._get_disable_thinking_kwargs(),
             {},
         )
         self.assertEqual(
             _model("glm-4.7")._get_disable_thinking_kwargs(),
-            {},
+            {"extra_body": {"thinking": {"type": "disabled"}}},
         )
         self.assertEqual(
             _model("glm-4.6")._get_disable_thinking_kwargs(),
@@ -251,10 +257,121 @@ class TestZhipuThinking(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_reasoning_effort_scope(self) -> None:
-        """``reasoning_effort`` is only forwarded to GLM-5 series models."""
+        """``reasoning_effort`` starts with GLM-5.2, not the whole 5 series."""
         self.assertTrue(_model("glm-5.3")._accepts_reasoning_effort())
         self.assertTrue(_model("glm-5.2")._accepts_reasoning_effort())
+        self.assertFalse(_model("glm-5.1")._accepts_reasoning_effort())
+        self.assertFalse(_model("glm-5")._accepts_reasoning_effort())
+        self.assertFalse(_model("glm-4.7")._accepts_reasoning_effort())
         self.assertFalse(_model("glm-4.6")._accepts_reasoning_effort())
+
+    def test_sampling_bounds(self) -> None:
+        """Temperature and top_p follow the documented GLM API limits."""
+        ZhipuChatModel.Parameters(temperature=1, top_p=0.01)
+        with self.assertRaises(ValidationError):
+            ZhipuChatModel.Parameters(temperature=1.5)
+        with self.assertRaises(ValidationError):
+            ZhipuChatModel.Parameters(top_p=0.001)
+
+    def test_model_card_overrides(self) -> None:
+        """Cards hide parameters the model family does not support."""
+        cards = {card.name: card for card in ZhipuChatModel.list_models()}
+
+        self.assertTrue(
+            cards["glm-5.3"].parameters_overrides["thinking_enable"]["hidden"],
+        )
+        self.assertTrue(
+            cards["glm-4.6"].parameters_overrides["reasoning_effort"][
+                "hidden"
+            ],
+        )
+
+
+class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
+    """GLM's ``finish_reason="sensitive"`` is a block only when opted in."""
+
+    def _completion(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            id="req-1",
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="sensitive",
+                    message=SimpleNamespace(
+                        reasoning_content=None,
+                        content="partial answer",
+                        tool_calls=None,
+                    ),
+                ),
+            ],
+        )
+
+    def test_non_streaming_sensitive_raises(self) -> None:
+        """The non-streaming parser raises when the opt-in is enabled."""
+        model = _model("glm-4.6", raise_on_content_filter=True, stream=False)
+
+        with self.assertRaises(ContentBlockedError):
+            model._parse_completion_response(
+                datetime.now(),
+                self._completion(),
+            )
+
+    def test_non_streaming_sensitive_passes_when_disabled(self) -> None:
+        """Without the opt-in the partial text is returned as before."""
+        model = _model("glm-4.6", raise_on_content_filter=False, stream=False)
+
+        response = model._parse_completion_response(
+            datetime.now(),
+            self._completion(),
+        )
+
+        self.assertTrue(response.is_last)
+        self.assertEqual(response.content[0].text, "partial answer")
+
+    async def test_streaming_sensitive_raises(self) -> None:
+        """The streaming parser raises on the same signal."""
+        model = _model("glm-4.6", raise_on_content_filter=True)
+
+        async def chunks() -> AsyncGenerator[SimpleNamespace, None]:
+            yield SimpleNamespace(
+                id="req-1",
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="sensitive",
+                        delta=SimpleNamespace(
+                            reasoning_content=None,
+                            content="partial",
+                            tool_calls=None,
+                        ),
+                    ),
+                ],
+            )
+
+        stream = model._parse_stream_response(
+            datetime.now(),
+            _FakeStream(chunks()),
+        )
+
+        with self.assertRaises(ContentBlockedError):
+            async for _chunk in stream:
+                pass
+
+
+class _FakeStream:
+    """Minimal async stream wrapper accepted by the parser."""
+
+    def __init__(
+        self,
+        generator: AsyncGenerator[SimpleNamespace, None],
+    ) -> None:
+        self._generator = generator
+
+    async def __aenter__(self) -> AsyncGenerator[SimpleNamespace, None]:
+        return self._generator
+
+    async def __aexit__(self, *args: object) -> bool:
+        return False
 
 
 if __name__ == "__main__":

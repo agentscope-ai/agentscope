@@ -18,3 +18,6 @@ output_size: 131072
 parameter_overrides:
   max_tokens:
     maximum: 131072
+  # GLM-4.6 has no configurable effort levels.
+  reasoning_effort:
+    hidden: true

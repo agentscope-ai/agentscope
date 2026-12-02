@@ -18,3 +18,6 @@ output_size: 131072
 parameter_overrides:
   max_tokens:
     maximum: 131072
+  # GLM-5.3 always thinks; hiding the toggle keeps the card honest.
+  thinking_enable:
+    hidden: true
