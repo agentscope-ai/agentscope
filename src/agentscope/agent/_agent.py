@@ -2,8 +2,8 @@
 """The unified agent class in AgentScope library."""
 import asyncio
 import collections
-import json
 import inspect
+import json
 import re
 import warnings
 
@@ -15,14 +15,16 @@ from datetime import datetime
 from typing import (
     Any,
     AsyncGenerator,
+    Iterator,
     Sequence,
     List,
     TYPE_CHECKING,
     Type,
 )
 
+import anyio
 import jsonschema
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ._config import (
     ContextConfig,
@@ -31,8 +33,7 @@ from ._config import (
     InjectionConfig,
     _validate_context_config_ratios,
 )
-from ..state import AgentState
-from ..state._state import ReplyContext
+from ..state import AgentState, ReplyContext
 from ._utils import _ToolCallBatch, Acting, Exit, Reasoning, _resolve_timezone
 from .._logging import logger
 from .._utils._common import (
@@ -72,7 +73,12 @@ from ..event import (
     UserInterruptEvent,
     HintBlockEvent,
 )
-from ..exception import AgentOrientedException
+from ..exception import (
+    AgentOrientedException,
+    ContentBlockedError,
+    ContentBlockedPhase,
+)
+from ..exception._classification import _classify_error
 from ..model import (
     ChatResponse,
     ChatUsage,
@@ -98,6 +104,8 @@ from ..message import (
     HintBlock,
 )
 from ..tool import (
+    AskUser,
+    AskUserParams,
     Toolkit,
     ToolBase,
     ToolChunk,
@@ -116,6 +124,7 @@ from ..workspace import Offloader, WorkspaceBase
 
 # The name of the tool that the agent uses to compress its own context
 _COMPRESSION_TOOL_NAME = "CompressContext"
+_EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
@@ -456,6 +465,10 @@ class Agent:
             await self.compress_context(context_config=context_config)
 
         except Exception as e:  # pylint: disable=broad-exception-caught
+            if isinstance(e, ContentBlockedError) and (
+                e.partial_output or e.requires_review
+            ):
+                raise
             return ToolChunk(
                 content=[TextBlock(text=f"Context compression failed: {e}")],
                 state=ToolResultState.ERROR,
@@ -631,6 +644,10 @@ class Agent:
             )
 
         except Exception as error:
+            if isinstance(error, ContentBlockedError) and (
+                error.partial_output or error.requires_review
+            ):
+                raise
             if context_overflow:
                 logger.warning(
                     "Failed to compress context, which may be caused by "
@@ -669,6 +686,11 @@ class Agent:
                         structured_model=cfg.summary_schema,
                     )
                 except Exception as retry_error:
+                    if isinstance(retry_error, ContentBlockedError) and (
+                        retry_error.partial_output
+                        or retry_error.requires_review
+                    ):
+                        raise
                     error = retry_error
 
             if res is None:
@@ -776,11 +798,20 @@ class Agent:
             )
 
         apply_task = asyncio.create_task(_apply_change())
-        try:
-            await asyncio.shield(apply_task)
-        except asyncio.CancelledError:
-            await apply_task
-            raise
+        cancellation: asyncio.CancelledError | None = None
+        with anyio.CancelScope() as scope:
+            while True:
+                try:
+                    await asyncio.shield(apply_task)
+                    break
+                except asyncio.CancelledError as error:
+                    if apply_task.cancelled():
+                        raise
+                    cancellation = error
+                    # An outer cancel scope would cancel every later await.
+                    scope.shield = True
+        if cancellation is not None:
+            raise cancellation
 
     async def _limit_context_images(self, cfg: ContextConfig) -> None:
         """Limit the number of images in the context according to
@@ -969,67 +1000,63 @@ class Agent:
                     self._receive_reply_end = True
                 yield item
 
-    async def _close_unfinished_tool_calls(
-        self,
-    ) -> AsyncGenerator[
-        ToolResultStartEvent | ToolResultTextDeltaEvent | ToolResultEndEvent,
-        None,
-    ]:
-        """Close the unfinished tool calls on interruption, so the next
-        input will be handled normally."""
-        last_msg = self.state.get_reply_message(self.name)
-        if last_msg is None:
-            return
-
-        # Searching for tool calls that requires user confirmation or external
-        # execution without tool results
-        awaiting_tool_calls: dict = {}
-        for index, block in enumerate(last_msg.content):
-            if isinstance(block, ToolCallBlock):
-                awaiting_tool_calls[block.id] = index
-            elif isinstance(block, ToolResultBlock):
-                awaiting_tool_calls.pop(block.id, None)
-
+    @staticmethod
+    def interrupt_reply(
+        state: AgentState,
+        name: str,
+    ) -> Iterator[AgentEvent]:
+        """Close the current reply's unfinished tools and emit its end."""
         interruption_message = (
             "<system-reminder>The tool call has been interrupted by "
             "the user.</system-reminder>"
         )
+        reply = state.get_reply_message(name)
+        pending: dict[str, ToolCallBlock] = {}
+        if reply is not None:
+            for block in reply.content:
+                if isinstance(block, ToolCallBlock):
+                    pending[block.id] = block
+                elif isinstance(block, ToolResultBlock):
+                    pending.pop(block.id, None)
 
-        for index in awaiting_tool_calls.values():
-            call_block = last_msg.content[index]
-            assert isinstance(call_block, ToolCallBlock)
-
-            # ALLOWED calls are running and SUBMITTED external calls are
-            # awaiting their result; both already emitted START.
-            if call_block.state not in (
+        for call in pending.values():
+            # Running and externally submitted calls already emitted START.
+            if call.state not in (
                 ToolCallState.ALLOWED,
                 ToolCallState.SUBMITTED,
             ):
                 yield ToolResultStartEvent(
-                    reply_id=self.state.reply_id,
-                    tool_call_id=last_msg.content[index].id,
-                    tool_call_name=last_msg.content[index].name,
+                    reply_id=state.reply_id,
+                    tool_call_id=call.id,
+                    tool_call_name=call.name,
                 )
-
-            call_block.state = ToolCallState.FINISHED
+            call.state = ToolCallState.FINISHED
             yield ToolResultTextDeltaEvent(
-                reply_id=self.state.reply_id,
-                tool_call_id=last_msg.content[index].id,
+                reply_id=state.reply_id,
+                tool_call_id=call.id,
                 delta=interruption_message,
             )
             yield ToolResultEndEvent(
-                reply_id=self.state.reply_id,
-                tool_call_id=last_msg.content[index].id,
+                reply_id=state.reply_id,
+                tool_call_id=call.id,
                 state=ToolResultState.INTERRUPTED,
             )
-            last_msg.content.append(
-                ToolResultBlock(
-                    id=last_msg.content[index].id,
-                    name=last_msg.content[index].name,
-                    output=interruption_message,
-                    state=ToolResultState.INTERRUPTED,
-                ),
+            state.append_context(
+                name,
+                [
+                    ToolResultBlock(
+                        id=call.id,
+                        name=call.name,
+                        output=interruption_message,
+                        state=ToolResultState.INTERRUPTED,
+                    ),
+                ],
             )
+        yield ReplyEndEvent(
+            session_id=state.session_id,
+            reply_id=state.reply_id,
+            finished_reason=ReplyFinishedReason.INTERRUPTED,
+        )
 
     async def _reply_impl(  # pylint: disable=too-many-branches
         self,
@@ -1043,7 +1070,8 @@ class Agent:
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
         """Core reply logic."""
 
-        end_event: ReplyEndEvent | None = None
+        interrupted = False
+        reply_active = False
         try:
             # Dispatch the unified inputs by type into the legacy local
             # variables
@@ -1075,18 +1103,11 @@ class Agent:
                     "schema is used instead.",
                 )
 
-            # Parked-interrupt short-circuit: only signal an INTERRUPTED
-            # end when there is actual HITL work to close; otherwise the
-            # session is effectively idle and the call is a silent no-op.
-            # ``finally`` reuses the CancelledError cleanup path when
-            # ``end_event`` is set — no reasoning-acting loop either way.
             if isinstance(inputs, UserInterruptEvent):
-                if self.state.has_awaiting_tool_calls(self.name):
-                    end_event = ReplyEndEvent(
-                        session_id=self.state.session_id,
-                        reply_id=self.state.reply_id,
-                        finished_reason=ReplyFinishedReason.INTERRUPTED,
-                    )
+                interrupted = (
+                    inputs.reply_id == self.state.reply_id
+                    and self.state.has_awaiting_tool_calls(self.name)
+                )
                 return
 
             # ===================================================================
@@ -1106,6 +1127,7 @@ class Agent:
             #  - update the reply state as a new reply process
             # ===================================================================
             if is_awaiting:
+                reply_active = True
                 async for evt in self._handle_incoming_event(event):
                     yield evt
                 # Count the round if this event completed its last tool call.
@@ -1121,11 +1143,13 @@ class Agent:
                     structured_output=None,
                 )
 
-                yield ReplyStartEvent(
+                start_event = ReplyStartEvent(
                     session_id=self.state.session_id,
                     reply_id=self.state.reply_id,
                     name=self.name,
                 )
+                reply_active = True
+                yield start_event
                 # A consumer may re-arm cancellation while registering or
                 # publishing REPLY_START. Receive it inside this cleanup scope
                 # even when subsequent model/tool awaits complete inline.
@@ -1281,37 +1305,33 @@ class Agent:
         except asyncio.CancelledError:
             # Handle the CancelledError within the _reply_impl for the
             # agent middlewares
-            end_event = ReplyEndEvent(
-                session_id=self.state.session_id,
-                reply_id=self.state.reply_id,
-                finished_reason=ReplyFinishedReason.INTERRUPTED,
-            )
+            interrupted = True
 
             if self.react_config.interruption_raise_cancelled_error:
                 raise
 
-        finally:
-            if end_event is not None:
-                interrupted_end = (
-                    end_event.finished_reason
-                    == ReplyFinishedReason.INTERRUPTED
+        except Exception as exc:
+            if reply_active and not self._receive_reply_end:
+                yield ReplyEndEvent(
+                    session_id=self.state.session_id,
+                    reply_id=self.state.reply_id,
+                    finished_reason=ReplyFinishedReason.ERROR,
+                    error=_classify_error(exc),
                 )
-                if interrupted_end:
-                    # Handle the context when interruption
-                    async for _ in self._close_unfinished_tool_calls():
-                        yield _
+            raise
 
-                yield end_event
-
-                if interrupted_end:
-                    # The fallback msg goes last: Msg terminates the stream
-                    yield AssistantMsg(
-                        id=self.state.reply_id,
-                        name=self.name,
-                        content=self.react_config.interruption_message,
-                        usage=self._get_reply_usage(),
-                        finished_reason=ReplyFinishedReason.INTERRUPTED,
-                    )
+        finally:
+            if interrupted:
+                for event in self.interrupt_reply(self.state, self.name):
+                    yield event
+                # The fallback message terminates the stream.
+                yield AssistantMsg(
+                    id=self.state.reply_id,
+                    name=self.name,
+                    content=self.react_config.interruption_message,
+                    usage=self._get_reply_usage(),
+                    finished_reason=ReplyFinishedReason.INTERRUPTED,
+                )
 
     def _get_repeated_tool_error(self) -> tuple[str, int] | None:
         """Detect the same tool call, i.e. the same tool name and arguments,
@@ -2032,6 +2052,17 @@ class Agent:
                 if tool is not None:
                     await tool.check_external_result(tool_result)
 
+                # Correlate requested receipts after validating tool metadata.
+                if event.metadata.get(_EXTERNAL_REQUEST_ID) == event.id:
+                    tool_result = tool_result.model_copy(
+                        update={
+                            "metadata": {
+                                **tool_result.metadata,
+                                _EXTERNAL_REQUEST_ID: event.id,
+                            },
+                        },
+                    )
+
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
                     tool_result.output,
@@ -2525,10 +2556,23 @@ class Agent:
             # TODO: Maybe some logic to mix the validation error in runtime
             try:
                 jsonschema.validate(parsed_input, tool.input_schema)
+                if isinstance(tool, AskUser):
+                    # JSON Schema omits the model's uniqueness validators.
+                    AskUserParams.model_validate(parsed_input)
             except jsonschema.ValidationError as e:
                 raise AgentOrientedException(
                     f"Input validation failed for tool '{tool_call.name}': "
                     f"{e.message} (at {e.json_path})",
+                ) from e
+            except ValidationError as e:
+                raise AgentOrientedException(
+                    f"Input validation failed for tool '{tool_call.name}': "
+                    f"{e}",
+                ) from e
+            except Exception as e:
+                raise AgentOrientedException(
+                    f"Input schema evaluation failed for tool "
+                    f"'{tool_call.name}': {e}",
                 ) from e
 
         # The exceptions that
@@ -2633,6 +2677,12 @@ class Agent:
             )
             # Send requiring external execution event if it's an external tool
             if tool.is_external_tool:
+                # External clients should receive the same repaired and
+                # schema-validated JSON that permission checks consumed.
+                tool_call.input = json.dumps(
+                    parsed_input,
+                    ensure_ascii=False,
+                )
                 # Update the state to "submitted" BEFORE yielding
                 # because the outer loop will break immediately after
                 # receiving this event, preventing any code after yield
@@ -3425,7 +3475,7 @@ class Agent:
                 try:
                     # Apply middleware to wrap the actual model() call
                     if not self._model_call_middlewares:
-                        return await model(
+                        result = await model(
                             messages=messages,
                             tools=tools,
                             tool_choice=tool_choice,
@@ -3473,9 +3523,27 @@ class Agent:
                                     next_handler=next_handler,
                                 )
 
-                        return await execute_chain()
+                        result = await execute_chain()
+
+                    if inspect.isasyncgen(result):
+                        return self._observe_model_stream(result, model)
+                    return result
                 except Exception as e:
                     last_exception = e
+                    if isinstance(e, ContentBlockedError):
+                        # Custom models or middleware may consume a stream
+                        # before returning. Honor any reported output rather
+                        # than replaying a partially delivered response.
+                        if e.partial_output or e.requires_review:
+                            raise
+                        if e.phase != ContentBlockedPhase.OUTPUT:
+                            message = (
+                                f"Model {model.model} blocked content for "
+                                f"agent {self.name}; skipping retries with "
+                                f"the same payload."
+                            )
+                            logger.warning(message)
+                            break
                     # Only log a "Retrying" message when there's actually a
                     # next attempt left for this model. When ``max_retries=0``
                     # or the last retry has been used, the outer loop either
@@ -3499,11 +3567,41 @@ class Agent:
                         )
 
         if last_exception:
+            if isinstance(last_exception, ContentBlockedError):
+                raise last_exception
             raise last_exception from None
 
         raise RuntimeError(
             "Model call failed after retries, but no exception was raised.",
         )
+
+    async def _observe_model_stream(
+        self,
+        stream: AsyncGenerator[ChatResponse, None],
+        model: ChatModelBase,
+    ) -> AsyncGenerator[ChatResponse, None]:
+        """Observe a returned model stream without replaying model calls.
+
+        Yield chunks unchanged. Log and re-raise content-block errors that
+        occur during consumption. At this point
+        the agent's model-selection loop has returned, so this wrapper does
+        not retry or switch fallback models, even before the first chunk.
+        Always close the delegated stream when iteration exits, including
+        on error or explicit closure of this wrapper.
+        """
+        try:
+            async for chunk in stream:
+                yield chunk
+        except ContentBlockedError:
+            message = (
+                f"Model {model.model} blocked content for agent {self.name} "
+                f"during stream consumption; Agent-level retries and "
+                f"fallback model switching are not attempted."
+            )
+            logger.warning(message)
+            raise
+        finally:
+            await stream.aclose()
 
     def _update_tool_call_state(
         self,
@@ -3953,10 +4051,11 @@ class Agent:
                 delta=tool_call.input,
             )
 
-        # Handle the tool calls that exist in the previous chunk but not in the
-        # current chunk
-        finished_ids = set(block_ids["tools"]) - set(
-            _.id for _ in tool_call_blocks
+        # Audio-only deltas can arrive between tool argument deltas.
+        finished_ids = (
+            set()
+            if data_blocks and len(data_blocks) == len(chunk.content)
+            else set(block_ids["tools"]) - set(_.id for _ in tool_call_blocks)
         )
         for finished_id in finished_ids:
             yield ToolCallEndEvent(
@@ -3980,6 +4079,11 @@ class Agent:
                     reply_id=self.state.reply_id,
                     block_id=data_block.id,
                     media_type=data_block.source.media_type,
+                    **(
+                        {"name": data_block.name}
+                        if data_block.name is not None
+                        else {}
+                    ),
                 )
             yield DataBlockDeltaEvent(
                 reply_id=self.state.reply_id,
@@ -4018,6 +4122,7 @@ class Agent:
                         # Keep the block id so replay groups one payload.
                         block_id=block.id,
                         media_type=block.source.media_type,
+                        name=block.name,
                         data=block.source.data,
                     )
                 elif isinstance(block.source, URLSource):
@@ -4026,5 +4131,6 @@ class Agent:
                         tool_call_id=tool_call_id,
                         block_id=block.id,
                         media_type=block.source.media_type,
+                        name=block.name,
                         url=str(block.source.url),
                     )
