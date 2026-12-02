@@ -14,6 +14,7 @@ through the constructor arguments:
 """
 import asyncio
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from ._vector_store import (
@@ -162,9 +163,8 @@ class MongoDBStore(VectorStoreBase):
     ) -> None:
         """Create a missing index or repair a failed build in place.
 
-        A retry updates a failed, non-queryable index using the configured
-        dimensions, similarity and filter fields. If the definition caused
-        the failure, correct the configuration before retrying.
+        A retry resubmits the failed index's latest definition from MongoDB.
+        If that definition caused the failure, correct it in MongoDB.
         """
         from pymongo.errors import OperationFailure
         from pymongo.operations import SearchIndexModel
@@ -192,11 +192,15 @@ class MongoDBStore(VectorStoreBase):
         elif index.get("queryable"):
             return
         elif index.get("status") == "FAILED":
-            try:
-                await col.update_search_index(
-                    self._index_name,
-                    self._vector_index_definition(dimensions),
+            definition = index.get("latestDefinition")
+            if not isinstance(definition, Mapping) or not definition:
+                raise RuntimeError(
+                    "MongoDB did not return a usable latestDefinition for "
+                    f"failed index {self._index_name!r} on collection "
+                    f"{name!r}. Repair the index in MongoDB and retry.",
                 )
+            try:
+                await col.update_search_index(self._index_name, definition)
             except OperationFailure as exc:
                 if exc.code != 117:  # ConflictingOperationInProgress
                     raise
@@ -214,7 +218,7 @@ class MongoDBStore(VectorStoreBase):
         self,
         dimensions: int | Callable[[], int],
     ) -> dict:
-        """Build the configured definition for index creation or repair."""
+        """Build the configured definition for a new vector search index."""
         fields: list[dict[str, Any]] = [
             {
                 "type": "vector",

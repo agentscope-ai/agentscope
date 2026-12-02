@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 from contextlib import AsyncExitStack
+from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -22,6 +23,20 @@ from agentscope.rag import (
     VectorRecord,
     VectorSearchResult,
 )
+
+
+_CUSTOM_INDEX_DEFINITION = {
+    "fields": [
+        {
+            "type": "vector",
+            "path": "vector",
+            "numDimensions": 3,
+            "similarity": "cosine",
+            "quantization": "scalar",
+        },
+        {"type": "filter", "path": "chunk.metadata.tenant_id"},
+    ],
+}
 
 
 def _dump_results(results: list[VectorSearchResult]) -> list[dict]:
@@ -506,8 +521,13 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         """Report build failure, then repair only the index on retry."""
         col = await self._fake_client["test-db"].create_collection("kb-1")
         record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        record.chunk.metadata["tenant_id"] = "tenant-a"
         await self.store.insert("kb-1", [record])
-        failed = {"status": "FAILED", "queryable": False}
+        failed = {
+            "status": "FAILED",
+            "queryable": False,
+            "latestDefinition": deepcopy(_CUSTOM_INDEX_DEFINITION),
+        }
         building = {"status": "BUILDING", "queryable": False}
         ready = {"queryable": True}
         states = [building, failed, failed, failed, building, ready]
@@ -533,20 +553,14 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             await self.store.create_collection("kb-1", dimensions=3)
         update.assert_awaited_once_with(
             "vector_index",
-            {
-                "fields": [
-                    {
-                        "type": "vector",
-                        "path": "vector",
-                        "numDimensions": 3,
-                        "similarity": "cosine",
-                    },
-                    {"type": "filter", "path": "document_id"},
-                ],
-            },
+            _CUSTOM_INDEX_DEFINITION,
         )
         self.assertEqual(
-            await self.store.search("kb-1", query_vector=record.vector),
+            await self.store.search(
+                "kb-1",
+                query_vector=record.vector,
+                metadata_filter={"tenant_id": "tenant-a"},
+            ),
             [
                 VectorSearchResult(
                     document_id="doc-1",
@@ -556,10 +570,34 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_failed_index_without_definition_is_preserved(self) -> None:
+        """An unavailable server definition requires manual index repair."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        for fields in ({}, {"latestDefinition": {}}):
+            index = {"status": "FAILED", "queryable": False, **fields}
+            with (
+                self.subTest(fields=fields),
+                patch.object(
+                    col,
+                    "list_search_indexes",
+                    return_value=_FakeAsyncIterator([index]),
+                ),
+                patch.object(col, "update_search_index") as update,
+                patch.object(self.store, "_wait_for_index_ready"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "latestDefinition"):
+                    await self.store.ensure_collection("kb-1", 3)
+                update.assert_not_awaited()
+                self.assertTrue(await self.store.has_collection("kb-1"))
+
     async def test_concurrent_repair_waits_for_existing_update(self) -> None:
         """A conflicting update is successful once the index is usable."""
         col = await self._fake_client["test-db"].create_collection("kb-1")
-        failed = {"status": "FAILED", "queryable": False}
+        failed = {
+            "status": "FAILED",
+            "queryable": False,
+            "latestDefinition": _CUSTOM_INDEX_DEFINITION,
+        }
         with (
             patch.object(
                 col,
@@ -588,6 +626,7 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                         "status": "FAILED",
                         "queryable": False,
                         "latestDefinitionVersion": {"version": version},
+                        "latestDefinition": _CUSTOM_INDEX_DEFINITION,
                     },
                 ],
             )
