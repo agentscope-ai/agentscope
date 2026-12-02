@@ -24,8 +24,8 @@ from ._utils import (
     _get_callable_docstring,
     _get_callable_name,
     _remove_title_field,
-    _sanitize_mcp_tool_name,
 )
+from ..mcp._tool_names import _sanitize_mcp_tool_name
 from .._logging import logger
 from ..message import (
     Base64Source,
@@ -217,6 +217,8 @@ class MCPTool(ToolBase):
         timeout: float | None = None,
         middlewares: list[ToolMiddlewareBase] | None = None,
         stream_progress: bool = False,
+        *,
+        provider_name: str | None = None,
     ) -> None:
         """Initialize the MCPTool.
 
@@ -241,6 +243,8 @@ class MCPTool(ToolBase):
                 Tool middlewares wrapping the tool execution.
             stream_progress (`bool`, defaults to `False`):
                 Return a progress/result stream instead of the final chunk.
+            provider_name (`str | None`):
+                Alias assigned when upstream names collide after sanitizing.
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
@@ -252,7 +256,7 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = _sanitize_mcp_tool_name(tool.name)
+        sanitized_tool = provider_name or _sanitize_mcp_tool_name(tool.name)
         self.name = f"mcp__{mcp_name}__{sanitized_tool}"
         if sanitized_tool != tool.name:
             logger.debug(

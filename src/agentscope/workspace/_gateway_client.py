@@ -41,7 +41,7 @@ from ..permission import (
     PermissionDecision,
 )
 from ..tool import ToolBase, ToolChunk
-from ..tool._utils import _sanitize_mcp_tool_name
+from ..mcp._tool_names import _sanitize_mcp_tool_name
 from ._gateway_shim import (
     BODY_INLINE_LIMIT,
     SANDBOX_TMP_DIR,
@@ -74,6 +74,8 @@ class GatewayMCPTool(ToolBase):
         gateway: "GatewayClient",
         agent_id: str = "",
         session_id: str = "",
+        *,
+        provider_name: str | None = None,
     ) -> None:
         """Build a gateway-backed MCP tool.
 
@@ -96,6 +98,8 @@ class GatewayMCPTool(ToolBase):
                 The agent whose gateway-side session to run against.
             session_id (`str`, defaults to ``""``):
                 The session whose gateway-side session to run against.
+            provider_name (`str | None`):
+                Alias assigned when upstream names collide after sanitizing.
         """
         self.mcp_name = mcp_name
         self._agent_id = agent_id
@@ -104,7 +108,7 @@ class GatewayMCPTool(ToolBase):
         # upstream name comes from the MCP server, so it may contain
         # dots or colons. Sanitize it the way MCPTool does — ``_tool``
         # keeps the original for the gateway URL.
-        sanitized_tool = _sanitize_mcp_tool_name(tool.name)
+        sanitized_tool = provider_name or _sanitize_mcp_tool_name(tool.name)
         self.name = f"mcp__{mcp_name}__{sanitized_tool}"
         self.description = tool.description or ""
 
@@ -368,24 +372,21 @@ class GatewayMCPClient(MCPClient):
     async def list_raw_tools(self) -> list[mcp.types.Tool]:
         """Fetch upstream tools via ``GET /mcps/{name}/tools``.
 
-        Returns raw :class:`mcp.types.Tool` descriptors (upstream names,
-        no ``mcp__`` prefix) so the inherited :meth:`get_tool` can
-        re-wrap them like a local :class:`MCPClient`. The unfiltered
-        list is cached; the returned list has ``enable_tools`` /
-        ``disable_tools`` applied.
+        Cache the descriptors the gateway returns under their upstream names.
+        Apply this client's tool filters before returning the list.
 
         Raises:
             `RuntimeError`:
                 Gateway returned non-2xx.
         """
         assert self._gateway is not None
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        if self.enable_tools is not None or self.disable_tools is not None:
+            params["include_aliases"] = "true"
         status, body = await self._gateway.exec_request(
             "GET",
             f"/mcps/{self.name}/tools",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
+            params=params,
         )
         if status >= 400:
             raise RuntimeError(
@@ -394,11 +395,14 @@ class GatewayMCPClient(MCPClient):
             )
         data = json.loads(body)
 
-        raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
-        self._cached_tools = raw_tools
+        # Older gateways return a plain list even when aliases are requested.
+        descriptors = data["tools"] if isinstance(data, dict) else data
+        raw_tools = [mcp.types.Tool.model_validate(d) for d in descriptors]
+        self._cache_tools(raw_tools)
+        if isinstance(data, dict):
+            self._tool_aliases.update(data["aliases"])
 
-        # Gateway returns the unfiltered upstream view; honour the same
-        # enable/disable filtering ``MCPClient`` applies locally.
+        # The host client can also have its own tool filters.
         if self.enable_tools is not None:
             raw_tools = [t for t in raw_tools if t.name in self.enable_tools]
         if self.disable_tools is not None:
@@ -441,6 +445,7 @@ class GatewayMCPClient(MCPClient):
         return GatewayMCPTool(
             mcp_name=self.name,
             tool=tool,
+            provider_name=self._tool_aliases.get(tool.name),
             gateway=self._gateway,
             agent_id=self._agent_id,
             session_id=self._session_id,

@@ -20,6 +20,7 @@ from mcp.client.streamable_http import (
 from pydantic import Field, BaseModel, PrivateAttr
 
 from ._config import StdioMCPConfig, HttpMCPConfig
+from ._tool_names import _mcp_tool_aliases
 from .._logging import logger
 
 if TYPE_CHECKING:
@@ -137,6 +138,7 @@ class MCPClient(BaseModel):
     _close_requested: asyncio.Event | None = PrivateAttr(default=None)
     _is_connected: bool = PrivateAttr(default=False)
     _cached_tools: list[mcp.types.Tool] | None = PrivateAttr(default=None)
+    _tool_aliases: dict[str, str] = PrivateAttr(default_factory=dict)
     _tool_list_generation: int = PrivateAttr(default=0)
     _discovery_task: asyncio.Task[list[mcp.types.Tool]] | None = PrivateAttr(
         default=None,
@@ -558,12 +560,20 @@ class MCPClient(BaseModel):
                 generation = self._tool_list_generation
                 res = await self._client.list_tools(cache_mode="refresh")
             if generation == self._tool_list_generation:
-                self._cached_tools = res.tools
+                self._cache_tools(res.tools)
                 return res.tools
         raise RuntimeError(
             f"MCP {self.name!r} tool list changed during discovery; "
             "retry the lookup.",
         )
+
+    def _cache_tools(self, tools: list[mcp.types.Tool]) -> None:
+        """Assign aliases from the same catalog used for raw lookups."""
+        self._tool_aliases = _mcp_tool_aliases(
+            self.name,
+            (tool.name for tool in tools),
+        )
+        self._cached_tools = tools
 
     async def list_tools(self) -> list[ToolBase]:
         """List available tools from the MCP server as wrapped
@@ -624,6 +634,7 @@ class MCPClient(BaseModel):
             return MCPTool(
                 mcp_name=self.name,
                 tool=target_tool,
+                provider_name=self._tool_aliases.get(name),
                 client_gen=self._get_client_gen,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
@@ -634,6 +645,7 @@ class MCPClient(BaseModel):
             return MCPTool(
                 mcp_name=self.name,
                 tool=target_tool,
+                provider_name=self._tool_aliases.get(name),
                 session=self._client,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,

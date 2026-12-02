@@ -196,10 +196,21 @@ def _build_app(
         name: str,
         agent_id: str = "",
         session_id: str = "",
-    ) -> list[dict[str, Any]]:
+        include_aliases: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         client = _lookup(agent_id, session_id, name)
         raw = await client.list_raw_tools()
-        return [t.model_dump(mode="json") for t in raw]
+        tools = [t.model_dump(mode="json") for t in raw]
+        if include_aliases:
+            # Filtering can hide the other tool that caused a collision.
+            aliases = client._tool_aliases  # pylint: disable=protected-access
+            return {
+                "tools": tools,
+                "aliases": {
+                    t.name: aliases[t.name] for t in raw if t.name in aliases
+                },
+            }
+        return tools
 
     @app.post("/mcps/{name}/tools/{tool}")
     async def _call_tool(
