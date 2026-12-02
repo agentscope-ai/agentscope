@@ -442,17 +442,20 @@ class AgentInjectionTest(IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             InjectionConfig(template="<system-reminder></system-reminder>")
 
-    async def test_time_format_without_date_is_rejected(self) -> None:
-        """A time-only format parses the date as 1900 and must be rejected."""
+    async def test_time_format_must_round_trip_date_and_clock(self) -> None:
+        """Formats that lose the date or clock must be rejected."""
         with self.assertRaisesRegex(ValidationError, "must include the year"):
             InjectionConfig(time_format="%H:%M:%S")
         with self.assertRaisesRegex(ValidationError, "must include the year"):
             InjectionConfig(time_format="%Y-%m-%d")
+        with self.assertRaisesRegex(ValidationError, "must include the year"):
+            InjectionConfig(time_format="%Y-%m-%d %I:%M")
         with self.assertRaisesRegex(ValidationError, "Invalid time format"):
             InjectionConfig(time_format="%Q")
 
         for time_format in (
             "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S%z",
             "%Y-%m-%d %H:%M",
         ):
             with self.subTest(time_format=time_format):

@@ -267,7 +267,7 @@ class InjectionConfig(BaseModel):
     @classmethod
     def _check_time_format(cls, value: str) -> str:
         """Require a format that preserves the date and clock when parsed."""
-        probe = datetime(2001, 2, 3, 4, 5)
+        probe = datetime.fromisoformat("2001-02-03T16:05:00+00:00")
         try:
             parsed = datetime.strptime(probe.strftime(value), value)
         except (TypeError, ValueError) as exc:
