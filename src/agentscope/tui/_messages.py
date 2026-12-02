@@ -306,20 +306,25 @@ def _diff_stats(diff: str) -> tuple[int, int]:
         `tuple[int, int]`: The added and removed line counts.
     """
     lines = diff.splitlines()
-    # A unified diff may carry a preamble (``diff --git``, ``index``, ...)
-    # before the ``---``/``+++`` file-header pair, so the header is not
-    # always the first two lines. Skip only that pair; later body lines that
-    # happen to start with ``--- ``/``+++ `` are still real changes.
-    body_start = 0
-    for index, line in enumerate(lines[:-1]):
-        if line.startswith("--- ") and lines[index + 1].startswith("+++ "):
-            body_start = index + 2
-            break
-    body = lines[body_start:]
-    return (
-        sum(_.startswith("+") for _ in body),
-        sum(_.startswith("-") for _ in body),
-    )
+    numbered_lines = enumerate(lines)
+    expect_header = True
+    added = removed = 0
+    for index, line in numbered_lines:
+        if line.startswith("diff --git "):
+            expect_header = True
+        elif (
+            expect_header
+            and line.startswith("--- ")
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("+++ ")
+        ):
+            next(numbered_lines)  # Skip the matching +++ header.
+            expect_header = False
+        elif line.startswith(("@@ ", "-", "+")):
+            expect_header = False
+            added += line.startswith("+")
+            removed += line.startswith("-")
+    return added, removed
 
 
 def _file_path(call: ToolCallBlock) -> str | None:
