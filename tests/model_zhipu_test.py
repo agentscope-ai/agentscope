@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime
 from types import SimpleNamespace
 from typing import AsyncGenerator
-from unittest.mock import ANY
+from unittest.mock import ANY, AsyncMock, patch
 
 from pydantic import ValidationError
 
@@ -133,32 +133,87 @@ class TestZhipuThinking(unittest.IsolatedAsyncioTestCase):
     """Thinking toggles follow the documented per-model capabilities."""
 
     async def test_forced_thinking_model_rejects_disable(self) -> None:
-        """GLM-5.3 always thinks, so disabling it fails before the request."""
-        model = _model(
-            "glm-5.3",
-            parameters=ZhipuChatModel.Parameters(thinking_enable=False),
-        )
+        """Reject disabling required thinking before calling the SDK."""
+        for name, toggle, body in (
+            ("glm-5.3", False, {}),
+            ("glm-5.4", False, {}),
+            ("glm-5.4", None, {"thinking": {"type": "disabled"}}),
+        ):
+            with self.subTest(name=name, toggle=toggle, body=body):
+                model = _model(
+                    name,
+                    parameters=ZhipuChatModel.Parameters(
+                        thinking_enable=toggle,
+                    ),
+                )
+                with patch.object(
+                    model.client.chat.completions,
+                    "create",
+                    new_callable=AsyncMock,
+                ) as create:
+                    with self.assertRaisesRegex(ValueError, "always thinks"):
+                        await model(
+                            [UserMsg(name="user", content="Hi")],
+                            extra_body=body,
+                        )
+                    create.assert_not_awaited()
 
-        with self.assertRaises(ValueError):
-            await model._call_api(
-                "glm-5.3",
-                [UserMsg(name="user", content="Hello")],
-            )
+    async def test_thinking_request_body(self) -> None:
+        """Preserve unrelated options and send only supported settings."""
+        cases: list[tuple[str, bool, dict[str, dict[str, str]]]] = [
+            ("glm-4-flash", False, {}),
+            ("glm-4-flash", True, {}),
+            ("glm-4.5", False, {"thinking": {"type": "disabled"}}),
+            ("glm-5.4", True, {"thinking": {"type": "enabled"}}),
+            ("custom-alias", False, {"thinking": {"type": "disabled"}}),
+        ]
+        for name, toggle, expected in cases:
+            with self.subTest(name=name, toggle=toggle):
+                model = _model(
+                    name,
+                    stream=False,
+                    parameters=ZhipuChatModel.Parameters(
+                        thinking_enable=toggle,
+                    ),
+                )
+                body: dict[str, object] = {"user_id": "test-user"}
+                if name == "glm-4-flash" and toggle:
+                    body["thinking"] = {"type": "enabled"}
+                original = body.copy()
+                with patch.object(
+                    model.client.chat.completions,
+                    "create",
+                    new_callable=AsyncMock,
+                    return_value=SimpleNamespace(choices=[], usage=None),
+                ) as create:
+                    await model(
+                        [UserMsg(name="user", content="Hi")],
+                        extra_body=body,
+                    )
+                    create.assert_awaited_once_with(
+                        model=name,
+                        stream=False,
+                        messages=[{"role": "user", "content": "Hi"}],
+                        extra_body={"user_id": "test-user", **expected},
+                    )
+                self.assertEqual(body, original)
 
     async def test_disable_kwargs(self) -> None:
-        """Only GLM-5.3 refuses to stop thinking; GLM-4.7 can."""
-        self.assertEqual(
-            _model("glm-5.3")._get_disable_thinking_kwargs(),
-            {},
-        )
-        self.assertEqual(
-            _model("glm-4.7")._get_disable_thinking_kwargs(),
-            {"extra_body": {"thinking": {"type": "disabled"}}},
-        )
-        self.assertEqual(
-            _model("glm-4.6")._get_disable_thinking_kwargs(),
-            {"extra_body": {"thinking": {"type": "disabled"}}},
-        )
+        """Only schedule the no-thinking fallback for switchable models."""
+        disabled = {"extra_body": {"thinking": {"type": "disabled"}}}
+        for name, expected in (
+            ("glm-4-flash", {}),
+            ("glm-4.5", disabled),
+            ("glm-4.6", disabled),
+            ("glm-4.7", disabled),
+            ("glm-5.3", {}),
+            ("glm-5.4", {}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    _model(name)._get_disable_thinking_kwargs(),
+                    expected,
+                )
 
     async def test_reasoning_effort_scope(self) -> None:
         """``reasoning_effort`` starts with GLM-5.2, not the whole 5 series."""

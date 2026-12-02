@@ -28,25 +28,25 @@ else:
     ChatCompletion = Any
     AsyncStream = Any
 
-# ``glm-5.3``, ``glm-5.3-flash`` and ``glm-5.3-flashx`` always think; sending
-# ``thinking.type="disabled"`` to them is an API error. GLM-4.7 supports
-# turning thinking off for a single turn. See
-# https://docs.bigmodel.cn/cn/guide/capabilities/thinking
-_THINKING_FORCED_PREFIXES = ("glm-5.3",)
 
-# ``reasoning_effort`` support starts with GLM-5.2 in the standard API; older
-# models, including GLM-4.7, GLM-5 and GLM-5.1, reject the field.
-_REASONING_EFFORT_MIN_VERSION = (5, 2)
-
-
-def _supports_reasoning_effort(model: str) -> bool:
-    """Whether ``model`` accepts the ``reasoning_effort`` field."""
+def _glm_version(model: str) -> tuple[int, int] | None:
+    """Read the GLM family version, including names such as glm-4-flash."""
     match = re.match(r"^glm-(\d+)(?:\.(\d+))?", model.lower())
     if match is None:
-        return False
-    return (int(match.group(1)), int(match.group(2) or 0)) >= (
-        _REASONING_EFFORT_MIN_VERSION
-    )
+        return None
+    return int(match.group(1)), int(match.group(2) or 0)
+
+
+def _thinking_support(
+    model: str,
+) -> Literal["unsupported", "required", "optional"]:
+    """Keep custom deployment aliases configurable when version is unknown."""
+    version = _glm_version(model)
+    if version in ((5, 3), (5, 4)):
+        return "required"
+    if version is not None and version < (4, 5):
+        return "unsupported"
+    return "optional"
 
 
 def _zhipu_response_block_error(
@@ -105,9 +105,9 @@ class ZhipuChatModel(ChatModelBase):
             title="Thinking",
             description=(
                 "Whether to enable thinking mode. When unset, the provider "
-                "default for the model is used. GLM-5.3 models always think "
-                "and raise ``ValueError`` when this is set to False; GLM-4.7 "
-                "and older models accept the toggle."
+                "default for the model is used. GLM-5.3 and GLM-5.4 always "
+                "think and raise ``ValueError`` when set to False. Models "
+                "older than GLM-4.5 omit the thinking field."
             ),
         )
 
@@ -229,11 +229,8 @@ class ZhipuChatModel(ChatModelBase):
 
     def _accepts_reasoning_effort(self) -> bool:
         """Whether the configured model accepts ``reasoning_effort``."""
-        return _supports_reasoning_effort(self.model)
-
-    def _accepts_thinking_toggle(self) -> bool:
-        """Whether the configured model can have thinking disabled."""
-        return not self.model.lower().startswith(_THINKING_FORCED_PREFIXES)
+        version = _glm_version(self.model)
+        return version is not None and version >= (5, 2)
 
     def _get_disable_thinking_kwargs(self) -> dict:
         """GLM disables thinking with ``thinking.type=disabled``.
@@ -243,7 +240,7 @@ class ZhipuChatModel(ChatModelBase):
         cannot stop thinking — otherwise the fallback would always fail
         with a 400.
         """
-        if not self._accepts_thinking_toggle():
+        if _thinking_support(self.model) != "optional":
             return {}
         return {"extra_body": {"thinking": {"type": "disabled"}}}
 
@@ -275,9 +272,15 @@ class ZhipuChatModel(ChatModelBase):
                 generator of ``ChatResponse`` objects when streaming is
                 enabled.
         """
-        if (
+        support = _thinking_support(model_name)
+        extra_body = generate_kwargs.get("extra_body") or {}
+        thinking = extra_body.get("thinking") or {}
+        if support == "required" and (
             self.parameters.thinking_enable is False
-            and not self._accepts_thinking_toggle()
+            or (
+                isinstance(thinking, dict)
+                and thinking.get("type") == "disabled"
+            )
         ):
             raise ValueError(
                 f"Model '{model_name}' always thinks and does not support "
@@ -310,12 +313,15 @@ class ZhipuChatModel(ChatModelBase):
 
         kwargs.update(generate_kwargs)
 
-        if self.parameters.thinking_enable is not None:
+        if support == "unsupported":
+            if "thinking" in extra_body:
+                kwargs["extra_body"] = extra_body.copy()
+                del kwargs["extra_body"]["thinking"]
+        elif self.parameters.thinking_enable is not None:
             # ``thinking`` is a top-level body field of the GLM API; the
             # OpenAI SDK forwards unknown body fields only through
             # ``extra_body``. An explicit ``extra_body`` from the caller is
             # merged rather than overwritten.
-            extra_body = kwargs.get("extra_body") or {}
             kwargs["extra_body"] = {
                 **extra_body,
                 "thinking": {
@@ -324,7 +330,7 @@ class ZhipuChatModel(ChatModelBase):
                         if self.parameters.thinking_enable
                         else "disabled"
                     ),
-                    **extra_body.get("thinking", {}),
+                    **thinking,
                 },
             }
 
