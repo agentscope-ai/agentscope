@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from pymongo.errors import CollectionInvalid, OperationFailure
 from utils import AnyString
 
+from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
+from agentscope.app.storage import EmbeddingModelConfig, KnowledgeBaseRecord
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
@@ -243,6 +245,8 @@ class _FakeMongoCollection:
         return self._list_documents(pipeline)
 
     def _vector_search(self, stage: dict[str, Any]) -> list[dict[str, Any]]:
+        if self._index_queryable is None:
+            return []
         query_vector = stage["queryVector"]
         top_k = stage["limit"]
         metadata_filter = stage.get("filter")
@@ -398,6 +402,83 @@ class _MongoDBStoreTestCase(IsolatedAsyncioTestCase):
         """Close the store and stop patches after each test."""
         await self._exit_stack.aclose()
         self._client_patcher.stop()
+
+
+class MongoDBKbCreationTest(_MongoDBStoreTestCase):
+    """Exercise collection ownership through the application manager."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.storage = AsyncMock()
+        self.storage.upsert_knowledge_base.side_effect = lambda _, rec: rec
+
+    async def _create_kb(self) -> KnowledgeBaseRecord:
+        manager = CollectionPerKbManager(self.storage, self.store)
+        config = EmbeddingModelConfig(
+            type="openai_credential",
+            credential_id="credential",
+            model="embedding",
+            dimensions=3,
+        )
+        return await manager.create_knowledge_base("user", "kb", "", config)
+
+    async def test_failed_create_then_retry(self) -> None:
+        db = self._fake_client["test-db"]
+        await db.create_collection("shared")
+        db.fail_next_index_creation = True
+        with self.assertRaisesRegex(RuntimeError, "createSearchIndexes"):
+            await self._create_kb()
+        self.assertEqual(await db.list_collection_names(), ["shared"])
+        self.storage.upsert_knowledge_base.assert_not_awaited()
+
+        record = await self._create_kb()
+        self.assertEqual(
+            await db.list_collection_names(),
+            ["shared", record.data.collection_name],
+        )
+        self.storage.upsert_knowledge_base.assert_awaited_once_with(
+            "user",
+            record,
+        )
+
+    async def test_concurrent_creator_keeps_its_collection(self) -> None:
+        db = self._fake_client["test-db"]
+        create = db.create_collection
+        doc = _make_record("Existing", [1.0, 0.0, 0.0], "doc")
+
+        async def competing_create(name: str, *, check_exists: bool) -> None:
+            await create(name)
+            await self.store.insert(name, [doc])
+            await create(name, check_exists=check_exists)
+
+        with patch.object(
+            db,
+            "create_collection",
+            side_effect=competing_create,
+        ):
+            with self.assertRaises(OperationFailure) as failure:
+                await self._create_kb()
+        self.assertEqual(failure.exception.code, 48)
+        [name] = await db.list_collection_names()
+        self.assertEqual(
+            await self.store.list_chunks(name, "doc"),
+            [doc.chunk],
+        )
+        self.storage.upsert_knowledge_base.assert_not_awaited()
+
+    async def test_cancelled_index_wait_releases_collection(self) -> None:
+        with patch.object(
+            self.store,
+            "_wait_for_index_ready",
+            side_effect=asyncio.CancelledError,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self._create_kb()
+        self.assertEqual(
+            await self._fake_client["test-db"].list_collection_names(),
+            [],
+        )
+        self.storage.upsert_knowledge_base.assert_not_awaited()
 
 
 class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
@@ -572,6 +653,34 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
                 expected,
             )
             checks.assert_awaited_once_with("vector_index")
+
+    async def test_index_deleted_during_embedding_is_rebuilt(self) -> None:
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        await kb.insert_document([record.chunk], record.document_id)
+        col = self._fake_client["test-db"]["kb-1"]
+
+        def embed(queries: list[str]) -> SimpleNamespace:
+            col._index_queryable = None
+            return SimpleNamespace(embeddings=[record.vector] * len(queries))
+
+        kb.embedding_model.side_effect = embed
+        with patch.object(
+            col,
+            "create_search_index",
+            wraps=col.create_search_index,
+        ) as create:
+            self.assertEqual(
+                await kb.search(["first", "second"]),
+                [
+                    VectorSearchResult(
+                        document_id=record.document_id,
+                        chunk=record.chunk,
+                        score=1.0,
+                    ),
+                ],
+            )
+            create.assert_awaited_once()
 
     async def test_knowledge_base_retries_missing_index(self) -> None:
         """A fresh handle repairs a missing index and keeps existing data."""
@@ -782,6 +891,7 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
             await self.store.ensure_collection("kb-1", 3)
             update.assert_not_awaited()
             create.assert_not_awaited()
+            col._index_queryable = repaired["queryable"]
             results = await self.store.search(
                 "kb-1",
                 query_vector=record.vector,

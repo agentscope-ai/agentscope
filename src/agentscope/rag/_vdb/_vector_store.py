@@ -162,6 +162,16 @@ class VectorStoreBase(ABC):
             size = dimensions() if callable(dimensions) else dimensions
             await self.create_collection(name, dimensions=size)
 
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> None:
+        """Allocate a fresh KB name before initializing its search index."""
+        if await self.has_collection(name):
+            raise ValueError(f"Collection {name!r} already exists.")
+        await self.create_collection(name, dimensions=dimensions)
+
     async def ensure_search_index(
         self,
         name: str,

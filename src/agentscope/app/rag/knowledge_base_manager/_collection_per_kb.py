@@ -14,6 +14,7 @@ dimension supported by their embedding model.
 The collection name is generated as ``kb_<uuid_hex>`` (no user id is
 encoded, since storage does the user-scoped authorisation).
 """
+import asyncio
 from typing import TYPE_CHECKING
 
 from ._base import KnowledgeBaseManagerBase
@@ -86,30 +87,34 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 collection_name="",
             ),
         )
-        record.data.collection_name = f"kb_{record.id}"
-
-        await self._vector_store.create_collection(
-            name=record.data.collection_name,
-            dimensions=embedding_model_config.dimensions,
+        collection = f"kb_{record.id}"
+        record.data.collection_name = collection
+        dimensions = embedding_model_config.dimensions
+        await self._vector_store.allocate_document_collection(
+            collection,
+            dimensions,
         )
+        try:
+            await self._vector_store.ensure_search_index(
+                collection,
+                dimensions,
+            )
+        except (Exception, asyncio.CancelledError):
+            await self._drop_orphan_collection(collection)
+            raise
+
         try:
             return await self._storage.upsert_knowledge_base(user_id, record)
         except Exception:
-            # Compensating delete must not shadow the original exception:
-            # if the delete itself raises, the caller would be misdirected
-            # to investigate the wrong error and the orphan collection
-            # would leave no trace.
-            try:
-                await self._vector_store.delete_collection(
-                    record.data.collection_name,
-                )
-            except Exception:  # noqa: BLE001 — best-effort cleanup
-                logger.exception(
-                    "Failed to drop orphan collection %r after "
-                    "upsert_knowledge_base failed; collection leaked.",
-                    record.data.collection_name,
-                )
+            await self._drop_orphan_collection(collection)
             raise
+
+    async def _drop_orphan_collection(self, collection: str) -> None:
+        """Release the unregistered collection and preserve the error."""
+        try:
+            await self._vector_store.delete_collection(collection)
+        except Exception:
+            logger.exception("Failed to drop orphan collection %r", collection)
 
     async def delete_knowledge_base(
         self,

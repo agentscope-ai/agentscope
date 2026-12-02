@@ -236,8 +236,8 @@ class KnowledgeBase:
             if not queries:
                 return []
 
-        await self.ensure_collection()
         response = await self._embedding_model(queries)
+        await self.ensure_collection()
 
         async def search_vector(
             vector: list[float],

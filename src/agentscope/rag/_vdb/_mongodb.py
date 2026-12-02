@@ -179,6 +179,14 @@ class MongoDBStore(VectorStoreBase):
                 if exc.code != 48:  # NamespaceExists
                     raise
 
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> None:
+        """Claim a new namespace, propagating a concurrent creator's error."""
+        await self._db().create_collection(name, check_exists=False)
+
     async def ensure_search_index(
         self,
         name: str,
