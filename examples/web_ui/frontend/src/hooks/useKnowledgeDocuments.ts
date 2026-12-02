@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type { KnowledgeDocumentView } from '@/api';
+import { useUploadContext } from '@/context/UploadContext';
 import { useDocumentStatusPolling } from '@/hooks/useDocumentStatusPolling';
 
 const emptyDocuments: KnowledgeDocumentView[] = [];
@@ -17,12 +18,17 @@ function mergeDocuments(list: KnowledgeDocumentView[], updates: KnowledgeDocumen
 
 /** Use the same server records for rendering and scheduling status requests. */
 export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
+	const { dismissDocument } = useUploadContext();
 	const [documents, setDocuments] = useState<KnowledgeDocumentView[] | null>(null);
 	// Async list and status responses both merge into the latest snapshot.
 	const latest = useRef(emptyDocuments);
+	// An in-flight list or status response can predate a successful DELETE.
+	const deletedIds = useRef(new Set<string>());
 	const publish = useCallback((rows: KnowledgeDocumentView[]) => {
-		latest.current = rows;
-		setDocuments(rows);
+		latest.current = deletedIds.current.size
+			? rows.filter((doc) => !deletedIds.current.has(doc.id))
+			: rows;
+		setDocuments(latest.current);
 	}, []);
 	const applyStatuses = useCallback(
 		(items: KnowledgeDocumentView[]) => publish(mergeDocuments(latest.current, items)),
@@ -73,5 +79,17 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 		void refetch();
 	}, [refetch]);
 
-	return { documents, loading, error, refetch, applyStatuses };
+	const deleteDocument = useCallback(
+		async (id: string) => {
+			if (!knowledgeBaseId) return;
+			await knowledgeBaseApi.deleteDocument(knowledgeBaseId, id);
+			deletedIds.current.add(id);
+			dismissDocument(knowledgeBaseId, id);
+			publish(latest.current);
+			await refetch();
+		},
+		[knowledgeBaseId, dismissDocument, publish, refetch],
+	);
+
+	return { documents, loading, error, refetch, applyStatuses, deleteDocument };
 }

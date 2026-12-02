@@ -267,6 +267,11 @@ class KnowledgeBaseManagerBase(ABC):
         return False
 
     @property
+    def _metadata_delete_completes_manager(self) -> bool:
+        """Whether the metadata transaction is the manager's final action."""
+        return False
+
+    @property
     def supports_hosted_delete_recovery(self) -> bool:
         """Whether an interrupted companion delete can be retried."""
         return (
@@ -327,11 +332,13 @@ class KnowledgeBaseManagerBase(ABC):
                     user_id,
                     knowledge_base_id,
                 )
+            # Storage persists this receipt only when it deletes the KB row.
             receipt = KnowledgeBaseCleanup(
                 record=record,
                 blob_uris=blob_uris,
                 uses_manager_store=store is self._vector_store,
                 companion_pending=companion_pending,
+                manager_completed=self._metadata_delete_completes_manager,
             )
             with self._storage.retain_knowledge_cleanup(receipt):
                 if not await self.delete_knowledge_base(
@@ -339,9 +346,12 @@ class KnowledgeBaseManagerBase(ABC):
                     knowledge_base_id,
                 ):
                     return False
-            receipt = receipt.model_copy(update={"manager_completed": True})
-            if not await self._storage.update_knowledge_cleanup(receipt):
-                raise KnowledgeDeletionUnconfirmedError
+            if not receipt.manager_completed:
+                receipt = receipt.model_copy(
+                    update={"manager_completed": True},
+                )
+                if not await self._storage.update_knowledge_cleanup(receipt):
+                    raise KnowledgeDeletionUnconfirmedError
         name = record.data.version_collection_name
         if receipt.companion_pending and name:
             if await store.has_collection(name):

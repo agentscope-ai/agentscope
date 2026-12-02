@@ -280,7 +280,7 @@ export function KnowledgeDocumentsPanel({
 	const [detailTarget, setDetailTarget] = useState<KnowledgeDocumentView | null>(null);
 
 	const { enqueue, cancel, dismiss, tasksForKb, clearFinishedForKb } = useUploadContext();
-	const { documents, loading, refetch, applyStatuses } = documentState;
+	const { documents, loading, refetch, applyStatuses, deleteDocument } = documentState;
 	const tasks = tasksForKb(knowledgeBaseId);
 	const { mediaTypes, extensions } = useKnowledgeSupportedContentTypes();
 
@@ -381,12 +381,11 @@ export function KnowledgeDocumentsPanel({
 	const handleDelete = useCallback(async () => {
 		if (!deleteTarget) return;
 		try {
-			await knowledgeBaseApi.deleteDocument(knowledgeBaseId, deleteTarget.id);
-			await refetch();
+			await deleteDocument(deleteTarget.id);
 		} catch {
 			toast.error(t('knowledge.document.deleteError'));
 		}
-	}, [deleteTarget, knowledgeBaseId, refetch, t]);
+	}, [deleteTarget, deleteDocument, t]);
 
 	const handleRetry = async (doc: KnowledgeDocumentView) => {
 		try {

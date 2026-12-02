@@ -2704,7 +2704,61 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             "_manager",
             manager,
         ):
-            await self._check_blob_cleanup_retry()
+            with patch.object(
+                self._storage,
+                "update_knowledge_cleanup",
+                side_effect=AssertionError("Unexpected separate confirmation"),
+            ):
+                await self._check_blob_cleanup_retry()
+
+    async def test_builtin_delete_recovers_after_lost_commit_reply(
+        self,
+    ) -> None:
+        """Retry blob cleanup after the metadata delete committed."""
+        owner, kb = "user-1", self._knowledge_base_id
+        doc = await self._publish_two_chunks()
+        row = await self._storage.get_knowledge_base(owner, kb)
+        document = await self._storage.get_knowledge_document(owner, kb, doc)
+        uri = document.data.blob_uri
+        store = self._manager._vector_store
+        native = CollectionPerKbManager(self._storage, store)
+        delete = self._storage.delete_knowledge_base
+
+        async def lose_reply(user: str, target: str) -> bool:
+            self.assertTrue(await delete(user, target))
+            raise OSError("lost commit reply")
+
+        with patch.object(self._service, "_manager", native), patch.object(
+            self._storage,
+            "delete_knowledge_base",
+            lose_reply,
+        ), self.assertRaisesRegex(OSError, "lost commit reply"):
+            await self._service.delete_knowledge_base(owner, kb)
+        receipt = await self._storage.get_knowledge_cleanup(owner, kb)
+        blobs = self._service._blob_store
+        self.assertEqual(
+            (
+                await self._storage.get_knowledge_base(owner, kb),
+                await store.has_collection(row.data.collection_name),
+                await store.has_collection(row.data.version_collection_name),
+                receipt.manager_completed,
+                receipt.blob_uris,
+                await blobs.exists(uri),
+            ),
+            (None, False, False, True, [uri], True),
+        )
+        with patch.object(self, "_manager", native):
+            await self._fresh_deletion_service().delete_knowledge_base(
+                owner,
+                kb,
+            )
+        self.assertEqual(
+            (
+                await blobs.exists(uri),
+                await self._storage.get_knowledge_cleanup(owner, kb),
+            ),
+            (False, None),
+        )
 
     async def _check_blob_cleanup_retry(self) -> None:
         owner, kb = "user-1", self._knowledge_base_id

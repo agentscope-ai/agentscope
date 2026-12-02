@@ -115,8 +115,13 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
     @property
     def deletes_private_collection(self) -> bool:
         """The built-in delete resumes cleanup of both collection addresses."""
+        return self._metadata_delete_completes_manager
+
+    @property
+    def _metadata_delete_completes_manager(self) -> bool:
+        """A delete override may still have external cleanup after commit."""
         return (
-            type(self).delete_knowledge_base
+            getattr(self.delete_knowledge_base, "__func__", None)
             is CollectionPerKbManager.delete_knowledge_base
         )
 
