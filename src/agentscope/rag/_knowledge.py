@@ -168,10 +168,8 @@ class KnowledgeBase:
         the instance after the first success, so subsequent calls are
         a single ``if`` check.
 
-        Looks up the collection via
-        :meth:`VectorStoreBase.has_collection` and creates it with the
-        embedding model's :attr:`~EmbeddingModelBase.dimensions` when
-        absent.
+        Delegates collection and index setup to the vector store, using
+        the embedding model's :attr:`~EmbeddingModelBase.dimensions`.
 
         Raises whatever the backend raises if the collection exists at
         an incompatible dimension (the backend is the authority on
@@ -183,11 +181,10 @@ class KnowledgeBase:
             # Another caller may have initialized while we waited for I/O.
             if self._collection_ready:
                 return
-            if not await self._vector_store.has_collection(self._collection):
-                await self._vector_store.create_collection(
-                    self._collection,
-                    dimensions=self._embedding_model.dimensions,
-                )
+            await self._vector_store.ensure_collection(
+                self._collection,
+                dimensions=self._embedding_model.dimensions,
+            )
             self._collection_ready = True
 
     # ------------------------------------------------------------------

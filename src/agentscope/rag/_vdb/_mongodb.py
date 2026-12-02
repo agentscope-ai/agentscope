@@ -144,10 +144,12 @@ class MongoDBStore(VectorStoreBase):
         """Return a collection handle inside the configured database."""
         return self._db()[collection]
 
-    async def create_collection(self, name: str, dimensions: int) -> None:
-        """Create a new MongoDB collection with a vector search index.
+    async def ensure_collection(self, name: str, dimensions: int) -> None:
+        """Check the vector index even when the collection exists."""
+        await self.create_collection(name, dimensions)
 
-        No-op if the collection already exists.
+    async def create_collection(self, name: str, dimensions: int) -> None:
+        """Create any missing collection or index and wait until queryable.
 
         Args:
             name (`str`):
@@ -155,13 +157,36 @@ class MongoDBStore(VectorStoreBase):
             dimensions (`int`):
                 The fixed vector dimensionality for this collection.
         """
-        if await self.has_collection(name):
+        from pymongo.errors import OperationFailure
+
+        if not await self.has_collection(name):
+            try:
+                await self._db().create_collection(name, check_exists=False)
+            except OperationFailure as exc:
+                if exc.code != 48:  # NamespaceExists
+                    raise
+
+        col = self._col(name)
+        index = await self._get_vector_index(col)
+        if index is None:
+            try:
+                await self._create_vector_index(col, dimensions)
+            except OperationFailure as exc:
+                if exc.code != 68:  # IndexAlreadyExists
+                    raise
+        elif index.get("queryable"):
             return
 
-        from pymongo.operations import SearchIndexModel
+        await self._wait_for_index_ready(col, name)
 
-        await self._db().create_collection(name)
-        col = self._col(name)
+    async def _get_vector_index(self, col: Any) -> dict | None:
+        """Return the named search index, or None if it is missing."""
+        cursor = await col.list_search_indexes(self._index_name)
+        return await anext(cursor, None)
+
+    async def _create_vector_index(self, col: Any, dimensions: int) -> None:
+        """Submit the configured vector search index for creation."""
+        from pymongo.operations import SearchIndexModel
 
         fields: list[dict[str, Any]] = [
             {
@@ -181,16 +206,7 @@ class MongoDBStore(VectorStoreBase):
             name=self._index_name,
             type="vectorSearch",
         )
-        try:
-            await col.create_search_index(model)
-            await self._wait_for_index_ready(col, name)
-        except BaseException:
-            # Leave no half-initialized collection behind. Otherwise
-            # ``has_collection`` would report it as ready and every later
-            # attempt would skip index creation, making searches wait for
-            # an index that will never become queryable.
-            await col.drop()
-            raise
+        await col.create_search_index(model)
 
     async def delete_collection(self, name: str) -> None:
         """Delete a collection and all its data.
@@ -236,12 +252,15 @@ class MongoDBStore(VectorStoreBase):
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            async for index in await collection.list_search_indexes(
-                self._index_name,
-            ):
+            index = await self._get_vector_index(collection)
+            if index is not None:
                 if index.get("queryable"):
                     return
-                break
+                if index.get("status") == "FAILED":
+                    raise RuntimeError(
+                        f"Vector search index {self._index_name!r} on "
+                        f"collection {collection_name!r} failed to build",
+                    )
             await asyncio.sleep(0.5)
 
         raise TimeoutError(

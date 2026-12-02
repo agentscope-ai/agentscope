@@ -142,6 +142,11 @@ class VectorStoreBase(ABC):
     # Collection management
     # ------------------------------------------------------------------
 
+    async def ensure_collection(self, name: str, dimensions: int) -> None:
+        """Prepare a collection for use, creating it if necessary."""
+        if not await self.has_collection(name):
+            await self.create_collection(name, dimensions=dimensions)
+
     @abstractmethod
     async def create_collection(
         self,

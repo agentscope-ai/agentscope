@@ -3,6 +3,7 @@
 """Unit tests for the MongoDBStore class (mocked pymongo backend)."""
 from __future__ import annotations
 
+import asyncio
 import math
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
@@ -10,11 +11,13 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from pymongo.errors import CollectionInvalid, OperationFailure
 from utils import AnyString
 
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
+    KnowledgeBase,
     MongoDBStore,
     VectorRecord,
     VectorSearchResult,
@@ -147,7 +150,7 @@ class _FakeMongoCollection:
         self._database = database
         self._name = name
         self._docs: dict[str, dict[str, Any]] = {}
-        self._index_queryable = False
+        self._index_queryable: bool | None = None
 
     def find(
         self,
@@ -199,6 +202,8 @@ class _FakeMongoCollection:
 
     async def list_search_indexes(self, name: str) -> _FakeAsyncIterator:
         del name
+        if self._index_queryable is None:
+            return _FakeAsyncIterator([])
         return _FakeAsyncIterator([{"queryable": self._index_queryable}])
 
     async def aggregate(
@@ -317,7 +322,16 @@ class _FakeMongoDatabase:
     async def list_collection_names(self) -> list[str]:
         return list(self._collections.keys())
 
-    async def create_collection(self, name: str) -> _FakeMongoCollection:
+    async def create_collection(
+        self,
+        name: str,
+        *,
+        check_exists: bool = True,
+    ) -> _FakeMongoCollection:
+        if name in self._collections:
+            if check_exists:
+                raise CollectionInvalid("collection already exists")
+            raise OperationFailure("namespace exists", code=48)
         collection = _FakeMongoCollection(self, name)
         self._collections[name] = collection
         return collection
@@ -380,25 +394,127 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         await self.store.delete_collection("kb-1")
         self.assertEqual(await self.store.has_collection("kb-1"), False)
 
-    async def test_failed_index_creation_rolls_back_collection(self) -> None:
-        """A failed index creation must not leave a collection behind."""
+    async def test_knowledge_base_retries_missing_index(self) -> None:
+        """A fresh handle repairs a missing index and keeps existing data."""
         database = self._fake_client["test-db"]
         database.fail_next_index_creation = True
+        kb = KnowledgeBase(
+            name="kb",
+            description="",
+            embedding_model=Mock(dimensions=3),
+            vector_store=self.store,
+            collection="kb-1",
+        )
 
         with self.assertRaisesRegex(
             RuntimeError,
             "simulated createSearchIndexes failure",
         ):
             await self.store.create_collection("kb-1", dimensions=3)
-        self.assertFalse(await self.store.has_collection("kb-1"))
-
-        # A retry starts from the clean state and creates a usable index.
-        await self.store.create_collection("kb-1", dimensions=3)
         self.assertTrue(await self.store.has_collection("kb-1"))
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        await self.store.insert("kb-1", [record])
+        await kb.ensure_collection()
         self.assertEqual(
-            await self.store.search("kb-1", query_vector=[1.0, 0.0, 0.0]),
-            [],
+            await self.store.search("kb-1", query_vector=record.vector),
+            [
+                VectorSearchResult(
+                    document_id="doc-1",
+                    chunk=record.chunk,
+                    score=1.0,
+                ),
+            ],
         )
+
+    async def test_timeout_resumes_building_index(self) -> None:
+        """A retry waits for the original build without resubmitting it."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        col._index_queryable = False
+
+        async def finish_build(_delay: float) -> None:
+            col._index_queryable = True
+
+        with patch.object(col, "create_search_index") as create_index:
+            with patch.object(
+                self.store,
+                "_wait_for_index_ready",
+                side_effect=TimeoutError("deadline expired"),
+            ):
+                with self.assertRaisesRegex(TimeoutError, "deadline expired"):
+                    await self.store.create_collection("kb-1", dimensions=3)
+            self.assertTrue(await self.store.has_collection("kb-1"))
+            with patch.object(asyncio, "sleep", side_effect=finish_build):
+                await self.store.create_collection("kb-1", dimensions=3)
+            self.assertTrue(col._index_queryable)
+            create_index.assert_not_awaited()
+
+    async def test_cancelled_wait_keeps_concurrent_write(self) -> None:
+        """Cancelling initialization preserves another store's write."""
+        polling = asyncio.Event()
+
+        async def wait_for_index(*_args: object) -> None:
+            polling.set()
+            await asyncio.Future()
+
+        writer = MongoDBStore(uri="mongodb://mock", database="test-db")
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        with patch.object(
+            self.store,
+            "_wait_for_index_ready",
+            side_effect=wait_for_index,
+        ):
+            task = asyncio.create_task(self.store.create_collection("kb-1", 3))
+            try:
+                await asyncio.wait_for(polling.wait(), timeout=2)
+                await writer.create_collection("kb-1", dimensions=3)
+                await writer.insert("kb-1", [record])
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertTrue(await writer.has_collection("kb-1"))
+        self.assertEqual(
+            await writer.list_chunks("kb-1", "doc-1"),
+            [record.chunk],
+        )
+
+    async def test_concurrent_creator_wins_both_races(self) -> None:
+        """Setup accepts an index created after the initial lookups."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        snapshots = [
+            _FakeAsyncIterator([]),
+            _FakeAsyncIterator([{"queryable": True}]),
+        ]
+        with (
+            patch.object(self.store, "has_collection", return_value=False),
+            patch.object(col, "list_search_indexes", side_effect=snapshots),
+            patch.object(
+                col,
+                "create_search_index",
+                side_effect=OperationFailure("index already exists", code=68),
+            ) as create_index,
+        ):
+            await self.store.create_collection("kb-1", dimensions=3)
+        create_index.assert_awaited_once()
+        self.assertIs(self._fake_client["test-db"]["kb-1"], col)
+
+    async def test_failed_build_reports_index_and_keeps_collection(
+        self,
+    ) -> None:
+        """A terminal index failure is reported without waiting or dropping."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        failed = {"status": "FAILED", "queryable": False}
+        with patch.object(
+            col,
+            "list_search_indexes",
+            side_effect=lambda _name: _FakeAsyncIterator([failed]),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "'vector_index' on collection 'kb-1' failed to build",
+            ):
+                await self.store.create_collection("kb-1", dimensions=3)
+        self.assertTrue(await self.store.has_collection("kb-1"))
 
     async def test_insert_and_search(self) -> None:
         """Inserted records are searchable, ordered by similarity."""
