@@ -748,7 +748,9 @@ class GeminiChatModel(ChatModelBase):
                 )
 
                 # Update the response ID if exists
-                response_id = getattr(chunk, "response_id", None) or response_id
+                response_id = (
+                    getattr(chunk, "response_id", None) or response_id
+                )
                 delta_res.id = response_id
 
                 if self.raise_on_content_filter:
@@ -790,7 +792,9 @@ class GeminiChatModel(ChatModelBase):
                                     part.thought_signature,
                                 ).decode("utf-8")
                             else:
-                                call_id = part.function_call.id or _generate_id()
+                                call_id = (
+                                    part.function_call.id or _generate_id()
+                                )
 
                             delta_res.append_tool_call(
                                 block_id=call_id,
@@ -801,7 +805,10 @@ class GeminiChatModel(ChatModelBase):
                                 ),
                             )
 
-                usage = self._extract_usage(chunk.usage_metadata, start_datetime)
+                usage = self._extract_usage(
+                    chunk.usage_metadata,
+                    start_datetime,
+                )
 
                 if delta_res.content or usage:
                     has_output = has_output or bool(delta_res.content)
