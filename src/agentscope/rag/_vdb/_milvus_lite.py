@@ -470,8 +470,6 @@ class MilvusLiteStore(VectorStoreBase):
             for hit in hits
         ]
 
-    search_excluding = search
-
     # ------------------------------------------------------------------
     # Document listing
     # ------------------------------------------------------------------

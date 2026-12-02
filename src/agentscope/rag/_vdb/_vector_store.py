@@ -868,12 +868,31 @@ class VectorStoreBase(ABC):
         self,
         collection: str,
         query_vector: list[float],
-        top_k: int,
-        metadata_filter: dict[str, Any] | None,
+        top_k: int = 5,
+        metadata_filter: dict[str, Any] | None = None,
         *,
-        exclude_document_ids: set[str],
+        exclude_document_ids: set[str] | None = None,
     ) -> list[VectorSearchResult]:
-        """Find the top eligible hits with legacy vector-store interfaces."""
+        """Refill using the same search implementation as the first page."""
+        search: Callable[
+            ...,
+            Awaitable[list[VectorSearchResult]],
+        ] = self.search
+        if not exclude_document_ids or (
+            "exclude_document_ids" in signature(search).parameters
+        ):
+            options = (
+                {"exclude_document_ids": exclude_document_ids}
+                if exclude_document_ids
+                else {}
+            )
+            return await search(
+                collection=collection,
+                query_vector=query_vector,
+                top_k=top_k,
+                metadata_filter=metadata_filter,
+                **options,
+            )
         visible, _ = await self._search_excluding_window(
             collection,
             query_vector,
@@ -895,10 +914,10 @@ class VectorStoreBase(ABC):
 
         async def read(limit: int) -> list[VectorSearchResult]:
             return await self.search(
-                collection,
-                query_vector,
-                limit,
-                metadata_filter,
+                collection=collection,
+                query_vector=query_vector,
+                top_k=limit,
+                metadata_filter=metadata_filter,
             )
 
         return await _eligible_window(

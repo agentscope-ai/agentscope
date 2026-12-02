@@ -1275,7 +1275,8 @@ class StorageBase(ABC):
 
     def defers_companion_cleanup(self, owner: str, kb: str) -> bool:
         """Whether a hosted caller owns companion cleanup for this delete."""
-        return self._cleanup_for_delete(owner, kb) is not None
+        receipt = self._cleanup_for_delete(owner, kb)
+        return receipt is not None and receipt.companion_pending
 
     @staticmethod
     @contextmanager

@@ -945,8 +945,6 @@ class MongoDBStore(VectorStoreBase):
             )
         return results
 
-    search_excluding = search
-
     async def _exact_search_excluding(
         self,
         collection: str,

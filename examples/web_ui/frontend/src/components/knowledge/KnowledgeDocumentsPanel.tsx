@@ -8,7 +8,7 @@ import {
 	Trash2,
 	X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 
@@ -280,7 +280,7 @@ export function KnowledgeDocumentsPanel({
 	const [detailTarget, setDetailTarget] = useState<KnowledgeDocumentView | null>(null);
 
 	const { enqueue, cancel, dismiss, tasksForKb, clearFinishedForKb } = useUploadContext();
-	const { documents, loading, refetch, statuses, setStatus } = documentState;
+	const { documents, loading, refetch, applyStatuses } = documentState;
 	const tasks = tasksForKb(knowledgeBaseId);
 	const { mediaTypes, extensions } = useKnowledgeSupportedContentTypes();
 
@@ -300,34 +300,7 @@ export function KnowledgeDocumentsPanel({
 		[extensions, mediaTypes],
 	);
 
-	// Refetch the canonical list whenever a polled doc reaches a
-	// terminal state — this is the single hook that pulls in the worker's
-	// final `chunk_count` and any updates to `error`.
-	const terminalIdsKey = useMemo(() => {
-		const ids: string[] = [];
-		for (const id of Object.keys(statuses)) {
-			const s = statuses[id];
-			if (s.status === 'ready' || s.status === 'error') ids.push(id);
-		}
-		return ids.join(',');
-	}, [statuses]);
-	const lastRefetchedKey = useRef('');
-	useEffect(() => {
-		if (!terminalIdsKey) return;
-		if (terminalIdsKey === lastRefetchedKey.current) return;
-		lastRefetchedKey.current = terminalIdsKey;
-		void refetch();
-	}, [terminalIdsKey, refetch]);
-
-	// Merge tasks + documents into a single ordered row list, uploads
-	// first — they're the rows the user just acted on.
-	//
-	// Every task keeps its row for its whole life: it renders from
-	// local state until the server list catches up, then hands over to
-	// the document record. Rendering a task only once its document is
-	// listed would make a freshly uploaded file disappear between the
-	// upload response and the next list refresh — which only happens
-	// when indexing finishes.
+	// Keep local uploads first until their server document arrives.
 	const rows: Row[] = useMemo(() => {
 		const unclaimed = new Map(documents?.map((doc) => [doc.id, doc]));
 		const taskRows: Row[] = tasks.map((task) => {
@@ -418,8 +391,7 @@ export function KnowledgeDocumentsPanel({
 	const handleRetry = async (doc: KnowledgeDocumentView) => {
 		try {
 			const pending = await knowledgeBaseApi.retryDocument(knowledgeBaseId, doc.id);
-			lastRefetchedKey.current = '';
-			setStatus(pending);
+			applyStatuses([pending]);
 		} catch {
 			// The API client displays the error. Refresh after competing retries.
 		}

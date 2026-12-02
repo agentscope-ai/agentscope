@@ -290,8 +290,7 @@ class KnowledgeBaseManagerBase(ABC):
         blob_uris: list[str],
     ) -> bool | KnowledgeBaseCleanup:
         """Let the manager finish deletion before dropping the companion."""
-        if self.deletes_private_collection:
-            return await self.delete_knowledge_base(user_id, knowledge_base_id)
+        store = self._vector_store
         record = await self.get_knowledge_base(user_id, knowledge_base_id)
         if record is None:
             receipt = await self._storage.get_knowledge_cleanup(
@@ -303,8 +302,7 @@ class KnowledgeBaseManagerBase(ABC):
             if not receipt.manager_completed:
                 raise KnowledgeDeletionUnconfirmedError
             record = receipt.record
-            store = self._vector_store
-            if not receipt.uses_manager_store:
+            if receipt.companion_pending and not receipt.uses_manager_store:
                 with self._storage.resolving_knowledge_cleanup(
                     knowledge_base_id,
                 ):
@@ -313,19 +311,27 @@ class KnowledgeBaseManagerBase(ABC):
                         knowledge_base_id,
                     )
         else:
-            if not record.data.version_collection_name:
+            companion_pending = (
+                bool(record.data.version_collection_name)
+                and not self.deletes_private_collection
+            )
+            if not companion_pending and not (
+                blob_uris and self._storage.supports_knowledge_cleanup
+            ):
                 return await self.delete_knowledge_base(
                     user_id,
                     knowledge_base_id,
                 )
-            store = await self._companion_store_for_delete(
-                user_id,
-                knowledge_base_id,
-            )
+            if companion_pending:
+                store = await self._companion_store_for_delete(
+                    user_id,
+                    knowledge_base_id,
+                )
             receipt = KnowledgeBaseCleanup(
                 record=record,
                 blob_uris=blob_uris,
                 uses_manager_store=store is self._vector_store,
+                companion_pending=companion_pending,
             )
             with self._storage.retain_knowledge_cleanup(receipt):
                 if not await self.delete_knowledge_base(
@@ -337,8 +343,12 @@ class KnowledgeBaseManagerBase(ABC):
             if not await self._storage.update_knowledge_cleanup(receipt):
                 raise KnowledgeDeletionUnconfirmedError
         name = record.data.version_collection_name
-        if name and await store.has_collection(name):
-            await store.delete_collection(name)
+        if receipt.companion_pending and name:
+            if await store.has_collection(name):
+                await store.delete_collection(name)
+            receipt = receipt.model_copy(update={"companion_pending": False})
+            if not await self._storage.update_knowledge_cleanup(receipt):
+                raise KnowledgeDeletionUnconfirmedError
         return receipt
 
     @abstractmethod

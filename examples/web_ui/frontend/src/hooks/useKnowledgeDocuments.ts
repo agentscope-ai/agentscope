@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type { KnowledgeDocumentView } from '@/api';
@@ -6,44 +6,47 @@ import { useDocumentStatusPolling } from '@/hooks/useDocumentStatusPolling';
 
 const emptyDocuments: KnowledgeDocumentView[] = [];
 
-/**
- * Owns the document list for a single knowledge base.
- *
- * Re-fetches on mount, when `knowledgeBaseId` changes, and via the
- * caller-driven `refetch`. In-flight uploads render from the upload
- * provider until their record shows up here, so the only refetch the
- * panel owes is the one after a polling tick lifts a row to a terminal
- * state — that is what makes `chunk_count` reflect the worker's final
- * commit.
- */
+function mergeDocuments(list: KnowledgeDocumentView[], updates: KnowledgeDocumentView[]) {
+	const rows = new Map(list.map((row) => [row.id, row]));
+	for (const row of updates) {
+		const previous = rows.get(row.id);
+		if (!previous || row.updated_at >= previous.updated_at) rows.set(row.id, row);
+	}
+	return Array.from(rows.values());
+}
+
+/** Use the same server records for rendering and scheduling status requests. */
 export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
-	const [listed, setDocuments] = useState<KnowledgeDocumentView[] | null>(null);
-	const { statuses, setStatus } = useDocumentStatusPolling({
-		knowledgeBaseId,
-		documents: listed ?? emptyDocuments,
-	});
-	const documents = useMemo(
-		() =>
-			listed?.map((doc) => {
-				const polled = statuses[doc.id];
-				return polled && polled.updated_at > doc.updated_at ? polled : doc;
-			}) ?? null,
-		[listed, statuses],
+	const [documents, setDocuments] = useState<KnowledgeDocumentView[] | null>(null);
+	// Async list and status responses both merge into the latest snapshot.
+	const latest = useRef(emptyDocuments);
+	const publish = useCallback((rows: KnowledgeDocumentView[]) => {
+		latest.current = rows;
+		setDocuments(rows);
+	}, []);
+	const applyStatuses = useCallback(
+		(items: KnowledgeDocumentView[]) => publish(mergeDocuments(latest.current, items)),
+		[publish],
 	);
+	useDocumentStatusPolling({
+		knowledgeBaseId,
+		documents: documents ?? emptyDocuments,
+		onStatuses: applyStatuses,
+	});
 	// Starts true when there is something to fetch, so the first render
 	// already says "loading" instead of "no documents".
 	const [loading, setLoading] = useState(knowledgeBaseId !== null);
 	const [error, setError] = useState<Error | null>(null);
-	// Discards stale responses if the user switches KBs mid-flight.
 	const requestSeq = useRef(0);
 
 	const refetch = useCallback(async () => {
+		const seq = ++requestSeq.current;
 		if (!knowledgeBaseId) {
-			setDocuments([]);
+			publish([]);
 			setLoading(false);
 			return;
 		}
-		const seq = ++requestSeq.current;
+		const knownAtStart = new Set(latest.current.map((doc) => doc.id));
 		setLoading(true);
 		setError(null);
 		try {
@@ -52,18 +55,23 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 			// the paginated endpoint.
 			const list = await knowledgeBaseApi.listAllDocuments(knowledgeBaseId);
 			if (seq !== requestSeq.current) return;
-			setDocuments(list);
+			const listed = new Set(list.map((doc) => doc.id));
+			// Drop deleted rows and keep uploads discovered while fetching pages.
+			const retained = latest.current.filter(
+				(doc) => listed.has(doc.id) || !knownAtStart.has(doc.id),
+			);
+			publish(mergeDocuments(list, retained));
 		} catch (e) {
 			if (seq !== requestSeq.current) return;
 			setError(e as Error);
 		} finally {
 			if (seq === requestSeq.current) setLoading(false);
 		}
-	}, [knowledgeBaseId]);
+	}, [knowledgeBaseId, publish]);
 
 	useEffect(() => {
 		void refetch();
 	}, [refetch]);
 
-	return { documents, loading, error, refetch, statuses, setStatus };
+	return { documents, loading, error, refetch, applyStatuses };
 }

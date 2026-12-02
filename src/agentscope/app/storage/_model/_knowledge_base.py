@@ -187,3 +187,4 @@ class KnowledgeBaseCleanup(BaseModel):
     blob_uris: list[str]
     uses_manager_store: bool
     manager_completed: bool = False
+    companion_pending: bool = True

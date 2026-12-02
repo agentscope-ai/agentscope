@@ -2189,6 +2189,69 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         """Page, search and catalog reads must not resurrect either slot."""
         await self._check_reads_racing_deletion()
 
+    async def test_mongo_refill_preserves_custom_search(self) -> None:
+        """A partial rebuild preserves the store's selection and scores."""
+
+        class RankedStore(MongoDBStore):
+            """Select ranked matches using the original search signature."""
+
+            async def search(
+                self,
+                collection: str,
+                query_vector: list[float],
+                top_k: int = 5,
+                metadata_filter: dict | None = None,
+            ) -> list:
+                hits = await super().search(
+                    collection,
+                    query_vector,
+                    10,
+                    metadata_filter,
+                )
+                scores = {"first": 2.0, "second": 1.0}
+                ranked = [
+                    h.model_copy(
+                        update={"score": scores[h.chunk.content.text]},
+                    )
+                    for h in hits
+                    if h.chunk.content.text in scores
+                ]
+                return sorted(ranked, key=lambda h: -h.score)[:top_k]
+
+        owner, kb = "user-1", self._knowledge_base_id
+        store = RankedStore("mongodb://mock", "test-db")
+        store._client = _FakeMongoClient("test-db")
+        self._manager._vector_store = store
+        worker = self.make_worker()
+        docs = {}
+        for word in ("second", "first", "other"):
+            doc = await self._service.register_document(
+                owner,
+                kb,
+                f"{word}.txt",
+                BytesIO(word.encode()),
+                len(word),
+            )
+            docs[word] = doc.id
+            await worker.process(owner, kb, doc.id)
+        expected = [(docs["first"], 2.0), (docs["second"], 1.0)]
+
+        async def ranked_hits() -> list:
+            hits = await self._service.search(owner, kb, "query", 3)
+            return [(hit.document_id, hit.score) for hit in hits]
+
+        self.assertEqual(await ranked_hits(), expected)
+        await self._service.update_knowledge_base(
+            owner,
+            kb,
+            chunker_config=ChunkerConfig(
+                type="approx_token",
+                parameters={"chunk_size": 64, "overlap": 0},
+            ),
+        )
+        await worker.process(owner, kb, docs["first"])
+        self.assertEqual(await ranked_hits(), expected)
+
     @skipUnless(find_spec("pymongo"), "pymongo is required")
     async def test_mongodb_search_racing_kb_deletion(self) -> None:
         """Read the published companion across a concurrent primary drop."""
@@ -2623,6 +2686,74 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 list(Path(self._temporary_directory.name).rglob(doc_id)),
             ),
             ([None], [row.data.collection_name, name, name], None, False, []),
+        )
+
+    async def test_retry_blob_cleanup_after_rebuild(self) -> None:
+        """A fresh service finishes the files after custom manager cleanup."""
+        await self._publish_two_chunks()
+        await self._check_blob_cleanup_retry()
+
+    async def test_retry_blob_cleanup_with_builtin_manager(self) -> None:
+        """A KB with ordinary uploads also retains its original files' URIs."""
+        manager = CollectionPerKbManager(
+            self._storage,
+            self._manager._vector_store,
+        )
+        with patch.object(self._service, "_manager", manager), patch.object(
+            self,
+            "_manager",
+            manager,
+        ):
+            await self._check_blob_cleanup_retry()
+
+    async def _check_blob_cleanup_retry(self) -> None:
+        owner, kb = "user-1", self._knowledge_base_id
+        blobs = self._service._blob_store
+        for word in ("one", "two"):
+            await self._service.register_document(
+                owner,
+                kb,
+                f"{word}.txt",
+                BytesIO(word.encode()),
+                len(word),
+            )
+        docs = await self._storage.list_knowledge_documents(owner, kb)
+        uris = [d.data.blob_uri for d in docs]
+        failed = uris[-1]
+        delete = blobs.delete
+
+        async def fail_last(uri: str) -> None:
+            if uri == failed:
+                raise OSError("blob storage unavailable")
+            await delete(uri)
+
+        with patch.object(blobs, "delete", fail_last), self.assertRaises(
+            HTTPException,
+        ) as transient:
+            await self._service.delete_knowledge_base(owner, kb)
+        receipt = await self._storage.get_knowledge_cleanup(owner, kb)
+        self.assertEqual(
+            (
+                transient.exception.status_code,
+                set(receipt.blob_uris),
+                receipt.companion_pending,
+                [uri for uri in uris if await blobs.exists(uri)],
+            ),
+            (503, set(uris), False, [failed]),
+        )
+        retry = self._fresh_deletion_service()
+        with patch.object(
+            self._manager._vector_store,
+            "has_collection",
+            side_effect=AssertionError("Vector cleanup already finished"),
+        ):
+            await retry.delete_knowledge_base(owner, kb)
+        self.assertEqual(
+            (
+                await self._storage.get_knowledge_cleanup(owner, kb),
+                [uri for uri in uris if await blobs.exists(uri)],
+            ),
+            (None, []),
         )
 
     async def test_rebuild_needs_a_recoverable_companion_delete(self) -> None:

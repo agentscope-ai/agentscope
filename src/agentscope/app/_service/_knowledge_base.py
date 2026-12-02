@@ -689,14 +689,22 @@ class KnowledgeBaseService:
                 detail=f"Knowledge base {knowledge_base_id!r} not found.",
             )
         if isinstance(deleted, KnowledgeBaseCleanup):
-            blob_uris = deleted.blob_uris
-        for uri in blob_uris:
-            await self._delete_blob_quietly(uri)
-        if isinstance(deleted, KnowledgeBaseCleanup):
+            for uri in deleted.blob_uris:
+                try:
+                    await self._blob_store.delete(uri)
+                except Exception as exc:
+                    logger.exception("Failed to delete blob %s", uri)
+                    raise HTTPException(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="File cleanup failed. Retry DELETE.",
+                    ) from exc
             await self._storage.finish_knowledge_cleanup(
                 owner_id,
                 knowledge_base_id,
             )
+        else:
+            for uri in blob_uris:
+                await self._delete_blob_quietly(uri)
 
     # ------------------------------------------------------------------
     # Document management

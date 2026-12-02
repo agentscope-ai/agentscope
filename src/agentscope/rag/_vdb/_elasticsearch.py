@@ -402,8 +402,6 @@ class ElasticsearchStore(VectorStoreBase):
             for hit in response["hits"]["hits"]
         ]
 
-    search_excluding = search
-
     async def list_documents(
         self,
         collection: str,

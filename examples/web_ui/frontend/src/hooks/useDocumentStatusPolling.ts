@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type { KnowledgeDocumentView } from '@/api';
@@ -24,14 +24,7 @@ interface PollingInput {
 	knowledgeBaseId: string | null;
 	/** Currently-listed server documents. */
 	documents: KnowledgeDocumentView[];
-}
-
-interface PollingResult {
-	/** Most-recent status views, keyed by document id. */
-	statuses: Record<string, KnowledgeDocumentView>;
-	/** True while the loop is actively scheduling refreshes. */
-	polling: boolean;
-	setStatus: (doc: KnowledgeDocumentView) => void;
+	onStatuses: (items: KnowledgeDocumentView[]) => void;
 }
 
 /**
@@ -45,10 +38,7 @@ interface PollingResult {
  * `applyServerStatuses`, so the in-flight upload cards reflect the
  * worker's progress without any extra wiring at the call site.
  */
-export function useDocumentStatusPolling({
-	knowledgeBaseId,
-	documents,
-}: PollingInput): PollingResult {
+export function useDocumentStatusPolling({ knowledgeBaseId, documents, onStatuses }: PollingInput) {
 	const { pollableDocumentIds, applyServerStatuses } = useUploadContext();
 
 	// Server-side non-terminal docs from the list (catches reload state).
@@ -77,8 +67,6 @@ export function useDocumentStatusPolling({
 		return Array.from(set).sort().join(',');
 	}, [docIds, knowledgeBaseId, pollableDocumentIds]);
 
-	const [statuses, setStatuses] = useState<Record<string, KnowledgeDocumentView>>({});
-
 	useEffect(() => {
 		if (!knowledgeBaseId) return;
 		const ids = watchIdsKey ? watchIdsKey.split(',') : [];
@@ -95,11 +83,7 @@ export function useDocumentStatusPolling({
 					controller.signal,
 				);
 				if (controller.signal.aborted) return;
-				setStatuses((prev) => {
-					const next = { ...prev };
-					for (const item of items) next[item.id] = item;
-					return next;
-				});
+				onStatuses(items);
 				applyServerStatuses(
 					knowledgeBaseId,
 					items.map((i) => ({
@@ -124,11 +108,5 @@ export function useDocumentStatusPolling({
 			controller.abort();
 			window.clearTimeout(handle);
 		};
-	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses]);
-
-	return {
-		statuses,
-		setStatus: (doc) => setStatuses((prev) => ({ ...prev, [doc.id]: doc })),
-		polling: watchIdsKey.length > 0,
-	};
+	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses, onStatuses]);
 }

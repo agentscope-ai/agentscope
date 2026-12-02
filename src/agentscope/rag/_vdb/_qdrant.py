@@ -666,8 +666,6 @@ class QdrantStore(VectorStoreBase):
             for point in response.points
         ]
 
-    search_excluding = search
-
     # ------------------------------------------------------------------
     # Document listing
     # ------------------------------------------------------------------
