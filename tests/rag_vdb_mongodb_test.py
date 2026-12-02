@@ -17,6 +17,7 @@ from utils import AnyString
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
+    DocumentSummary,
     KnowledgeBase,
     MongoDBStore,
     VectorRecord,
@@ -432,6 +433,7 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         self.assertTrue(await self.store.has_collection("kb-1"))
         record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
         await self.store.insert("kb-1", [record])
+        self.assertEqual(await kb.list_chunks("doc-1"), [record.chunk])
         await kb.ensure_collection()
         self.assertEqual(
             await self.store.search("kb-1", query_vector=record.vector),
@@ -443,6 +445,74 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_document_operations_with_failed_index(self) -> None:
+        """Document access works independently of the vector index."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        await self.store.insert("kb-1", [record])
+        response = SimpleNamespace(embeddings=[record.vector])
+        model = AsyncMock(return_value=response)
+
+        def handle() -> KnowledgeBase:
+            return KnowledgeBase("kb", "", model, self.store, "kb-1")
+
+        failed = {"queryable": False, "status": "FAILED"}
+        with patch.object(
+            col,
+            "list_search_indexes",
+            side_effect=lambda _name: _FakeAsyncIterator([failed]),
+        ) as indexes:
+            kb = handle()
+            self.assertEqual(
+                await kb.list_documents(),
+                [
+                    DocumentSummary(
+                        document_id="doc-1",
+                        source=record.chunk.source,
+                        chunk_count=1,
+                        metadata={},
+                    ),
+                ],
+            )
+            self.assertEqual(
+                await handle().list_chunks("doc-1"),
+                [record.chunk],
+            )
+            await handle().delete_document("doc-1")
+            self.assertEqual(await kb.list_documents(), [])
+            await handle().insert_document([record.chunk], document_id="doc-2")
+            self.assertEqual(await kb.list_chunks("doc-2"), [record.chunk])
+            indexes.assert_not_awaited()
+            with self.assertRaisesRegex(RuntimeError, "failed to build"):
+                await kb.search(["Saved"])
+            self.assertEqual(await kb.list_chunks("doc-2"), [record.chunk])
+
+    async def test_list_documents_while_index_builds(self) -> None:
+        """An index wait on a handle leaves its document operations usable."""
+        kb = KnowledgeBase("kb", "", Mock(dimensions=3), self.store, "kb-1")
+        polling = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def wait_for_index(*_args: object) -> None:
+            polling.set()
+            await ready.wait()
+
+        with patch.object(
+            self.store,
+            "_wait_for_index_ready",
+            side_effect=wait_for_index,
+        ):
+            task = asyncio.create_task(kb.ensure_collection())
+            try:
+                await asyncio.wait_for(polling.wait(), timeout=2)
+                self.assertEqual(
+                    await asyncio.wait_for(kb.list_documents(), timeout=2),
+                    [],
+                )
+            finally:
+                ready.set()
+                await task
 
     async def test_timeout_resumes_building_index(self) -> None:
         """A retry waits for the original build without resubmitting it."""

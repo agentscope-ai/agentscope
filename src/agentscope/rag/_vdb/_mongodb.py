@@ -155,18 +155,13 @@ class MongoDBStore(VectorStoreBase):
         """
         await self.ensure_collection(name, dimensions)
 
-    async def ensure_collection(
+    async def ensure_document_collection(
         self,
         name: str,
         dimensions: int | Callable[[], int],
     ) -> None:
-        """Create a missing index and wait for an existing build to finish.
-
-        If the build fails, repair the index in MongoDB and retry.
-        Existing definitions are managed by the index owner.
-        """
+        """Ensure the MongoDB collection exists for document operations."""
         from pymongo.errors import OperationFailure
-        from pymongo.operations import SearchIndexModel
 
         if not await self.has_collection(name):
             try:
@@ -174,6 +169,19 @@ class MongoDBStore(VectorStoreBase):
             except OperationFailure as exc:
                 if exc.code != 48:  # NamespaceExists
                     raise
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Create a missing index and wait until it can serve queries.
+
+        If the build fails, repair the index in MongoDB and retry.
+        Existing definitions are managed by the index owner.
+        """
+        from pymongo.errors import OperationFailure
+        from pymongo.operations import SearchIndexModel
 
         col = self._col(name)
         index = await self._get_vector_index(col)

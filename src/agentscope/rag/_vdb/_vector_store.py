@@ -147,10 +147,26 @@ class VectorStoreBase(ABC):
         name: str,
         dimensions: int | Callable[[], int],
     ) -> None:
+        """Prepare the collection for document operations and vector search."""
+        await self.ensure_document_collection(name, dimensions)
+        await self.ensure_search_index(name, dimensions)
+
+    async def ensure_document_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
         """Prepare a collection, resolving dimensions only for creation."""
         if not await self.has_collection(name):
             size = dimensions() if callable(dimensions) else dimensions
             await self.create_collection(name, dimensions=size)
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare a separate search index if the backend requires one."""
 
     @abstractmethod
     async def create_collection(

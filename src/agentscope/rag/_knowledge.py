@@ -16,11 +16,8 @@ persistence of knowledge-base records all belong one layer up
 (service-side :class:`KnowledgeBaseManagerBase` for hosted
 deployments; the caller directly otherwise).
 
-The backing collection is created on first use — each operation
-transparently calls :meth:`ensure_collection`, which is itself
-idempotent and memoised after the first success, so the only cost is
-one extra round-trip on the very first call against a fresh
-deployment.
+The backing collection is created on first use. Search also prepares
+the vector index. Each step is memoised after its first success.
 
 ``metadata_filter`` is the defense-in-depth scoping mechanism for
 co-locating multiple logical knowledge bases inside the same physical
@@ -126,10 +123,8 @@ class KnowledgeBase:
         self._vector_store = vector_store
         self._collection = collection
         self._metadata_filter = metadata_filter
-        # Memoise the "collection exists" check after the first
-        # successful ensure_collection so subsequent operations avoid
-        # the extra round-trip.
         self._collection_ready = False
+        self._search_index_ready = False
         self._collection_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -161,27 +156,27 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
 
     async def ensure_collection(self) -> None:
-        """Idempotently create the backing collection if missing.
+        """Prepare the collection and vector index for search."""
+        if self._search_index_ready:
+            return
+        await self._ensure_document_collection()
+        async with self._collection_lock:
+            if not self._search_index_ready:
+                await self._vector_store.ensure_search_index(
+                    self._collection,
+                    dimensions=lambda: self._embedding_model.dimensions,
+                )
+                self._search_index_ready = True
 
-        Called transparently at the top of every public operation —
-        callers should not need to invoke it themselves.  Memoised on
-        the instance after the first success, so subsequent calls are
-        a single ``if`` check.
-
-        Delegates collection and index setup to the vector store, using
-        the embedding model's :attr:`~EmbeddingModelBase.dimensions`.
-
-        Raises whatever the backend raises if the collection exists at
-        an incompatible dimension (the backend is the authority on
-        that; we do not double-check here).
-        """
+    async def _ensure_document_collection(self) -> None:
+        """Prepare the backing collection for document reads and writes."""
         if self._collection_ready:
             return
         async with self._collection_lock:
             # Another caller may have initialized while we waited for I/O.
             if self._collection_ready:
                 return
-            await self._vector_store.ensure_collection(
+            await self._vector_store.ensure_document_collection(
                 self._collection,
                 dimensions=lambda: self._embedding_model.dimensions,
             )
@@ -337,7 +332,7 @@ class KnowledgeBase:
             return document_id or _generate_id()
         document_id = document_id or _generate_id()
 
-        await self.ensure_collection()
+        await self._ensure_document_collection()
 
         # Precedence: metadata_filter wins (security boundary), then
         # chunk metadata, then document_metadata.  See docstring.
@@ -386,7 +381,7 @@ class KnowledgeBase:
             document_id (`str`):
                 The source document id whose records should be removed.
         """
-        await self.ensure_collection()
+        await self._ensure_document_collection()
         if self._metadata_filter:
             await self._vector_store.delete(
                 self._collection,
@@ -411,7 +406,7 @@ class KnowledgeBase:
             `list[DocumentSummary]`:
                 One summary per indexed document, in unspecified order.
         """
-        await self.ensure_collection()
+        await self._ensure_document_collection()
         return await self._vector_store.list_documents(
             self._collection,
             metadata_filter=self._metadata_filter,
@@ -448,7 +443,7 @@ class KnowledgeBase:
                 If the configured vector store does not support chunk
                 listing.
         """
-        await self.ensure_collection()
+        await self._ensure_document_collection()
         return await self._vector_store.list_chunks(
             self._collection,
             document_id,
