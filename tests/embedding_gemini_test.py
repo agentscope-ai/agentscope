@@ -3,6 +3,7 @@
 """Unit tests for GeminiEmbeddingModel."""
 import asyncio
 from dataclasses import asdict
+import json
 import os
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -167,6 +168,75 @@ class GeminiApiVersionTest(IsolatedAsyncioTestCase):
                         options.model_dump(exclude_none=True),
                         before,
                     )
+
+
+class GeminiMultimodalParametersTest(IsolatedAsyncioTestCase):
+    """Verify configured multimodal options through the official SDK."""
+
+    async def test_configured_parameters_and_per_call_overrides(self) -> None:
+        """Send configured OCR options and distinguish their cache entries."""
+        request = AsyncMock(
+            return_value=types.HttpResponse(
+                body=json.dumps({"embedding": {"values": [1.0, 2.0]}}),
+                headers={},
+            ),
+        )
+        parameters = GeminiEmbeddingModel.Parameters(
+            document_ocr=False,
+            audio_track_extraction=False,
+        )
+        before = parameters.model_dump()
+        with TemporaryDirectory() as cache_dir, patch.dict(
+            os.environ,
+            {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+            clear=True,
+        ):
+            model = GeminiEmbeddingModel(
+                credential=GeminiCredential(api_key="test"),
+                model="gemini-embedding-2",
+                dimensions=2,
+                parameters=parameters,
+                embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
+            )
+            try:
+                with patch.object(
+                    model.client._api_client,
+                    "async_request",
+                    request,
+                ):
+                    first = await model(["hello"])
+                    override = await model(["hello"], document_ocr=True)
+                    cached = await model(["hello"])
+            finally:
+                try:
+                    await model.client.aio.aclose()
+                finally:
+                    model.client.close()
+
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(
+            [
+                call.args[2]["embedContentConfig"]
+                for call in request.await_args_list
+            ],
+            [
+                {
+                    "outputDimensionality": 2,
+                    "documentOcr": False,
+                    "audioTrackExtraction": False,
+                },
+                {
+                    "outputDimensionality": 2,
+                    "documentOcr": True,
+                    "audioTrackExtraction": False,
+                },
+            ],
+        )
+        self.assertEqual(
+            (first.source, override.source, cached.source),
+            ("api", "api", "cache"),
+        )
+        self.assertEqual(parameters.model_dump(), before)
 
 
 class GeminiTextCallTest(IsolatedAsyncioTestCase):
@@ -357,6 +427,7 @@ class GeminiMultimodalCallTest(IsolatedAsyncioTestCase):
         model = GeminiEmbeddingModel.__new__(GeminiEmbeddingModel)
         model.model = "gemini-embedding-2"
         model.dimensions = 1
+        model.parameters = GeminiEmbeddingModel.Parameters()
         model.context_size = 8192
         model.batch_size = 100
         model.max_retries = 3
