@@ -340,12 +340,10 @@ class DashScopeRealtimeASRModel(ASRModelBase):
         text = sentence.get("text")
         if not isinstance(text, str):
             return
-        # A recognition result marks a finished sentence by setting
-        # ``end_time``; ``sentence_end`` belongs to the translation
-        # protocol. Heartbeat events carry no transcript.
         if sentence.get("heartbeat"):
             return
         self._current_sentence = text
+        # The DashScope SDK also treats a non-null end_time as final.
         finished = (
             bool(sentence.get("sentence_end"))
             or sentence.get("end_time") is not None
