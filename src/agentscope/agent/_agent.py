@@ -1019,6 +1019,16 @@ class Agent:
                     pending.pop(block.id, None)
 
         for call in pending.values():
+            # A stream cut off mid-arguments leaves a truncated JSON
+            # string in the persisted call (#2469). The next turn replays
+            # it verbatim as the call's ``arguments``, which providers
+            # reject as invalid JSON. The call will never run now, so
+            # normalize the input to an empty object and keep the stored
+            # history replayable.
+            try:
+                json.loads(call.input)
+            except json.JSONDecodeError:
+                call.input = "{}"
             # Running and externally submitted calls already emitted START.
             if call.state not in (
                 ToolCallState.ALLOWED,
