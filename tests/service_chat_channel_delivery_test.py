@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 from pydantic import BaseModel
 
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._service import ChatService
 from agentscope.app.channel import (
@@ -212,7 +213,7 @@ class _SlackWeb:
         return {"channel": {"is_im": channel.startswith("D")}}
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -346,7 +347,7 @@ class ChannelDeliveryFromTheRunTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(clients.__aexit__, None, None, None)
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=_WorkspaceManager("."),
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=bus,
@@ -732,7 +733,7 @@ class ChannelDeliveryFromTheRunTest(IsolatedAsyncioTestCase):
 
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=_WorkspaceManager("."),
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=bus,

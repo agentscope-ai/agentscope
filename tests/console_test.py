@@ -3,10 +3,15 @@
 """Tests for the interactive console cancellation boundary."""
 
 import asyncio
+import os
+import select
+import subprocess
+import sys
 from collections.abc import AsyncGenerator
+from importlib.util import find_spec
 from io import StringIO
 from typing import cast
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 
 from rich.console import Console
@@ -328,3 +333,66 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
         self.assertEqual(member_msg.get_text_content(), "before after")
         self.assertEqual(self.renderer.last_msg.id, "leader")
         self.assertEqual(self.renderer._active_msgs, {})
+
+
+@skipUnless(hasattr(os, "openpty"), "requires a pseudo-terminal")
+class ConsoleReadlineTest(TestCase):
+    """Check terminal input after importing the console."""
+
+    def _enter_line(self, locale_name: str, keys: bytes) -> tuple[bytes, str]:
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+
+        def read_until(marker: bytes) -> bytes:
+            output = b""
+            while marker not in output:
+                self.assertTrue(select.select([master], [], [], 15)[0], output)
+                output += os.read(master, 4096)
+            return output
+
+        script = (
+            "import asyncio, agentscope.console\n"
+            "line = asyncio.run(asyncio.to_thread(input, 'ready> '))\n"
+            "print(ascii(line), 'DONE', sep='\\n', flush=True)"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={
+                **os.environ,
+                "LC_ALL": locale_name,
+                "PYTHONUTF8": "1",
+                "TERM": "xterm",
+                "INPUTRC": os.devnull,
+            },
+        ) as proc:
+            try:
+                read_until(b"ready> ")
+                os.write(master, keys + b"\r")
+                output = read_until(b"DONE")
+                proc.wait(timeout=15)
+            finally:
+                proc.kill()
+        self.assertEqual(proc.returncode, 0, output)
+        return output, output.splitlines()[-2].decode("ascii")
+
+    @skipUnless(find_spec("readline"), "requires readline")
+    def test_utf8_backspace(self) -> None:
+        """Backspace removes one whole CJK character."""
+        locales = subprocess.check_output(["locale", "-a"]).decode("ascii")
+        for name in locales.splitlines():
+            if name.lower().replace("-", "").endswith("utf8"):
+                _, line = self._enter_line(name, "你好".encode() + b"\x7f")
+                self.assertEqual(line, ascii("你"))
+                return
+        self.skipTest("requires a UTF-8 locale")
+
+    def test_c_locale_echo(self) -> None:
+        """A UTF-8 stdin keeps its original echo in the C locale."""
+        keys = "hello你好".encode()
+        echo, line = self._enter_line("C", keys)
+        self.assertIn(keys, echo)
+        self.assertEqual(line, ascii("hello你好"))
