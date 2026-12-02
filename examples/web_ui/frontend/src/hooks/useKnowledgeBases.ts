@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type {
@@ -20,18 +20,21 @@ export function useKnowledgeBases() {
 	const [loading, setLoading] = useState(false);
 	const [creating, setCreating] = useState(false);
 	const [error, setError] = useState<Error | null>(null);
+	const requestSeq = useRef(0);
 
 	const refetch = useCallback(async () => {
+		const seq = ++requestSeq.current;
 		setLoading(true);
 		setError(null);
 		try {
 			// The sidebar shows every knowledge base as one flat list,
 			// so drain all pages of the paginated endpoint.
-			setKnowledgeBases(await knowledgeBaseApi.listAll());
+			const list = await knowledgeBaseApi.listAll();
+			if (seq === requestSeq.current) setKnowledgeBases(list);
 		} catch (e) {
-			setError(e as Error);
+			if (seq === requestSeq.current) setError(e as Error);
 		} finally {
-			setLoading(false);
+			if (seq === requestSeq.current) setLoading(false);
 		}
 	}, []);
 
@@ -74,6 +77,20 @@ export function useKnowledgeBases() {
 			body: UpdateKnowledgeBaseRequest,
 		): Promise<KnowledgeBaseView> => {
 			const view = await knowledgeBaseApi.update(knowledgeBaseId, body);
+			setKnowledgeBases((current) =>
+				current.map((kb) => {
+					if (kb.id !== knowledgeBaseId) return kb;
+					// PATCH returns defaults for fields populated by the list endpoint.
+					return {
+						...kb,
+						...view,
+						document_count: kb.document_count,
+						chunk_count: kb.chunk_count,
+						status_counts: kb.status_counts,
+						credential_name: kb.credential_name,
+					};
+				}),
+			);
 			await refetch();
 			return view;
 		},
