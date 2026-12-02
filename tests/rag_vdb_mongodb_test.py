@@ -516,6 +516,63 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
                 self.assertEqual(results, expected)
             create.assert_awaited_once()
 
+    async def test_next_import_retries_failed_index_submission(self) -> None:
+        """A transient failure is retried before the first search."""
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        database = self._fake_client["test-db"]
+        col = await database.create_collection("kb-1")
+        database.fail_next_index_creation = True
+        with patch.object(
+            col,
+            "create_search_index",
+            wraps=col.create_search_index,
+        ) as create:
+            with self.assertLogs("as", level="WARNING"):
+                await kb.insert_document([record.chunk], "doc-1")
+            await kb.insert_document([record.chunk], "doc-2")
+            self.assertEqual(create.await_count, 2)
+        self.assertTrue(col._index_queryable)
+        for doc in ("doc-1", "doc-2"):
+            self.assertEqual(await kb.list_chunks(doc), [record.chunk])
+
+    async def test_ready_index_is_checked_once_per_search_batch(self) -> None:
+        """Each batch and each independent direct search checks readiness."""
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        await kb.insert_document([record.chunk], record.document_id)
+        col = self._fake_client["test-db"]["kb-1"]
+        expected = [
+            VectorSearchResult(
+                document_id=record.document_id,
+                score=1.0,
+                chunk=record.chunk,
+            ),
+        ]
+        with (
+            patch.object(
+                col,
+                "list_search_indexes",
+                wraps=col.list_search_indexes,
+            ) as checks,
+            patch.object(col, "aggregate", wraps=col.aggregate) as queries,
+        ):
+            for count in (1, 3):
+                checks.reset_mock()
+                queries.reset_mock()
+                kb.embedding_model.return_value = SimpleNamespace(
+                    embeddings=[record.vector] * count,
+                )
+                self.assertEqual(await kb.search(["q"] * count), expected)
+                checks.assert_awaited_once_with("vector_index")
+                self.assertEqual(queries.await_count, count)
+            checks.reset_mock()
+            self.assertEqual(
+                await self.store.search("kb-1", record.vector),
+                expected,
+            )
+            checks.assert_awaited_once_with("vector_index")
+
     async def test_knowledge_base_retries_missing_index(self) -> None:
         """A fresh handle repairs a missing index and keeps existing data."""
         database = self._fake_client["test-db"]

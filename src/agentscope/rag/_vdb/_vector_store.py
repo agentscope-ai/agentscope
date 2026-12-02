@@ -18,6 +18,7 @@ Lifecycle is managed via the async context manager protocol
 automatically.
 """
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Callable, Self
 
 from pydantic import BaseModel, Field
@@ -260,6 +261,14 @@ class VectorStoreBase(ABC):
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    def prepared_search_batch(
+        self,
+        collection: str,
+    ) -> AbstractContextManager[None]:
+        """Use the index readiness check already made for this query batch."""
+        del collection
+        return nullcontext()
 
     @abstractmethod
     async def search(

@@ -14,7 +14,9 @@ through the constructor arguments:
 """
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 
 from ._vector_store import (
     DocumentSummary,
@@ -26,6 +28,12 @@ from .._document import Chunk
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
+
+
+_prepared_index: ContextVar[tuple["MongoDBStore", str] | None] = ContextVar(
+    "mongodb_prepared_index",
+    default=None,
+)
 
 
 class MongoDBStore(VectorStoreBase):
@@ -296,6 +304,8 @@ class MongoDBStore(VectorStoreBase):
 
     async def _ensure_index_ready(self, collection: str) -> None:
         """Ensure the vector search index is queryable before reads."""
+        if _prepared_index.get() == (self, collection):
+            return
         await self._wait_for_index_ready(self._col(collection), collection)
 
     # ------------------------------------------------------------------
@@ -370,6 +380,15 @@ class MongoDBStore(VectorStoreBase):
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def prepared_search_batch(self, collection: str) -> Iterator[None]:
+        """Share readiness with the vector queries spawned in this batch."""
+        token = _prepared_index.set((self, collection))
+        try:
+            yield
+        finally:
+            _prepared_index.reset(token)
 
     async def search(
         self,

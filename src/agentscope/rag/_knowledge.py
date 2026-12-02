@@ -239,17 +239,18 @@ class KnowledgeBase:
         await self.ensure_collection()
         response = await self._embedding_model(queries)
 
-        results_per_query = await asyncio.gather(
-            *(
-                self._vector_store.search(
-                    collection=self._collection,
-                    query_vector=vector,
-                    top_k=top_k,
-                    metadata_filter=self._metadata_filter,
-                )
-                for vector in response.embeddings
-            ),
-        )
+        with self._vector_store.prepared_search_batch(self._collection):
+            results_per_query = await asyncio.gather(
+                *(
+                    self._vector_store.search(
+                        collection=self._collection,
+                        query_vector=vector,
+                        top_k=top_k,
+                        metadata_filter=self._metadata_filter,
+                    )
+                    for vector in response.embeddings
+                ),
+            )
 
         best: dict[tuple[str, int], VectorSearchResult] = {}
         for results in results_per_query:
@@ -375,9 +376,10 @@ class KnowledgeBase:
                 self._index_submission_attempted = False
                 raise
             except Exception as exc:
+                self._index_submission_attempted = False
                 logger.warning(
                     "Index setup for collection %s will be retried on "
-                    "search: %s",
+                    "the next import or search: %s",
                     self._collection,
                     exc,
                 )
