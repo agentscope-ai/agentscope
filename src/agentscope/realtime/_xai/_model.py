@@ -100,10 +100,10 @@ class XAIRealtimeModel(RealtimeModelBase):
         """Open the WebSocket and send the session config."""
         import websockets
 
-        # Stop the previous session and drop its terminal events.
+        # Stop the previous session. Replacing the queue below isolates the
+        # new event stream from any consumer draining the closed session.
         await self.close()
-        while not self._queue.empty():
-            self._queue.get_nowait()
+        self._queue = asyncio.Queue()
         # A response of the closed session cannot be cancelled or
         # completed in the new one.
         self._response_id = ""
@@ -115,30 +115,64 @@ class XAIRealtimeModel(RealtimeModelBase):
             )
 
         credential: XAICredential = self.credential  # type: ignore
-        self._ws = await websockets.connect(
+        websocket = await websockets.connect(
             f"wss://{credential.api_host}/v1/realtime" f"?model={self.model}",
             additional_headers={
                 "Authorization": f"Bearer "
                 f"{credential.api_key.get_secret_value()}",
             },
         )
-        self._reader = asyncio.create_task(self._read(), name="xai-rt")
-        await self._send(self._session_update(instructions, tools))
+        queue = self._queue
+        self._ws = websocket
+        self._reader = asyncio.create_task(
+            self._read(websocket, queue),
+            name="xai-rt",
+        )
+        try:
+            await self._send(self._session_update(instructions, tools))
+        except BaseException:
+            await self._abort_connect(websocket)
+            raise
 
     async def close(self) -> None:
         """Stop reading and close the WebSocket."""
-        if self._reader is not None:
-            self._reader.cancel()
-            await asyncio.gather(self._reader, return_exceptions=True)
-            self._reader = None
-        if self._ws is not None:
-            await self._ws.close()
+        reader = self._reader
+        self._reader = None
+        websocket = self._ws
+        self._ws = None
+        try:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+        finally:
+            if websocket is not None:
+                await websocket.close()
+
+    async def _abort_connect(self, websocket: Any) -> None:
+        """Release a partially initialized session without masking errors."""
+        reader = self._reader
+        self._reader = None
+        if self._ws is websocket:
             self._ws = None
+        try:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+        finally:
+            try:
+                await websocket.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "XAIRealtimeModel: failed to close socket during "
+                    "connect cleanup: %s",
+                    exc,
+                )
 
     async def events(self) -> AsyncIterator[me.ModelEvent]:
         """Yield events until the session ends."""
+        queue = self._queue
         while True:
-            event = await self._queue.get()
+            event = await queue.get()
             if event is None:
                 return
             yield event
@@ -260,18 +294,24 @@ class XAIRealtimeModel(RealtimeModelBase):
         """
         from websockets.exceptions import ConnectionClosed
 
-        if self._ws is None:
+        websocket = self._ws
+        if websocket is None:
             raise ModelDisconnectedError("Not connected.")
         try:
-            await self._ws.send(json.dumps(payload, ensure_ascii=False))
+            await websocket.send(json.dumps(payload, ensure_ascii=False))
         except ConnectionClosed as exc:
-            self._ws = None
+            if self._ws is websocket:
+                self._ws = None
             raise ModelDisconnectedError(str(exc.rcvd or exc)) from exc
 
-    async def _read(self) -> None:
+    async def _read(
+        self,
+        websocket: Any,
+        queue: asyncio.Queue[me.ModelEvent | None],
+    ) -> None:
         """Drain the WebSocket into the event queue until it closes."""
         try:
-            async for raw in self._ws:
+            async for raw in websocket:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8")
                 try:
@@ -280,12 +320,14 @@ class XAIRealtimeModel(RealtimeModelBase):
                     logger.exception("XAIRealtimeModel: bad frame")
                     continue
                 if event is not None:
-                    self._queue.put_nowait(event)
+                    queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001
             logger.error("XAIRealtimeModel: connection lost: %s", exc)
         finally:
-            self._queue.put_nowait(me.SessionEndedEvent(reason="closed"))
-            self._queue.put_nowait(None)
+            if self._ws is websocket:
+                self._ws = None
+            queue.put_nowait(me.SessionEndedEvent(reason="closed"))
+            queue.put_nowait(None)
 
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict) -> me.ModelEvent | None:
