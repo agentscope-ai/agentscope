@@ -231,6 +231,25 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             )
             self.assertIs(await manager.get_write_knowledge(owner, kb), custom)
 
+            # The worker binds the companion on the routed handle. An archive
+            # with that name on the manager's default store must survive.
+            alternate = await self._allocate_companion(custom)
+            await alternate.ensure_collection()
+            await primary.vector_store.create_collection(
+                name=alternate.collection,
+                dimensions=1,
+            )
+            await self._service.delete_knowledge_base(owner, kb)
+            self.assertEqual(
+                (
+                    await store.has_collection(alternate.collection),
+                    await primary.vector_store.has_collection(
+                        alternate.collection,
+                    ),
+                ),
+                (False, True),
+            )
+
     async def test_service_preserves_custom_search_and_published_hits(
         self,
     ) -> None:

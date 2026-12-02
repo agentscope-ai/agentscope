@@ -32,6 +32,7 @@ from sqlalchemy.sql.dml import Insert
 
 from utils import AnyString
 
+from agentscope.app.storage._model._knowledge_base import KnowledgeBaseCleanup
 from agentscope.app.storage._sql._mappers import _to_record
 from agentscope.app.storage._sql import _storage as sql_storage
 from agentscope.app.storage._sql._tables import AgentRow, SOPRunRow, SessionRow
@@ -1587,8 +1588,10 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         kb = _kb_record("user-1")
         legacy_payload = {"data": kb.data.model_dump(mode="json")}
         legacy_payload["data"].pop("version_collection_name")
+        legacy_payload["data"].pop("deletion_pending")
         legacy_payload["data"]["name"] = "renamed"
         kb.data.version_collection_name = "companion"
+        kb.data.deletion_pending = True
         await self.storage.upsert_knowledge_base(kb.user_id, kb)
         async with self.storage._session() as sess:
             await sess.execute(
@@ -1599,8 +1602,66 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             await sess.commit()
         record = await self.storage.get_knowledge_base(kb.user_id, kb.id)
         self.assertEqual(
-            (record.data.name, record.data.version_collection_name),
-            ("renamed", "companion"),
+            (
+                record.data.name,
+                record.data.version_collection_name,
+                record.data.deletion_pending,
+            ),
+            ("renamed", "companion", True),
+        )
+
+    async def test_delete_retains_owner_scoped_cleanup(self) -> None:
+        """Metadata disappears before the durable receipt is acknowledged."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        kb.data.version_collection_name = "companion"
+        await self.storage.upsert_knowledge_base(owner, kb)
+        receipt = KnowledgeBaseCleanup(
+            record=kb,
+            blob_uris=["local://file"],
+            uses_manager_store=True,
+        )
+        with self.storage.retain_knowledge_cleanup(receipt):
+            self.assertFalse(
+                await self.storage.delete_knowledge_base("other", kb.id),
+            )
+            self.assertTrue(
+                await self.storage.delete_knowledge_base(owner, kb.id),
+            )
+        self.assertEqual(
+            (
+                await self.storage.get_knowledge_base(owner, kb.id),
+                await self.storage.get_knowledge_cleanup("other", kb.id),
+                await self.storage.get_knowledge_cleanup(owner, kb.id),
+            ),
+            (None, None, receipt),
+        )
+        with self.storage.resolving_knowledge_cleanup(kb.id):
+            self.assertEqual(
+                await self.storage.get_knowledge_base(owner, kb.id),
+                kb,
+            )
+        confirmed = receipt.model_copy(update={"manager_completed": True})
+        wrong_owner = confirmed.model_copy(deep=True)
+        wrong_owner.record.user_id = "other"
+        self.assertFalse(
+            await self.storage.update_knowledge_cleanup(wrong_owner),
+        )
+        self.assertEqual(
+            await self.storage.get_knowledge_cleanup(owner, kb.id),
+            receipt,
+        )
+        self.assertTrue(await self.storage.update_knowledge_cleanup(confirmed))
+        self.assertEqual(
+            await self.storage.get_knowledge_cleanup(owner, kb.id),
+            confirmed,
+        )
+        await self.storage.finish_knowledge_cleanup(owner, kb.id)
+        self.assertFalse(
+            await self.storage.update_knowledge_cleanup(confirmed),
+        )
+        self.assertIsNone(
+            await self.storage.get_knowledge_cleanup(owner, kb.id),
         )
 
     async def test_upsert_leased_document(self) -> None:
@@ -2102,7 +2163,11 @@ class KnowledgeIndexMigrationTest(TestCase):
                     columns = sa.inspect(conn).get_columns(bindings.name)
                     self.assertEqual(
                         [column["name"] for column in columns],
-                        ["knowledge_base_id", "collection_name"],
+                        [
+                            "knowledge_base_id",
+                            "collection_name",
+                            "deletion_pending",
+                        ],
                     )
                     self.assertEqual(
                         conn.scalar(sa.select(KnowledgeBaseRow.payload)),

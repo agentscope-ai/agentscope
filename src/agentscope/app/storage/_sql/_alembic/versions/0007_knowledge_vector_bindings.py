@@ -20,7 +20,8 @@ def upgrade() -> None:
             sa.ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
             primary_key=True,
         ),
-        sa.Column("collection_name", sa.String(255), nullable=False),
+        sa.Column("collection_name", sa.String(255), nullable=True),
+        sa.Column("deletion_pending", sa.Boolean(), nullable=False),
     )
     op.create_table(
         "knowledge_reindex_batches",
@@ -34,6 +35,12 @@ def upgrade() -> None:
         sa.Column("pending", sa.Boolean(), nullable=False),
         sa.Column("chunker_config", sa.JSON()),
     )
+    op.create_table(
+        "knowledge_cleanup",
+        sa.Column("knowledge_base_id", sa.String(255), primary_key=True),
+        sa.Column("user_id", sa.String(255), nullable=False),
+        sa.Column("payload", sa.JSON(), nullable=False),
+    )
     op.create_index(
         "ix_knowledge_reindex_batches_pending",
         "knowledge_reindex_batches",
@@ -43,5 +50,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Remove the dispatch and collection binding tables."""
+    op.drop_table("knowledge_cleanup")
     op.drop_table("knowledge_reindex_batches")
     op.drop_table("knowledge_vector_bindings")

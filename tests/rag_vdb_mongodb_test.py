@@ -32,6 +32,7 @@ if find_spec("pymongo"):
     from bson.binary import Binary
     from bson.codec_options import DEFAULT_CODEC_OPTIONS
     from pymongo import UpdateOne
+    from pymongo.errors import OperationFailure
 
 
 def _dump_results(results: list[VectorSearchResult]) -> list[dict]:
@@ -628,6 +629,38 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         ):
             await self.store.ensure_compatible_collection("reopened", "kb", 2)
         self.assertEqual(db["reopened"].indexes, {"vector_index": active})
+
+    async def test_companion_search_preserves_index_failures(self) -> None:
+        """Propagate lookup and repair failures and check surviving vectors."""
+        await self.store.create_collection("primary", 3)
+        await self.store.create_collection("versions", 2)
+        primary = self.store._col("primary")
+        denied = OperationFailure("Unauthorized", code=13)
+        for operation in ("list_search_indexes", "create_search_index"):
+            with self.subTest(operation=operation), patch.object(
+                primary,
+                operation,
+                side_effect=denied,
+            ):
+                primary.indexes.clear()
+                with self.assertRaises(OperationFailure) as raised:
+                    await self.store.prepare_collection_search(
+                        "versions",
+                        3,
+                        source="primary",
+                    )
+                self.assertIs(raised.exception, denied)
+
+        with patch.object(
+            primary,
+            "list_search_indexes",
+            side_effect=OperationFailure("NamespaceNotFound", code=26),
+        ), self.assertRaisesRegex(ValueError, "'versions'.*dimension 3"):
+            await self.store.prepare_collection_search(
+                "versions",
+                3,
+                source="primary",
+            )
 
     async def test_insert_and_search(self) -> None:
         """Inserted records are searchable, ordered by similarity."""

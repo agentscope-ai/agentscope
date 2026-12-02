@@ -225,17 +225,72 @@ class QdrantStore(VectorStoreBase):
         dimensions: int,
     ) -> None:
         """Create or validate a companion using the source's actual schema."""
+        await self._prepare_companion(name, source, dimensions, create=True)
+
+    async def prepare_collection_search(
+        self,
+        name: str,
+        dimensions: int,
+        *,
+        source: str | None = None,
+    ) -> None:
+        """Check the existing slot's scoring configuration before merging."""
+        if source is not None:
+            await self._prepare_companion(
+                name,
+                source,
+                dimensions,
+                create=False,
+            )
+
+    async def _existing_source(self, name: str) -> "CollectionInfo | None":
+        """Return the source schema unless the collection was deleted."""
+        from grpc import StatusCode
+        from grpc.aio import AioRpcError
+        from qdrant_client.http.exceptions import UnexpectedResponse
+
+        client = self.get_client()
+        try:
+            return await client.get_collection(name)
+        except UnexpectedResponse as exc:
+            if exc.status_code != 404:
+                raise
+        except AioRpcError as exc:
+            if exc.code() != StatusCode.NOT_FOUND:
+                raise
+        except ValueError:
+            # The in-process client reports missing collections as ValueError.
+            if await client.collection_exists(name):
+                raise
+        return None
+
+    async def _prepare_companion(
+        self,
+        name: str,
+        source: str,
+        dimensions: int,
+        *,
+        create: bool,
+    ) -> None:
         from qdrant_client.models import IntegerIndexParams, PayloadSchemaType
 
         client = self.get_client()
-        primary = await client.get_collection(source)
-        params = await self._vector_params(source, primary)
+        primary = (
+            await client.get_collection(source)
+            if create
+            else await self._existing_source(source)
+        )
+        reference = source if primary is not None else name
+        params = await self._vector_params(reference, primary)
         if params.size != dimensions:
             raise ValueError(
-                f"Collection {source!r} has {params.size} dimensions, "
+                f"Collection {reference!r} has {params.size} dimensions, "
                 f"incompatible with the embedding size {dimensions}.",
             )
-        if not await client.collection_exists(name):
+        if primary is None:
+            # Only the companion can contribute scores in this window.
+            return
+        if create and not await client.collection_exists(name):
             try:
                 await client.create_collection(name, vectors_config=params)
             except Exception:
@@ -250,6 +305,8 @@ class QdrantStore(VectorStoreBase):
                 f"configuration ({other.size}, {other.distance.value}) for "
                 f"{source!r} ({params.size}, {params.distance.value}).",
             )
+        if not create:
+            return
         # Strict mode requires indexes even for a delete on an empty slot.
         # Reconcile existing companions too, including interrupted creation.
         missing = {

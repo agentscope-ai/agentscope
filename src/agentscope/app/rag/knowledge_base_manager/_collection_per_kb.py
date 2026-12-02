@@ -26,6 +26,7 @@ from ..._service._embedding import build_embedding_model
 from ...storage import KnowledgeBaseRecord, KnowledgeBaseData
 
 if TYPE_CHECKING:
+    from ....rag import VectorStoreBase
     from ...storage import ChunkerConfig, EmbeddingModelConfig
 
 
@@ -111,6 +112,31 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 )
             raise
 
+    @property
+    def deletes_private_collection(self) -> bool:
+        """The built-in delete resumes cleanup of both collection addresses."""
+        return (
+            type(self).delete_knowledge_base
+            is CollectionPerKbManager.delete_knowledge_base
+        )
+
+    async def _companion_store_for_delete(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> "VectorStoreBase":
+        """Use the bound store directly unless the write route was changed."""
+        if (
+            type(self).get_knowledge is CollectionPerKbManager.get_knowledge
+            and type(self).get_write_knowledge
+            is KnowledgeBaseManagerBase.get_write_knowledge
+        ):
+            return self._vector_store
+        return await super()._companion_store_for_delete(
+            user_id,
+            knowledge_base_id,
+        )
+
     async def delete_knowledge_base(
         self,
         user_id: str,
@@ -136,14 +162,26 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        for collection in (
-            record.data.version_collection_name,
-            record.data.collection_name,
+        companion = record.data.version_collection_name
+        companion_store = self._vector_store
+        if self._storage.defers_companion_cleanup(user_id, knowledge_base_id):
+            # The hosted caller will drop it after the subclass returns.
+            companion = None
+        elif companion:
+            companion_store = await self._companion_store_for_delete(
+                user_id,
+                knowledge_base_id,
+            )
+        if not record.data.deletion_pending:
+            record.data.deletion_pending = True
+            record.data.reindex_pending = False
+            await self._storage.upsert_knowledge_base(user_id, record)
+        for store, collection in (
+            (self._vector_store, record.data.collection_name),
+            (companion_store, companion),
         ):
-            if collection and await self._vector_store.has_collection(
-                collection,
-            ):
-                await self._vector_store.delete_collection(collection)
+            if collection and await store.has_collection(collection):
+                await store.delete_collection(collection)
         return await self._storage.delete_knowledge_base(
             user_id,
             knowledge_base_id,

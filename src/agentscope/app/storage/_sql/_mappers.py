@@ -160,4 +160,5 @@ def _to_record(
             record.data.version_collection_name = (
                 row.vector_binding.collection_name
             )
+            record.data.deletion_pending = row.vector_binding.deletion_pending
     return record

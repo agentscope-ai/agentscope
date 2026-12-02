@@ -180,7 +180,9 @@ class IndexSweeper:
                 await self._storage.list_pending_knowledge_base_reindexes()
             )
         except NotImplementedError:
-            # Older custom storage backends still get document recovery.
+            logger.exception(
+                "Storage advertises reindex recovery but cannot list batches.",
+            )
             return skip_pending
         for record in records:
             try:

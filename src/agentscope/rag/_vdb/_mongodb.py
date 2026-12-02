@@ -45,6 +45,12 @@ _publication_generation: ContextVar[
 ] = ContextVar("mongodb_publication_generation", default=None)
 
 
+def _chunk_key_selector(key: str) -> re.Pattern[str]:
+    """Match the stable SDK key and its published generation variants."""
+    literal = re.escape(key).replace("\x00", r"\x00")
+    return re.compile(f"^{literal}(:[0-9a-f]{{32}})?$")
+
+
 def _bson_id(collection: Any, row_id: Any) -> bytes:
     """Compare BSON identities without losing document order or type."""
     from bson import encode
@@ -211,6 +217,13 @@ class MongoDBStore(VectorStoreBase):
 
     async def create_collection(self, name: str, dimensions: int) -> None:
         """Ensure both the collection and its named vector index exist."""
+        await self._ensure_collection_index(
+            name,
+            self._index_definition(dimensions),
+        )
+
+    def _index_definition(self, dimensions: int) -> dict:
+        """Build the configured primary search index definition."""
         fields: list[dict[str, Any]] = [
             {
                 "type": "vector",
@@ -224,29 +237,46 @@ class MongoDBStore(VectorStoreBase):
             for field_path in self._filter_fields
         )
 
-        await self._ensure_collection_index(name, {"fields": fields})
+        return {"fields": fields}
 
     async def _named_index(self, name: str) -> dict | None:
         """Read the named index independently of collection existence."""
         cursor = await self._col(name).list_search_indexes(self._index_name)
         return await anext(aiter(cursor), None)
 
+    async def _existing_collection_index(self, name: str) -> dict | None:
+        """Distinguish a missing index from a dropped namespace."""
+        from pymongo.errors import OperationFailure
+
+        index = await self._named_index(name)
+        if (
+            index is None or index.get("status") == "DOES_NOT_EXIST"
+        ) and not await self.has_collection(name):
+            raise OperationFailure(f"Collection {name!r} is gone.", code=26)
+        return index
+
     async def _ensure_collection_index(
         self,
         name: str,
         definition: dict,
+        *,
+        create: bool = True,
     ) -> dict:
         """Resume partial creation and return the serving index definition."""
         from pymongo.errors import CollectionInvalid, OperationFailure
         from pymongo.operations import SearchIndexModel
 
-        if not await self.has_collection(name):
+        if create and not await self.has_collection(name):
             try:
                 await self._db().create_collection(name)
             except (CollectionInvalid, OperationFailure):
                 if not await self.has_collection(name):
                     raise
-        index = await self._named_index(name)
+        index = (
+            await self._named_index(name)
+            if create
+            else await self._existing_collection_index(name)
+        )
         if index is None or index.get("status") == "DOES_NOT_EXIST":
             model = SearchIndexModel(
                 definition=definition,
@@ -256,6 +286,8 @@ class MongoDBStore(VectorStoreBase):
             try:
                 await self._col(name).create_search_index(model)
             except OperationFailure as exc:
+                if exc.code == 26:
+                    raise
                 # A concurrent creator may have installed the same name.
                 if exc.code != 68 and await self._named_index(name) is None:
                     raise
@@ -285,15 +317,69 @@ class MongoDBStore(VectorStoreBase):
         dimensions: int,
     ) -> None:
         """Build the companion from the primary's actual search index."""
-        definition = await self._ensure_index_ready(source)
+        await self._prepare_companion(name, source, dimensions, create=True)
+
+    async def prepare_collection_search(
+        self,
+        name: str,
+        dimensions: int,
+        *,
+        source: str | None = None,
+    ) -> None:
+        """Prepare the search index on an existing collection."""
+        if source is None:
+            await self._ensure_collection_index(
+                name,
+                self._index_definition(dimensions),
+                create=False,
+            )
+        else:
+            await self._prepare_companion(
+                name,
+                source,
+                dimensions,
+                create=False,
+            )
+
+    async def _prepare_companion(
+        self,
+        name: str,
+        source: str,
+        dimensions: int,
+        *,
+        create: bool,
+    ) -> None:
+        from pymongo.errors import OperationFailure
+
+        if create:
+            definition = await self._ensure_index_ready(source)
+        else:
+            try:
+                definition = await self._ensure_collection_index(
+                    source,
+                    self._index_definition(dimensions),
+                    create=False,
+                )
+            except OperationFailure as exc:
+                if exc.code != 26:
+                    raise
+                # Only the surviving companion can contribute search scores.
+                source = name
+                definition = await self._ensure_index_ready(name)
         primary = self._vector_field(definition)
         if primary["numDimensions"] != dimensions:
             raise ValueError(
                 f"MongoDB index on {source!r} is incompatible with "
                 f"embedding dimension {dimensions}.",
             )
+        if source == name:
+            return
         actual = self._vector_field(
-            await self._ensure_collection_index(name, definition),
+            await self._ensure_collection_index(
+                name,
+                definition,
+                create=create,
+            ),
         )
         if any(
             primary[key] != actual[key]
@@ -364,7 +450,7 @@ class MongoDBStore(VectorStoreBase):
         deadline = time.monotonic() + timeout
         requested = False
         while time.monotonic() < deadline:
-            index = await self._named_index(collection)
+            index = await self._existing_collection_index(collection)
             if index and (definition := self._serving_definition(index)):
                 if not require_generation:
                     return definition
@@ -442,8 +528,7 @@ class MongoDBStore(VectorStoreBase):
                 # SDK upserts update either the legacy key or its currently
                 # stored generation. The anchored prefix uses the _id index.
                 row_id = key
-                literal = re.escape(key).replace("\x00", r"\x00")
-                selector = re.compile(f"^{literal}(:[0-9a-f]{{32}})?$")
+                selector = _chunk_key_selector(key)
             operations.append(
                 UpdateOne(
                     {"_id": selector},
@@ -499,12 +584,19 @@ class MongoDBStore(VectorStoreBase):
         async for row in cursor.sort("chunk.chunk_index", 1):
             row_id = row["_id"]
             old = row["chunk"]["chunk_index"]
-            if publication_generation is not None and row_id != (
-                f"{document_id}_{old}:{publication_generation}"
-            ):
+            key = f"{document_id}_{old}"
+            if publication_generation is None:
+                standard_key = (
+                    isinstance(row_id, str)
+                    and _chunk_key_selector(key).fullmatch(row_id) is not None
+                )
+            else:
+                standard_key = row_id == f"{key}:{publication_generation}"
+            if not standard_key:
                 # Keep keys chosen by the hook addressable by later SDK writes.
-                needs_marker = True
-                published_ids.add(_bson_id(col, row_id))
+                if publication_generation is not None:
+                    needs_marker = True
+                    published_ids.add(_bson_id(col, row_id))
                 if old != total:
                     rewrite_custom_keys = True
             elif old != total:
@@ -514,14 +606,13 @@ class MongoDBStore(VectorStoreBase):
             total += 1
 
         if rewrite_custom_keys:
-            assert publication_generation is not None
             published_ids = await self._rewrite_custom_keys(
                 collection,
                 query,
                 total,
                 publication_generation,
             )
-            return total, published_ids, True
+            return total, published_ids, needs_marker
 
         # MongoDB primary keys are immutable. Generation IDs address the new
         # positions without overwriting rows that still occupy those slots.
@@ -570,7 +661,7 @@ class MongoDBStore(VectorStoreBase):
         collection: str,
         query: dict,
         total: int,
-        generation: str,
+        generation: str | None,
     ) -> set[bytes]:
         """Let the hook key the retained rows exactly as an SDK edit would."""
         from bson.binary import Binary
@@ -619,7 +710,8 @@ class MongoDBStore(VectorStoreBase):
             for index, row_id in keyed[start : start + 256]:
                 row = rows[index]
                 row["_id"] = row_id
-                row[_PUBLICATION_FIELD] = generation
+                if generation is not None:
+                    row[_PUBLICATION_FIELD] = generation
                 updates.append(ReplaceOne({**query, "_id": row_id}, row))
             await col.bulk_write(updates, ordered=True)
         return {_bson_id(col, row_id) for _, row_id in keyed}

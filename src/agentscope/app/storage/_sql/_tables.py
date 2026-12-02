@@ -340,7 +340,20 @@ class KnowledgeVectorBindingRow(_Base):
         ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    collection_name: Mapped[str] = mapped_column(String(_NAME_LEN))
+    collection_name: Mapped[str | None] = mapped_column(String(_NAME_LEN))
+    deletion_pending: Mapped[bool] = mapped_column(Boolean)
+
+
+class KnowledgeCleanupRow(_Base):
+    """A deletion receipt which outlives the knowledge base row."""
+
+    __tablename__ = "knowledge_cleanup"
+    knowledge_base_id: Mapped[str] = mapped_column(
+        String(_ID_LEN),
+        primary_key=True,
+    )
+    user_id: Mapped[str] = mapped_column(String(_ID_LEN))
+    payload: Mapped[dict] = mapped_column(JSON)
 
 
 class KnowledgeDocumentRow(_JsonRecordMixin):

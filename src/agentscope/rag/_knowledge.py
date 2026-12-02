@@ -54,6 +54,22 @@ _vector_search_scope: ContextVar[
 ] = ContextVar("knowledge_vector_search", default=())
 
 
+_existing_read: ContextVar["KnowledgeBase | None"] = ContextVar(
+    "existing_knowledge_read",
+    default=None,
+)
+
+
+@contextmanager
+def _use_existing_collection(handle: "KnowledgeBase") -> Iterator[None]:
+    """Skip lazy provisioning for reads on this handle in the current task."""
+    token = _existing_read.set(handle)
+    try:
+        yield
+    finally:
+        _existing_read.reset(token)
+
+
 @contextmanager
 def _use_vector_search(
     handle: "KnowledgeBase",
@@ -209,6 +225,11 @@ class KnowledgeBase:
         an incompatible dimension (the backend is the authority on
         that; we do not double-check here).
         """
+        if _existing_read.get() is not self:
+            await self._ensure_collection()
+
+    async def _ensure_collection(self) -> None:
+        """Provision the physical collection for this handle."""
         if self._collection_ready:
             return
         async with self._collection_lock:

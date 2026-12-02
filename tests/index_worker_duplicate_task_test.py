@@ -88,7 +88,10 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             get_knowledge_base=AsyncMock(
                 return_value=SimpleNamespace(
                     id="kb-1",
-                    data=SimpleNamespace(chunker_config=None),
+                    data=SimpleNamespace(
+                        chunker_config=None,
+                        deletion_pending=False,
+                    ),
                 ),
             ),
             get_write_knowledge=AsyncMock(return_value=knowledge),

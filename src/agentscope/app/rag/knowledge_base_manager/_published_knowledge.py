@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """Resolve hosted document IDs to their last fully published vectors."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from ....message import DataBlock, TextBlock
 from ....rag import KnowledgeBase
-from ....rag._knowledge import _use_vector_search
+from ....rag._knowledge import _use_existing_collection, _use_vector_search
 from ....rag._vdb import DocumentSummary, QdrantStore, VectorSearchResult
 from ....rag._vdb._vector_store import (
     _eligible_window,
@@ -23,6 +24,27 @@ from ._vector_slots import version_knowledge
 if TYPE_CHECKING:
     from ....rag import Chunk
     from ...storage import KnowledgeDocumentRecord, StorageBase
+
+
+_T = TypeVar("_T")
+
+
+async def _read_existing(
+    handle: KnowledgeBase,
+    read: Callable[[], Awaitable[list[_T]]],
+    *,
+    if_missing: Callable[[], Awaitable[list[_T]]] | None = None,
+) -> list[_T]:
+    """Read a physical slot that can disappear during the backend call."""
+    store = handle.vector_store
+    if await store.has_collection(handle.collection):
+        with _use_existing_collection(handle):
+            try:
+                return await read()
+            except Exception:
+                if await store.has_collection(handle.collection):
+                    raise
+    return await if_missing() if if_missing is not None else []
 
 
 def _matches_chunk(original: "Chunk", candidate: "Chunk") -> bool:
@@ -179,7 +201,8 @@ class PublishedKnowledge(KnowledgeBase):
             not native_ranker
             and getattr(search, "__func__", None) is KnowledgeBase.search
         ):
-            return await super().search(queries, top_k, score_threshold)
+            with _use_existing_collection(self):
+                return await super().search(queries, top_k, score_threshold)
 
         await self._resolve_versions()
         verified: dict[tuple[str, int], "Chunk"] = {}
@@ -205,12 +228,47 @@ class PublishedKnowledge(KnowledgeBase):
             collection: str,
             query: _StoreQuery,
         ) -> list[VectorSearchResult]:
-            alternate = (
-                self._versions is not None
-                and collection == self._versions.collection
-            )
-            if not alternate and collection != self.collection:
+            if collection == self.collection:
+                handle = self._primary
+            elif self._versions and collection == self._versions.collection:
+                handle = self._versions
+            else:
                 return await query.read()
+
+            async def read_remaining_slot() -> list[VectorSearchResult]:
+                versions = await self._resolve_versions()
+                if versions is None:
+                    return []
+                return await _read_existing(
+                    versions,
+                    partial(
+                        read_query,
+                        versions.collection,
+                        query.in_collection(versions.collection),
+                        False,
+                    ),
+                )
+
+            return await _read_existing(
+                handle,
+                partial(
+                    read_query,
+                    collection,
+                    query,
+                    handle is self._versions,
+                ),
+                if_missing=read_remaining_slot
+                if handle is self._primary
+                and isinstance(self.vector_store, QdrantStore)
+                and query.is_vector_search
+                else None,
+            )
+
+        async def read_query(
+            collection: str,
+            query: _StoreQuery,
+            alternate: bool,
+        ) -> list[VectorSearchResult]:
             if alternate or not query.is_vector_search:
                 return snapshot(
                     await self._published_physical_hits(alternate, query.read),
@@ -289,7 +347,7 @@ class PublishedKnowledge(KnowledgeBase):
                     if target != collection or not inner.is_vector_search:
                         return await inner.read()
                     forwarded = True
-                    return await observe(target, inner)
+                    return await read_query(target, inner, False)
 
                 with _observe_store_searches((None, delegated)):
                     hits = await query.read()
@@ -308,7 +366,12 @@ class PublishedKnowledge(KnowledgeBase):
         vector_search = super()._search_vector if native_ranker else retrieve
         with _observe_store_searches(
             (self.vector_store, observe),
-        ), _use_vector_search(self._primary, vector_search):
+        ), _use_vector_search(
+            self._primary,
+            vector_search,
+        ), _use_existing_collection(
+            self._primary,
+        ):
             if score_threshold is None:
                 hits = await search(queries=queries, top_k=top_k)
             else:
@@ -451,50 +514,57 @@ class PublishedKnowledge(KnowledgeBase):
             )
             return hits
 
-        candidates = {}
-        for alternate in (True, False):
-            if alternate not in collections:
-                continue
-            handle = self._primary
+        async def read_slot(
+            handle: KnowledgeBase,
+            alternate: bool,
+        ) -> list[VectorSearchResult]:
             if alternate:
-                versions = await self._resolve_versions()
-                if versions is None:
-                    candidates[alternate] = []
-                    continue
-                handle = versions
-                if not await self.vector_store.has_collection(
-                    handle.collection,
-                ):
-                    candidates[alternate] = []
-                    continue
                 if not await self.vector_store.is_search_index_ready(
                     handle.collection,
                 ) and not await self._has_published_versions(
                     handle.collection,
                     metadata_filter,
                 ):
-                    candidates[alternate] = []
-                    continue
-                await handle.ensure_collection()
+                    return []
+            await self.vector_store.prepare_collection_search(
+                handle.collection,
+                self.embedding_model.dimensions,
+                source=self.collection if alternate else None,
+            )
             omit = {key for lane, key in excluded if lane == alternate}
             if read_window is not None:
-                hits = await eligible(handle.collection, omit)
-            elif omit:
-                hits = await self.vector_store.search_excluding(
+                return await eligible(handle.collection, omit)
+            if omit:
+                return await self.vector_store.search_excluding(
                     handle.collection,
                     vector,
                     top_k,
                     metadata_filter,
                     exclude_document_ids=omit,
                 )
-            else:
-                hits = await self.vector_store.search(
-                    collection=handle.collection,
-                    query_vector=vector,
-                    top_k=top_k,
-                    metadata_filter=metadata_filter,
+            return await self.vector_store.search(
+                collection=handle.collection,
+                query_vector=vector,
+                top_k=top_k,
+                metadata_filter=metadata_filter,
+            )
+
+        candidates = {}
+        for alternate in (True, False):
+            if alternate in collections:
+                handle = (
+                    await self._resolve_versions()
+                    if alternate
+                    else self._primary
                 )
-            candidates[alternate] = hits
+                candidates[alternate] = (
+                    await _read_existing(
+                        handle,
+                        partial(read_slot, handle, alternate),
+                    )
+                    if handle is not None
+                    else []
+                )
         return candidates
 
     async def _has_published_versions(
@@ -668,15 +738,15 @@ class PublishedKnowledge(KnowledgeBase):
         address = await self._address(document_id)
         while address.handle is not None:
             handle = address.handle
-            chunks = []
-            if handle is not self._versions or (
-                await self.vector_store.has_collection(handle.collection)
-            ):
-                chunks = await handle.list_chunks(
+            chunks = await _read_existing(
+                handle,
+                partial(
+                    handle.list_chunks,
                     document_id,
                     offset=offset,
                     limit=limit,
-                )
+                ),
+            )
             current = await self._address(document_id)
             if current == address:
                 return chunks
@@ -726,16 +796,16 @@ class PublishedKnowledge(KnowledgeBase):
         docs: dict[bool, list[DocumentSummary]] = {}
         while collections:
             for alternate in collections:
-                if not alternate:
-                    docs[False] = await self._primary.list_documents()
-                elif (
-                    versions := await self._resolve_versions()
-                ) is not None and await self.vector_store.has_collection(
-                    versions.collection,
-                ):
-                    docs[True] = await versions.list_documents()
-                else:
-                    docs[True] = []
+                handle = (
+                    await self._resolve_versions()
+                    if alternate
+                    else self._primary
+                )
+                docs[alternate] = (
+                    await _read_existing(handle, handle.list_documents)
+                    if handle is not None
+                    else []
+                )
             if revision is not None:
                 observed = (
                     await self._storage.get_knowledge_publication_revision(

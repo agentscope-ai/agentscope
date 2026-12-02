@@ -18,6 +18,7 @@ project's stance is that a knowledge base is managed end-to-end in one
 mode.
 """
 import asyncio
+import inspect
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -31,6 +32,9 @@ from pydantic_core import PydanticUndefined
 
 from ..access import ResourceKind
 from ..message_bus import MessageBusKeys
+from ..rag.knowledge_base_manager._errors import (
+    KnowledgeDeletionUnconfirmedError,
+)
 from ..rag.knowledge_base_manager._vector_slots import (
     version_knowledge,
 )
@@ -38,6 +42,7 @@ from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
 )
+from ..storage._model._knowledge_base import KnowledgeBaseCleanup
 from ..storage import (
     ChunkerConfig,
     KnowledgeDocumentData,
@@ -395,17 +400,12 @@ class KnowledgeBaseService:
         """Apply an update while holding the knowledge-base lock."""
         reindex_id = None
         documents = None
+        current = await self._get_mutable_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
         if chunker_config is not None:
             chunker_config = self._validate_chunker_config(chunker_config)
-            current = await self._manager.get_knowledge_base(
-                owner_id,
-                knowledge_base_id,
-            )
-            if current is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Knowledge base {knowledge_base_id!r} not found.",
-                )
             chunker_changed = not self._chunker_configs_match(
                 current.data.chunker_config,
                 chunker_config,
@@ -452,6 +452,36 @@ class KnowledgeBaseService:
             options["reindex_id"] = reindex_id
             if not documents:
                 options["reindex_pending"] = False
+        if options:
+            try:
+                signature = inspect.signature(
+                    self._manager.update_knowledge_base,
+                )
+                signature.bind_partial(**options)
+                if reindex_id is not None and (
+                    name is not None or description is not None
+                ):
+                    # A legacy metadata writer may silently discard **kwargs.
+                    # Mixed patches need an explicit batch-write contract.
+                    keywords = {
+                        p.name
+                        for p in signature.parameters.values()
+                        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+                    }
+                    required = set(options)
+                    if name is not None:
+                        required.add("name")
+                    if description is not None:
+                        required.add("description")
+                    if not required <= keywords:
+                        raise TypeError("Missing explicit reindex parameters.")
+            except (TypeError, ValueError) as exc:
+                if reindex_id is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                        detail="This manager cannot update the chunker.",
+                    ) from exc
+                options.clear()
         record = await self._manager.update_knowledge_base(
             user_id=owner_id,
             knowledge_base_id=knowledge_base_id,
@@ -463,6 +493,16 @@ class KnowledgeBaseService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Knowledge base {knowledge_base_id!r} not found.",
+            )
+
+        if reindex_id is not None and (
+            record.data.reindex_id != reindex_id
+            or record.data.reindex_pending != bool(documents)
+            or record.data.chunker_config != chunker_config
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Manager did not save the requested reindex batch.",
             )
 
         return await resume_knowledge_base_reindex(
@@ -487,6 +527,11 @@ class KnowledgeBaseService:
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="Storage cannot recover reindex batches.",
+            )
+        if not self._manager.supports_hosted_delete_recovery:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Manager cannot recover private collection deletion.",
             )
 
     def _validate_chunker_config(
@@ -599,7 +644,8 @@ class KnowledgeBaseService:
         deletes the collection and record, so a failed deletion leaves
         the original files available for retry or recovery.
         """
-        owner_id = await self._require_edit(user_id, knowledge_base_id)
+        with self._storage.resolving_knowledge_cleanup(knowledge_base_id):
+            owner_id = await self._require_edit(user_id, knowledge_base_id)
         async with self._bus.acquire_lock(
             MessageBusKeys.knowledge_base_mutation_lock(
                 owner_id,
@@ -621,17 +667,36 @@ class KnowledgeBaseService:
             owner_id,
             knowledge_base_id,
         )
-        deleted = await self._manager.delete_knowledge_base(
-            owner_id,
-            knowledge_base_id,
-        )
+        blob_uris = [doc.data.blob_uri for doc in documents]
+        try:
+            deleted = await self._manager.delete_hosted_knowledge_base(
+                owner_id,
+                knowledge_base_id,
+                blob_uris,
+            )
+        except KnowledgeDeletionUnconfirmedError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=(
+                    "Metadata was deleted, but manager completion is "
+                    "unconfirmed. Verify the manager's cleanup before "
+                    "continuing."
+                ),
+            ) from exc
         if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Knowledge base {knowledge_base_id!r} not found.",
             )
-        for document in documents:
-            await self._delete_blob_quietly(document.data.blob_uri)
+        if isinstance(deleted, KnowledgeBaseCleanup):
+            blob_uris = deleted.blob_uris
+        for uri in blob_uris:
+            await self._delete_blob_quietly(uri)
+        if isinstance(deleted, KnowledgeBaseCleanup):
+            await self._storage.finish_knowledge_cleanup(
+                owner_id,
+                knowledge_base_id,
+            )
 
     # ------------------------------------------------------------------
     # Document management
@@ -711,15 +776,10 @@ class KnowledgeBaseService:
                     knowledge_base_id,
                 ),
             ):
-                knowledge_base = await self._manager.get_knowledge_base(
+                knowledge_base = await self._get_mutable_knowledge_base(
                     owner_id,
                     knowledge_base_id,
                 )
-                if knowledge_base is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail="The knowledge base no longer exists.",
-                    )
                 batch = knowledge_base.data.reindex_id
                 if batch is not None:
                     self._require_protected_upload()
@@ -1091,12 +1151,10 @@ class KnowledgeBaseService:
                     409,
                     detail="Only failed documents can be retried.",
                 )
-            kb = await self._manager.get_knowledge_base(
+            kb = await self._get_mutable_knowledge_base(
                 owner,
                 knowledge_base_id,
             )
-            if kb is None:
-                raise HTTPException(404, detail="Knowledge base not found.")
             doc.data.requires_configured_chunker = (
                 kb.data.reindex_id is not None
             )
@@ -1190,6 +1248,10 @@ class KnowledgeBaseService:
             # document is already gone.
             return
 
+        kb = await self._get_mutable_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
         try:
             knowledge = await self._manager.get_write_knowledge(
                 owner_id,
@@ -1201,11 +1263,7 @@ class KnowledgeBaseService:
                 detail=str(exc),
             ) from exc
         targets = [knowledge]
-        kb = await self._storage.get_knowledge_base(
-            owner_id,
-            knowledge_base_id,
-        )
-        if kb and kb.data.version_collection_name:
+        if kb.data.version_collection_name:
             versions = version_knowledge(
                 knowledge,
                 kb.data.version_collection_name,
@@ -1269,6 +1327,25 @@ class KnowledgeBaseService:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    async def _get_mutable_knowledge_base(
+        self,
+        owner_id: str,
+        knowledge_base_id: str,
+    ) -> "KnowledgeBaseRecord":
+        """Check the KB under its mutation lock before accepting more work."""
+        record = await self._manager.get_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
+        if record is None:
+            raise HTTPException(404, detail="Knowledge base not found.")
+        if record.data.deletion_pending:
+            raise HTTPException(
+                409,
+                detail="Knowledge base deletion is pending.",
+            )
+        return record
 
     async def _require_edit(
         self,

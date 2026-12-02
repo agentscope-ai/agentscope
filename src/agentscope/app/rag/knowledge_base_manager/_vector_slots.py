@@ -40,7 +40,7 @@ class _VersionKnowledge(KnowledgeBase):
         )
         self._source = knowledge
 
-    async def ensure_collection(self) -> None:
+    async def _ensure_collection(self) -> None:
         """Validate existing collections too, including after recreation."""
         await self._source.ensure_collection()
         async with self._collection_lock:

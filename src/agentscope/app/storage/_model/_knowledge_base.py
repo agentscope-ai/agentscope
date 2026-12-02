@@ -90,6 +90,9 @@ class KnowledgeBaseData(BaseModel):
     version_collection_name: str | None = None
     """Private companion allocated for this KB by the indexing service."""
 
+    deletion_pending: bool = False
+    """Collection removal has started; further mutations must be rejected."""
+
     reindex_pending: bool = False
     """Whether documents still need to be dispatched for this batch."""
 
@@ -175,3 +178,12 @@ class KnowledgeBaseRecord(_RecordBase):
         remainder = {k: v for k, v in obj.items() if k not in legacy_keys}
         remainder["data"] = {k: obj[k] for k in legacy_keys if k in obj}
         return remainder
+
+
+class KnowledgeBaseCleanup(BaseModel):
+    """Resources needed to finish a hosted delete after metadata removal."""
+
+    record: KnowledgeBaseRecord
+    blob_uris: list[str]
+    uses_manager_store: bool
+    manager_completed: bool = False

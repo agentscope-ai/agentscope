@@ -137,7 +137,10 @@ class _Manager:
         del args
         return SimpleNamespace(
             id="kb-1",
-            data=SimpleNamespace(chunker_config=None),
+            data=SimpleNamespace(
+                chunker_config=None,
+                deletion_pending=False,
+            ),
         )
 
     async def get_write_knowledge(self, *args: str) -> _Knowledge:

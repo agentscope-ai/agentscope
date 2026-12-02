@@ -21,7 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial, wraps
 from inspect import (
     BoundArguments,
@@ -370,6 +370,16 @@ class _StoreQuery:
             self.bound.signature.parameters[name].default,
         )
 
+    def in_collection(self, collection: str) -> "_StoreQuery":
+        """Keep the caller's options when the logical search moves slots."""
+        call = self.bound.signature.bind(*self.bound.args, **self.bound.kwargs)
+        call.arguments["collection"] = collection
+        return replace(
+            self,
+            bound=call,
+            read=partial(self.implementation, *call.args, **call.kwargs),
+        )
+
     async def window(
         self,
         collection: str,
@@ -685,6 +695,15 @@ class VectorStoreBase(ABC):
         del source  # Stores with a fixed metric only need the dimension.
         if not await self.has_collection(name):
             await self.create_collection(name, dimensions)
+
+    async def prepare_collection_search(
+        self,
+        name: str,
+        dimensions: int,
+        *,
+        source: str | None = None,
+    ) -> None:
+        """Prepare search on an existing slot without creating a collection."""
 
     async def is_search_index_ready(self, collection: str) -> bool:
         """Check an existing collection without waiting for an index build."""

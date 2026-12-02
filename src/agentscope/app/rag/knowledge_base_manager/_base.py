@@ -22,7 +22,9 @@ The manager is created once at application startup and stored on
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Self
 
+from ...storage._model._knowledge_base import KnowledgeBaseCleanup
 from ._dimension_policy import DimensionPolicy
+from ._errors import KnowledgeDeletionUnconfirmedError
 from ._published_knowledge import PublishedKnowledge
 
 if TYPE_CHECKING:
@@ -259,6 +261,86 @@ class KnowledgeBaseManagerBase(ABC):
             record.data.reindex_pending = reindex_pending
         return await self._storage.upsert_knowledge_base(user_id, record)
 
+    @property
+    def deletes_private_collection(self) -> bool:
+        """Whether the manager itself can resume both collection deletes."""
+        return False
+
+    @property
+    def supports_hosted_delete_recovery(self) -> bool:
+        """Whether an interrupted companion delete can be retried."""
+        return (
+            self.deletes_private_collection
+            or self._storage.supports_knowledge_cleanup
+        )
+
+    async def _companion_store_for_delete(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> "VectorStoreBase":
+        """Resolve the store selected by the manager's write route."""
+        knowledge = await self.get_write_knowledge(user_id, knowledge_base_id)
+        return knowledge.vector_store
+
+    async def delete_hosted_knowledge_base(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        blob_uris: list[str],
+    ) -> bool | KnowledgeBaseCleanup:
+        """Let the manager finish deletion before dropping the companion."""
+        if self.deletes_private_collection:
+            return await self.delete_knowledge_base(user_id, knowledge_base_id)
+        record = await self.get_knowledge_base(user_id, knowledge_base_id)
+        if record is None:
+            receipt = await self._storage.get_knowledge_cleanup(
+                user_id,
+                knowledge_base_id,
+            )
+            if receipt is None:
+                return False
+            if not receipt.manager_completed:
+                raise KnowledgeDeletionUnconfirmedError
+            record = receipt.record
+            store = self._vector_store
+            if not receipt.uses_manager_store:
+                with self._storage.resolving_knowledge_cleanup(
+                    knowledge_base_id,
+                ):
+                    store = await self._companion_store_for_delete(
+                        user_id,
+                        knowledge_base_id,
+                    )
+        else:
+            if not record.data.version_collection_name:
+                return await self.delete_knowledge_base(
+                    user_id,
+                    knowledge_base_id,
+                )
+            store = await self._companion_store_for_delete(
+                user_id,
+                knowledge_base_id,
+            )
+            receipt = KnowledgeBaseCleanup(
+                record=record,
+                blob_uris=blob_uris,
+                uses_manager_store=store is self._vector_store,
+            )
+            with self._storage.retain_knowledge_cleanup(receipt):
+                if not await self.delete_knowledge_base(
+                    user_id,
+                    knowledge_base_id,
+                ):
+                    return False
+            receipt = receipt.model_copy(update={"manager_completed": True})
+            if not await self._storage.update_knowledge_cleanup(receipt):
+                raise KnowledgeDeletionUnconfirmedError
+        name = record.data.version_collection_name
+        if name and await store.has_collection(name):
+            await store.delete_collection(name)
+        return receipt
+
     @abstractmethod
     async def delete_knowledge_base(
         self,
@@ -270,9 +352,10 @@ class KnowledgeBaseManagerBase(ABC):
         Implementations must:
 
         1. authorise the call by looking the record up first;
-        2. remove the KB's scope from its primary collection and its
-           recorded companion when present;
+        2. remove the KB's scope from its managed vector storage;
         3. remove the :class:`KnowledgeBaseRecord` from storage.
+
+        Hosted deletion also cleans up the worker's private companion.
 
         Args:
             user_id (`str`):

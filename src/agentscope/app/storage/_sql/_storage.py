@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Self
 import sqlalchemy as sa
 
 from .._base import StorageBase
+from .._model._knowledge_base import KnowledgeBaseCleanup
 from .._model._session import _origin_kwargs
 from .._model._knowledge_document import (
     REINDEX_LEASE,
@@ -56,6 +57,7 @@ from ._tables import (
     ChannelRow,
     CredentialRow,
     KnowledgeBaseRow,
+    KnowledgeCleanupRow,
     KnowledgeDocumentRow,
     KnowledgeReindexRow,
     KnowledgeVectorBindingRow,
@@ -411,17 +413,23 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 self._upsert_stmt(row_cls, values, ["id"], update_cols),
             )
             if isinstance(record, KnowledgeBaseRecord) and (
-                binding_name := record.data.version_collection_name
+                record.data.version_collection_name
+                or record.data.deletion_pending
             ):
                 await sess.execute(
                     self._upsert_stmt(
                         KnowledgeVectorBindingRow,
                         {
                             "knowledge_base_id": record.id,
-                            "collection_name": binding_name,
+                            "collection_name": (
+                                record.data.version_collection_name
+                            ),
+                            "deletion_pending": record.data.deletion_pending,
                         },
                         ["knowledge_base_id"],
-                        ("collection_name",),
+                        ("collection_name", "deletion_pending")
+                        if record.data.deletion_pending
+                        else ("collection_name",),
                     ),
                 )
             if isinstance(record, KnowledgeBaseRecord):
@@ -2067,7 +2075,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
         async with self._session() as sess:
             row = await sess.get(KnowledgeBaseRow, knowledge_base_id)
         if row is None or row.user_id != user_id:
-            return None
+            return await self._deleted_knowledge_base(
+                user_id,
+                knowledge_base_id,
+            )
         return _to_record(row, KnowledgeBaseRecord)
 
     async def list_knowledge_bases(
@@ -2127,8 +2138,57 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeBaseRow.user_id == user_id,
                 ),
             )
+            receipt = self._cleanup_for_delete(user_id, knowledge_base_id)
+            if receipt and result.rowcount > 0:
+                sess.add(
+                    KnowledgeCleanupRow(
+                        knowledge_base_id=knowledge_base_id,
+                        user_id=user_id,
+                        payload=receipt.model_dump(mode="json"),
+                    ),
+                )
             await sess.commit()
         return result.rowcount > 0
+
+    async def get_knowledge_cleanup(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseCleanup | None:
+        """Read the owner's deletion receipt."""
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeCleanupRow, kb)
+            if row and row.user_id == owner:
+                return KnowledgeBaseCleanup.model_validate(row.payload)
+        return None
+
+    async def update_knowledge_cleanup(
+        self,
+        receipt: KnowledgeBaseCleanup,
+    ) -> bool:
+        """Persist the manager's acknowledgement on the existing receipt."""
+        async with self._session() as sess:
+            result = await sess.execute(
+                sa.update(KnowledgeCleanupRow)
+                .where(
+                    KnowledgeCleanupRow.knowledge_base_id == receipt.record.id,
+                    KnowledgeCleanupRow.user_id == receipt.record.user_id,
+                )
+                .values(payload=receipt.model_dump(mode="json")),
+            )
+            await sess.commit()
+        return result.rowcount > 0
+
+    async def finish_knowledge_cleanup(self, owner: str, kb: str) -> None:
+        """Remove a completed deletion receipt."""
+        async with self._session() as sess:
+            await sess.execute(
+                sa.delete(KnowledgeCleanupRow).where(
+                    KnowledgeCleanupRow.knowledge_base_id == kb,
+                    KnowledgeCleanupRow.user_id == owner,
+                ),
+            )
+            await sess.commit()
 
     # ------------------------------------------------------------------
     # Knowledge documents

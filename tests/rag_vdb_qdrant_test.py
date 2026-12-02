@@ -28,7 +28,11 @@ from agentscope.rag import (
 )
 
 if find_spec("qdrant_client"):
+    from grpc import StatusCode
+    from grpc.aio import AioRpcError
+    from httpx import Headers
     from qdrant_client import models as qdrant_models
+    from qdrant_client.http.exceptions import UnexpectedResponse
 
 
 def _knowledge_base(
@@ -390,9 +394,16 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
                         await published.search(["query"], top_k=3),
                         hits,
                     )
-                    # Recreate the companion with the opener's default.
-                    await reader.delete_collection(versions.collection)
-                    await reader.create_collection(versions.collection, 3)
+                    await reader.delete_collection(kb.collection)
+                    self.assertEqual(
+                        await published.search(["query"], top_k=3),
+                        [hits[-1]],
+                    )
+                    self.assertFalse(
+                        await reader.has_collection(kb.collection),
+                    )
+                    # Recreate the primary with the opener's default metric.
+                    await reader.create_collection(kb.collection, 3)
                     original = _make_record("SDK", [1.0, 0.0, 0.0], "SDK")
                     await reader.insert(versions.collection, [original])
                     with self.assertRaisesRegex(ValueError, "incompatible"):
@@ -416,10 +427,53 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
         await self.store.insert(companion.collection, [record])
         with self.assertRaisesRegex(ValueError, "incompatible"):
             await companion.ensure_collection()
+        await self.store.delete_collection(primary.collection)
+        with self.assertRaisesRegex(ValueError, "has 2 dimensions"):
+            await self.store.prepare_collection_search(
+                companion.collection,
+                3,
+                source=primary.collection,
+            )
         self.assertEqual(
             await self.store.list_chunks(companion.collection, "saved"),
             [record.chunk],
         )
+
+    async def test_companion_read_handles_source_transport_errors(
+        self,
+    ) -> None:
+        """Only a missing source allows the companion to rank by itself."""
+        await self.store.create_collection("companion", dimensions=3)
+        client = self.store.get_client()
+        info = await client.get_collection("companion")
+        for error, missing in (
+            (UnexpectedResponse(404, "Not Found", b"", Headers()), True),
+            (AioRpcError(StatusCode.NOT_FOUND), True),
+            (UnexpectedResponse(503, "Unavailable", b"", Headers()), False),
+            (AioRpcError(StatusCode.UNAVAILABLE), False),
+        ):
+            with self.subTest(error=error), patch.object(
+                client,
+                "get_collection",
+                side_effect=[error, info],
+            ) as lookup:
+                read = self.store.prepare_collection_search(
+                    "companion",
+                    3,
+                    source="primary",
+                )
+                if missing:
+                    await read
+                else:
+                    with self.assertRaises(type(error)) as raised:
+                        await read
+                    self.assertIs(raised.exception, error)
+                self.assertEqual(
+                    [call.args for call in lookup.await_args_list],
+                    [("primary",), ("companion",)]
+                    if missing
+                    else [("primary",)],
+                )
 
     async def test_metric_tracks_external_collection_recreation(self) -> None:
         """A live store does not retain a deleted collection's old metric."""

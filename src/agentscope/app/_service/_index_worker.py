@@ -484,6 +484,8 @@ class IndexWorker:
                 document_id,
             )
             return
+        if kb_record.data.deletion_pending:
+            return
         data = record.data
         replacing = data.reindex_id is not None
         chunker = self._resolve_chunker_from_record(
@@ -654,6 +656,7 @@ class IndexWorker:
                 or current.status in {"ready", "error"}
                 or current.data.reindex_id != data.reindex_id
                 or current_kb is None
+                or current_kb.data.deletion_pending
             ):
                 return
             # CAS renewal verifies ownership and refreshes the lease

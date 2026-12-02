@@ -3,9 +3,11 @@
 """The storage base class."""
 import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any, Self
-
 
 from ._model import (
     AgentRecord,
@@ -25,11 +27,22 @@ from ._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
+from ._model._knowledge_base import KnowledgeBaseCleanup
 from ._model._session_list import SessionListItem
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
+
+
+_pending_cleanup: ContextVar[KnowledgeBaseCleanup | None] = ContextVar(
+    "pending_knowledge_cleanup",
+    default=None,
+)
+_cleanup_lookup: ContextVar[str | None] = ContextVar(
+    "knowledge_cleanup_lookup",
+    default=None,
+)
 
 
 class StorageBase(ABC):
@@ -1208,6 +1221,101 @@ class StorageBase(ABC):
         Backends supporting chunker updates must implement this scan
         so the index sweeper can resume dispatch after a process crash.
         """
+        raise NotImplementedError
+
+    @property
+    def supports_knowledge_cleanup(self) -> bool:
+        """Whether a hosted deletion receipt can survive metadata removal."""
+        return (
+            type(self).get_knowledge_cleanup
+            is not StorageBase.get_knowledge_cleanup
+            and type(self).update_knowledge_cleanup
+            is not StorageBase.update_knowledge_cleanup
+            and type(self).finish_knowledge_cleanup
+            is not StorageBase.finish_knowledge_cleanup
+        )
+
+    @contextmanager
+    def retain_knowledge_cleanup(
+        self,
+        cleanup: KnowledgeBaseCleanup,
+    ) -> Iterator[None]:
+        """Attach a receipt to the custom manager's metadata deletion.
+
+        Backends supporting this extension persist the result of
+        ``_cleanup_for_delete`` alongside the actual delete. Implement
+        the read, update and finish operations on the retained receipt.
+        On a missing KB, the owner-scoped lookup must
+        consult ``_deleted_knowledge_base`` for DELETE authorization and
+        custom store routing.
+        """
+        if not self.supports_knowledge_cleanup:
+            raise NotImplementedError(
+                "Hosted companion cleanup requires durable deletion receipts.",
+            )
+        token = _pending_cleanup.set(cleanup)
+        try:
+            yield
+        finally:
+            _pending_cleanup.reset(token)
+
+    def _cleanup_for_delete(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseCleanup | None:
+        receipt = _pending_cleanup.get()
+        if (
+            receipt
+            and receipt.record.user_id == owner
+            and receipt.record.id == kb
+        ):
+            return receipt
+        return None
+
+    def defers_companion_cleanup(self, owner: str, kb: str) -> bool:
+        """Whether a hosted caller owns companion cleanup for this delete."""
+        return self._cleanup_for_delete(owner, kb) is not None
+
+    @staticmethod
+    @contextmanager
+    def resolving_knowledge_cleanup(kb: str) -> Iterator[None]:
+        """Allow DELETE authorization and store routing to read its receipt."""
+        token = _cleanup_lookup.set(kb)
+        try:
+            yield
+        finally:
+            _cleanup_lookup.reset(token)
+
+    async def _deleted_knowledge_base(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseRecord | None:
+        if _cleanup_lookup.get() == kb:
+            receipt = await self.get_knowledge_cleanup(owner, kb)
+            if receipt:
+                return receipt.record
+        return None
+
+    async def get_knowledge_cleanup(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseCleanup | None:
+        """Read unfinished cleanup for a previously deleted knowledge base."""
+        del owner, kb
+        return None
+
+    async def update_knowledge_cleanup(
+        self,
+        receipt: KnowledgeBaseCleanup,
+    ) -> bool:
+        """Update an existing owner-scoped receipt after manager success."""
+        raise NotImplementedError
+
+    async def finish_knowledge_cleanup(self, owner: str, kb: str) -> None:
+        """Remove a receipt retained by the metadata deletion transaction."""
         raise NotImplementedError
 
     @abstractmethod

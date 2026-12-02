@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Unit tests for the knowledge base persistence layer of RedisStorage."""
+from datetime import datetime, timedelta
 from unittest.async_case import IsolatedAsyncioTestCase
 
 import fakeredis.aioredis
@@ -72,6 +73,65 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
             )
         finally:
             await storage._client.aclose()
+
+    async def test_sidecars_follow_parent_expiry_after_rename(self) -> None:
+        """A sweep preserves old-writer renewals and reclaims expired state."""
+        storage = make_storage()
+        redis = storage._client
+        self.addAsyncCleanup(redis.aclose)
+        storage.key_ttl = 60
+        row = make_record("user-1")
+        row.data.reindex_id = "batch"
+        row.data.version_collection_name = "private"
+        owner, kb = row.user_id, row.id
+        await storage.upsert_knowledge_base(owner, row)
+        key = storage._key(
+            storage.key_config.knowledge_base,
+            user_id=owner,
+            knowledge_base_id=kb,
+        )
+        index = storage.key_config.knowledge_base_expiry_index
+        first_due = await redis.zscore(index, key)
+        # The old API replaces the KB JSON and renews only its TTL.
+        row.data.name = "renamed"
+        legacy = row.model_dump_json(
+            exclude={
+                "data": {
+                    "reindex_id",
+                    "reindex_pending",
+                    "version_collection_name",
+                },
+            },
+        )
+        await redis.set(key, legacy, ex=120)
+        due = datetime.fromtimestamp(first_due / 1000) + timedelta(seconds=1)
+        await storage.list_index_recovery_candidates(due, due)
+        renewed = await storage.get_knowledge_base(owner, kb)
+        self.assertEqual(
+            (
+                renewed.data.name,
+                renewed.data.reindex_id,
+                renewed.data.version_collection_name,
+            ),
+            ("renamed", "batch", "private"),
+        )
+        next_due = await redis.zscore(index, key)
+        self.assertGreater(next_due, first_due)
+        await redis.pexpire(key, 0)
+        # A sweeper with different local TTL settings can still reclaim it.
+        storage.key_ttl = None
+        due = datetime.fromtimestamp(next_due / 1000) + timedelta(seconds=1)
+        await storage.list_index_recovery_candidates(due, due)
+        self.assertEqual(
+            (
+                await redis.mget(
+                    f"{key}:dispatch",
+                    f"{key}:vector_binding",
+                ),
+                await redis.zscore(index, key),
+            ),
+            ([None, None], None),
+        )
 
     async def test_upsert_get_list_delete(self) -> None:
         """Round-trip and isolation across users."""
