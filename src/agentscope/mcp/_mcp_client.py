@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Unified MCP client implementation for AgentScope."""
 import asyncio
+import math
 import re
 from contextlib import (
     AbstractAsyncContextManager,
+    AsyncExitStack,
     asynccontextmanager,
 )
 from typing import Any, AsyncGenerator, ClassVar, TYPE_CHECKING
@@ -20,7 +22,7 @@ from mcp.client.streamable_http import (
 )
 from pydantic import Field, BaseModel, PrivateAttr
 
-from ._config import StdioMCPConfig, HttpMCPConfig
+from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
 from .._logging import logger
 
 if TYPE_CHECKING:
@@ -292,14 +294,16 @@ class MCPClient(BaseModel):
     ) -> AsyncGenerator[Any, None]:
         """Create an owned HTTP client that runtime headers can update."""
         config = self.mcp_config
+        timeout = config.timeout
+        cleanup_timeout = (
+            timeout
+            if timeout is not None and math.isfinite(timeout)
+            else DEFAULT_HTTP_TIMEOUT
+        )
         # Use the SDK factory to keep the transport's own client defaults
         client = create_mcp_http_client(
             headers=config.headers,
-            timeout=(
-                httpx2.Timeout(config.timeout)
-                if config.timeout is not None
-                else None
-            ),
+            timeout=httpx2.Timeout(timeout) if timeout is not None else None,
         )
         # Snapshot before overlaying: clearing runtime headers restores it.
         self._static_headers = httpx2.Headers(client.headers)
@@ -307,17 +311,27 @@ class MCPClient(BaseModel):
         self._http_client = client
 
         try:
-            with anyio.CancelScope() as transport_scope:
-                async with client, streamable_http_client(
-                    url=config.url,
-                    http_client=client,
-                ) as transport:
-                    try:
-                        yield transport
-                    finally:
-                        # Let the SDK send DELETE for a session allocated
-                        # before its stateful handshake was interrupted.
-                        transport_scope.shield = self.is_stateful
+            async with AsyncExitStack() as stack:
+                # Keep local pool closure shielded after the DELETE deadline.
+                client_scope = stack.enter_context(anyio.CancelScope())
+                await stack.enter_async_context(client)
+                session_scope = stack.enter_context(anyio.CancelScope())
+                transport = await stack.enter_async_context(
+                    streamable_http_client(url=config.url, http_client=client),
+                )
+                try:
+                    yield transport
+                finally:
+                    if self.is_stateful:
+                        client_scope.shield = True
+                        session_scope.deadline = (
+                            anyio.current_time() + cleanup_timeout
+                        )
+            if session_scope.cancel_called:
+                raise TimeoutError(
+                    f"MCP '{self.name}' HTTP session cleanup "
+                    f"timed out after {cleanup_timeout} seconds.",
+                )
         finally:
             if self._http_client is client:
                 self._http_client = None
@@ -519,6 +533,8 @@ class MCPClient(BaseModel):
 
         Raises:
             RuntimeError: If neither connected nor connecting.
+            TimeoutError: If HTTP session cleanup exceeds its time limit and
+                ``ignore_errors`` is false.
         """
         if not self.is_stateful:
             logger.debug(

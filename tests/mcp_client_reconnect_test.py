@@ -124,6 +124,39 @@ class _TaskBoundClient(_FakeClient):
         return await super().__aexit__(exc_type, exc, traceback)
 
 
+def _handshake_http_client(
+    reading_body: asyncio.Event,
+    deletes: list[str | None],
+    delete_response: httpx2.Response,
+) -> httpx2.AsyncClient:
+    """Allocate a session and leave the initialize response pending."""
+
+    class _PendingInitialize(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            # The SDK reads the session header before consuming the body.
+            reading_body.set()
+            await asyncio.Event().wait()
+            yield b""
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            await anyio.lowlevel.checkpoint()
+            deletes.append(request.headers.get("Mcp-Session-Id"))
+            return delete_response
+        if json.loads(request.content)["method"] == "initialize":
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Type": "application/json",
+                    "Mcp-Session-Id": "pending-session",
+                },
+                stream=_PendingInitialize(),
+            )
+        return httpx2.Response(404)
+
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+
 async def _close_then_reconnect(client: MCPClient) -> None:
     """Reconnect as soon as the first close returns."""
     await client.close()
@@ -543,38 +576,31 @@ server.run(transport="stdio")
         self,
         *,
         cancel_connect: bool,
+        timeout: float | None = 30.0,
     ) -> None:
         reading_body = asyncio.Event()
         deletes = []
+        remaining = []
 
-        class _PendingInitialize(httpx2.AsyncByteStream):
+        class _DeleteBody(httpx2.AsyncByteStream):
             async def __aiter__(self) -> AsyncIterator[bytes]:
-                # The SDK reads the session header before consuming the body.
-                reading_body.set()
-                await asyncio.Event().wait()
+                remaining.append(
+                    anyio.current_effective_deadline() - anyio.current_time(),
+                )
                 yield b""
 
-        async def respond(request: httpx2.Request) -> httpx2.Response:
-            if request.method == "DELETE":
-                await anyio.lowlevel.checkpoint()
-                deletes.append(request.headers.get("Mcp-Session-Id"))
-                return httpx2.Response(204)
-            if json.loads(request.content)["method"] == "initialize":
-                return httpx2.Response(
-                    200,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Mcp-Session-Id": "pending-session",
-                    },
-                    stream=_PendingInitialize(),
-                )
-            return httpx2.Response(404)
-
-        http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        http = _handshake_http_client(
+            reading_body,
+            deletes,
+            httpx2.Response(200, stream=_DeleteBody()),
+        )
         client = MCPClient(
             name="interrupted_http",
             is_stateful=True,
-            mcp_config=HttpMCPConfig(url="https://test.invalid/mcp"),
+            mcp_config=HttpMCPConfig(
+                url="https://test.invalid/mcp",
+                timeout=timeout,
+            ),
         )
         with patch(
             "agentscope.mcp._mcp_client.create_mcp_http_client",
@@ -597,6 +623,8 @@ server.run(transport="stdio")
                         (deletes, client.is_connected, http.is_closed),
                         (["pending-session"], False, True),
                     )
+                    self.assertEqual(len(remaining), 1)
+                    self.assertAlmostEqual(remaining[0], 30.0, delta=1.0)
                 finally:
                     if not connecting.done():
                         connecting.cancel()
@@ -604,6 +632,83 @@ server.run(transport="stdio")
                             connecting,
                             return_exceptions=True,
                         )
+
+    async def test_streaming_delete_has_total_time_limit(self) -> None:
+        """Frequent response chunks cannot keep the old lifecycle alive."""
+        for ignore_errors in (False, True):
+            with self.subTest(ignore_errors=ignore_errors):
+                await self._assert_delete_timeout(ignore_errors=ignore_errors)
+
+    async def test_unbounded_http_timeout_has_finite_cleanup(self) -> None:
+        """Untimed requests still get the default session cleanup deadline."""
+        for timeout in (None, float("inf")):
+            with self.subTest(timeout=timeout):
+                await self._assert_http_handshake_delete(
+                    cancel_connect=False,
+                    timeout=timeout,
+                )
+
+    async def _assert_delete_timeout(self, *, ignore_errors: bool) -> None:
+        reading_body = asyncio.Event()
+        release = asyncio.Event()
+        deletes: list[str | None] = []
+
+        class _DrippingDelete(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                while not release.is_set():
+                    yield b"x"
+                    await asyncio.sleep(0.03)
+
+        http = _handshake_http_client(
+            reading_body,
+            deletes,
+            httpx2.Response(200, stream=_DrippingDelete()),
+        )
+        client = MCPClient(
+            name="dripping",
+            is_stateful=True,
+            mcp_config=HttpMCPConfig(url="https://test.invalid", timeout=0.2),
+        )
+        with patch(
+            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            return_value=http,
+        ):
+            connecting = asyncio.create_task(client.connect())
+            tasks = [connecting]
+            try:
+                await asyncio.wait_for(reading_body.wait(), 5)
+                closing = asyncio.create_task(
+                    client.close(ignore_errors=ignore_errors),
+                )
+                tasks.append(closing)
+                _, pending = await asyncio.wait(tasks, timeout=1)
+                self.assertEqual(pending, set())
+                with self.assertRaisesRegex(TimeoutError, "cleanup timed out"):
+                    await connecting
+                if ignore_errors:
+                    await closing
+                else:
+                    with self.assertRaises(TimeoutError):
+                        await closing
+                self.assertEqual(
+                    (deletes, client.is_connected, http.is_closed),
+                    (["pending-session"], False, True),
+                )
+            finally:
+                release.set()
+                if len(tasks) == 1:
+                    connecting.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        replacement = AsyncMock()
+        with patch.object(
+            MCPClient,
+            "_create_sdk_client",
+            return_value=replacement,
+        ):
+            await client.connect()
+            await client.close(ignore_errors=False)
+        replacement.__aexit__.assert_awaited_once()
 
     async def test_close_during_stdio_process_cleanup(self) -> None:
         """A concurrent close lets the SDK finish reaping the child."""
