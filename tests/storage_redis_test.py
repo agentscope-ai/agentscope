@@ -6,9 +6,8 @@ from datetime import datetime as DateTime
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-import asyncio
-
 import fakeredis.aioredis
+from redis.asyncio.client import Pipeline
 
 from utils import AnyString, AnyValue
 
@@ -469,6 +468,22 @@ class TestMessage(IsolatedAsyncioTestCase):
             [m.model_dump() for m in messages],
             [updated.model_dump()],
             "Duplicate must not be created; existing entry must be replaced.",
+        )
+
+    async def test_upsert_with_single_connection(self) -> None:
+        """Insert and update with only one connection available."""
+        self.storage._client.connection_pool.max_connections = 1
+        msg = UserMsg(name="alice", content="first")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        for version in (msg, updated):
+            await self.storage.upsert_message(
+                self.user_id,
+                self.session_id,
+                version,
+            )
+        self.assertEqual(
+            await self.storage.list_messages(self.user_id, self.session_id),
+            ([updated], False),
         )
 
     async def test_replace_refreshes_message_list_ttl(self) -> None:
@@ -2213,47 +2228,28 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
         self.storage = make_storage()
         self.addAsyncCleanup(self.storage._client.aclose)
 
-    def _with_round_trip_barriers(self) -> RedisStorage:
-        """Yield at every pipeline round trip to force task interleaving.
-
-        fakeredis completes commands synchronously, so awaiting them
-        never yields to the event loop and concurrent calls end up
-        running one after another. Yielding before each pipeline
-        execute simulates the scheduling of real network round trips,
-        where the read-then-insert window of ``upsert_message`` is
-        live in production.
-        """
-        real_pipeline = self.storage._client.pipeline
-
-        def barrier_pipeline(*args: object, **kwargs: object) -> object:
-            pipe = real_pipeline(*args, **kwargs)
-            real_execute = pipe.execute
-
-            async def barrier_execute(
-                *exec_args: object,
-                **exec_kwargs: object,
-            ) -> object:
-                await asyncio.sleep(0)
-                return await real_execute(*exec_args, **exec_kwargs)
-
-            pipe.execute = barrier_execute
-            return pipe
-
-        self.storage._client.pipeline = barrier_pipeline
-        return self.storage
-
     async def test_concurrent_same_id_upsert_persists_once(self) -> None:
-        """Two racing upserts of one message id leave a single entry."""
-        storage = self._with_round_trip_barriers()
+        """The writer that loses the WATCH race retries its full update."""
+        storage = self.storage
         msg = UserMsg(name="alice", content="hello", id="m-1")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        execute = Pipeline.execute
+        first_exec = True
 
-        await asyncio.gather(
-            storage.upsert_message("u1", "s1", msg),
-            storage.upsert_message("u1", "s1", msg),
+        async def execute_with_conflict(pipe: Pipeline) -> list:
+            nonlocal first_exec
+            if first_exec and pipe.is_transaction:
+                first_exec = False
+                await storage.upsert_message("u1", "s1", msg)
+            return await execute(pipe)
+
+        with patch.object(Pipeline, "execute", execute_with_conflict):
+            await storage.upsert_message("u1", "s1", updated)
+
+        self.assertEqual(
+            await storage.list_messages("u1", "s1"),
+            ([updated], False),
         )
-
-        messages, _ = await storage.list_messages("u1", "s1")
-        self.assertEqual([m.id for m in messages], ["m-1"])
         index_key = storage._message_index_key("u1", "s1")
         self.assertEqual(
             await storage._client.smembers(index_key),
