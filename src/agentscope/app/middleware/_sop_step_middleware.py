@@ -63,7 +63,10 @@ class SOPStepSubmitMiddleware(MiddlewareBase):
             )
             if last_call is None:
                 continue
-            if last_call.name not in self.TOOLS:
+            bindings = agent.state.tool_context.call_bindings.get(msg.id, {})
+            binding = bindings.get(last_call.id)
+            name = binding.target if binding is not None else last_call.name
+            if name not in self.TOOLS:
                 return False
 
             result = next(

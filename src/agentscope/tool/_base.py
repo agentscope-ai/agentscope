@@ -100,6 +100,12 @@ class ToolMiddlewareBase(ABC):
 class ToolBase(ABC):
     """The tool protocol."""
 
+    approval_version: str | None = None
+    """Publisher's revision of this tool's implementation, bound resources,
+    and permission policy. Bump it when any of those change. A nonempty
+    revision allows discovery approvals to survive toolkit reconstruction.
+    Unversioned tools can resume only under their original registration."""
+
     name: str
     """The name presented to the agent."""
     description: str

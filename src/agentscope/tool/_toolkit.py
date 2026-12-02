@@ -3,6 +3,8 @@
 import asyncio
 import inspect
 from collections import OrderedDict
+from uuid import uuid4
+from weakref import ref
 from typing import (
     AsyncGenerator,
     Type,
@@ -132,6 +134,8 @@ class Toolkit:
                 mcps=mcps or [],
             ),
         ] + (tool_groups or [])
+        self._registry_id = uuid4().hex
+        self._registrations: dict[tuple[str, str], tuple[ref, str]] = {}
 
         # Check name conflict for tool groups
         if len(set(_.name for _ in self.tool_groups)) != len(
@@ -244,14 +248,13 @@ class Toolkit:
                 The incremental tool result in a ToolChunk stream, and finally
                 the complete tool result in a ToolResponse object.
         """
-        tool_response = ToolResponse(id=tool_call.id)
-
         # Check
         available_tools = await self._get_available_tools(
             state.tool_context.activated_groups,
         )
 
         if tool_call.name not in available_tools:
+            tool_response = ToolResponse(id=tool_call.id)
             all_tools = await self._get_available_tools(
                 groups=[_.name for _ in self.tool_groups],
             )
@@ -290,16 +293,32 @@ class Toolkit:
             yield tool_response.append_chunk(chunk)
             return
 
-        # Obtain the tool function
-        tool_func = available_tools[tool_call.name].tool
+        async for chunk in self._call_resolved_tool(
+            available_tools[tool_call.name].tool,
+            tool_call,
+            state,
+        ):
+            yield chunk
 
-        # Async function
+    async def _call_resolved_tool(
+        self,
+        tool_func: ToolBase,
+        tool_call: ToolCallBlock,
+        state: AgentState,
+        validated_input: dict | None = None,
+    ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
+        """Stream one resolved tool with its optional validated input."""
+        tool_response = ToolResponse(id=tool_call.id)
         try:
             # Prepare keyword arguments, repairing the argument types
             # against the tool schema when the model got them wrong.
-            kwargs = _json_loads_with_repair(
-                tool_call.input,
-                tool_func.input_schema,
+            kwargs = (
+                dict(validated_input)
+                if validated_input is not None
+                else _json_loads_with_repair(
+                    tool_call.input,
+                    tool_func.input_schema,
+                )
             )
 
             # State injection
@@ -470,6 +489,33 @@ class Toolkit:
             skill_viewer=self.builtin_skill_viewer.tool.name,
         )
 
+    def _registration_stamp(self, entry: RegisteredTool) -> tuple[str, str]:
+        """Identify the registry and the live registration being approved."""
+        key = (entry.group, entry.tool.name)
+        owner = (
+            entry.mcp_client if entry.mcp_client is not None else entry.tool
+        )
+        current = self._registrations.get(key)
+        if current is None or current[0]() is not owner:
+            current = (ref(owner), uuid4().hex)
+            self._registrations[key] = current
+        return self._registry_id, current[1]
+
+    async def _get_control_tools(
+        self,
+        groups: list[str] | None,
+    ) -> dict[str, RegisteredTool]:
+        """Return the group and skill controls available right now."""
+        controls = {}
+        if await self._get_available_skills(groups):
+            controls[
+                self.builtin_skill_viewer.tool.name
+            ] = self.builtin_skill_viewer
+        if any(group.name != "basic" for group in self.tool_groups):
+            self.builtin_meta_tool.tool.groups = self.tool_groups
+            controls[self.builtin_meta_tool.tool.name] = self.builtin_meta_tool
+        return controls
+
     async def _get_available_tools(
         self,
         groups: list[str] | None,
@@ -491,25 +537,7 @@ class Toolkit:
                 The dictionary of available tool name and their corresponding
                 RegisteredTool objects.
         """
-        available_tools = {}
-
-        # Built-in skill viewers
-        skills = await self._get_available_skills(groups)
-        if len(skills):
-            available_tools[
-                self.builtin_skill_viewer.tool.name
-            ] = self.builtin_skill_viewer
-
-        # Builtin meta tool is only included when there is at least one tool
-        # group
-        if (
-            len(self.tool_groups) == 1
-            and self.tool_groups[0].name != "basic"
-            or len(self.tool_groups) > 1
-        ):
-            available_tools[
-                self.builtin_meta_tool.tool.name
-            ] = self.builtin_meta_tool
+        available_tools = await self._get_control_tools(groups)
 
         # The tools in the activated groups and the "basic" group are included
         groups_filter = ["basic"] + (groups or [])
@@ -517,21 +545,19 @@ class Toolkit:
             if group.name not in groups_filter:
                 continue
 
-            cache_tools = []
-            # Python tools
-            for tool in group.tools:
-                cache_tools.append(tool)
+            cache_tools: list[tuple[ToolBase, MCPClient | None]] = [
+                (tool, None) for tool in group.tools
+            ]
 
             # MCP tools
             for client in group.mcps:
                 try:
                     # Stabilize tool order for provider-side prompt caching.
-                    cache_tools.extend(
-                        sorted(
-                            await client.list_tools(),
-                            key=lambda tool: tool.name,
-                        ),
+                    listed = sorted(
+                        await client.list_tools(),
+                        key=lambda tool: tool.name,
                     )
+                    cache_tools.extend((tool, client) for tool in listed)
                 except Exception as e:
                     # One unreachable MCP must not take the reply down
                     # with it: an expired token or a server that is
@@ -547,7 +573,7 @@ class Toolkit:
 
             # Append cached tools into the available tools and solve the name
             # conflict
-            for tool in cache_tools:
+            for tool, client in cache_tools:
                 if tool.name in available_tools:
                     logger.warning(
                         "Duplicate tool name '%s' found in group '%s', "
@@ -558,6 +584,7 @@ class Toolkit:
                 available_tools[tool.name] = RegisteredTool(
                     tool=tool,
                     group=group.name,
+                    mcp_client=client,
                 )
 
         return available_tools
@@ -645,6 +672,7 @@ class Toolkit:
     def clear(self) -> None:
         """Clear the registered tools, skills and MCPs."""
         self.tool_groups.clear()
+        self._registrations.clear()
 
     async def add_tool(
         self,
@@ -667,6 +695,10 @@ class Toolkit:
                 existing_tools = {_.name for _ in group.tools}
                 for new_tool in new_tools:
                     if new_tool.name in existing_tools:
+                        self._registrations.pop(
+                            (group.name, new_tool.name),
+                            None,
+                        )
                         logger.warning(
                             "Duplicate tool name '%s' found in group '%s', "
                             "overwriting it.",
@@ -699,6 +731,9 @@ class Toolkit:
             tool_name = [tool_name]
 
         for group in self.tool_groups:
+            for tool in group.tools:
+                if tool.name in tool_name:
+                    self._registrations.pop((group.name, tool.name), None)
             group.tools = [
                 tool for tool in group.tools if tool.name not in tool_name
             ]

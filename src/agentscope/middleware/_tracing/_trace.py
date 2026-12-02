@@ -174,23 +174,31 @@ class TracingMiddleware(MiddlewareBase):
         event_arg = input_kwargs.get("inputs")
         if isinstance(event_arg, ExternalExecutionResultEvent):
             for result in event_arg.execution_results:
+                bindings = agent.state.tool_context.call_bindings.get(
+                    event_arg.reply_id,
+                    {},
+                )
+                binding = bindings.get(result.id)
+                target = binding.target if binding else result.name
                 tool_attrs: dict[str, Any] = {
                     SpanAttributes.GEN_AI_OPERATION_NAME: (
                         OperationNameValues.EXECUTE_TOOL
                     ),
                     SpanAttributes.GEN_AI_TOOL_CALL_ID: result.id,
-                    SpanAttributes.GEN_AI_TOOL_NAME: result.name,
+                    SpanAttributes.GEN_AI_TOOL_NAME: target,
                     SpanAttributes.AGENTSCOPE_IS_EXTERNAL_EXECUTION: (True),
                     **common_attrs,
                 }
+                if binding:
+                    tool_attrs[
+                        SpanAttributes.AGENTSCOPE_TOOL_WIRE_NAME
+                    ] = binding.wire_name
                 if result.output is not None:
                     tool_attrs[
                         SpanAttributes.GEN_AI_TOOL_CALL_RESULT
                     ] = _serialize_to_str(result.output)
                 with tracer.start_as_current_span(
-                    name=(
-                        f"{OperationNameValues.EXECUTE_TOOL}" f" {result.name}"
-                    ),
+                    name=(f"{OperationNameValues.EXECUTE_TOOL} {target}"),
                     attributes=tool_attrs,
                     context=span_context,
                 ):
@@ -332,6 +340,14 @@ class TracingMiddleware(MiddlewareBase):
             agent.toolkit,
             tool_call,
         )
+        binding = agent.state.tool_context.call_bindings.get(
+            agent.state.reply_id,
+            {},
+        ).get(tool_call.id)
+        if binding:
+            request_attributes[
+                SpanAttributes.AGENTSCOPE_TOOL_WIRE_NAME
+            ] = binding.wire_name
         span_name = _get_tool_span_name(request_attributes)
 
         span = tracer.start_span(

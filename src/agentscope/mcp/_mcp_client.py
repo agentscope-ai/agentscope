@@ -8,6 +8,8 @@ from contextlib import (
 )
 from typing import Any, AsyncGenerator, ClassVar, TYPE_CHECKING
 from urllib.parse import urlsplit
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import httpx2
 import mcp.types
@@ -122,6 +124,13 @@ class MCPClient(BaseModel):
     execution_timeout: float | None = None
     """The execution timeout in seconds for calling the tools from this MCP."""
 
+    approval_version: str | None = Field(
+        default=None,
+        exclude_if=lambda version: version is None,
+    )
+    """Operator revision of the server deployment, access and tool policies.
+    Set it to resume discovery approvals across client reconstruction."""
+
     stream_progress: bool = Field(
         default=False,
         description=(
@@ -144,6 +153,7 @@ class MCPClient(BaseModel):
     )
 
     # Private attributes
+    _approval_clients: ClassVar[WeakValueDictionary] = WeakValueDictionary()
     _client: SDKClient | None = PrivateAttr(default=None)
     _lifecycle_task: asyncio.Task[None] | None = PrivateAttr(default=None)
     _close_requested: asyncio.Event | None = PrivateAttr(default=None)
@@ -158,6 +168,22 @@ class MCPClient(BaseModel):
     _http_client: httpx2.AsyncClient | None = PrivateAttr(default=None)
     _static_headers: httpx2.Headers | None = PrivateAttr(default=None)
     _runtime_headers: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @property
+    def approval_generation(self) -> tuple[str, int, int]:
+        """Return counters scoped to this live client, including after copy."""
+        identity = self.__dict__.get("_approval_identity")
+        if identity is None or (
+            self._approval_clients.get(identity) is not self
+        ):
+            identity = uuid4().hex
+            self._approval_clients[identity] = self
+            self.__dict__["_approval_identity"] = identity
+        return (
+            identity,
+            self._tool_list_generation,
+            self._runtime_headers_generation,
+        )
 
     @property
     def is_connected(self) -> bool:

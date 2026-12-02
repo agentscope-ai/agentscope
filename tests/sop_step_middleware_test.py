@@ -1,20 +1,26 @@
 # -*- coding: utf-8 -*-
 """Unittests for :class:`SOPStepSubmitMiddleware`.
 
-Driven against a real :class:`Agent` with a mock model and a stand-in
-submit tool, so the reasoning-acting loop is genuine while nothing
-touches the app service layer.
+Driven against a real :class:`Agent` with a mock model. Discovery tests
+exercise the submission tools with mocked storage.
 """
 import itertools
 import json
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
 
 from utils import MockModel
 
-from agentscope.agent import Agent, InjectionConfig, ReActConfig
+from agentscope.agent import (
+    Agent,
+    InjectionConfig,
+    ReActConfig,
+    ToolDiscoveryConfig,
+)
+from agentscope.app._tool import SubmitHandover, SubmitVerdict
 from agentscope.app.middleware import SOPStepSubmitMiddleware
-from agentscope.event import ReplyEndEvent
+from agentscope.event import HintBlockEvent, ReplyEndEvent
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
 from agentscope.message import UserMsg
 from agentscope.model import ChatResponse
@@ -23,6 +29,7 @@ from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
 )
+from agentscope.sop import SOPRunState, SOPStepRunState
 from agentscope.tool import ToolBase, ToolChunk, Toolkit
 from agentscope.types import ReplyFinishedReason
 
@@ -105,6 +112,11 @@ def _call(tool: str, **kwargs: Any) -> ChatResponse:
     )
 
 
+def _wrapped(tool: str, **kwargs: Any) -> ChatResponse:
+    """Call a discovered tool through its wire name."""
+    return _call("call_tool", name=tool, arguments_json=json.dumps(kwargs))
+
+
 class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
     """The nudge / release / give-up decisions of the middleware."""
 
@@ -121,6 +133,7 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
         max_nudges: int = 3,
         extra_tools: list | None = None,
         submit: ToolBase | None = None,
+        discovery: bool = False,
     ) -> list:
         """Drive one reply and return the streamed items."""
         toolkit = Toolkit(
@@ -132,6 +145,7 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
             system_prompt="You make hulls.",
             model=self.model,
             toolkit=toolkit,
+            tool_discovery_config=ToolDiscoveryConfig(enabled=discovery),
             react_config=ReActConfig(max_iters=max_iters),
             middlewares=[SOPStepSubmitMiddleware(max_nudges=max_nudges)],
             injection_config=InjectionConfig(inject_runtime_state=False),
@@ -166,6 +180,40 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
                 "submissions": [{"handover": "a hull"}],
             },
         )
+
+    async def test_discovered_submission_ends_the_reply(self) -> None:
+        """A handover or verdict writes once and releases the reply."""
+        cases: dict[type[SubmitHandover | SubmitVerdict], dict[str, Any]] = {
+            SubmitHandover: {"handover": "a hull"},
+            SubmitVerdict: {"passed": False, "message": "a leak"},
+        }
+        for tool, arguments in cases.items():
+            with self.subTest(tool=tool.name):
+                storage = AsyncMock()
+                state = SOPRunState(steps=[SOPStepRunState()])
+                storage.get_sop_run.return_value.state = state
+                items = await self._run(
+                    [
+                        _wrapped(tool.name, **arguments),
+                        _text("done"),
+                        _text("still done"),
+                    ],
+                    max_nudges=1,
+                    submit=tool(storage, "u", "run", 0),
+                    discovery=True,
+                )
+                storage.update_sop_run.assert_awaited_once_with(
+                    "u",
+                    "run",
+                    state,
+                )
+                self.assertEqual(
+                    (
+                        sum(isinstance(e, HintBlockEvent) for e in items),
+                        [e.finished_reason for e in self._end_events(items)],
+                    ),
+                    (0, [ReplyFinishedReason.COMPLETED]),
+                )
 
     async def test_a_reply_that_submits_nothing_is_sent_back(self) -> None:
         """Then accepted as soon as it submits."""
@@ -204,30 +252,37 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
 
     async def test_a_later_tool_call_undoes_the_submission(self) -> None:
         """Whatever the reply did last is what its turn amounts to."""
-        items = await self._run(
-            [
-                _call("SubmitHandover", handover="a hull"),
-                _call("Note", handover="and one more thing"),
-                _text("all done!"),
-            ],
-            max_nudges=0,
-            extra_tools=[_OtherTool()],
-        )
-
-        self.assertListEqual(
-            [_.finished_reason for _ in self._end_events(items)],
-            [ReplyFinishedReason.ERROR],
-        )
+        for discovery, call in ((False, _call), (True, _wrapped)):
+            with self.subTest(discovery=discovery):
+                items = await self._run(
+                    [
+                        call("SubmitHandover", handover="a hull"),
+                        call("Note", handover="and one more thing"),
+                        _text("all done!"),
+                    ],
+                    max_nudges=0,
+                    extra_tools=[_OtherTool()],
+                    discovery=discovery,
+                )
+                self.assertListEqual(
+                    [e.finished_reason for e in self._end_events(items)],
+                    [ReplyFinishedReason.ERROR],
+                )
 
     async def test_a_submission_that_failed_does_not_count(self) -> None:
         """The tool answered, but the step has nothing filed for it."""
-        items = await self._run(
-            [_call("SubmitHandover", handover="a hull"), _text("done")],
-            max_nudges=0,
-            submit=_FakeSubmit(state=ToolResultState.ERROR),
-        )
-
-        self.assertListEqual(
-            [_.finished_reason for _ in self._end_events(items)],
-            [ReplyFinishedReason.ERROR],
-        )
+        for discovery, call in ((False, _call), (True, _wrapped)):
+            with self.subTest(discovery=discovery):
+                items = await self._run(
+                    [
+                        call("SubmitHandover", handover="a hull"),
+                        _text("done"),
+                    ],
+                    max_nudges=0,
+                    submit=_FakeSubmit(state=ToolResultState.ERROR),
+                    discovery=discovery,
+                )
+                self.assertListEqual(
+                    [e.finished_reason for e in self._end_events(items)],
+                    [ReplyFinishedReason.ERROR],
+                )

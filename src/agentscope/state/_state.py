@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The agent state class."""
+import json
 from enum import Enum
 from typing import Any, Type
 
@@ -36,6 +37,59 @@ class ReadCacheEntry(BaseModel):
     file_path: str
 
 
+class ToolCallBinding(BaseModel):
+    """Persist the execution identity of one provider tool call."""
+
+    wire_name: str = "call_tool"
+    source_hash: str
+    target: str
+    definition_hash: str
+    registration: tuple[str, str] | None = None
+    mcp_generation: tuple[str, int, int] | None = None
+    arguments: dict[str, Any]
+    approval_hash: str | None = None
+    edited: bool = False
+
+    def matches_registration(
+        self,
+        registration: tuple[str, str],
+        generation: tuple[str, int, int] | None,
+    ) -> bool:
+        """Check live registration and MCP counters within their owners."""
+        if self.registration is None:
+            return False
+        if self.registration[0] == registration[0] and (
+            self.registration != registration
+        ):
+            return False
+        previous = self.mcp_generation
+        if previous is None or generation is None:
+            return previous == generation
+        return previous[0] != generation[0] or previous == generation
+
+    def execution_call(self, source: ToolCallBlock) -> ToolCallBlock:
+        """Project the history block for approval or execution."""
+        return source.model_copy(
+            deep=True,
+            update={
+                "name": self.target,
+                "input": json.dumps(self.arguments, ensure_ascii=False),
+            },
+        )
+
+
+class DiscoverySnapshot(BaseModel):
+    """The exposure contract saved with a discovery-enabled session."""
+
+    config: dict
+    schemas: list[dict]
+    instructions: str
+    active_groups: list[str] | None = None
+    """Last selected groups in toolkit precedence order."""
+    eager_sources: dict[str, str] = Field(default_factory=dict)
+    """The group that supplied each saved eager schema."""
+
+
 class ToolContext(BaseModel):
     """The tool context, e.g. tool cache"""
 
@@ -49,6 +103,27 @@ class ToolContext(BaseModel):
     activated_groups: list[str] = Field(default_factory=list)
     """The names of the activated tool groups, each group contains a set of
     tools."""
+
+    discovery_snapshot: DiscoverySnapshot | None = None
+    call_bindings: dict[str, dict[str, ToolCallBinding]] = Field(
+        default_factory=dict,
+    )
+
+    def retain_bindings(self, messages: list[Msg]) -> None:
+        """Drop bindings whose call was removed during compression."""
+        if not self.call_bindings:
+            return
+        retained = {
+            (msg.id, call.id)
+            for msg in messages
+            for call in msg.get_content_blocks("tool_call")
+        }
+        for reply, calls in list(self.call_bindings.items()):
+            for call in list(calls):
+                if (reply, call) not in retained:
+                    del calls[call]
+            if not calls:
+                del self.call_bindings[reply]
 
     async def get_cache(
         self,
@@ -395,8 +470,9 @@ class AgentState(BaseModel):
         if last_msg is None:
             return []
         result_ids = {b.id for b in last_msg.get_content_blocks("tool_result")}
+        bindings = self.tool_context.call_bindings.get(self.reply_id, {})
         return [
-            tc
+            bindings[tc.id].execution_call(tc) if tc.id in bindings else tc
             for tc in last_msg.get_content_blocks("tool_call")
             if tc.state == ToolCallState.ASKING
             or (

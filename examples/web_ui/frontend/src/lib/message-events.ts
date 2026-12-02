@@ -53,13 +53,20 @@ export function appendMessageEvent(message: Msg, event: AgentEvent): Msg {
 		}
 	}
 	appendEvent(message, event);
-	if (event.type === EventType.REQUIRE_EXTERNAL_EXECUTION && event.reply_id === message.id) {
-		// The SDK updates state only; the server may also have repaired the JSON input.
+	if (
+		(event.type === EventType.REQUIRE_USER_CONFIRM ||
+			event.type === EventType.REQUIRE_EXTERNAL_EXECUTION) &&
+		event.reply_id === message.id
+	) {
+		// Interactions use the execution target and arguments supplied by the server.
 		for (const toolCall of event.tool_calls) {
 			const block = message.content.find(
 				(block) => block.type === 'tool_call' && block.id === toolCall.id,
 			);
-			if (block?.type === 'tool_call') block.input = toolCall.input;
+			if (block?.type === 'tool_call') {
+				block.name = toolCall.name;
+				block.input = toolCall.input;
+			}
 		}
 	}
 	return message;

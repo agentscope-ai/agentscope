@@ -162,6 +162,7 @@ class ChannelClients:
 
         # Retire the rotated instance; borrowers keep working.
         self._retire(channel_id)
+        channel.tool_config_revision = version
         self._cache[channel_id] = (version, channel)
         return channel
 

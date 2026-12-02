@@ -81,6 +81,12 @@ class TeamMemberLoopMiddleware(MiddlewareBase):
             if last_tool_call is None:
                 continue
 
+            bindings = agent.state.tool_context.call_bindings.get(msg.id, {})
+            if last_tool_call.id in bindings:
+                last_tool_call = bindings[last_tool_call.id].execution_call(
+                    last_tool_call,
+                )
+
             # The last tool action must be a successful TeamSay addressed to
             # the leader or broadcast to the whole team.  A later non-TeamSay
             # tool therefore invalidates an earlier progress report.

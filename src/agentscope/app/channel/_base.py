@@ -390,6 +390,9 @@ class ChannelBase(ABC):
 
     capabilities: ChannelCapability = ChannelCapability()
 
+    tool_config_revision: str | None = None
+    """Persisted revision of the credentials and settings used by tools."""
+
     status: ChannelStatus
     """Live connection status; each channel creates its own in ``__init__``
     (``self.status = ChannelStatus()``) and updates it. Read via the

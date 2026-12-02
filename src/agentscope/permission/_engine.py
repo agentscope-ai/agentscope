@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The permission engine for checking and enforcing permission rules."""
+from dataclasses import replace
 from typing import Any, List, TYPE_CHECKING
 
 from ._context import PermissionContext
@@ -184,11 +185,8 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            tool_decision.suggested_rules = await self._generate_suggestions(
-                tool,
-                tool_input,
-            )
-            return tool_decision
+            suggestions = await self._generate_suggestions(tool, tool_input)
+            return replace(tool_decision, suggested_rules=suggestions)
 
         # ================================================================
         # Step 5: Allow rules → ALLOW
@@ -365,11 +363,8 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            tool_decision.suggested_rules = await self._generate_suggestions(
-                tool,
-                tool_input,
-            )
-            return tool_decision
+            suggestions = await self._generate_suggestions(tool, tool_input)
+            return replace(tool_decision, suggested_rules=suggestions)
 
         # ================================================================
         # Step 5: Allow rules → ALLOW
@@ -564,11 +559,11 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            tool_decision.suggested_rules = await self._generate_suggestions(
+            suggestions = await self._generate_suggestions(tool, tool_input)
+            return self._convert_ask_to_deny(
                 tool,
-                tool_input,
+                replace(tool_decision, suggested_rules=suggestions),
             )
-            return self._convert_ask_to_deny(tool, tool_decision)
 
         # ================================================================
         # Step 5: Allow rules → ALLOW

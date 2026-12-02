@@ -220,7 +220,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # - is_external_tool: external tools wait for a human/external system
         #   to push a result back; offloading them makes no sense because the
         #   agent would lose track of the pending confirmation.
-        tool = await agent.toolkit.get_tool(tool_call.name)
+        tool = await agent.get_acting_tool(tool_call)
         if tool is not None and (
             tool.is_state_injected or tool.is_external_tool
         ):

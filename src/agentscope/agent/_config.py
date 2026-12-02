@@ -6,6 +6,14 @@ from pydantic import BaseModel, Field, field_validator
 from ..model import ChatModelBase
 
 
+class ToolDiscoveryConfig(BaseModel):
+    """Expose stable entry points for discovering and calling tools."""
+
+    enabled: bool = False
+    eager_tools: list[str] = Field(default_factory=list)
+    max_search_results: int = Field(default=5, gt=0)
+
+
 class SummarySchema(BaseModel):
     """The compressed memory model, used to generate summary of old memories"""
 

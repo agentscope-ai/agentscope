@@ -98,7 +98,7 @@ from ._tts_model import (
     resolve_tts_voice_profile,
     validate_tts_model_config,
 )
-from ._toolkit import get_toolkit
+from ._toolkit import get_channel_tools, get_toolkit
 from ._session_projection import SessionProjection
 from ._sop import SOPService
 from ._projectors import SubagentHitlProjector
@@ -1463,7 +1463,8 @@ class ChatService:
                 # member's turn would otherwise read with another's
                 # permissions.
                 channel_tools = (
-                    await channel.list_tools(
+                    await get_channel_tools(
+                        channel,
                         workspace,
                         channel_origin.channel_user_id
                         if chat_kind is ChatKind.PRIVATE
@@ -1760,6 +1761,7 @@ class ChatService:
                 agent_state = session_record.state
                 agent_state.session_id = session_id
                 chat_config = agent_record.data.chat_config
+                discovery = chat_config.tool_discovery_config
                 agent = self._agent_cls(
                     name=agent_record.data.name,
                     system_prompt=system_prompt,
@@ -1768,6 +1770,14 @@ class ChatService:
                     model_config=ModelConfig(fallback_model=fallback_model),
                     context_config=chat_config.context_config,
                     react_config=chat_config.react_config,
+                    **(
+                        {
+                            "tool_discovery_config": discovery,
+                        }
+                        if discovery.enabled
+                        or agent_state.tool_context.discovery_snapshot
+                        else {}
+                    ),
                     state=agent_state,
                     middlewares=middlewares,
                     offloader=workspace,
