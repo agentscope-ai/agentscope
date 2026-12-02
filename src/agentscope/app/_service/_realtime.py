@@ -2,6 +2,7 @@
 """Runtime assembly for browser realtime agents."""
 
 import inspect
+from contextlib import AsyncExitStack
 from typing import Literal
 
 from ..._logging import logger
@@ -115,6 +116,7 @@ class RealtimeService:
         agent_id: str,
         session_id: str,
         model: RealtimeModelBase,
+        workspace_lease: AsyncExitStack | None = None,
     ) -> RealtimeAgent:
         """Load a locked session and assemble its realtime runtime.
 
@@ -130,6 +132,8 @@ class RealtimeService:
                 Agent configuration used by the session.
             session_id (`str`):
                 Persisted session whose state the runtime will share.
+            workspace_lease (`AsyncExitStack | None`, optional):
+                Keeps the workspace active for the caller's run.
             model (`RealtimeModelBase`):
                 Provider adapter already resolved from the session config.
 
@@ -165,12 +169,22 @@ class RealtimeService:
                 "external execution before starting GPT Live.",
             )
 
-        workspace = await self._workspace_manager.get_workspace(
-            user_id,
-            agent_id,
-            session_id,
-            session.config.workspace_id,
-        )
+        if workspace_lease is None:
+            workspace = await self._workspace_manager.get_workspace(
+                user_id,
+                agent_id,
+                session_id,
+                session.config.workspace_id,
+            )
+        else:
+            workspace = await workspace_lease.enter_async_context(
+                self._workspace_manager.lease_workspace(
+                    user_id,
+                    agent_id,
+                    session_id,
+                    session.config.workspace_id,
+                ),
+            )
         working_dirs = session.state.permission_context.working_directories
         if workspace.workdir not in working_dirs:
             working_dirs[workspace.workdir] = AdditionalWorkingDirectory(

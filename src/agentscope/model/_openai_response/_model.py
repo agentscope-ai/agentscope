@@ -4,7 +4,6 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 
-import openai
 from pydantic import BaseModel, Field
 
 from ..._utils._common import _generate_id
@@ -276,6 +275,8 @@ class OpenAIResponseModel(ChatModelBase):
         self.formatter = formatter or OpenAIResponseFormatter()
         self.client_kwargs = client_kwargs or {}
 
+        import openai
+
         self.client: openai.AsyncClient = openai.AsyncClient(
             api_key=self.credential.api_key.get_secret_value(),
             organization=self.credential.organization,
@@ -285,6 +286,8 @@ class OpenAIResponseModel(ChatModelBase):
 
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[Type[Exception], ...]:
+        import openai
+
         return (
             openai.APIConnectionError,
             openai.APITimeoutError,
@@ -296,6 +299,8 @@ class OpenAIResponseModel(ChatModelBase):
     def _get_structured_output_fallback_exceptions(
         cls,
     ) -> tuple[Type[Exception], ...]:
+        import openai
+
         return (openai.BadRequestError,)
 
     def _normalize_exception(self, error: Exception) -> Exception:
@@ -420,6 +425,8 @@ class OpenAIResponseModel(ChatModelBase):
                 The base class ``__call__`` accumulates them and emits the
                 final ``is_last=True`` chunk.
         """
+        import openai
+
         usage: ChatUsage | None = None
         response_id: str = _generate_id()
         text_block_ids: dict[tuple[str, int], str] = {}

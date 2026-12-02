@@ -316,6 +316,46 @@ def _worker(
     return worker, manager
 
 
+class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
+    """Both registered XML media types reach ``TextParser``."""
+
+    async def test_text_xml_routes_to_text_parser(self) -> None:
+        """Index XML sent with the ``text/xml`` media type."""
+        payload = b"<root>AgentScope</root>"
+        for content_type in (
+            "text/xml",
+            "text/xml; charset=UTF-8",
+            "application/xml",
+        ):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="example.xml",
+                    size=len(payload),
+                )
+                worker, manager = _worker(storage, [TextParser()])
+
+                with patch.multiple(
+                    storage,
+                    acquire_knowledge_document_lease=AsyncMock(
+                        return_value=True,
+                    ),
+                    release_knowledge_document_lease=AsyncMock(),
+                    create=True,
+                ):
+                    worker.blob_content = payload
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(storage.statuses[-1], "ready")
+                self.assertEqual(
+                    [
+                        c.content.text
+                        for c in manager.knowledge.inserted_chunks
+                    ],
+                    [payload.decode()],
+                )
+
+
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
     """Documents with no searchable chunks must report an error."""
 

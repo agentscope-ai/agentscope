@@ -2,6 +2,7 @@
 # pylint: disable=too-many-public-methods
 """The Redis storage implementation."""
 
+import asyncio
 import json
 import warnings
 from datetime import datetime, timedelta
@@ -1506,43 +1507,66 @@ class RedisStorage(StorageBase):
         session_id: str,
         msg: Msg,
     ) -> None:
-        """Persist a message to the session's message list."""
+        """Persist a message to the session's message list.
+
+        Read-modify-write under ``WATCH`` on the list and id-index keys
+        so two concurrent writers persisting the *same* message id
+        cannot both take the insert path and store it twice. Conflicts
+        allow up to four attempts. Connection failures propagate because
+        the server may already have committed a transaction.
+        """
         key = self._message_key(user_id, session_id)
         index_key = self._message_index_key(user_id, session_id)
-
-        async with self._client.pipeline(transaction=False) as pipe:
-            pipe.exists(index_key)
-            pipe.sismember(index_key, msg.id)
-            index_exists, message_exists = await pipe.execute()
-        message_exists = bool(message_exists)
-        if not index_exists:
-            raw_messages = await self._client.lrange(key, 0, -1)
-            message_ids = {
-                Msg.model_validate_json(raw).id for raw in raw_messages
-            }
-            message_exists = msg.id in message_ids
-            if message_ids:
-                await self._client.sadd(index_key, *message_ids)
-
         payload = msg.model_dump_json()
-        if message_exists:
-            index = await self._find_message_index(key, msg.id)
-            if index is not None:
-                async with self._client.pipeline(transaction=True) as pipe:
-                    pipe.lset(key, index, payload)
-                    if self.key_ttl is not None:
-                        pipe.expire(key, self.key_ttl)
-                        pipe.expire(index_key, self.key_ttl)
-                    await pipe.execute()
-                return
+        max_attempts = 4
 
         async with self._client.pipeline(transaction=True) as pipe:
-            pipe.rpush(key, payload)
-            pipe.sadd(index_key, msg.id)
-            if self.key_ttl is not None:
-                pipe.expire(key, self.key_ttl)
-                pipe.expire(index_key, self.key_ttl)
-            await pipe.execute()
+            for attempt in range(max_attempts):
+                await pipe.watch(key, index_key)
+                index_exists = await pipe.exists(index_key)
+                message_exists = await pipe.sismember(index_key, msg.id)
+                backfill_ids: set[str] = set()
+                if not index_exists:
+                    # Legacy list without an id index: rebuild it.
+                    raw_messages = await pipe.lrange(key, 0, -1)
+                    backfill_ids = {
+                        Msg.model_validate_json(raw).id for raw in raw_messages
+                    }
+                    message_exists = msg.id in backfill_ids
+                index = None
+                if message_exists:
+                    index = await self._find_message_index(
+                        key,
+                        msg.id,
+                        client=pipe,
+                    )
+                pipe.multi()
+                if backfill_ids:
+                    pipe.sadd(index_key, *backfill_ids)
+                if index is None:
+                    pipe.rpush(key, payload)
+                    pipe.sadd(index_key, msg.id)
+                else:
+                    pipe.lset(key, index, payload)
+                if self.key_ttl is not None:
+                    pipe.expire(key, self.key_ttl)
+                    pipe.expire(index_key, self.key_ttl)
+                try:
+                    await pipe.execute()
+                    return
+                except _watch_error() as exc:
+                    # redis-py chains transport errors when EXEC loses its
+                    # reply. A watched-key conflict has no underlying error.
+                    if (
+                        exc.__cause__ is not None
+                        or (
+                            exc.__context__ is not None
+                            and not exc.__suppress_context__
+                        )
+                        or attempt + 1 == max_attempts
+                    ):
+                        raise
+                await asyncio.sleep(0.01 * 2**attempt)
 
     async def delete_message(
         self,
@@ -1591,6 +1615,8 @@ class RedisStorage(StorageBase):
         key: str,
         message_id: str,
         chunk_size: int = 100,
+        *,
+        client: Redis | None = None,
     ) -> int | None:
         """Return the index of a message in the Redis list, or ``None``.
 
@@ -1602,14 +1628,18 @@ class RedisStorage(StorageBase):
             message_id (`str`): The message ID to locate.
             chunk_size (`int`, optional): Number of entries fetched per
                 round trip. Defaults to 100.
+            client (`Redis`, optional): Use the watched pipeline when
+                scanning inside an upsert. Defaults to the storage client.
 
         Returns:
             `int | None`: Zero-based index, or ``None`` if not found.
         """
-        end = await self._client.llen(key) - 1
+        if client is None:
+            client = self._client
+        end = await client.llen(key) - 1
         while end >= 0:
             start = max(end - chunk_size + 1, 0)
-            raw_list = await self._client.lrange(key, start, end)
+            raw_list = await client.lrange(key, start, end)
             for offset, raw in enumerate(reversed(raw_list)):
                 if Msg.model_validate_json(raw).id == message_id:
                     return end - offset

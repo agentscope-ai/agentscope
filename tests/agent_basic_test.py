@@ -138,6 +138,35 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "reply_id": reply_id,
         }
 
+    async def test_failed_reply_stream(self) -> None:
+        """Close the started reply with a safe error before propagating."""
+        failure = TimeoutError("private provider detail")
+        self.model.set_responses([failure])
+        events = []
+        with self.assertRaises(TimeoutError) as caught:
+            async for event in self.agent.reply_stream(UserMsg("user", "hi")):
+                events.append(event)
+
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(
+            [event.type for event in events],
+            ["REPLY_START", "MODEL_CALL_START", "REPLY_END"],
+        )
+        self.assertEqual(
+            events[-1].model_dump(),
+            {
+                **self._get_event_base(events[0].reply_id),
+                "type": "REPLY_END",
+                "session_id": self.agent.state.session_id,
+                "finished_reason": "error",
+                "error": {
+                    "type": "connection",
+                    "message": "Could not reach the model service "
+                    "— network error or timeout.",
+                },
+            },
+        )
+
     def _get_msg_base(self) -> dict:
         """Get the dict with the basic fields for message assertion."""
         return {
