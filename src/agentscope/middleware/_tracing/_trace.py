@@ -27,6 +27,7 @@ from ...event import (
 )
 from ...message import Msg, ToolCallBlock
 from ...model import ChatModelBase
+from ...tool import ToolResponse
 
 from ._attributes import SpanAttributes, OperationNameValues
 from ._extractor import (
@@ -90,32 +91,23 @@ async def _trace_async_generator_wrapper(
 ) -> AsyncGenerator[T, None]:
     """Wrap an async generator so that response attributes are captured from
     the last yielded chunk before the span is closed."""
-    has_error = False
-
+    last_chunk = None
     try:
-        last_chunk = None
         async for chunk in aioitertools.iter(res):
             last_chunk = chunk
             yield chunk
 
+    except (GeneratorExit, asyncio.CancelledError):
+        if last_chunk is not None:
+            span.set_attributes(_get_llm_response_attributes(last_chunk))
+        span.end()
+        raise
     except BaseException as e:
-        has_error = True
-        if isinstance(e, (GeneratorExit, asyncio.CancelledError)):
-            # Closing or cancelling a stream early is not a failed operation:
-            # keep whatever the last chunk produced, but end the span without
-            # an ERROR status or a synthetic exception (issue #3924).
-            if last_chunk is not None:
-                span.set_attributes(_get_llm_response_attributes(last_chunk))
-            span.end()
-        else:
-            _set_span_error_status(span, e)
+        _set_span_error_status(span, e)
         raise
 
-    finally:
-        if not has_error:
-            response_attributes = _get_llm_response_attributes(last_chunk)
-            span.set_attributes(response_attributes)
-            _set_span_success_status(span)
+    span.set_attributes(_get_llm_response_attributes(last_chunk))
+    _set_span_success_status(span)
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +197,7 @@ class TracingMiddleware(MiddlewareBase):
                 ):
                     pass
 
-        has_error = False
+        cancelled = False
         error_exc: BaseException | None = None
         last_msg: Msg | None = None
         hitl_pending: list[str] = []
@@ -232,15 +224,11 @@ class TracingMiddleware(MiddlewareBase):
                 if isinstance(item, Msg):
                     last_msg = item
                 yield item
+        except (GeneratorExit, asyncio.CancelledError):
+            cancelled = True
+            raise
         except BaseException as e:
-            has_error = True
-            if isinstance(e, (GeneratorExit, asyncio.CancelledError)):
-                # Closing or cancelling the reply stream early is not a
-                # failed operation: end the span without an ERROR status or
-                # a synthetic exception (issue #3924).
-                error_exc = None
-            else:
-                error_exc = e
+            error_exc = e
             raise
         finally:
             reply_id = observed_reply_id or agent.state.reply_id
@@ -259,22 +247,17 @@ class TracingMiddleware(MiddlewareBase):
                     SpanAttributes.AGENTSCOPE_EXTERNAL_EXECUTION_PENDING_TOOLS,  # noqa
                     json.dumps(external_pending, ensure_ascii=False),
                 )
-            if has_error and error_exc is not None:
+            if error_exc is not None:
                 _set_span_error_status(span, error_exc)
-            elif has_error:
-                # cancelled or closed early: not a failure, but the reply did
-                # not run to completion either, so leave the status unset
-                if last_msg is not None:
-                    span.set_attributes(
-                        _get_agent_response_attributes(last_msg),
-                    )
-                span.end()
             else:
                 if last_msg is not None:
                     span.set_attributes(
                         _get_agent_response_attributes(last_msg),
                     )
-                _set_span_success_status(span)
+                if cancelled:
+                    span.end()
+                else:
+                    _set_span_success_status(span)
 
     # ------------------------------------------------------------------
     # on_model_call
@@ -325,15 +308,11 @@ class TracingMiddleware(MiddlewareBase):
                 _set_span_success_status(span)
                 return result
 
+            except (GeneratorExit, asyncio.CancelledError):
+                span.end()
+                raise
             except BaseException as e:
-                if isinstance(e, (GeneratorExit, asyncio.CancelledError)):
-                    # Cancellation of the model call (e.g. the user stops
-                    # before the first chunk arrives) is not a failed
-                    # operation: end the chat span without an ERROR status or
-                    # a synthetic exception event (issue #3924).
-                    span.end()
-                else:
-                    _set_span_error_status(span, e)
+                _set_span_error_status(span, e)
                 raise
 
     # ------------------------------------------------------------------
@@ -377,7 +356,6 @@ class TracingMiddleware(MiddlewareBase):
         # (issue #2076).
         span_context = otel_trace.set_span_in_context(span)
 
-        has_error = False
         last_item = None
         gen = next_handler(**input_kwargs)
         try:
@@ -391,25 +369,15 @@ class TracingMiddleware(MiddlewareBase):
                     otel_context.detach(token)
                 last_item = item
                 yield item
-        except BaseException as e:
-            has_error = True
-            if isinstance(e, (GeneratorExit, asyncio.CancelledError)):
-                # Closing or cancelling a stream early is not a failed
-                # operation: keep whatever the last chunk produced, but end
-                # the span without an ERROR status or a synthetic exception
-                # (issue #3924).
-                if last_item is not None:
-                    span.set_attributes(
-                        _get_tool_response_attributes(last_item),
-                    )
-                span.end()
-            else:
-                _set_span_error_status(span, e)
+        except (GeneratorExit, asyncio.CancelledError):
+            if isinstance(last_item, ToolResponse):
+                span.set_attributes(_get_tool_response_attributes(last_item))
+            span.end()
             raise
-        finally:
-            if not has_error:
-                if last_item is not None:
-                    span.set_attributes(
-                        _get_tool_response_attributes(last_item),
-                    )
-                _set_span_success_status(span)
+        except BaseException as e:
+            _set_span_error_status(span, e)
+            raise
+
+        if last_item is not None:
+            span.set_attributes(_get_tool_response_attributes(last_item))
+        _set_span_success_status(span)
