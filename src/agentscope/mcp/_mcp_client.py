@@ -307,12 +307,17 @@ class MCPClient(BaseModel):
         self._http_client = client
 
         try:
-            async with client:
-                async with streamable_http_client(
+            with anyio.CancelScope() as transport_scope:
+                async with client, streamable_http_client(
                     url=config.url,
                     http_client=client,
                 ) as transport:
-                    yield transport
+                    try:
+                        yield transport
+                    finally:
+                        # Let the SDK send DELETE for a session allocated
+                        # before its stateful handshake was interrupted.
+                        transport_scope.shield = self.is_stateful
         finally:
             if self._http_client is client:
                 self._http_client = None
@@ -480,7 +485,7 @@ class MCPClient(BaseModel):
         """Own one stateful client context from initialization to close."""
         if close_requested.is_set():
             return
-        # The SDK shields transport cleanup with AnyIO during failed entry.
+        # Transport cleanup uses AnyIO shields during failed entry.
         # Cancelling this scope respects that shield, including during reap.
         with handshake_scope:
             async with client as connected_client:

@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """Tests for reconnecting stateful MCP clients."""
 import asyncio
+import json
 import sys
 import tempfile
 from types import TracebackType
-from typing import Any
+from typing import Any, AsyncIterator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx2
 from mcp.client import stdio
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
@@ -528,6 +530,80 @@ server.run(transport="stdio")
 
         self.assertEqual(len(transports), 2)
         self.assertTrue(all(_.enter_count == 1 for _ in transports))
+
+    async def test_close_deletes_session_during_http_handshake(self) -> None:
+        """Close releases the session allocated by the initialize headers."""
+        await self._assert_http_handshake_delete(cancel_connect=False)
+
+    async def test_cancel_deletes_session_during_http_handshake(self) -> None:
+        """Cancelling connect also releases the allocated HTTP session."""
+        await self._assert_http_handshake_delete(cancel_connect=True)
+
+    async def _assert_http_handshake_delete(
+        self,
+        *,
+        cancel_connect: bool,
+    ) -> None:
+        reading_body = asyncio.Event()
+        deletes = []
+
+        class _PendingInitialize(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                # The SDK reads the session header before consuming the body.
+                reading_body.set()
+                await asyncio.Event().wait()
+                yield b""
+
+        async def respond(request: httpx2.Request) -> httpx2.Response:
+            if request.method == "DELETE":
+                await anyio.lowlevel.checkpoint()
+                deletes.append(request.headers.get("Mcp-Session-Id"))
+                return httpx2.Response(204)
+            if json.loads(request.content)["method"] == "initialize":
+                return httpx2.Response(
+                    200,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Mcp-Session-Id": "pending-session",
+                    },
+                    stream=_PendingInitialize(),
+                )
+            return httpx2.Response(404)
+
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        client = MCPClient(
+            name="interrupted_http",
+            is_stateful=True,
+            mcp_config=HttpMCPConfig(url="https://test.invalid/mcp"),
+        )
+        with patch(
+            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            return_value=http,
+        ):
+            async with asyncio.timeout(5):
+                connecting = asyncio.create_task(client.connect())
+                try:
+                    await reading_body.wait()
+                    if cancel_connect:
+                        connecting.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await connecting
+                    else:
+                        await client.close(ignore_errors=False)
+                        self.assertEqual(deletes, ["pending-session"])
+                        with self.assertRaisesRegex(RuntimeError, "closed"):
+                            await connecting
+                    self.assertEqual(
+                        (deletes, client.is_connected, http.is_closed),
+                        (["pending-session"], False, True),
+                    )
+                finally:
+                    if not connecting.done():
+                        connecting.cancel()
+                        await asyncio.gather(
+                            connecting,
+                            return_exceptions=True,
+                        )
 
     async def test_close_during_stdio_process_cleanup(self) -> None:
         """A concurrent close lets the SDK finish reaping the child."""
