@@ -53,8 +53,9 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`OllamaEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional parameters.  Currently
-                empty for Ollama.
+                Provider-specific non-dimensional parameters, such as
+                ``truncate``, ``options``, and ``keep_alive``. Per-call
+                keyword arguments take precedence.
             embedding_cache (`EmbeddingCacheBase | None`, defaults to \
             ``None``):
                 Optional embedding cache.
@@ -110,6 +111,7 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             "input": inputs,
             "model": self.model,
             "dimensions": self.dimensions,
+            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
 
