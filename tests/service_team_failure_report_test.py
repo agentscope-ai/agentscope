@@ -28,6 +28,7 @@ from agentscope.app.storage import (
     TeamData,
     TeamRecord,
 )
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.event import ReplyEndEvent, ReplyStartEvent
 from agentscope.message import AssistantMsg, ToolCallBlock, ToolCallState
 from agentscope.types import ErrorInfo, ErrorType, ReplyFinishedReason
@@ -36,7 +37,7 @@ _USER = "user-1"
 
 
 class _Storage:
-    """Serve the team's records and swallow every write."""
+    """Serve the team's records and capture persisted replies."""
 
     def __init__(
         self,
@@ -47,6 +48,7 @@ class _Storage:
         self.sessions = sessions
         self.agents = agents
         self.team = team
+        self.messages: list[AssistantMsg] = []
         self.fail_writes = False
 
     async def get_session(
@@ -80,13 +82,20 @@ class _Storage:
         if self.fail_writes:
             raise RuntimeError("storage is down")
 
-    async def upsert_message(self, *_: object, **__: object) -> None:
-        """Accept persisted replies, or fail them on demand."""
+    async def upsert_message(
+        self,
+        user_id: str,
+        session_id: str,
+        message: AssistantMsg,
+    ) -> None:
+        """Capture persisted replies, or fail them on demand."""
+        del user_id, session_id
         if self.fail_writes:
             raise RuntimeError("storage is down")
+        self.messages.append(message)
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -94,7 +103,7 @@ class _WorkspaceManager:
         return SimpleNamespace(workdir="/tmp/agentscope-team-failure-test")
 
 
-class _FailingWorkspaceManager:
+class _FailingWorkspaceManager(LocalWorkspaceManager):
     """A backend that is down — assembly dies before the agent exists."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -186,7 +195,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             team=self.team,
         )
         self.bus = InMemoryMessageBus()
-        self.workspace_manager: object = _WorkspaceManager()
+        self.workspace_manager: object = _WorkspaceManager(".")
 
     async def _run(
         self,
@@ -210,7 +219,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             return object()
 
         if workspace_fails:
-            self.workspace_manager = _FailingWorkspaceManager()
+            self.workspace_manager = _FailingWorkspaceManager(".")
         if persist_fails:
             self.storage.fail_writes = True
 
@@ -368,6 +377,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             [],
             model_fails=True,
         )
+        await self._assert_failure_reply_name(self.worker_agent.data.name)
         self.assertEqual(len(delivered), 1)
         self.assertDictEqual(
             delivered[0],
@@ -394,6 +404,43 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
                 ),
             },
         )
+
+    async def _assert_failure_reply_name(self, expected_name: str) -> None:
+        """Check the speaker on both the published and persisted reply."""
+        self.assertEqual(len(self.storage.messages), 1)
+        reply = self.storage.messages[0]
+        self.assertEqual(reply.name, expected_name)
+        entries = await self.bus.log_read(
+            MessageBusKeys.session_events(self.worker_session.id),
+        )
+        self.assertEqual(
+            [
+                (event["reply_id"], event["name"])
+                for _, event in entries
+                if event["type"] == "REPLY_START"
+            ],
+            [(reply.id, expected_name)],
+        )
+
+    async def test_session_read_failure_uses_agent_name(self) -> None:
+        """The display name is already known when the session read fails."""
+        with patch.object(
+            self.storage,
+            "get_session",
+            side_effect=RuntimeError("session read failed"),
+        ):
+            await self._run(self.worker_session, self.worker_agent.id, [])
+        await self._assert_failure_reply_name(self.worker_agent.data.name)
+
+    async def test_agent_read_failure_uses_agent_id(self) -> None:
+        """Fall back to the ID when the agent record cannot be loaded."""
+        with patch.object(
+            self.storage,
+            "get_agent",
+            side_effect=RuntimeError("agent read failed"),
+        ):
+            await self._run(self.worker_session, self.worker_agent.id, [])
+        await self._assert_failure_reply_name(self.worker_agent.id)
 
     async def test_workspace_failure_still_reaches_the_leader(self) -> None:
         """Assembly dying before the workspace resolves still reports.
