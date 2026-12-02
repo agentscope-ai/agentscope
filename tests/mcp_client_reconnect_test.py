@@ -473,10 +473,9 @@ server.run(transport="stdio")
         self.assertTrue(all(_.enter_count == 1 for _ in transports))
         self.assertTrue(all(_.exit_count == 1 for _ in transports))
 
-    async def test_cancel_scope_does_not_abandon_the_transport(self) -> None:
-        """A cancel scope must not cut the cleanup short."""
+    async def test_cancelled_scope_allows_immediate_reconnect(self) -> None:
+        """Cancelling a handshake completes teardown before a retry."""
         initialize_started = asyncio.Event()
-        transport_closed = asyncio.Event()
 
         class _SlowTransport(_OneShotTransport):
             """Await while closing, the way a real stdio transport does."""
@@ -491,20 +490,20 @@ server.run(transport="stdio")
                 with anyio.CancelScope(shield=True):
                     await asyncio.sleep(0)
                     await super().__aexit__(exc_type, exc, traceback)
-                    transport_closed.set()
                 return False
 
         class _BlockingClient(_FakeClient):
-            """Never finish connecting, so the scope cancels mid-connect."""
+            """Block only the first handshake."""
 
             async def connect(self) -> None:
-                initialize_started.set()
-                await asyncio.Event().wait()
+                if not initialize_started.is_set():
+                    initialize_started.set()
+                    await asyncio.Event().wait()
 
-        transport = _SlowTransport()
+        old, new = _SlowTransport(), _OneShotTransport()
         with patch(
             "agentscope.mcp._mcp_client.stdio_client",
-            return_value=transport,
+            side_effect=[old, new],
         ), patch(
             "agentscope.mcp._mcp_client.SDKClient",
             _BlockingClient,
@@ -524,12 +523,17 @@ server.run(transport="stdio")
 
                 canceller = asyncio.create_task(_cancel_once_started())
                 await client.connect()
+            self.assertTrue(scope.cancelled_caught)
+            self.assertEqual(old.exit_count, 1)
+            await client.connect()
+            self.assertTrue(client.is_connected)
+            await client.close(ignore_errors=False)
             await canceller
 
-        self.assertTrue(scope.cancelled_caught)
-        # Cleanup runs to completion even though the scope keeps cancelling.
-        await asyncio.wait_for(transport_closed.wait(), 1)
-        self.assertEqual(transport.exit_count, 1)
+        self.assertEqual(
+            (old.enter_count, old.exit_count, new.enter_count, new.exit_count),
+            (1, 1, 1, 1),
+        )
         self.assertFalse(client.is_connected)
 
     async def test_http_client_can_reconnect_after_close(self) -> None:

@@ -471,10 +471,9 @@ class MCPClient(BaseModel):
                 close_requested.set()
                 if not ready.done():
                     handshake_scope.cancel()
-            try:
-                await asyncio.shield(lifecycle_task)
-            except BaseException:
-                pass
+            # A cancelled AnyIO scope also cancels each subsequent wait.
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait((lifecycle_task,))
             raise
 
         if lifecycle_task.done() and not lifecycle_task.cancelled():
