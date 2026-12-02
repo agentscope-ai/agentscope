@@ -800,25 +800,6 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     {"document_id": "doc"},
                 )
 
-    def test_staged_array_equality_respects_scope(self) -> None:
-        """Apply the scope and each tag condition to the pending payload."""
-        chunk = _make_record("tagged", [1.0], "doc").chunk
-        chunk.metadata = {"tenant": "alpha", "tags": ["drop", "old"]}
-        for tenant, tags, expected in (
-            ("alpha", "drop", True),
-            ("alpha", "old", True),
-            ("alpha", "keep", False),
-            ("beta", "drop", False),
-            ("alpha", ["drop", "old"], True),
-            ("alpha", ["old", "drop"], False),
-        ):
-            with self.subTest(tenant=tenant, tags=tags):
-                matches = self.store.staged_metadata_matcher(
-                    {"tenant": tenant},
-                    {"tags": tags},
-                )
-                self.assertEqual(matches(chunk), expected)
-
     async def test_staged_delete_by_array_element(self) -> None:
         """Only remove pending rows matching both the tag and tenant."""
         kb = KnowledgeBase(
@@ -839,14 +820,19 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         scope = {"tags": "drop"}
         with _stage_document_write(kb, "shared", "doc") as staged:
             await self.store.insert("shared", records)
-            self.assertEqual(
-                await self.store.list_chunks(
-                    "shared",
-                    "doc",
-                    metadata_filter=scope,
-                ),
-                [records[0].chunk],
-            )
+            for tags, expected in (
+                ("drop", [records[0].chunk]),
+                ("old", [r.chunk for r in records[:2]]),
+                (["drop", "old"], [records[0].chunk]),
+                (["old", "drop"], []),
+            ):
+                with self.subTest(tags=tags):
+                    chunks = await self.store.list_chunks(
+                        "shared",
+                        "doc",
+                        metadata_filter={"tags": tags},
+                    )
+                    self.assertEqual(chunks, expected)
             await self.store.delete("shared", "doc", metadata_filter=scope)
             self.assertEqual(
                 await self.store.list_chunks("shared", "doc"),
@@ -978,49 +964,16 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_compacted_business_key_still_upserts(self) -> None:
-        """A surviving chunk moves to index zero and keeps its SDK key."""
-        store = _FixedKeyMongoStore("mongodb://mock", "test-db")
-        collection = "kb"
-        await store.create_collection(collection, 1)
-        target = store._col(collection)
-        record = _make_record("retained", [1], "sparse", 1, 2)
-        record.chunk.metadata["sdk_key"] = "sku"
-        count = await store.insert_for_publication(
-            collection,
-            "sparse",
-            [record],
-            None,
-        )
-        [published] = await store.list_chunks(collection, "sparse")
-        updated = published.model_copy(
-            update={"content": TextBlock(text="v2")},
-        )
-        await store.insert(
-            collection,
-            [record.model_copy(update={"chunk": updated})],
-        )
-        hits = await store.search(collection, [1.0], 5)
-        self.assertEqual(
-            (
-                count,
-                published.chunk_index,
-                published.total_chunks,
-                target._docs["sku"]["chunk"]["content"]["text"],
-                await store.list_chunks(collection, "sparse"),
-                [hit.chunk for hit in hits if hit.document_id == "sparse"],
-            ),
-            (1, 0, 1, "v2", [updated], [updated]),
-        )
-
-    async def test_publish_compound_ids(self) -> None:
-        """Keep the ordered BSON key for verification and later SDK writes."""
+    async def test_published_chunks_keep_their_sdk_key(self) -> None:
+        """SDK upserts keep string and ordered BSON keys after publication."""
         store = _FixedKeyMongoStore("mongodb://mock", "test-db")
         await store.create_collection("kb", 1)
-        for index in (0, 1):
-            with self.subTest(index=index):
-                doc_id = f"compound-{index}"
-                key = {"doc": doc_id, "i": {"part": 1}}
+        for doc_id, index, key in (
+            ("business", 1, "sku"),
+            ("compound", 0, {"doc": "compound", "i": {"part": 1}}),
+            ("sparse", 1, {"doc": "sparse", "i": {"part": 1}}),
+        ):
+            with self.subTest(doc=doc_id):
                 record = _make_record("first", [1], doc_id, index, index + 1)
                 record.chunk.metadata["sdk_key"] = key
                 count = await store.insert_for_publication(
@@ -1035,20 +988,23 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     "kb",
                     [record.model_copy(update={"chunk": chunk})],
                 )
-                rows = [
-                    r
+                ids = [
+                    BSON.encode({"_id": r["_id"]})
                     async for r in store._col("kb").find(
                         {"document_id": doc_id},
                     )
                 ]
+                hits = await store.search("kb", [1.0], 5)
                 self.assertEqual(
                     (
                         count,
                         chunk.chunk_index,
-                        [list(r["_id"].items()) for r in rows],
+                        chunk.total_chunks,
+                        ids,
                         await store.list_chunks("kb", doc_id),
+                        [h.chunk for h in hits if h.document_id == doc_id],
                     ),
-                    (1, 0, [list(key.items())], [chunk]),
+                    (1, 0, 1, [BSON.encode({"_id": key})], [chunk], [chunk]),
                 )
 
     async def test_publication_rejects_reordered_compound_id(self) -> None:

@@ -637,12 +637,17 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
 
     async def test_chunker_update_reindexes_existing_document(self) -> None:
         """PATCH persists chunking and drives a second worker pass."""
-        headers = {"X-User-ID": "user-1"}
+        path = f"/knowledge_bases/{self._kb_id}"
+        config = {
+            "type": "approx_token",
+            "parameters": {"chunk_size": 4, "overlap": 0},
+        }
         with TestClient(
             self._create_app(enable_chunker_updates=True),
+            headers={"X-User-ID": "user-1"},
         ) as client:
             uploaded = client.post(
-                f"/knowledge_bases/{self._kb_id}/documents",
+                f"{path}/documents",
                 files={
                     "file": (
                         "reindex.txt",
@@ -650,88 +655,43 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                         "text/plain",
                     ),
                 },
-                headers=headers,
             )
             self.assertEqual(uploaded.status_code, 201, uploaded.text)
             document_id = uploaded.json()["document_id"]
 
-            deadline = 5.0
-            poll = 0.05
-            elapsed = 0.0
-            initial = None
-            while elapsed < deadline:
-                response = client.get(
-                    f"/knowledge_bases/{self._kb_id}/documents/status",
-                    params={"ids": document_id},
-                    headers=headers,
-                )
-                self.assertEqual(response.status_code, 200, response.text)
-                initial = response.json()["items"][0]
-                if initial["status"] in ("ready", "error"):
-                    break
-                await asyncio.sleep(poll)
-                elapsed += poll
-            self.assertIsNotNone(initial)
-            if initial is None:
-                self.fail("Initial indexing did not return a document.")
-            self.assertEqual(initial["status"], "ready", initial)
-            self.assertEqual(initial["chunk_count"], 1)
+            async def wait_for_chunks(count: int) -> None:
+                async with asyncio.timeout(5):
+                    while True:
+                        response = client.get(
+                            f"{path}/documents/status",
+                            params={"ids": document_id},
+                        )
+                        self.assertEqual(
+                            response.status_code,
+                            200,
+                            response.text,
+                        )
+                        [row] = response.json()["items"]
+                        self.assertNotEqual(row["status"], "error", row)
+                        if (row["status"], row["chunk_count"]) == (
+                            "ready",
+                            count,
+                        ):
+                            return
+                        await asyncio.sleep(0.05)
 
-            updated = client.patch(
-                f"/knowledge_bases/{self._kb_id}",
-                json={
-                    "chunker_config": {
-                        "type": "approx_token",
-                        "parameters": {
-                            "chunk_size": 4,
-                            "overlap": 0,
-                        },
-                    },
-                },
-                headers=headers,
-            )
+            await wait_for_chunks(1)
+            updated = client.patch(path, json={"chunker_config": config})
             self.assertEqual(updated.status_code, 200, updated.text)
-            self.assertEqual(
-                updated.json()["chunker_config"],
-                {
-                    "type": "approx_token",
-                    "parameters": {
-                        "chunk_size": 4,
-                        "overlap": 0,
-                    },
-                },
-            )
-
-            elapsed = 0.0
-            rebuilt = None
-            while elapsed < deadline:
-                response = client.get(
-                    f"/knowledge_bases/{self._kb_id}/documents/status",
-                    params={"ids": document_id},
-                    headers=headers,
-                )
-                self.assertEqual(response.status_code, 200, response.text)
-                rebuilt = response.json()["items"][0]
-                if rebuilt["status"] == "error":
-                    break
-                if rebuilt["status"] == "ready" and rebuilt["chunk_count"] > 1:
-                    break
-                await asyncio.sleep(poll)
-                elapsed += poll
-
-            self.assertIsNotNone(rebuilt)
-            if rebuilt is None:
-                self.fail("Reindexing did not return a document.")
-            self.assertEqual(rebuilt["status"], "ready", rebuilt)
-            self.assertEqual(rebuilt["chunk_count"], 16)
+            self.assertEqual(updated.json()["chunker_config"], config)
+            await wait_for_chunks(16)
             batch = updated.json()["reindex_id"]
             self.assertTrue(batch)
             renamed = client.patch(
-                f"/knowledge_bases/{self._kb_id}",
+                path,
                 json={"name": "renamed"},
-                headers=headers,
             )
-            listed = client.get("/knowledge_bases/", headers=headers)
+            listed = client.get("/knowledge_bases/")
             self.assertEqual(
                 (
                     renamed.json()["reindex_id"],
