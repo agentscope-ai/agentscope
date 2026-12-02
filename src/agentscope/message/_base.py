@@ -386,13 +386,15 @@ class Msg(BaseModel):
                 # One-shot event — the full HintBlock content arrives in
                 # a single event, so just append it to ``content`` for
                 # persistence and replay.
-                hint_block = HintBlock(
-                    id=event.block_id,
-                    source=event.source,
-                    hint=event.hint,
+                self.content.append(
+                    HintBlock(
+                        id=event.block_id,
+                        source=event.source,
+                        hint=event.hint,
+                        created_at=event.created_at,
+                        finished_at=event.created_at,
+                    ),
                 )
-                hint_block.finished_at = hint_block.created_at
-                self.content.append(hint_block)
 
             case EventType.TOOL_CALL_START:
                 self.content.append(
