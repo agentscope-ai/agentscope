@@ -206,6 +206,10 @@ class _FakeMongoCollection:
             return _FakeAsyncIterator([])
         return _FakeAsyncIterator([{"queryable": self._index_queryable}])
 
+    async def update_search_index(self, name: str, definition: dict) -> None:
+        del name, definition
+        self._index_queryable = True
+
     async def aggregate(
         self,
         pipeline: list[dict[str, Any]],
@@ -498,22 +502,100 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         create_index.assert_awaited_once()
         self.assertIs(self._fake_client["test-db"]["kb-1"], col)
 
-    async def test_failed_build_reports_index_and_keeps_collection(
-        self,
-    ) -> None:
-        """A terminal index failure is reported without waiting or dropping."""
+    async def test_retry_repairs_failed_index_and_preserves_data(self) -> None:
+        """Report build failure, then repair only the index on retry."""
         col = await self._fake_client["test-db"].create_collection("kb-1")
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        await self.store.insert("kb-1", [record])
         failed = {"status": "FAILED", "queryable": False}
-        with patch.object(
-            col,
-            "list_search_indexes",
-            side_effect=lambda _name: _FakeAsyncIterator([failed]),
+        building = {"status": "BUILDING", "queryable": False}
+        ready = {"queryable": True}
+        states = [building, failed, failed, failed, building, ready]
+        with (
+            patch.object(
+                col,
+                "list_search_indexes",
+                side_effect=[_FakeAsyncIterator([state]) for state in states],
+            ),
+            patch.object(
+                col,
+                "update_search_index",
+                wraps=col.update_search_index,
+            ) as update,
+            patch.object(asyncio, "sleep", new_callable=AsyncMock),
         ):
             with self.assertRaisesRegex(
                 RuntimeError,
                 "'vector_index' on collection 'kb-1' failed to build",
             ):
                 await self.store.create_collection("kb-1", dimensions=3)
+            update.assert_not_awaited()
+            await self.store.create_collection("kb-1", dimensions=3)
+        update.assert_awaited_once_with(
+            "vector_index",
+            {
+                "fields": [
+                    {
+                        "type": "vector",
+                        "path": "vector",
+                        "numDimensions": 3,
+                        "similarity": "cosine",
+                    },
+                    {"type": "filter", "path": "document_id"},
+                ],
+            },
+        )
+        self.assertEqual(
+            await self.store.search("kb-1", query_vector=record.vector),
+            [
+                VectorSearchResult(
+                    document_id="doc-1",
+                    chunk=record.chunk,
+                    score=1.0,
+                ),
+            ],
+        )
+
+    async def test_concurrent_repair_waits_for_existing_update(self) -> None:
+        """A conflicting update is successful once the index is usable."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        failed = {"status": "FAILED", "queryable": False}
+        with (
+            patch.object(
+                col,
+                "list_search_indexes",
+                side_effect=[
+                    _FakeAsyncIterator([failed]),
+                    _FakeAsyncIterator([{"queryable": True}]),
+                ],
+            ),
+            patch.object(
+                col,
+                "update_search_index",
+                side_effect=OperationFailure("update in progress", code=117),
+            ) as update,
+        ):
+            await self.store.ensure_collection("kb-1", 3)
+        update.assert_awaited_once()
+
+    async def test_failed_repair_reports_the_new_revision(self) -> None:
+        """A second failed revision must surface its own build failure."""
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        snapshots = [
+            _FakeAsyncIterator(
+                [
+                    {
+                        "status": "FAILED",
+                        "queryable": False,
+                        "latestDefinitionVersion": {"version": version},
+                    },
+                ],
+            )
+            for version in (1, 2)
+        ]
+        with patch.object(col, "list_search_indexes", side_effect=snapshots):
+            with self.assertRaisesRegex(RuntimeError, "failed to build"):
+                await self.store.ensure_collection("kb-1", 3)
         self.assertTrue(await self.store.has_collection("kb-1"))
 
     async def test_insert_and_search(self) -> None:

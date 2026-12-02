@@ -183,7 +183,7 @@ class KnowledgeBase:
                 return
             await self._vector_store.ensure_collection(
                 self._collection,
-                dimensions=self._embedding_model.dimensions,
+                dimensions=lambda: self._embedding_model.dimensions,
             )
             self._collection_ready = True
 

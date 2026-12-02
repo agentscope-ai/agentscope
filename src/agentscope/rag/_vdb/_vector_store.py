@@ -18,7 +18,7 @@ Lifecycle is managed via the async context manager protocol
 automatically.
 """
 from abc import ABC, abstractmethod
-from typing import Any, Self
+from typing import Any, Callable, Self
 
 from pydantic import BaseModel, Field
 
@@ -142,10 +142,15 @@ class VectorStoreBase(ABC):
     # Collection management
     # ------------------------------------------------------------------
 
-    async def ensure_collection(self, name: str, dimensions: int) -> None:
-        """Prepare a collection for use, creating it if necessary."""
+    async def ensure_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare a collection, resolving dimensions only for creation."""
         if not await self.has_collection(name):
-            await self.create_collection(name, dimensions=dimensions)
+            size = dimensions() if callable(dimensions) else dimensions
+            await self.create_collection(name, dimensions=size)
 
     @abstractmethod
     async def create_collection(

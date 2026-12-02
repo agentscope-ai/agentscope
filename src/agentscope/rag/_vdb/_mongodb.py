@@ -14,7 +14,7 @@ through the constructor arguments:
 """
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from ._vector_store import (
     DocumentSummary,
@@ -144,10 +144,6 @@ class MongoDBStore(VectorStoreBase):
         """Return a collection handle inside the configured database."""
         return self._db()[collection]
 
-    async def ensure_collection(self, name: str, dimensions: int) -> None:
-        """Check the vector index even when the collection exists."""
-        await self.create_collection(name, dimensions)
-
     async def create_collection(self, name: str, dimensions: int) -> None:
         """Create any missing collection or index and wait until queryable.
 
@@ -157,7 +153,21 @@ class MongoDBStore(VectorStoreBase):
             dimensions (`int`):
                 The fixed vector dimensionality for this collection.
         """
+        await self.ensure_collection(name, dimensions)
+
+    async def ensure_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Create a missing index or repair a failed build in place.
+
+        A retry updates a failed, non-queryable index using the configured
+        dimensions, similarity and filter fields. If the definition caused
+        the failure, correct the configuration before retrying.
+        """
         from pymongo.errors import OperationFailure
+        from pymongo.operations import SearchIndexModel
 
         if not await self.has_collection(name):
             try:
@@ -169,12 +179,28 @@ class MongoDBStore(VectorStoreBase):
         col = self._col(name)
         index = await self._get_vector_index(col)
         if index is None:
+            model = SearchIndexModel(
+                definition=self._vector_index_definition(dimensions),
+                name=self._index_name,
+                type="vectorSearch",
+            )
             try:
-                await self._create_vector_index(col, dimensions)
+                await col.create_search_index(model)
             except OperationFailure as exc:
                 if exc.code != 68:  # IndexAlreadyExists
                     raise
         elif index.get("queryable"):
+            return
+        elif index.get("status") == "FAILED":
+            try:
+                await col.update_search_index(
+                    self._index_name,
+                    self._vector_index_definition(dimensions),
+                )
+            except OperationFailure as exc:
+                if exc.code != 117:  # ConflictingOperationInProgress
+                    raise
+            await self._wait_for_index_ready(col, name, previous_failure=index)
             return
 
         await self._wait_for_index_ready(col, name)
@@ -184,15 +210,18 @@ class MongoDBStore(VectorStoreBase):
         cursor = await col.list_search_indexes(self._index_name)
         return await anext(cursor, None)
 
-    async def _create_vector_index(self, col: Any, dimensions: int) -> None:
-        """Submit the configured vector search index for creation."""
-        from pymongo.operations import SearchIndexModel
-
+    def _vector_index_definition(
+        self,
+        dimensions: int | Callable[[], int],
+    ) -> dict:
+        """Build the configured definition for index creation or repair."""
         fields: list[dict[str, Any]] = [
             {
                 "type": "vector",
                 "path": "vector",
-                "numDimensions": dimensions,
+                "numDimensions": (
+                    dimensions() if callable(dimensions) else dimensions
+                ),
                 "similarity": self._distance,
             },
         ]
@@ -201,12 +230,7 @@ class MongoDBStore(VectorStoreBase):
             for field_path in self._filter_fields
         )
 
-        model = SearchIndexModel(
-            definition={"fields": fields},
-            name=self._index_name,
-            type="vectorSearch",
-        )
-        await col.create_search_index(model)
+        return {"fields": fields}
 
     async def delete_collection(self, name: str) -> None:
         """Delete a collection and all its data.
@@ -234,6 +258,8 @@ class MongoDBStore(VectorStoreBase):
         collection: Any,
         collection_name: str,
         timeout: float = 30.0,
+        *,
+        previous_failure: dict | None = None,
     ) -> None:
         """Poll until the vector search index becomes queryable.
 
@@ -245,6 +271,8 @@ class MongoDBStore(VectorStoreBase):
             timeout (`float`, defaults to ``30.0``):
                 Maximum seconds to wait before raising
                 :class:`TimeoutError`.
+            previous_failure:
+                Failed index seen before submitting an asynchronous repair.
 
         Raises:
             `TimeoutError`:
@@ -257,10 +285,17 @@ class MongoDBStore(VectorStoreBase):
                 if index.get("queryable"):
                     return
                 if index.get("status") == "FAILED":
-                    raise RuntimeError(
-                        f"Vector search index {self._index_name!r} on "
-                        f"collection {collection_name!r} failed to build",
-                    )
+                    # The old failed revision may still be visible just
+                    # after MongoDB acknowledges the update.
+                    if previous_failure is None or index.get(
+                        "latestDefinitionVersion",
+                    ) != previous_failure.get("latestDefinitionVersion"):
+                        raise RuntimeError(
+                            f"Vector search index {self._index_name!r} on "
+                            f"collection {collection_name!r} failed to build",
+                        )
+                else:
+                    previous_failure = None
             await asyncio.sleep(0.5)
 
         raise TimeoutError(
