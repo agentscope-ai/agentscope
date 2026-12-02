@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The message class in agentscope."""
 import base64
+import typing
 from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -51,6 +52,10 @@ def _to_blocks(content: str | list) -> list:
     """Convert a plain string to a single-element TextBlock list."""
     if isinstance(content, str):
         return [TextBlock(text=content)]
+    if isinstance(content, typing.get_args(ContentBlock)):
+        raise TypeError(
+            "Got a single content block. Use content=[block] to pass it.",
+        )
     return content
 
 

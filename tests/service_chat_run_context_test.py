@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import mcp.types
 from utils import MockModel
+
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._service import ChatService
 from agentscope.app._bus_ops import enqueue_chat_input
@@ -100,7 +102,7 @@ class _Storage:
         """No prior reply exists in these assembly-only scenarios."""
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -122,7 +124,12 @@ class TestChatApprovalRecovery(IsolatedAsyncioTestCase):
     def _make_service(
         self,
         workspace: LocalWorkspace,
-    ) -> tuple[ChatService, AsyncMock, SessionRecord, dict[str, Msg]]:
+    ) -> tuple[
+        ChatService,
+        LocalWorkspaceManager,
+        SessionRecord,
+        dict[str, Msg],
+    ]:
         """Rebuild each request from the previously persisted state."""
         agent = AgentRecord(user_id="u", data=AgentData(name="writer"))
         agent.data.chat_config.tool_discovery_config.enabled = True
@@ -156,8 +163,8 @@ class TestChatApprovalRecovery(IsolatedAsyncioTestCase):
         storage.get_message.side_effect = lambda _, __, key: messages.get(key)
         storage.upsert_message.side_effect = save_message
         storage.update_session_state.side_effect = save_state
-        manager = AsyncMock()
-        manager.get_workspace.return_value = workspace
+        manager = LocalWorkspaceManager(workspace.workdir)
+        manager.get_workspace = AsyncMock(return_value=workspace)
         access = AsyncMock()
         access.resolve_agent.return_value = agent
         access.list_resource.return_value = []
@@ -669,7 +676,10 @@ class TestRunContextResolution(IsolatedAsyncioTestCase):
 
         toolkit_kwargs: dict = {}
 
+        manager = _WorkspaceManager(".")
+
         async def _get_toolkit(**kwargs: object) -> object:
+            self.assertTrue(manager._is_held(config.workspace_id))
             toolkit_kwargs.update(kwargs)
             return object()
 
@@ -685,7 +695,7 @@ class TestRunContextResolution(IsolatedAsyncioTestCase):
 
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=manager,
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=InMemoryMessageBus(),
