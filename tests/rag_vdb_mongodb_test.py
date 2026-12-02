@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import math
 from contextlib import AsyncExitStack
-from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -517,8 +516,8 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         create_index.assert_awaited_once()
         self.assertIs(self._fake_client["test-db"]["kb-1"], col)
 
-    async def test_retry_repairs_failed_index_and_preserves_data(self) -> None:
-        """Report build failure, then repair only the index on retry."""
+    async def test_retry_preserves_concurrent_admin_repair(self) -> None:
+        """An admin finishes v2 after the request reads the failed v1."""
         col = await self._fake_client["test-db"].create_collection("kb-1")
         record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
         record.chunk.metadata["tenant_id"] = "tenant-a"
@@ -526,41 +525,39 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         failed = {
             "status": "FAILED",
             "queryable": False,
-            "latestDefinition": deepcopy(_CUSTOM_INDEX_DEFINITION),
+            "latestDefinitionVersion": {"version": 1},
+            "latestDefinition": {
+                "fields": _CUSTOM_INDEX_DEFINITION["fields"][:1],
+            },
         }
-        building = {"status": "BUILDING", "queryable": False}
-        ready = {"queryable": True}
-        states = [building, failed, failed, failed, building, ready]
+        repaired = {
+            "status": "READY",
+            "queryable": True,
+            "latestDefinitionVersion": {"version": 2},
+            "latestDefinition": _CUSTOM_INDEX_DEFINITION,
+        }
         with (
             patch.object(
                 col,
                 "list_search_indexes",
-                side_effect=[_FakeAsyncIterator([state]) for state in states],
+                side_effect=[
+                    _FakeAsyncIterator([state])
+                    for state in (failed, repaired, repaired)
+                ],
             ),
-            patch.object(
-                col,
-                "update_search_index",
-                wraps=col.update_search_index,
-            ) as update,
-            patch.object(asyncio, "sleep", new_callable=AsyncMock),
+            patch.object(col, "update_search_index") as update,
+            patch.object(col, "create_search_index") as create,
         ):
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "'vector_index' on collection 'kb-1' failed to build",
-            ):
-                await self.store.create_collection("kb-1", dimensions=3)
+            await self.store.ensure_collection("kb-1", 3)
             update.assert_not_awaited()
-            await self.store.create_collection("kb-1", dimensions=3)
-        update.assert_awaited_once_with(
-            "vector_index",
-            _CUSTOM_INDEX_DEFINITION,
-        )
-        self.assertEqual(
-            await self.store.search(
+            create.assert_not_awaited()
+            results = await self.store.search(
                 "kb-1",
                 query_vector=record.vector,
                 metadata_filter={"tenant_id": "tenant-a"},
-            ),
+            )
+        self.assertEqual(
+            results,
             [
                 VectorSearchResult(
                     document_id="doc-1",
@@ -570,28 +567,8 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_failed_index_without_definition_is_preserved(self) -> None:
-        """An unavailable server definition requires manual index repair."""
-        col = await self._fake_client["test-db"].create_collection("kb-1")
-        for fields in ({}, {"latestDefinition": {}}):
-            index = {"status": "FAILED", "queryable": False, **fields}
-            with (
-                self.subTest(fields=fields),
-                patch.object(
-                    col,
-                    "list_search_indexes",
-                    return_value=_FakeAsyncIterator([index]),
-                ),
-                patch.object(col, "update_search_index") as update,
-                patch.object(self.store, "_wait_for_index_ready"),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "latestDefinition"):
-                    await self.store.ensure_collection("kb-1", 3)
-                update.assert_not_awaited()
-                self.assertTrue(await self.store.has_collection("kb-1"))
-
-    async def test_concurrent_repair_waits_for_existing_update(self) -> None:
-        """A conflicting update is successful once the index is usable."""
+    async def test_failed_build_reports_manual_index_repair(self) -> None:
+        """A persistent build failure names the index to repair on retry."""
         col = await self._fake_client["test-db"].create_collection("kb-1")
         failed = {
             "status": "FAILED",
@@ -602,40 +579,20 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             patch.object(
                 col,
                 "list_search_indexes",
-                side_effect=[
-                    _FakeAsyncIterator([failed]),
-                    _FakeAsyncIterator([{"queryable": True}]),
-                ],
+                side_effect=lambda _name: _FakeAsyncIterator([failed]),
             ),
-            patch.object(
-                col,
-                "update_search_index",
-                side_effect=OperationFailure("update in progress", code=117),
-            ) as update,
+            patch.object(col, "update_search_index") as update,
+            patch.object(col, "drop") as drop,
         ):
-            await self.store.ensure_collection("kb-1", 3)
-        update.assert_awaited_once()
-
-    async def test_failed_repair_reports_the_new_revision(self) -> None:
-        """A second failed revision must surface its own build failure."""
-        col = await self._fake_client["test-db"].create_collection("kb-1")
-        snapshots = [
-            _FakeAsyncIterator(
-                [
-                    {
-                        "status": "FAILED",
-                        "queryable": False,
-                        "latestDefinitionVersion": {"version": version},
-                        "latestDefinition": _CUSTOM_INDEX_DEFINITION,
-                    },
-                ],
-            )
-            for version in (1, 2)
-        ]
-        with patch.object(col, "list_search_indexes", side_effect=snapshots):
-            with self.assertRaisesRegex(RuntimeError, "failed to build"):
-                await self.store.ensure_collection("kb-1", 3)
-        self.assertTrue(await self.store.has_collection("kb-1"))
+            for _ in range(2):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "'vector_index' on collection 'kb-1' failed to build.*"
+                    "Repair the index in MongoDB",
+                ):
+                    await self.store.ensure_collection("kb-1", 3)
+            update.assert_not_awaited()
+            drop.assert_not_awaited()
 
     async def test_insert_and_search(self) -> None:
         """Inserted records are searchable, ordered by similarity."""

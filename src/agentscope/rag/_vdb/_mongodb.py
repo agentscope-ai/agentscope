@@ -14,7 +14,6 @@ through the constructor arguments:
 """
 import asyncio
 import time
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from ._vector_store import (
@@ -161,10 +160,10 @@ class MongoDBStore(VectorStoreBase):
         name: str,
         dimensions: int | Callable[[], int],
     ) -> None:
-        """Create a missing index or repair a failed build in place.
+        """Create a missing index and wait for an existing build to finish.
 
-        A retry resubmits the failed index's latest definition from MongoDB.
-        If that definition caused the failure, correct it in MongoDB.
+        If the build fails, repair the index in MongoDB and retry.
+        Existing definitions are managed by the index owner.
         """
         from pymongo.errors import OperationFailure
         from pymongo.operations import SearchIndexModel
@@ -190,21 +189,6 @@ class MongoDBStore(VectorStoreBase):
                 if exc.code != 68:  # IndexAlreadyExists
                     raise
         elif index.get("queryable"):
-            return
-        elif index.get("status") == "FAILED":
-            definition = index.get("latestDefinition")
-            if not isinstance(definition, Mapping) or not definition:
-                raise RuntimeError(
-                    "MongoDB did not return a usable latestDefinition for "
-                    f"failed index {self._index_name!r} on collection "
-                    f"{name!r}. Repair the index in MongoDB and retry.",
-                )
-            try:
-                await col.update_search_index(self._index_name, definition)
-            except OperationFailure as exc:
-                if exc.code != 117:  # ConflictingOperationInProgress
-                    raise
-            await self._wait_for_index_ready(col, name, previous_failure=index)
             return
 
         await self._wait_for_index_ready(col, name)
@@ -262,8 +246,6 @@ class MongoDBStore(VectorStoreBase):
         collection: Any,
         collection_name: str,
         timeout: float = 30.0,
-        *,
-        previous_failure: dict | None = None,
     ) -> None:
         """Poll until the vector search index becomes queryable.
 
@@ -275,10 +257,10 @@ class MongoDBStore(VectorStoreBase):
             timeout (`float`, defaults to ``30.0``):
                 Maximum seconds to wait before raising
                 :class:`TimeoutError`.
-            previous_failure:
-                Failed index seen before submitting an asynchronous repair.
 
         Raises:
+            `RuntimeError`:
+                If MongoDB reports a failed, non-queryable index.
             `TimeoutError`:
                 If the index is not queryable within ``timeout`` seconds.
         """
@@ -289,17 +271,11 @@ class MongoDBStore(VectorStoreBase):
                 if index.get("queryable"):
                     return
                 if index.get("status") == "FAILED":
-                    # The old failed revision may still be visible just
-                    # after MongoDB acknowledges the update.
-                    if previous_failure is None or index.get(
-                        "latestDefinitionVersion",
-                    ) != previous_failure.get("latestDefinitionVersion"):
-                        raise RuntimeError(
-                            f"Vector search index {self._index_name!r} on "
-                            f"collection {collection_name!r} failed to build",
-                        )
-                else:
-                    previous_failure = None
+                    raise RuntimeError(
+                        f"Vector search index {self._index_name!r} on "
+                        f"collection {collection_name!r} failed to build. "
+                        "Repair the index in MongoDB and retry.",
+                    )
             await asyncio.sleep(0.5)
 
         raise TimeoutError(
