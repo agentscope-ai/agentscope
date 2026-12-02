@@ -2,6 +2,7 @@
 """Unit tests for the tracing module using an in-memory OTel exporter."""
 import asyncio
 import json
+import sys
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -1151,6 +1152,50 @@ class TracingTest(IsolatedAsyncioTestCase):
                     )
                 else:
                     self.assertNotIn(key, attrs)
+
+    async def test_unserializable_result_on_tool_stream_exit(self) -> None:
+        """Result serialization must not interrupt tool stream cleanup."""
+        self.addCleanup(
+            sys.set_int_max_str_digits,
+            sys.get_int_max_str_digits(),
+        )
+        sys.set_int_max_str_digits(4300)
+        response = ToolResponse(metadata={"extra": 10**5000})
+        started = asyncio.Event()
+
+        async def next_handler(**_kwargs: Any) -> Any:
+            yield response
+            started.set()
+            await asyncio.Event().wait()
+
+        tool_call = ToolCallBlock(id="t1", name="get_weather", input="{}")
+        for action in ("close", "cancel"):
+            with self.subTest(action=action):
+                self.exporter.clear()
+                gen = TracingMiddleware().on_acting(
+                    self.agent,
+                    {"tool_call": tool_call},
+                    next_handler,
+                )
+                await anext(gen)
+                if action == "close":
+                    await gen.aclose()
+                else:
+                    task = asyncio.ensure_future(anext(gen))
+                    await started.wait()
+                    task.cancel("tool cancelled")
+                    with self.assertRaises(asyncio.CancelledError) as raised:
+                        await task
+                    self.assertEqual(
+                        raised.exception.args,
+                        ("tool cancelled",),
+                    )
+
+                span = self._assert_cancelled_span("execute_tool")
+                self.assertNotIn(
+                    SpanAttributes.GEN_AI_TOOL_CALL_RESULT,
+                    span.attributes,
+                )
 
     async def test_model_stream_close_marks_span_not_error(self) -> None:
         """A partial response retains content and usage on early close."""

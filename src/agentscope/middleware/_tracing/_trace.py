@@ -2,6 +2,7 @@
 """TracingMiddleware and supporting utilities for OpenTelemetry tracing."""
 import asyncio
 import json
+from contextlib import suppress
 from typing import (
     Any,
     AsyncGenerator,
@@ -371,7 +372,9 @@ class TracingMiddleware(MiddlewareBase):
                 yield item
         except (GeneratorExit, asyncio.CancelledError):
             if isinstance(last_item, ToolResponse):
-                span.set_attributes(_get_tool_response_attributes(last_item))
+                with suppress(Exception):
+                    attrs = _get_tool_response_attributes(last_item)
+                    span.set_attributes(attrs)
             span.end()
             raise
         except BaseException as e:
