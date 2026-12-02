@@ -2,6 +2,7 @@
 """Tests for reconnecting stateful MCP clients."""
 import asyncio
 import sys
+import tempfile
 from types import TracebackType
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import anyio
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
+from agentscope.workspace import LocalWorkspace
 
 
 class _OneShotTransport:
@@ -524,100 +526,112 @@ server.run(transport="stdio")
         self.assertEqual(len(transports), 2)
         self.assertTrue(all(_.enter_count == 1 for _ in transports))
 
-    async def test_close_during_handshake_closes_the_connection(self) -> None:
-        """close() during the handshake must not orphan the client.
-
-        A close request that lands while the handshake is still running
-        should wait for the lifecycle to finish and tear the connection
-        down, instead of raising "not connected" and leaving a live
-        client nobody owns.
-        """
+    async def test_close_interrupts_workspace_registration(self) -> None:
+        """A silent handshake is cleaned up without registering the client."""
         handshake_started = asyncio.Event()
-        finish_handshake = asyncio.Event()
         transport = _OneShotTransport()
 
-        class _BlockingClient(_FakeClient):
-            """Hold the first handshake open while another task closes."""
-
+        class _SilentClient(_FakeClient):
             async def connect(self) -> None:
-                """Wait for the test to release the first connection."""
                 handshake_started.set()
-                await finish_handshake.wait()
+                await asyncio.Event().wait()
 
-        with patch(
+        with tempfile.TemporaryDirectory() as directory, patch(
             "agentscope.mcp._mcp_client.stdio_client",
             return_value=transport,
-        ) as create_transport, patch(
-            "agentscope.mcp._mcp_client.SDKClient",
-            _BlockingClient,
-        ):
+        ), patch("agentscope.mcp._mcp_client.SDKClient", _SilentClient):
+            workspace = LocalWorkspace(workdir=directory)
             client = MCPClient(
-                name="close_during_handshake",
+                name="silent",
                 is_stateful=True,
                 mcp_config=StdioMCPConfig(command="unused"),
             )
-            connecting = asyncio.create_task(client.connect())
-            await asyncio.wait_for(handshake_started.wait(), timeout=5)
-            closing = asyncio.create_task(client.close())
-            # Release the handshake concurrently: close() waits for the
-            # lifecycle to finish before tearing the connection down.
-            finish_handshake.set()
-            await asyncio.wait_for(closing, timeout=5)
-            await asyncio.wait_for(connecting, timeout=5)
+            async with asyncio.timeout(5):
+                adding = asyncio.create_task(workspace.add_mcp(client))
+                await handshake_started.wait()
+                await client.close(ignore_errors=False)
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    await adding
+                self.assertEqual(await workspace.list_mcps(), [])
 
-            self.assertFalse(client.is_connected)
+        self.assertEqual(
+            (client.is_connected, transport.enter_count, transport.exit_count),
+            (False, 1, 1),
+        )
 
-            # The transport was entered and exited exactly once: the
-            # handshake completed into a connection that close() tore
-            # down instead of leaving it orphaned.
-            self.assertEqual(
-                (transport.enter_count, transport.exit_count),
-                (1, 1),
-            )
-            self.assertFalse(client.is_connected)
-
-        create_transport.assert_called_once()
-
-    async def test_concurrent_close_during_handshake_preserves_replacement(
-        self,
-    ) -> None:
-        """Overlapping closes during a handshake leave the new session usable.
-
-        Both waiters start closing while the handshake is still running.
-        The one that returns first reconnects, so the other must not clear
-        the replacement when its own close resumes (same contract as
-        overlapping closes on a connected client).
-        """
-        handshake_started = asyncio.Event()
-        finish_handshake = asyncio.Event()
-        teardown_started = asyncio.Event()
-        finish_teardown = asyncio.Event()
+    async def test_close_after_sdk_entry_before_connect_returns(self) -> None:
+        """Closing a newly entered session must not publish a dead client."""
+        entered = asyncio.Event()
+        sdk = AsyncMock()
         client = MCPClient(
-            name="concurrent_close_during_handshake",
+            name="close_after_entry",
             is_stateful=True,
             mcp_config=StdioMCPConfig(command="unused"),
         )
 
-        async def hold_handshake() -> Any:
-            handshake_started.set()
-            await finish_handshake.wait()
-            return old
+        async def enter() -> Any:
+            entered.set()
+            return sdk
 
-        async def slow_teardown(*_args: Any) -> None:
-            teardown_started.set()
-            await finish_teardown.wait()
+        sdk.__aenter__.side_effect = enter
+        with patch.object(MCPClient, "_create_sdk_client", return_value=sdk):
+            async with asyncio.timeout(5):
+                connecting = asyncio.create_task(client.connect())
+                await entered.wait()
+                await client.close(ignore_errors=False)
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    await connecting
 
-        async def first_close_then_reconnect() -> None:
-            await handshake_started.wait()
-            await _close_then_reconnect(client)
+        sdk.__aexit__.assert_awaited_once()
+        self.assertFalse(client.is_connected)
 
-        async def second_close() -> None:
-            await handshake_started.wait()
-            await client.close()
+    async def test_close_before_lifecycle_starts(self) -> None:
+        """Both callers settle even if the SDK task never enters its body."""
+        client = MCPClient(
+            name="immediate_close",
+            is_stateful=True,
+            mcp_config=StdioMCPConfig(command="unused"),
+        )
+        sdk = AsyncMock()
+        with patch.object(MCPClient, "_create_sdk_client", return_value=sdk):
+            async with asyncio.timeout(5):
+                connecting = asyncio.create_task(client.connect())
+                closing = asyncio.create_task(client.close())
+                await closing
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    await connecting
+                await client.connect()
+                await client.close(ignore_errors=False)
+
+        self.assertEqual(
+            (sdk.__aenter__.await_count, sdk.__aexit__.await_count),
+            (1, 1),
+        )
+
+    async def test_concurrent_close_during_handshake_preserves_replacement(
+        self,
+    ) -> None:
+        """A failed handshake and both closers leave a retry usable."""
+        started = asyncio.Event()
+        unwinding = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+        client = MCPClient(
+            name="retry",
+            is_stateful=True,
+            mcp_config=StdioMCPConfig(command="unused"),
+        )
+
+        async def failed_handshake() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                unwinding.set()
+                await finish_cleanup.wait()
+                raise RuntimeError("handshake failed") from exc
 
         old, new = AsyncMock(), AsyncMock()
-        old.__aenter__.side_effect = hold_handshake
-        old.__aexit__.side_effect = slow_teardown
+        old.__aenter__.side_effect = failed_handshake
         with patch.object(
             MCPClient,
             "_create_sdk_client",
@@ -625,20 +639,19 @@ server.run(transport="stdio")
         ):
             async with asyncio.timeout(5):
                 connecting = asyncio.create_task(client.connect())
-                await handshake_started.wait()
-                first = asyncio.create_task(first_close_then_reconnect())
-                second = asyncio.create_task(second_close())
-                # Let both waiters reach the handshake gate first.
-                await asyncio.sleep(0)
-                finish_handshake.set()
-                # The lifecycle is tearing the old session down while both
-                # closes wait for it to finish.
-                await teardown_started.wait()
-                finish_teardown.set()
-                await connecting
-                await asyncio.gather(first, second)
-                # The replacement must still be owned and closable.
+                await started.wait()
+                retrying = asyncio.create_task(_close_then_reconnect(client))
+                await unwinding.wait()
+                closing = asyncio.create_task(
+                    client.close(ignore_errors=False),
+                )
+                finish_cleanup.set()
+                with self.assertRaisesRegex(RuntimeError, "handshake failed"):
+                    await closing
+                with self.assertRaisesRegex(RuntimeError, "handshake failed"):
+                    await connecting
+                await retrying
+                self.assertTrue(client.is_connected)
                 await client.close(ignore_errors=False)
 
-        old.__aexit__.assert_awaited_once()
         new.__aexit__.assert_awaited_once()

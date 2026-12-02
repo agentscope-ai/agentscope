@@ -400,7 +400,8 @@ class MCPClient(BaseModel):
         For stateless connections, this method does nothing.
 
         Raises:
-            RuntimeError: If already connected or a connection is in progress.
+            RuntimeError: If already connected, connecting, or closed during
+                the handshake.
         """
         if not self.is_stateful:
             logger.debug(
@@ -420,73 +421,72 @@ class MCPClient(BaseModel):
             )
 
         client = self._create_sdk_client()
-        ready = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[SDKClient] = loop.create_future()
         close_requested = asyncio.Event()
-        startup_result: list[SDKClient | BaseException] = []
         lifecycle_task = asyncio.create_task(
-            self._run_client_lifecycle(
-                client,
-                ready,
-                close_requested,
-                startup_result,
-            ),
+            self._run_client_lifecycle(client, ready, close_requested),
         )
         self._lifecycle_task = lifecycle_task
         self._close_requested = close_requested
+        lifecycle_task.add_done_callback(self._on_lifecycle_done)
 
         try:
-            await asyncio.shield(ready.wait())
-            result = startup_result[0]
-            if isinstance(result, BaseException):
-                raise result
-            if close_requested.is_set():
-                # close() completed while the handshake was finishing;
-                # the lifecycle has already torn the connection down, so
-                # do not resurrect the connected state here.
-                logger.info(
-                    "MCP '%s' was closed while connecting.",
-                    self.name,
-                )
-                return
-            self._client = result
-            self._is_connected = True
-            logger.info("MCP connected: %s", self.name)
-        except BaseException:
-            if not lifecycle_task.done():
+            # A close can cancel the task before it even enters the SDK.
+            await asyncio.wait(
+                (ready, lifecycle_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            if not close_requested.is_set():
+                close_requested.set()
                 lifecycle_task.cancel()
             try:
                 await asyncio.shield(lifecycle_task)
             except BaseException:
                 pass
-            self._client = None
-            self._lifecycle_task = None
-            self._close_requested = None
-            self._is_connected = False
             raise
+
+        if lifecycle_task.done() and not lifecycle_task.cancelled():
+            lifecycle_task.result()  # Propagate the original handshake error.
+        if close_requested.is_set():
+            raise RuntimeError(
+                f"MCP '{self.name}' was closed while connecting.",
+            )
+        if lifecycle_task.cancelled():
+            raise asyncio.CancelledError
+        self._client = ready.result()
+        self._is_connected = True
+        logger.info("MCP connected: %s", self.name)
 
     @staticmethod
     async def _run_client_lifecycle(
         client: SDKClient,
-        ready: asyncio.Event,
+        ready: asyncio.Future[SDKClient],
         close_requested: asyncio.Event,
-        startup_result: list[SDKClient | BaseException],
     ) -> None:
         """Own one stateful client context from initialization to close."""
-        try:
-            async with client as connected_client:
-                startup_result.append(connected_client)
-                ready.set()
-                await close_requested.wait()
-        except BaseException as error:
-            if not ready.is_set():
-                startup_result.append(error)
-                ready.set()
-            raise
+        async with client as connected_client:
+            ready.set_result(connected_client)
+            await close_requested.wait()
+
+    def _on_lifecycle_done(self, task: asyncio.Task[None]) -> None:
+        """Release ownership only after SDK teardown has finished."""
+        if not task.cancelled():
+            # Also observe failures when all callers have been cancelled.
+            task.exception()
+        if self._lifecycle_task is task:
+            self._client = None
+            self._lifecycle_task = None
+            self._close_requested = None
+            self._is_connected = False
+            self._cached_tools = None
 
     async def close(self, ignore_errors: bool = True) -> None:
         """Close the MCP connection (for stateful connections only).
 
         For stateless connections, this method does nothing.
+        Closing during a handshake interrupts it and waits for cleanup.
         Overlapping closes only clear the connection they started closing,
         even if another caller reconnects after its close returns.
 
@@ -494,7 +494,7 @@ class MCPClient(BaseModel):
             ignore_errors: Whether to ignore errors during cleanup.
 
         Raises:
-            RuntimeError: If not connected.
+            RuntimeError: If neither connected nor connecting.
         """
         if not self.is_stateful:
             logger.debug(
@@ -503,71 +503,29 @@ class MCPClient(BaseModel):
             )
             return
 
-        if not self._is_connected:
-            lifecycle_task = self._lifecycle_task
-            close_requested = self._close_requested
-            if lifecycle_task is None or close_requested is None:
-                raise RuntimeError(
-                    f"MCP '{self.name}' is not connected. "
-                    "Call connect() first.",
-                )
-            # A handshake is still in progress: request the close so
-            # the lifecycle exits as soon as it connects, and wait for
-            # it instead of leaving an orphaned live connection.
-            close_requested.set()
-            try:
-                await lifecycle_task
-            except Exception as e:
-                if not ignore_errors:
-                    raise e
-                logger.warning(
-                    "Error closing MCP '%s': %s",
-                    self.name,
-                    str(e),
-                )
-            finally:
-                # Another waiter may have closed this lifecycle and started
-                # a replacement while this close was waiting for the same
-                # task (same contract as overlapping closes below).
-                if self._lifecycle_task is lifecycle_task:
-                    self._client = None
-                    self._lifecycle_task = None
-                    self._close_requested = None
-                    self._is_connected = False
-                    # Rediscover tools after reconnecting.
-                    self._cached_tools = None
-                    logger.info("MCP closed: %s", self.name)
-            return
-
         lifecycle_task = self._lifecycle_task
         close_requested = self._close_requested
         if lifecycle_task is None or close_requested is None:
             raise RuntimeError(
-                f"MCP '{self.name}' lifecycle is not initialized.",
+                f"MCP '{self.name}' is not connected. Call connect() first.",
             )
 
-        close_requested.set()
-        try:
-            await lifecycle_task
-        except Exception as e:
-            if not ignore_errors:
-                raise e
-            logger.warning(
-                "Error closing MCP '%s': %s",
-                self.name,
-                str(e),
-            )
-        finally:
-            # Another waiter may have closed this lifecycle and started a
-            # replacement while this close was waiting for the same task.
-            if self._lifecycle_task is lifecycle_task:
-                self._client = None
-                self._lifecycle_task = None
-                self._close_requested = None
-                self._is_connected = False
-                # Rediscover tools after reconnecting.
-                self._cached_tools = None
-                logger.info("MCP closed: %s", self.name)
+        connecting = not self._is_connected
+        if not close_requested.is_set():
+            close_requested.set()
+            if connecting:
+                lifecycle_task.cancel()
+
+        # A cancelled waiter must not interrupt another task's SDK cleanup.
+        await asyncio.wait((lifecycle_task,))
+        if not (connecting and lifecycle_task.cancelled()):
+            try:
+                lifecycle_task.result()
+            except Exception as error:
+                if not ignore_errors:
+                    raise
+                logger.warning("Error closing MCP '%s': %s", self.name, error)
+        logger.info("MCP closed: %s", self.name)
 
     def _get_client_gen(self) -> AbstractAsyncContextManager[Any]:
         """Build a fresh MCP SDK client for a stateless operation."""
