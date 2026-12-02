@@ -363,7 +363,6 @@ class KnowledgeBase:
             )
             for vector, chunk in zip(response.embeddings, chunks)
         ]
-        await self._vector_store.insert(self._collection, records)
         if not self._index_submission_attempted:
             self._index_submission_attempted = True
             try:
@@ -372,14 +371,17 @@ class KnowledgeBase:
                     dimensions=lambda: self._embedding_model.dimensions,
                     wait=False,
                 )
+            except asyncio.CancelledError:
+                self._index_submission_attempted = False
+                raise
             except Exception as exc:
                 logger.warning(
-                    "Document %s was stored. Index setup for collection %s "
-                    "will be retried on search: %s",
-                    document_id,
+                    "Index setup for collection %s will be retried on "
+                    "search: %s",
                     self._collection,
                     exc,
                 )
+        await self._vector_store.insert(self._collection, records)
         return document_id
 
     async def delete_document(self, document_id: str) -> None:

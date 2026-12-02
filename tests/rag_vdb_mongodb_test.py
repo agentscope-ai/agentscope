@@ -436,6 +436,46 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
             create.assert_awaited_once()
             wait.assert_not_awaited()
 
+    async def test_cancel_during_index_submission_and_retry(self) -> None:
+        """An insert retried without an ID stores only the returned ID."""
+        record = _make_record("Saved", [1.0, 0.0, 0.0], "doc-1")
+        kb = self._knowledge_for(record)
+        col = await self._fake_client["test-db"].create_collection("kb-1")
+        submitting = asyncio.Event()
+
+        async def pause_submission(_model: Any) -> None:
+            submitting.set()
+            await asyncio.Future()
+
+        with patch.object(
+            col,
+            "create_search_index",
+            side_effect=pause_submission,
+        ):
+            task = asyncio.create_task(kb.insert_document([record.chunk]))
+            try:
+                await asyncio.wait_for(submitting.wait(), timeout=2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        after_cancel = await kb.list_documents()
+        doc_id = await kb.insert_document([record.chunk])
+        self.assertEqual(after_cancel, [])
+        self.assertEqual(
+            await kb.list_documents(),
+            [
+                DocumentSummary(
+                    document_id=doc_id,
+                    source=record.chunk.source,
+                    chunk_count=1,
+                    metadata={},
+                ),
+            ],
+        )
+        self.assertTrue(col._index_queryable)
+
     async def test_import_survives_submission_error_and_search_retries(
         self,
     ) -> None:
