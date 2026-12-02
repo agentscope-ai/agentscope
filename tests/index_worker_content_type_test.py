@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Regression tests for Content-Type dispatch in ``IndexWorker``."""
+"""Regression tests for Content-Type dispatch and indexing status."""
+from io import BytesIO
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image
+from pypdf import PdfWriter
 
 from rag_parser_test import (
     _PNG_PIXEL,
+    _dump_pdf_text,
+    _make_pdf,
     _make_pptx_rich,
     _make_pptx_with_image,
 )
@@ -16,6 +22,7 @@ from agentscope.rag import (
     Chunk,
     ExcelParser,
     ImageParser,
+    PDFParser,
     PPTParser,
     Section,
     TextParser,
@@ -294,6 +301,162 @@ def _worker(
         node_id="test-node",
     )
     return worker, manager
+
+
+class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
+    """Both registered XML media types reach ``TextParser``."""
+
+    async def test_text_xml_routes_to_text_parser(self) -> None:
+        """Index XML sent with the ``text/xml`` media type."""
+        payload = b"<root>AgentScope</root>"
+        for content_type in (
+            "text/xml",
+            "text/xml; charset=UTF-8",
+            "application/xml",
+        ):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="example.xml",
+                    size=len(payload),
+                )
+                worker, manager = _worker(storage, [TextParser()])
+
+                with patch.multiple(
+                    storage,
+                    acquire_knowledge_document_lease=AsyncMock(
+                        return_value=True,
+                    ),
+                    release_knowledge_document_lease=AsyncMock(),
+                    create=True,
+                ):
+                    worker.blob_content = payload
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(storage.statuses[-1], "ready")
+                self.assertEqual(
+                    [
+                        c.content.text
+                        for c in manager.knowledge.inserted_chunks
+                    ],
+                    [payload.decode()],
+                )
+
+
+class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
+    """Documents with no searchable chunks must report an error."""
+
+    async def test_empty_text_document_reports_error(self) -> None:
+        """Empty and whitespace-only text fail before vector indexing."""
+        for payload in (b"", b" \t\n"):
+            with self.subTest(payload=payload):
+                storage = _Storage("text/plain", filename="empty.txt")
+                update = AsyncMock(
+                    wraps=storage.update_knowledge_document_status,
+                )
+                storage.update_knowledge_document_status = update
+                worker, manager = _worker(storage, [TextParser()])
+                worker.blob_content = payload
+
+                with (
+                    patch.multiple(
+                        storage,
+                        acquire_knowledge_document_lease=AsyncMock(
+                            return_value=True,
+                        ),
+                        release_knowledge_document_lease=AsyncMock(),
+                        create=True,
+                    ),
+                    patch.object(manager, "get_knowledge") as get_knowledge,
+                ):
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(
+                    storage.statuses,
+                    ["parsing", "chunking", "error"],
+                )
+                self.assertIn(
+                    "no indexable content",
+                    update.await_args.kwargs["error"],
+                )
+                get_knowledge.assert_not_awaited()
+
+    async def test_index_status_reflects_searchable_pdf_content(self) -> None:
+        """A scan needs OCR, while a mixed file indexes its text page."""
+        scan = BytesIO()
+        Image.new("RGB", (16, 16), "white").save(scan, format="PDF")
+        mixed = BytesIO()
+        writer = PdfWriter()
+        writer.append(BytesIO(scan.getvalue()))
+        writer.append(BytesIO(_make_pdf(["Cell structure"])))
+        writer.write(mixed)
+
+        for payload, status, expected in (
+            (
+                scan.getvalue(),
+                "error",
+                {
+                    "statuses": ["parsing", "chunking", "error"],
+                    "chunks": [],
+                },
+            ),
+            (
+                mixed.getvalue(),
+                "ready",
+                {
+                    "statuses": ["parsing", "chunking", "indexing", "ready"],
+                    "chunks": [
+                        {
+                            "content": {
+                                "type": "text",
+                                "text": "Cell structure",
+                                "id": AnyString(),
+                                "created_at": AnyString(),
+                                "finished_at": None,
+                            },
+                            "source": "lesson.pdf",
+                            "chunk_index": 0,
+                            "total_chunks": 1,
+                            "metadata": {"page": 2},
+                        },
+                    ],
+                },
+            ),
+        ):
+            with self.subTest(status=status):
+                storage = _Storage("application/pdf", filename="lesson.pdf")
+                storage.update_knowledge_document_status = AsyncMock(
+                    wraps=storage.update_knowledge_document_status,
+                )
+                worker, manager = _worker(storage, [PDFParser()])
+                worker.blob_content = payload
+
+                with patch.multiple(
+                    storage,
+                    acquire_knowledge_document_lease=AsyncMock(
+                        return_value=True,
+                    ),
+                    release_knowledge_document_lease=AsyncMock(),
+                    create=True,
+                ):
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(
+                    {
+                        "statuses": storage.statuses,
+                        "chunks": [
+                            _dump_pdf_text(chunk)
+                            for chunk in manager.knowledge.inserted_chunks
+                        ],
+                    },
+                    expected,
+                )
+                if status == "error":
+                    update = storage.update_knowledge_document_status
+                    self.assertIn(
+                        "apply OCR before uploading it.",
+                        update.await_args.kwargs["error"],
+                    )
 
 
 class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):

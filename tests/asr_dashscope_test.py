@@ -2,15 +2,22 @@
 """DashScope batch and realtime ASR model tests."""
 
 import asyncio
+import gc
 import json
+import weakref
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, call as expected_call, patch
 
 from websockets.asyncio.server import ServerConnection, serve
 
-from agentscope.asr import DashScopeASRModel, DashScopeRealtimeASRModel
+from agentscope.asr import (
+    ASRResponse,
+    DashScopeASRModel,
+    DashScopeRealtimeASRModel,
+)
 from agentscope.credential import DashScopeCredential
+from agentscope.message import TextBlock
 
 
 class DashScopeASRModelTest(IsolatedAsyncioTestCase):
@@ -441,6 +448,157 @@ class DashScopeRealtimeASRModelTest(IsolatedAsyncioTestCase):
                             "action": "run-task",
                         },
                     )
+
+    async def test_only_latest_partial_is_retained(self) -> None:
+        """A burst retains one cumulative partial before the next read."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        responses: list[weakref.ReferenceType[ASRResponse]] = []
+
+        def record_response(
+            *,
+            content: TextBlock | None,
+            is_last: bool,
+        ) -> ASRResponse:
+            """Record a reference without retaining the response."""
+            response = ASRResponse(content=content, is_last=is_last)
+            responses.append(weakref.ref(response))
+            return response
+
+        with patch(
+            "agentscope.asr._dashscope._realtime_model.ASRResponse",
+            side_effect=record_response,
+        ):
+            for text, sentence_end in [
+                ("First. ", True),
+                ("Par", False),
+                ("Partial", False),
+            ]:
+                model._handle_result(
+                    {
+                        "payload": {
+                            "output": {
+                                "sentence": {
+                                    "text": text,
+                                    "sentence_end": sentence_end,
+                                },
+                            },
+                        },
+                    },
+                )
+
+            gc.collect()
+            self.assertEqual(
+                [result() is not None for result in responses],
+                [False, False, True],
+            )
+            response = model._drain_latest_response()
+            self.assertIs(response, responses[-1]())
+            self.assertIsNotNone(response.content)
+            self.assertEqual(response.content.text, "First. Partial")
+            self.assertIsNone(model._drain_latest_response().content)
+
+    async def test_partial_text_is_assembled_only_when_read(self) -> None:
+        """Join only the consumed snapshot and retain empty-update behavior."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+
+        def feed(text: str, *, sentence_end: bool = False) -> None:
+            model._handle_result(
+                {
+                    "payload": {
+                        "output": {
+                            "sentence": {
+                                "text": text,
+                                "sentence_end": sentence_end,
+                            },
+                        },
+                    },
+                },
+            )
+
+        with patch.object(
+            model,
+            "_complete_text",
+            wraps=model._complete_text,
+        ) as assemble:
+            feed("Uncommitted")
+            feed("")
+            assemble.assert_not_called()
+            self.assertEqual(
+                model._drain_latest_response().content.text,
+                "Uncommitted",
+            )
+
+            assemble.reset_mock()
+            feed("First. ", sentence_end=True)
+            feed("old")
+            feed("new")
+            assemble.assert_not_called()
+            self.assertEqual(
+                model._drain_latest_response().content.text,
+                "First. new",
+            )
+            self.assertEqual(assemble.call_count, 1)
+
+            feed("")
+            self.assertEqual(
+                model._drain_latest_response().content.text,
+                "First. ",
+            )
+
+    async def test_finished_sentences_are_marked_by_end_time(self) -> None:
+        """Recognition marks a finished sentence with ``end_time``."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+
+        for text, end_time in (("Hello. ", 1000), ("How are you?", 2000)):
+            model._handle_result(
+                {
+                    "payload": {
+                        "output": {
+                            "sentence": {
+                                "text": text,
+                                "begin_time": end_time - 1000,
+                                "end_time": end_time,
+                            },
+                        },
+                    },
+                },
+            )
+
+        self.assertEqual(model._complete_text(), "Hello. How are you?")
+
+    async def test_heartbeat_does_not_enter_the_transcript(self) -> None:
+        """A heartbeat sentence is not part of what the user said."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        model._handle_result(
+            {
+                "payload": {
+                    "output": {"sentence": {"text": "Hi.", "end_time": 1000}},
+                },
+            },
+        )
+        model._handle_result(
+            {
+                "payload": {
+                    "output": {
+                        "sentence": {"text": " heartbeat ", "heartbeat": True},
+                    },
+                },
+            },
+        )
+
+        self.assertEqual(model._complete_text(), "Hi.")
 
     async def test_streams_pcm_and_returns_partial_and_final_text(
         self,

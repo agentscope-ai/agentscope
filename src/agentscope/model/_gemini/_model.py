@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """The Google Gemini chat model implementation."""
 import base64
+import inspect
 import json
 import os
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field
 
 from ..._logging import logger
@@ -103,6 +105,89 @@ def _is_null_schema(schema: Any) -> bool:
     )
 
 
+_GEMINI_BOUNDS = {
+    "minimum": max,
+    "minLength": max,
+    "minItems": max,
+    "minProperties": max,
+    "maximum": min,
+    "maxLength": min,
+    "maxItems": min,
+    "maxProperties": min,
+}
+
+
+def _merge_gemini_all_of(schema: dict) -> dict:
+    """Express a conjunction as one Gemini Schema or identify the conflict."""
+    branches = schema["allOf"]
+    if not isinstance(branches, list) or not branches:
+        raise ValueError("Gemini allOf requires a nonempty list of schemas.")
+    merged: dict = {}
+    restricted_fields = []
+    siblings = {k: v for k, v in schema.items() if k != "allOf"}
+    for branch in [*branches, siblings]:
+        if branch is True:
+            continue
+        if not isinstance(branch, dict):
+            raise ValueError(
+                f"Cannot represent Gemini allOf branch {branch!r}.",
+            )
+        branch = _normalize_gemini_schema_node(branch)
+        # A sibling cannot declare new fields on a closed object.
+        if branch.get("additionalProperties", True) is not True:
+            restricted_fields.append(set(branch.get("properties", {})))
+        for key, value in branch.items():
+            if key == "additionalProperties":
+                if value is not True:
+                    merged[key] = value
+                continue
+            if key == "const":
+                key, value = "enum", [value]
+            if key == "enum":
+                if key in merged:
+                    allowed = Draft202012Validator({"enum": value})
+                    value = [v for v in merged[key] if allowed.is_valid(v)]
+                if not value:
+                    raise ValueError(
+                        "Gemini allOf has an empty enum intersection.",
+                    )
+            elif key == "required":
+                value = list(dict.fromkeys([*merged.get(key, []), *value]))
+            elif key in _GEMINI_BOUNDS:
+                value = _GEMINI_BOUNDS[key](merged.get(key, value), value)
+            elif key == "properties":
+                properties = merged.get(key, {}).copy()
+                for name, sub in value.items():
+                    if name in properties:
+                        sub = {"allOf": [properties[name], sub]}
+                    properties[name] = sub
+                value = properties
+            elif key == "items":
+                if key in merged:
+                    value = {"allOf": [merged[key], value]}
+            elif key in ("type", "format", "pattern", "anyOf"):
+                if key in merged and merged[key] != value:
+                    raise ValueError(
+                        f"Gemini allOf has conflicting values for {key!r}.",
+                    )
+            elif key not in (
+                "title",
+                "description",
+                "default",
+            ):
+                raise ValueError(
+                    f"Cannot safely merge Gemini allOf keyword {key!r}.",
+                )
+            merged[key] = value
+    fields = set(merged.get("properties", {}))
+    fields.update(merged.get("required", []))
+    if any(not fields <= allowed for allowed in restricted_fields):
+        raise ValueError(
+            "Cannot safely merge Gemini allOf additionalProperties.",
+        )
+    return merged
+
+
 def _sanitize_schema_for_gemini(schema: Any) -> Any:
     """Sanitize a JSON schema to be compatible with the Gemini API.
 
@@ -111,13 +196,19 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
 
     - ``$schema``: removed entirely.
     - ``additionalProperties``: removed entirely.
+    - ``patternProperties``: removed entirely, because Gemini's ``Schema``
+      has no equivalent for pattern-keyed objects.
     - ``exclusiveMinimum``, ``exclusiveMaximum``, ``multipleOf``,
-      ``uniqueItems`` and ``examples``: removed entirely.
+      ``uniqueItems``, ``examples`` and ``deprecated``: removed entirely.
     - ``const``: converted to an equivalent single-value ``enum``,
       since Gemini's ``Schema`` model does not support ``const``.
+    - ``allOf``: merged when the constraints fit one Gemini schema.
+      Conjunctions that cannot be represented raise ``ValueError``.
     - ``oneOf``: converted to ``anyOf`` for discriminated unions.
       An existing ``anyOf`` raises ``ValueError`` rather than dropping
       conjunctive constraints.
+    - ``prefixItems``: converted to a single ``items`` schema that admits
+      both positional elements and any permitted trailing elements.
     - ``type`` arrays containing ``"null"``: simplified to the single
       non-null type or converted to ``anyOf`` for multiple non-null
       types, matching nullable JSON Schema emitted by Pydantic and
@@ -145,6 +236,41 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
             return [_sanitize_schema_for_gemini(v) for v in schema]
         return schema
 
+    has_all_of = "allOf" in schema
+    schema = _normalize_gemini_schema_node(schema)
+    if has_all_of and not all(
+        isinstance(v, str) for v in schema.get("enum", [])
+    ):
+        raise ValueError("Gemini allOf enum requires string values.")
+    schema.pop("additionalProperties", None)
+
+    if "const" in schema:
+        const_value = schema.pop("const")
+        schema.setdefault("enum", [const_value])
+
+    for key in ["properties", "patternProperties", "$defs"]:
+        if key in schema and isinstance(schema[key], dict):
+            schema[key] = {
+                k: _sanitize_schema_for_gemini(v)
+                for k, v in schema[key].items()
+            }
+
+    for key in ["items", "not", "if", "then", "else"]:
+        if key in schema:
+            schema[key] = _sanitize_schema_for_gemini(schema[key])
+
+    if isinstance(schema.get("anyOf"), list):
+        schema["anyOf"] = [
+            _sanitize_schema_for_gemini(v) for v in schema["anyOf"]
+        ]
+
+    return schema
+
+
+def _normalize_gemini_schema_node(schema: dict) -> dict:
+    """Normalize one node, retaining constraints needed to merge branches."""
+    if "allOf" in schema:
+        return _merge_gemini_all_of(schema)
     schema = dict(schema)
 
     # Gemini's Schema model does not support the JSON Schema dialect marker.
@@ -171,27 +297,22 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
         else:
             schema["type"] = "object"
 
-    # Remove additionalProperties — not supported by Gemini
-    schema.pop("additionalProperties", None)
+    # Gemini tool schemas do not support pattern-based property names.
+    schema.pop("patternProperties", None)
 
     # Remove validation keywords that Gemini's Schema model does not declare;
     # the SDK rejects the whole request on any of them. Pydantic emits them
-    # for e.g. `Field(gt=0)` and `set[str]`. The agent still validates tool
-    # arguments against the original schema.
+    # for e.g. `Field(gt=0)`, `set[str]` and `Field(deprecated=True)`. The
+    # agent still validates tool arguments against the original schema.
     for keyword in (
         "exclusiveMinimum",
         "exclusiveMaximum",
         "multipleOf",
         "uniqueItems",
         "examples",
+        "deprecated",
     ):
         schema.pop(keyword, None)
-
-    # Convert `const` into an equivalent single-value `enum` — Gemini's
-    # Schema model does not support the `const` keyword.
-    if "const" in schema:
-        const_value = schema.pop("const")
-        schema.setdefault("enum", [const_value])
 
     # Gemini lacks `oneOf`; discriminated unions can use `anyOf` because
     # their branches are mutually exclusive.
@@ -204,6 +325,29 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
             )
         schema["anyOf"] = schema.pop("oneOf")
 
+    # Gemini uses one item schema for every position in the array.
+    prefix_items = schema.pop("prefixItems", None)
+    if isinstance(prefix_items, list) and prefix_items:
+        prefix_length = len(prefix_items)
+        tail = schema.get("items", True)
+        max_items = schema.get("maxItems", float("inf"))
+        if tail is False:
+            max_items = min(max_items, prefix_length)
+            schema["maxItems"] = max_items
+
+        has_tail = max_items > prefix_length
+        if has_tail and (tail is True or tail == {}):
+            # A positional restriction cannot constrain an unrestricted tail.
+            schema["items"] = {}
+        else:
+            candidates = prefix_items + [tail] if has_tail else prefix_items
+            elements = [
+                _sanitize_schema_for_gemini(item) for item in candidates
+            ]
+            schema["items"] = (
+                elements[0] if len(elements) == 1 else {"anyOf": elements}
+            )
+
     # Simplify anyOf that only differs by a null type, e.g. Optional[X]
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
         any_of = schema["anyOf"]
@@ -211,33 +355,15 @@ def _sanitize_schema_for_gemini(schema: Any) -> Any:
         if len(non_null) < len(any_of):  # at least one null entry removed
             if len(non_null) == 1:
                 # Inline the single non-null type, preserving outer keys
-                merged = dict(_sanitize_schema_for_gemini(non_null[0]))
+                merged = _normalize_gemini_schema_node(non_null[0])
                 for k, v in schema.items():
                     if k != "anyOf":
                         merged.setdefault(k, v)
-                return merged
+                schema = merged
             elif non_null:
-                schema["anyOf"] = [
-                    _sanitize_schema_for_gemini(v) for v in non_null
-                ]
+                schema["anyOf"] = non_null
             else:
                 del schema["anyOf"]
-
-    # Recursively process nested object schemas
-    for key in ["properties", "patternProperties", "$defs"]:
-        if key in schema and isinstance(schema[key], dict):
-            schema[key] = {
-                k: _sanitize_schema_for_gemini(v)
-                for k, v in schema[key].items()
-            }
-
-    for key in ["items", "not", "if", "then", "else"]:
-        if key in schema:
-            schema[key] = _sanitize_schema_for_gemini(schema[key])
-
-    for key in ["allOf", "oneOf", "anyOf"]:
-        if key in schema and isinstance(schema[key], list):
-            schema[key] = [_sanitize_schema_for_gemini(v) for v in schema[key]]
 
     return schema
 
@@ -612,74 +738,91 @@ class GeminiChatModel(ChatModelBase):
         thinking_id: str = _generate_id()
         has_output = False
 
-        async for chunk in response:
-            # Capture response_id from the first chunk that carries it
-            delta_res = ChatResponse(
-                content=[],
-                is_last=False,
-                id=response_id,
-            )
-
-            # Update the response ID if exists
-            response_id = getattr(chunk, "response_id", None) or response_id
-            delta_res.id = response_id
-
-            if self.raise_on_content_filter:
-                blocked_error = _gemini_content_block_error(
-                    chunk,
-                    partial_output=has_output,
+        try:
+            async for chunk in response:
+                # Capture response_id from the first chunk that carries it
+                delta_res = ChatResponse(
+                    content=[],
+                    is_last=False,
+                    id=response_id,
                 )
-                if blocked_error is not None:
-                    if blocked_error.request_id is None:
-                        blocked_error.request_id = response_id
-                    raise blocked_error
 
-            if (
-                chunk.candidates
-                and chunk.candidates[0].content
-                and chunk.candidates[0].content.parts
-            ):
-                for part in chunk.candidates[0].content.parts:
-                    if part.text:
-                        # Thinking
-                        if part.thought:
-                            delta_res.append_thinking(
-                                block_id=thinking_id,
-                                thinking=part.text,
+                # Update the response ID if exists
+                response_id = (
+                    getattr(chunk, "response_id", None) or response_id
+                )
+                delta_res.id = response_id
+
+                if self.raise_on_content_filter:
+                    blocked_error = _gemini_content_block_error(
+                        chunk,
+                        partial_output=has_output,
+                    )
+                    if blocked_error is not None:
+                        if blocked_error.request_id is None:
+                            blocked_error.request_id = response_id
+                        raise blocked_error
+
+                if (
+                    chunk.candidates
+                    and chunk.candidates[0].content
+                    and chunk.candidates[0].content.parts
+                ):
+                    for part in chunk.candidates[0].content.parts:
+                        if part.text:
+                            # Thinking
+                            if part.thought:
+                                delta_res.append_thinking(
+                                    block_id=thinking_id,
+                                    thinking=part.text,
+                                )
+
+                            # Text
+                            else:
+                                delta_res.append_text(
+                                    block_id=text_id,
+                                    text=part.text,
+                                )
+
+                        # Tool call
+                        if part.function_call:
+                            if part.thought_signature:
+                                # Mark signature IDs for the history formatter.
+                                call_id = "gemini_ts:" + base64.b64encode(
+                                    part.thought_signature,
+                                ).decode("utf-8")
+                            else:
+                                call_id = (
+                                    part.function_call.id or _generate_id()
+                                )
+
+                            delta_res.append_tool_call(
+                                block_id=call_id,
+                                name=part.function_call.name,
+                                input=json.dumps(
+                                    part.function_call.args or {},
+                                    ensure_ascii=False,
+                                ),
                             )
 
-                        # Text
-                        else:
-                            delta_res.append_text(
-                                block_id=text_id,
-                                text=part.text,
-                            )
+                usage = self._extract_usage(
+                    chunk.usage_metadata,
+                    start_datetime,
+                )
 
-                    # Tool call
-                    if part.function_call:
-                        if part.thought_signature:
-                            # Mark signature IDs for the history formatter.
-                            call_id = "gemini_ts:" + base64.b64encode(
-                                part.thought_signature,
-                            ).decode("utf-8")
-                        else:
-                            call_id = part.function_call.id or _generate_id()
+                if delta_res.content or usage:
+                    has_output = has_output or bool(delta_res.content)
+                    delta_res.usage = usage
+                    yield delta_res
 
-                        delta_res.append_tool_call(
-                            block_id=call_id,
-                            name=part.function_call.name,
-                            input=json.dumps(
-                                part.function_call.args or {},
-                                ensure_ascii=False,
-                            ),
-                        )
-
-            usage = self._extract_usage(chunk.usage_metadata, start_datetime)
-
-            if delta_res.content or usage:
-                has_output = has_output or bool(delta_res.content)
-                delta_res.usage = usage
-                yield delta_res
+        finally:
+            # Closing the parser does not implicitly close its delegated
+            # SDK stream. Await its response cleanup before returning.
+            aclose = getattr(response, "aclose", None)
+            if aclose is not None:
+                result = aclose()
+                if inspect.isawaitable(result):
+                    await result
 
     def _parse_completion_response(
         self,
