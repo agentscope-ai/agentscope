@@ -603,7 +603,9 @@ class _SlowCancelSocket:
     """A socket whose reader yields once during cancellation."""
 
     def __init__(
-        self, cancel_seen: asyncio.Event, release: asyncio.Event
+        self,
+        cancel_seen: asyncio.Event,
+        release: asyncio.Event,
     ) -> None:
         self.cancel_seen = cancel_seen
         self.release = release
@@ -678,9 +680,12 @@ class XAILifecycleTest(IsolatedAsyncioTestCase):
                     with self.assertRaises(ModelDisconnectedError):
                         await model.connect(instructions="test")
 
+                reader_tasks = [
+                    t for t in created_readers if t.get_name() == "xai-rt"
+                ]
                 self.assertEqual(close_mock.await_count, 1)
-                self.assertEqual(len(created_readers), 1)
-                self.assertTrue(created_readers[0].done())
+                self.assertEqual(len(reader_tasks), 1)
+                self.assertTrue(all(t.done() for t in created_readers))
                 self.assertIsNone(model._ws)
                 self.assertIsNone(model._reader)
 
@@ -732,9 +737,11 @@ class XAILifecycleTest(IsolatedAsyncioTestCase):
             await close_task
 
         release.set()
+        await model.close()
         self.assertEqual(socket.close_calls, 1)
         self.assertIsNone(model._ws)
         self.assertIsNone(model._reader)
+        self.assertIsNone(model._closing)
 
     async def test_remote_disconnect_clears_websocket(self) -> None:
         """When the remote socket ends, _read clears self._ws."""
@@ -762,3 +769,100 @@ class XAILifecycleTest(IsolatedAsyncioTestCase):
         await model._reader
         self.assertIsNone(model._ws)
         await model.close()
+
+    async def test_close_cancellation_during_websocket_close_completes(
+        self,
+    ) -> None:
+        """Cancelling close() mid-handshake keeps cleanup running and
+        lets a subsequent close() await its completion."""
+        close_started = asyncio.Event()
+        allow_close_finish = asyncio.Event()
+
+        class SlowCloseSocket(_OpenSocket):
+            """Simulates a peer stalling the closing handshake."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.close_calls = 0
+                self.close_cancelled = False
+                self.close_finished = False
+
+            async def close(self) -> None:
+                self.close_calls += 1
+                close_started.set()
+                try:
+                    await allow_close_finish.wait()
+                except asyncio.CancelledError:
+                    self.close_cancelled = True
+                    raise
+                self.close_finished = True
+                self.closed = True
+
+        socket = SlowCloseSocket()
+        model = XAIRealtimeModel("grok-voice-latest", CRED)
+        with patch("websockets.connect", new=AsyncMock(return_value=socket)):
+            await model.connect(instructions="test")
+
+        first_close = asyncio.create_task(model.close())
+        await close_started.wait()
+        first_close.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first_close
+
+        self.assertFalse(socket.close_cancelled)
+        self.assertFalse(socket.close_finished)
+
+        second_close = asyncio.create_task(model.close())
+        await asyncio.sleep(0)
+        self.assertFalse(second_close.done())
+
+        allow_close_finish.set()
+        await asyncio.wait_for(second_close, timeout=1.0)
+        self.assertEqual(socket.close_calls, 1)
+        self.assertTrue(socket.close_finished)
+        self.assertIsNone(model._ws)
+        self.assertIsNone(model._reader)
+
+    async def test_reader_invalid_utf8_frame_closes_socket(self) -> None:
+        """An invalid UTF-8 binary frame that exits _read still closes the
+        still-open WebSocket before releasing its reference."""
+
+        class BadBinarySocket:
+            """Yields a single invalid UTF-8 frame while staying open."""
+
+            def __init__(self) -> None:
+                self.delivered = False
+                self.close_calls = 0
+                self.closed = False
+
+            def __aiter__(self) -> "BadBinarySocket":
+                return self
+
+            async def __anext__(self) -> bytes:
+                if not self.delivered:
+                    self.delivered = True
+                    return b"\xff"
+                await asyncio.Future()
+                raise StopAsyncIteration
+
+            async def send(self, _payload: str) -> None:
+                """Accept session.update."""
+
+            async def close(self) -> None:
+                """Record socket closure."""
+                self.close_calls += 1
+                self.closed = True
+
+        socket = BadBinarySocket()
+        model = XAIRealtimeModel("grok-voice-latest", CRED)
+        with patch("websockets.connect", new=AsyncMock(return_value=socket)):
+            await model.connect(instructions="test")
+
+        events = [event async for event in model.events()]
+        await model.close()
+
+        self.assertEqual(events, [me.SessionEndedEvent(reason="closed")])
+        self.assertTrue(socket.closed)
+        self.assertEqual(socket.close_calls, 1)
+        self.assertIsNone(model._ws)
+        self.assertIsNone(model._reader)

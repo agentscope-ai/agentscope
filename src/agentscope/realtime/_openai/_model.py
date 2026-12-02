@@ -91,6 +91,8 @@ class OpenAIRealtimeModel(RealtimeModelBase):
         self.parameters: OpenAIRealtimeModel.Parameters
         self._ws: Any = None
         self._reader: asyncio.Task | None = None
+        self._closing: asyncio.Task[None] | None = None
+        self._closing_ws: Any = None
         self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
         self._response_id = ""
         self._item_id = ""
@@ -151,37 +153,92 @@ class OpenAIRealtimeModel(RealtimeModelBase):
 
     async def close(self) -> None:
         """Stop reading and close the WebSocket."""
-        reader = self._reader
-        self._reader = None
-        websocket = self._ws
-        self._ws = None
+        task = self._start_close(
+            reader=self._reader,
+            websocket=self._ws,
+            suppress_close_error=False,
+        )
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _abort_connect(self, websocket: Any) -> None:
+        """Release a partially initialized session without masking errors."""
+        target_ws = None if self._closing_ws is websocket else websocket
+        task = self._start_close(
+            reader=self._reader,
+            websocket=target_ws,
+            suppress_close_error=True,
+        )
+        if task is not None:
+            await asyncio.shield(task)
+
+    def _start_close(
+        self,
+        *,
+        reader: asyncio.Task | None,
+        websocket: Any,
+        suppress_close_error: bool,
+    ) -> asyncio.Task[None] | None:
+        """Detach active handles and schedule cancellation-safe teardown."""
+        if reader is not None and self._reader is reader:
+            self._reader = None
+        if websocket is not None and self._ws is websocket:
+            self._ws = None
+        previous = self._closing
+        if reader is None and websocket is None:
+            return previous
+
+        if websocket is not None:
+            self._closing_ws = websocket
+        task = asyncio.create_task(
+            self._teardown(
+                previous,
+                reader,
+                websocket,
+                suppress_close_error=suppress_close_error,
+            ),
+            name="openai-rt-close",
+        )
+        self._closing = task
+
+        def _on_done(done: asyncio.Task[None]) -> None:
+            if self._closing is done:
+                self._closing = None
+            if websocket is not None and self._closing_ws is websocket:
+                self._closing_ws = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_on_done)
+        return task
+
+    async def _teardown(
+        self,
+        previous: asyncio.Task[None] | None,
+        reader: asyncio.Task | None,
+        websocket: Any,
+        *,
+        suppress_close_error: bool,
+    ) -> None:
+        """Cancel the reader and close the WebSocket to completion."""
         try:
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
             if reader is not None:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
         finally:
             if websocket is not None:
-                await websocket.close()
-
-    async def _abort_connect(self, websocket: Any) -> None:
-        """Release a partially initialized session without masking errors."""
-        reader = self._reader
-        self._reader = None
-        if self._ws is websocket:
-            self._ws = None
-        try:
-            if reader is not None:
-                reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
-        finally:
-            try:
-                await websocket.close()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "OpenAIRealtimeModel: failed to close socket during "
-                    "connect cleanup: %s",
-                    exc,
-                )
+                try:
+                    await websocket.close()
+                except Exception as exc:  # noqa: BLE001
+                    if not suppress_close_error:
+                        raise
+                    logger.warning(
+                        "OpenAIRealtimeModel: failed to close socket during "
+                        "cleanup: %s",
+                        exc,
+                    )
 
     async def events(self) -> AsyncIterator[me.ModelEvent]:
         """Yield events until the session ends."""
@@ -357,10 +414,20 @@ class OpenAIRealtimeModel(RealtimeModelBase):
         except Exception as exc:  # noqa: BLE001
             logger.error("OpenAIRealtimeModel: connection lost: %s", exc)
         finally:
-            if self._ws is websocket:
-                self._ws = None
-            queue.put_nowait(me.SessionEndedEvent(reason="closed"))
-            queue.put_nowait(None)
+            try:
+                if self._ws is websocket:
+                    close_task = self._start_close(
+                        reader=None,
+                        websocket=websocket,
+                        suppress_close_error=True,
+                    )
+                    if close_task is not None:
+                        await asyncio.shield(close_task)
+            finally:
+                if self._reader is asyncio.current_task():
+                    self._reader = None
+                queue.put_nowait(me.SessionEndedEvent(reason="closed"))
+                queue.put_nowait(None)
 
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict) -> me.ModelEvent | None:
