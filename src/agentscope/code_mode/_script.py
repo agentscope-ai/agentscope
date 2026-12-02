@@ -58,6 +58,7 @@ class Script:
         self.completed_requests: set[int] = set()
         self.allowed_tools = toolkit.allowed_tools
         self.required_tool = toolkit.required_tool
+        self.require_native_call = toolkit.require_native_call
         self.sources: set[str] = set()
         # Reserve space for a visible marker even after many small outputs.
         self.remaining = toolkit.config.max_output_bytes - len(_TRUNCATED)
@@ -359,6 +360,10 @@ class Script:
                     raise asyncio.CancelledError()
                 if packet.get("error"):
                     raise RuntimeError(packet["error"])
+                if packet.get("cpu_seconds", 0) > (
+                    self.toolkit.config.max_cpu_seconds
+                ):
+                    raise RuntimeError("Code Mode CPU limit exceeded")
                 return
             else:
                 raise ValueError("Invalid Code Mode message kind")
@@ -449,6 +454,12 @@ class Script:
                     "Required native tool did not complete successfully: "
                     f"{self.required_tool}"
                 )
+        if error is None and self.require_native_call:
+            if not any(
+                call.get("id") and call["state"] in ("success", "error")
+                for call in self.calls
+            ):
+                error = "Required native tool call was missing."
         if error:
             status = ToolResultState.ERROR
             await self.text(f"\nScript failed: {error}")

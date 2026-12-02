@@ -213,9 +213,21 @@ class SessionCodeModeTest(TestCase):
         ]
         for environment, context, expected in cases:
             with self.subTest(environment=environment):
-                with context:
+                with (
+                    context,
+                    patch.object(
+                        LocalWorkspaceManager,
+                        "assign_workspace_id",
+                    ) as assign,
+                    patch.object(
+                        LocalWorkspaceManager,
+                        "get_workspace",
+                    ) as provision,
+                ):
                     updated = self._patch({"code_mode": True})
                     created = self._create(code_mode=True)
+                assign.assert_not_awaited()
+                provision.assert_not_awaited()
                 self.assertEqual(
                     (
                         updated.status_code,

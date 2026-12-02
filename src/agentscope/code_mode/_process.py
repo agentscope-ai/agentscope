@@ -45,6 +45,7 @@ class WorkerProcess:
         self._closed = False
         self._root = None
         self._children: dict[int, Any] = {}
+        self._sampled_cpu: dict[Any, float] = {}
         self._tree_lock = threading.Lock()
         self._output_task: asyncio.Task | None = None
         self._output_error: Exception | None = None
@@ -153,18 +154,28 @@ class WorkerProcess:
         children = self._process_tree()
         processes = ([self._root] if self._root is not None else []) + children
         memory = 0
-        cpu = 0.0
+        tree_cpu = 0.0
         for process in processes:
             try:
                 if not process.is_running():
                     continue
                 memory += process.memory_info().rss
-                cpu += sum(process.cpu_times()[:2])
+                times = process.cpu_times()
+                own_cpu = times.user + times.system
+                self._sampled_cpu[process] = own_cpu
+                # On Linux the kernel charges waited-for children to the
+                # parent, including children born between two samples.
+                tree_cpu += (
+                    own_cpu + times.children_user + times.children_system
+                )
             except psutil.NoSuchProcess:
                 continue
         if memory > self.config.max_memory_bytes:
             raise RuntimeError("Code Mode memory limit exceeded")
-        if cpu > self.config.max_cpu_seconds:
+        # Take the larger estimate to avoid counting reaped children twice.
+        if max(tree_cpu, sum(self._sampled_cpu.values())) > (
+            self.config.max_cpu_seconds
+        ):
             raise RuntimeError("Code Mode CPU limit exceeded")
 
     async def watch(self) -> None:

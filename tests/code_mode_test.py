@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable
 from unittest import IsolatedAsyncioTestCase, skipUnless
-from unittest.mock import AsyncMock, Mock, call as mock_call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call as mock_call, patch
 
 import psutil
 from pydantic import BaseModel
@@ -490,6 +490,52 @@ class CodeModeTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             (result.state, self.toolkit.required_tool, self.effects),
             (ToolResultState.SUCCESS, None, [42, 7]),
+        )
+
+    async def test_required_native_choice_survives_reload(self) -> None:
+        """Require a dispatched native call even after session restoration."""
+        with self.assertRaisesRegex(ValueError, "no allowed tools"):
+            self.toolkit.adapt_tool_choice(
+                [],
+                ToolChoice(mode="required", tools=[]),
+            )
+        _, choice = self.toolkit.adapt_tool_choice(
+            [],
+            ToolChoice(mode="required", tools=["echo"]),
+        )
+        self.assertEqual(choice, ToolChoice(mode="required"))
+        restored = CodeModeToolkit(
+            self.native,
+            backend=self.toolkit.backend,
+            cwd=self.directory.name,
+            auto_approve=True,
+        )
+        self.agent = Agent(
+            name="restored",
+            system_prompt="Test restored tool choice.",
+            model=self.model,
+            toolkit=restored,
+            state=AgentState.model_validate_json(
+                self.agent.state.model_dump_json(),
+            ),
+        )
+        missing = await self.run_code("await describe_tool('echo')")
+        called = await self.run_code("await tools.echo(value=3)")
+        restored.adapt_tool_choice([], None)
+        optional = await self.run_code("pass")
+        self.assertEqual(
+            (
+                missing.metadata["code_mode"]["error"],
+                called.state,
+                optional.state,
+                self.effects,
+            ),
+            (
+                "Required native tool call was missing.",
+                ToolResultState.SUCCESS,
+                ToolResultState.SUCCESS,
+                [3],
+            ),
         )
 
     async def test_model_contracts_follow_current_tool_choice(self) -> None:
@@ -1044,6 +1090,7 @@ class CodeModeTest(IsolatedAsyncioTestCase):
             packets = [
                 await asyncio.wait_for(worker.receive(), 5) for _ in range(2)
             ]
+            self.assertGreaterEqual(packets[-1].pop("cpu_seconds"), 0.0)
             self.assertEqual(
                 packets,
                 [{"kind": "text", "value": "finished"}, {"kind": "done"}],
@@ -1588,7 +1635,7 @@ class CodeModeTest(IsolatedAsyncioTestCase):
                         ],
                         [
                             {"kind": "text", "value": "continued"},
-                            {"kind": "done"},
+                            {"kind": "done", "cpu_seconds": ANY},
                         ],
                     )
 
@@ -2270,6 +2317,47 @@ class CodeModeTest(IsolatedAsyncioTestCase):
                 result = await asyncio.wait_for(self.run_code(code), 5)
                 self.assertEqual(result.state, ToolResultState.ERROR)
                 self.assertIn(message, result.metadata["code_mode"]["error"])
+
+    def test_cpu_samples_retain_completed_children(self) -> None:
+        """Child CPU is retained without counting parent charges twice."""
+        worker = WorkerProcess(
+            self.toolkit.backend,
+            self.directory.name,
+            sys.executable,
+            CodeModeConfig(max_cpu_seconds=1.0),
+        )
+        root, first, second = Mock(), Mock(), Mock()
+        worker._root = root
+        for process, own in ((root, 0.1), (first, 0.6), (second, 0.6)):
+            process.memory_info.return_value.rss = 10
+            process.cpu_times.return_value = Mock(
+                user=own,
+                system=0.0,
+                children_user=0.0,
+                children_system=0.0,
+            )
+        with patch.object(
+            worker,
+            "_process_tree",
+            side_effect=([first], [], [second]),
+        ):
+            worker._sample()
+            root.cpu_times.return_value.children_user = 0.6
+            worker._sample()
+            root.cpu_times.return_value.children_user = 0.0
+            with self.assertRaisesRegex(RuntimeError, "CPU limit exceeded"):
+                worker._sample()
+
+    async def test_final_cpu_sample_is_checked_before_success(self) -> None:
+        """Include CPU charged between the last poll and worker exit."""
+        script = Script(self.toolkit, self.agent.state)
+        worker = AsyncMock(spec=WorkerProcess)
+        worker.receive.return_value = {
+            "kind": "done",
+            "cpu_seconds": self.toolkit.config.max_cpu_seconds + 1,
+        }
+        with self.assertRaisesRegex(RuntimeError, "CPU limit exceeded"):
+            await script.receive(worker)
 
     async def test_cleanup_survives_process_enumeration_failure(self) -> None:
         """Owned process cleanup still runs on a restricted host."""

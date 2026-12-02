@@ -62,14 +62,13 @@ def validate_code_mode_configuration(
         )
 
 
-def validate_code_mode_workspace(workspace: WorkspaceBase) -> None:
+def validate_code_mode_backend(backend: type[BackendBase]) -> None:
     """Reject unsupported execution backends before enabling Code Mode."""
-    backend = workspace.get_backend()
-    if type(backend).start_process is BackendBase.start_process:
+    if backend.start_process is BackendBase.start_process:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Code Mode is not supported by {type(backend).__name__}. "
+                f"Code Mode is not supported by {backend.__name__}. "
                 "Use a Local or Bubblewrap workspace."
             ),
         )
@@ -188,7 +187,7 @@ optional):
             session_record.state.permission_context.mode,
             in_team=team_role is not None or bool(session_record.team_id),
         )
-        validate_code_mode_workspace(workspace)
+        validate_code_mode_backend(type(workspace.get_backend()))
 
     tool_groups = []
 

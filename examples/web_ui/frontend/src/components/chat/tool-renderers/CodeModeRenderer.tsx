@@ -57,6 +57,8 @@ function renderCodeModeBody(pair: ToolCallWithResult, t: TFunction) {
 		? entries
 		: undefined;
 	const output = getOutput(pair);
+	const blocks = pair.result?.output;
+	const hasMedia = Array.isArray(blocks) && blocks.some((block) => block.type === 'data');
 	const states: Record<string, string> = {
 		calling: t('common.running'),
 		success: t('common.completed'),
@@ -68,7 +70,63 @@ function renderCodeModeBody(pair: ToolCallWithResult, t: TFunction) {
 		<div className="mt-2 min-w-0 overflow-hidden rounded-md border bg-background text-xs">
 			<div className="space-y-2 p-3">
 				<div className="font-medium text-muted-foreground">{t('tool.codeMode.output')}</div>
-				{output ? (
+				{hasMedia ? (
+					<div className="max-h-96 space-y-2 overflow-auto">
+						{blocks.map((block) => {
+							if (block.type === 'text') {
+								return (
+									<pre
+										key={block.id}
+										className="whitespace-pre-wrap break-words font-mono"
+									>
+										{block.text}
+									</pre>
+								);
+							}
+							const { source } = block;
+							const src =
+								source.type === 'url'
+									? source.url
+									: `data:${source.media_type};base64,${source.data}`;
+							const label = block.name || source.media_type;
+							switch (source.media_type.split('/')[0]) {
+								case 'image':
+									return (
+										<img
+											key={block.id}
+											src={src}
+											alt={label}
+											className="max-h-64 max-w-full object-contain"
+										/>
+									);
+								case 'audio':
+									return (
+										<audio
+											key={block.id}
+											src={src}
+											aria-label={label}
+											controls
+											preload="none"
+											className="max-w-full"
+										/>
+									);
+								case 'video':
+									return (
+										<video
+											key={block.id}
+											src={src}
+											aria-label={label}
+											controls
+											preload="metadata"
+											className="max-h-64 max-w-full"
+										/>
+									);
+								default:
+									return <span key={block.id}>{label}</span>;
+							}
+						})}
+					</div>
+				) : output ? (
 					<pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono">
 						{output}
 					</pre>

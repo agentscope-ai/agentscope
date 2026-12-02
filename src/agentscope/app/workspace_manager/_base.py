@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Self
 
 from ..._utils._common import _generate_id
+from ...tool import BackendBase
 from ...workspace import WorkspaceBase
 
 if TYPE_CHECKING:
@@ -38,6 +39,9 @@ class WorkspaceManagerBase(ABC):
     :meth:`close_all`. Subclasses that own background tasks should override
     both.
     """
+
+    # Managers with a duplex execution backend opt in before provisioning.
+    code_mode_backend: type[BackendBase] = BackendBase
 
     def __init__(
         self,

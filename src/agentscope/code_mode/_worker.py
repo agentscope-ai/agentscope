@@ -240,7 +240,11 @@ class Worker:
                 await result
             if namespace.get("_code_result") is not None:
                 self.text(namespace["_code_result"])
-            self.emit({"kind": "done"})
+            # Include reaped children even if the last host sample preceded
+            # their exit. os.times also reports child usage on macOS, where
+            # psutil cannot read those counters from another process.
+            times = os.times()
+            self.emit({"kind": "done", "cpu_seconds": sum(times[:4])})
         except BaseException as exc:  # pylint: disable=broad-except
             self.emit(
                 {

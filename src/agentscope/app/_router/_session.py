@@ -43,8 +43,8 @@ from .._service import (
     validate_tts_model_config,
 )
 from .._service._toolkit import (
+    validate_code_mode_backend,
     validate_code_mode_configuration,
-    validate_code_mode_workspace,
 )
 from ..storage import (
     ASRModelConfig,
@@ -366,6 +366,8 @@ async def create_session(
     # ``body.workspace_id`` always wins (used by team invite / borrow
     # flows to force sharing); otherwise defer to the manager's
     # isolation policy — see ``WorkspaceManagerBase.assign_workspace_id``.
+    if body.code_mode:
+        validate_code_mode_backend(workspace_manager.code_mode_backend)
     session_id = _generate_id()
     resolved_workspace_id = body.workspace_id or (
         await workspace_manager.assign_workspace_id(
@@ -374,15 +376,6 @@ async def create_session(
             session_id=session_id,
         )
     )
-
-    if body.code_mode:
-        workspace = await workspace_manager.get_workspace(
-            user_id=user_id,
-            agent_id=body.agent_id,
-            session_id=session_id,
-            workspace_id=resolved_workspace_id,
-        )
-        validate_code_mode_workspace(workspace)
 
     session_record = await storage.upsert_session(
         user_id=user_id,
@@ -573,13 +566,7 @@ async def update_session(
                 "changing Code Mode.",
             )
         if body.code_mode:
-            workspace = await workspace_manager.get_workspace(
-                user_id=user_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                workspace_id=existing.config.workspace_id,
-            )
-            validate_code_mode_workspace(workspace)
+            validate_code_mode_backend(workspace_manager.code_mode_backend)
 
     await _ensure_credential_exists(access, user_id, body.chat_model_config)
     await _ensure_credential_exists(

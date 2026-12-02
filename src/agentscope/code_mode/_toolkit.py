@@ -117,6 +117,7 @@ class CodeModeToolkit(Toolkit):
         self.execution_guard: CodeModeExecutionGuard | None = execution_guard
         self.allowed_tools: frozenset[str] | None = None
         self.required_tool: str | None = None
+        self.require_native_call = False
         self._state: AgentState | None = None
         self.executor: Callable[..., Awaitable[ToolResponse]] | None = None
         self.condition = asyncio.Condition()
@@ -141,6 +142,7 @@ class CodeModeToolkit(Toolkit):
             names = saved.get("tools")
             self.allowed_tools = None if names is None else frozenset(names)
             self.required_tool = saved.get("required_tool")
+            self.require_native_call = saved.get("require_native_call", False)
 
     async def definitions(
         self,
@@ -271,8 +273,16 @@ class CodeModeToolkit(Toolkit):
         choice: ToolChoice | None,
     ) -> tuple[list[Msg], ToolChoice | None]:
         """Map forced native calls, including structured output, to code."""
+        if choice and choice.mode == "required" and choice.tools == []:
+            raise ValueError("A required tool choice has no allowed tools.")
         self.allowed_tools = None
         self.required_tool = None
+        self.require_native_call = bool(
+            choice
+            and choice.mode == "required"
+            and choice.tools
+            and self.code.name not in choice.tools,
+        )
         if choice is not None and choice.mode not in (
             "none",
             "auto",
@@ -295,11 +305,17 @@ class CodeModeToolkit(Toolkit):
         if self.required_tool is not None:
             self.allowed_tools = frozenset([self.required_tool])
         if self.allowed_tools:
+            requirement = (
+                " Call at least one of them."
+                if self.require_native_call
+                else ""
+            )
             hint = UserMsg(
                 name="system",
                 content=(
                     "Inside run_code, only these native tools are "
-                    f"allowed for this turn: {sorted(self.allowed_tools)}"
+                    f"allowed for this turn: {sorted(self.allowed_tools)}."
+                    f"{requirement}"
                 ),
             )
             messages = [*messages, hint]
@@ -308,6 +324,7 @@ class CodeModeToolkit(Toolkit):
             self._state.middle_context["code_mode_tool_choice"] = {
                 "reply_id": self._state.reply_id,
                 "required_tool": self.required_tool,
+                "require_native_call": self.require_native_call,
                 "tools": (
                     sorted(self.allowed_tools)
                     if self.allowed_tools is not None

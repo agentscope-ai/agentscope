@@ -39,6 +39,7 @@ import os
 import posixpath
 import shlex
 import shutil
+import signal
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from types import ModuleType
@@ -860,16 +861,36 @@ class LocalBackend(BackendBase):
         kwargs = _subprocess_creation_kwargs()
         if cwd is not None:
             kwargs["cwd"] = cwd
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
 
-        try:
-            process = await asyncio.create_subprocess_exec(
+        startup = asyncio.create_task(
+            asyncio.create_subprocess_exec(
                 *command,
-                # Inheriting a stdin pipe can hang CPython startup on Windows.
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 **kwargs,
+            ),
+        )
+        try:
+            process = await asyncio.shield(startup)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=timeout,
             )
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            cleanup = asyncio.create_task(self._stop_shell(startup))
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError() from exc
+            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
         except NotImplementedError as exc:
             # Windows SelectorEventLoop doesn't support subprocesses.
             raise RuntimeError(
@@ -888,21 +909,46 @@ class LocalBackend(BackendBase):
                 stderr=str(exc).encode("utf-8"),
             )
 
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
-            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
-
         return ExecResult(
             exit_code=process.returncode or 0,
             stdout=stdout,
             stderr=stderr,
         )
+
+    @staticmethod
+    async def _stop_shell(
+        startup: asyncio.Task[asyncio.subprocess.Process],
+    ) -> None:
+        """Own late startup and drain the command pipes after termination."""
+        try:
+            process = await startup
+        except (OSError, NotImplementedError):
+            return
+        try:
+            if os.name != "nt":
+                # Descendants may retain the pipes after the shell exits.
+                os.killpg(process.pid, signal.SIGKILL)
+            elif process.returncode is None:
+                killer = await asyncio.create_subprocess_exec(
+                    os.path.join(
+                        os.environ["SystemRoot"],
+                        "System32",
+                        "taskkill.exe",
+                    ),
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(process.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    **_subprocess_creation_kwargs(),
+                )
+                await killer.wait()
+        except ProcessLookupError:
+            pass
+        finally:
+            # Keep ownership even when the platform refuses termination.
+            await process.communicate()
 
     async def read_file(self, path: str) -> bytes:
         """Read a local file as raw bytes.
