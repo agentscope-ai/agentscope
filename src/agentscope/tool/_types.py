@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from ._response import ToolChunk
 from ._base import ToolBase
+from ..message import MCPToolTarget
 from ._utils import _remove_title_field
 
 
@@ -52,6 +53,17 @@ class RegisteredTool:
                 raise ValueError(
                     f"Invalid input_schema: {self.tool.input_schema}. ",
                 )
+
+    @property
+    def mcp_target(self) -> MCPToolTarget | None:
+        """Return the identity independent of the provider-facing alias."""
+        if self.tool.mcp_name is None or self.tool.upstream_name is None:
+            return None
+        return MCPToolTarget(
+            self.group,
+            self.tool.mcp_name,
+            self.tool.upstream_name,
+        )
 
     def get_tool_schema(
         self,

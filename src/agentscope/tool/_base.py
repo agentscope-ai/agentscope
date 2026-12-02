@@ -133,6 +133,8 @@ class ToolBase(ABC):
     mcp_name: str | None = None
     """The name of the MCP server this tool belongs to, which is required if
     this tool is an MCP tool."""
+    upstream_name: str | None = None
+    """The raw MCP tool name used for upstream calls."""
 
     # Class attributes for dangerous path checking
     dangerous_files: list[str] = DEFAULT_DANGEROUS_FILES

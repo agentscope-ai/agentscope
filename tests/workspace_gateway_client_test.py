@@ -1,13 +1,25 @@
 # -*- coding: utf-8 -*-
 """Tests for the host-side MCP gateway client."""
 import json
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import mcp.types
+from utils import MockModel
 
 from agentscope.mcp import HttpMCPConfig, MCPClient
+from agentscope.agent import Agent, InjectionConfig
+from agentscope.event import ToolResultEndEvent
+from agentscope.message import (
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+    UserMsg,
+)
+from agentscope.model import ChatResponse
+from agentscope.state import AgentState
 from agentscope.tool import Toolkit
 from agentscope.workspace._gateway_client import GatewayClient, GatewayMCPTool
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
@@ -122,7 +134,14 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
     def _set_catalog(self, names: list[str]) -> None:
         self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
             tools=[
-                mcp.types.Tool(name=name, description=name, inputSchema={})
+                mcp.types.Tool(
+                    name=name,
+                    description=name,
+                    inputSchema={},
+                    annotations=mcp.types.ToolAnnotations(
+                        read_only_hint=name == "read.file",
+                    ),
+                )
                 for name in names
             ],
         )
@@ -157,3 +176,134 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
         self._set_catalog(list(self.expected))
         self.local.enable_tools = self.remote.enable_tools = ["read.file"]
         await self._assert_dispatch({"read.file": self.expected["read.file"]})
+
+    async def test_special_names_round_trip_through_gateway(self) -> None:
+        """The upstream receives the original name and complete arguments."""
+        names = ["files/read", "read?#résumé", ".", "..", "a%2Fb"]
+        self._set_catalog(names)
+        tools = await self.remote.list_tools()
+        for tool in tools:
+            await tool(path="notes.txt")
+        self.assertEqual(
+            [
+                (call.args, call.kwargs["arguments"])
+                for call in self.sdk.call_tool.await_args_list
+            ],
+            [((name,), {"path": "notes.txt"}) for name in names],
+        )
+
+    async def test_model_call_keeps_its_upstream_after_refresh(self) -> None:
+        """A new owner of the alias cannot receive an outstanding call."""
+        for client in (self.local, self.remote):
+            for change in ("added", "removed", "disabled", "unadvertised"):
+                with self.subTest(client=type(client).__name__, change=change):
+                    await self._check_refresh(client, change)
+
+    async def _check_refresh(self, client: MCPClient, change: str) -> None:
+        self.local.disable_tools = self.remote.disable_tools = None
+        self._set_catalog([] if change == "unadvertised" else ["read.file"])
+        self.sdk.call_tool.reset_mock()
+        call = ToolCallBlock(id="1", name="mcp__files__readxfile", input="{}")
+        model = MockModel()
+        model.set_responses(
+            [
+                ChatResponse(content=[call], is_last=True),
+                ChatResponse(content=[TextBlock(text="done")], is_last=True),
+            ],
+        )
+        api = model._call_api  # pylint: disable=protected-access
+
+        async def refresh(*args: Any, **kwargs: Any) -> Any:
+            names = ["readxfile"]
+            if change != "removed":
+                names.append("read.file")
+            self._set_catalog(names)
+            if change == "disabled":
+                self.local.disable_tools = ["read.file"]
+            return await api(*args, **kwargs)
+
+        agent = Agent(
+            name="reader",
+            system_prompt="Read the file.",
+            toolkit=Toolkit(mcps=[client]),
+            model=model,
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        with patch.object(model, "_call_api", refresh):
+            states = [
+                event.state
+                async for event in agent.reply_stream(
+                    UserMsg(name="user", content="Read."),
+                )
+                if isinstance(event, ToolResultEndEvent)
+            ]
+        calls = [c.args for c in self.sdk.call_tool.await_args_list]
+        expected = (
+            ([ToolResultState.SUCCESS], [("read.file",)])
+            if change == "added"
+            else ([ToolResultState.ERROR], [])
+        )
+        self.assertEqual((states, calls), expected)
+
+    async def test_pending_call_survives_state_round_trip(self) -> None:
+        """Resuming a pending call preserves the request-time binding."""
+        self._set_catalog(["read.file"])
+        toolkit = Toolkit(mcps=[self.remote])
+        targets = {}
+        await toolkit.get_tool_schemas(mcp_targets=targets)
+        alias = "mcp__files__readxfile"
+        state = AgentState()
+        state.append_context(
+            "agent",
+            [
+                ToolCallBlock(
+                    id="pending",
+                    name=alias,
+                    input="{}",
+                    mcp_target=targets[alias],
+                ),
+            ],
+        )
+        restored = AgentState.model_validate_json(state.model_dump_json())
+        call = restored.context[-1].get_content_blocks("tool_call")[0]
+        self._set_catalog(["read.file", "readxfile"])
+        chunks = [
+            c
+            async for c in toolkit.call_tool(
+                call,
+                restored,
+                require_mcp_target=True,
+            )
+        ]
+        self.assertEqual(
+            (chunks[-1].state, self.sdk.call_tool.await_args.args),
+            (ToolResultState.SUCCESS, ("read.file",)),
+        )
+
+    async def test_legacy_gateway_advertises_only_callable_names(self) -> None:
+        """Old images only have the single-segment invocation route."""
+        tools = [
+            {"name": name, "inputSchema": {}}
+            for name in ("read.file", "files/read", "..", "a%2Fb")
+        ]
+        for response in (tools, {"tools": tools, "aliases": {}}):
+            gateway = GatewayClient(backend=Mock(), gateway_port=9000)
+            client = gateway.make_client(self.local.model_dump())
+            with patch.object(
+                gateway,
+                "exec_request",
+                side_effect=[
+                    (200, json.dumps(response)),
+                    (200, _SUCCESS_BODY),
+                ],
+            ) as request:
+                available = await client.list_tools()
+                self.assertEqual(
+                    [t.name for t in available],
+                    ["mcp__files__readxfile"],
+                )
+                await available[0]()
+                self.assertEqual(
+                    request.await_args.args,
+                    ("POST", "/mcps/files/tools/read.file"),
+                )

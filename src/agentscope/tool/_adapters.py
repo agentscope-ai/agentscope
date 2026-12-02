@@ -248,6 +248,7 @@ class MCPTool(ToolBase):
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
+        self.upstream_name = tool.name
         self.stream_progress = stream_progress
 
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The content blocks of messages."""
 from enum import StrEnum
-from typing import Literal, List, TypeAlias, Any
+from typing import Literal, List, NamedTuple, TypeAlias, Any
 from pydantic import BaseModel, Field, AnyUrl, field_serializer, ConfigDict
 
 from .._utils._common import _generate_id, _generate_timestamp
@@ -144,6 +144,14 @@ class ToolCallState(StrEnum):
     FINISHED = "finished"
 
 
+class MCPToolTarget(NamedTuple):
+    """The upstream identity advertised for one model tool call."""
+
+    group: str
+    server: str
+    name: str
+
+
 class ToolCallBlock(BaseModel):
     """The tool call block."""
 
@@ -155,6 +163,11 @@ class ToolCallBlock(BaseModel):
     """The unique identifier of the tool call block."""
     name: str
     """The name of the tool to be called."""
+    mcp_target: MCPToolTarget | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """The request's MCP binding, retained across permission pauses."""
     input: str
     """The raw JSON string input of the tool, accumulated during streaming."""
     state: ToolCallState = ToolCallState.PENDING

@@ -28,7 +28,7 @@ import json
 import secrets
 import uuid
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import mcp.types
 from pydantic import PrivateAttr
@@ -55,6 +55,12 @@ if TYPE_CHECKING:
 # ── tool ───────────────────────────────────────────────────────────
 
 
+def _is_tool_path_segment(name: str) -> bool:
+    """Whether the legacy route can carry the original name unchanged."""
+    encoded = quote(name, safe="!$&'()*+,;=:@")
+    return name not in ("", ".", "..") and encoded == name
+
+
 class GatewayMCPTool(ToolBase):
     """An MCP tool whose ``__call__`` is one ``exec_shell``-driven
     request to the gateway.
@@ -76,6 +82,7 @@ class GatewayMCPTool(ToolBase):
         session_id: str = "",
         *,
         provider_name: str | None = None,
+        name_in_body: bool = False,
     ) -> None:
         """Build a gateway-backed MCP tool.
 
@@ -100,10 +107,14 @@ class GatewayMCPTool(ToolBase):
                 The session whose gateway-side session to run against.
             provider_name (`str | None`):
                 Alias assigned when upstream names collide after sanitizing.
+            name_in_body (`bool`):
+                Whether the gateway advertised structured tool calls.
         """
         self.mcp_name = mcp_name
+        self.upstream_name = tool.name
         self._agent_id = agent_id
         self._session_id = session_id
+        self._name_in_body = name_in_body
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names, and the
         # upstream name comes from the MCP server, so it may contain
         # dots or colons. Sanitize it the way MCPTool does — ``_tool``
@@ -147,21 +158,29 @@ class GatewayMCPTool(ToolBase):
         )
 
     async def __call__(self, **kwargs: Any) -> ToolChunk:
-        """Relay ``POST /mcps/{mcp}/tools/{tool}`` to the gateway.
+        """Relay the upstream name and arguments to the gateway.
 
         4xx / 5xx responses come back as ``ToolChunk(state=ERROR)`` so
         the agent loop can reason about failure. Raises
         :class:`RuntimeError` only if the gateway returns 2xx with no
         ``chunk`` payload (protocol violation).
         """
+        name = self._tool.name
+        path = f"/mcps/{self.mcp_name}/tools"
+        payload: dict[str, Any] = {"arguments": kwargs}
+        # Keep ordinary calls compatible with older workspace images.
+        if not self._name_in_body and _is_tool_path_segment(name):
+            path = f"{path}/{name}"
+        else:
+            payload["tool"] = name
         status, body = await self._gateway.exec_request(
             "POST",
-            f"/mcps/{self.mcp_name}/tools/{self._tool.name}",
+            path,
             params={
                 "agent_id": self._agent_id,
                 "session_id": self._session_id,
             },
-            body={"arguments": kwargs},
+            body=payload,
         )
         if status >= 400:
             return ToolChunk(
@@ -197,6 +216,7 @@ class GatewayMCPClient(MCPClient):
     """
 
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
+    _name_in_body: bool = PrivateAttr(default=False)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
 
@@ -380,9 +400,11 @@ class GatewayMCPClient(MCPClient):
                 Gateway returned non-2xx.
         """
         assert self._gateway is not None
-        params = {"agent_id": self._agent_id, "session_id": self._session_id}
-        if self.enable_tools is not None or self.disable_tools is not None:
-            params["include_aliases"] = "true"
+        params = {
+            "agent_id": self._agent_id,
+            "session_id": self._session_id,
+            "include_aliases": "true",
+        }
         status, body = await self._gateway.exec_request(
             "GET",
             f"/mcps/{self.name}/tools",
@@ -397,7 +419,12 @@ class GatewayMCPClient(MCPClient):
 
         # Older gateways return a plain list even when aliases are requested.
         descriptors = data["tools"] if isinstance(data, dict) else data
+        self._name_in_body = (
+            isinstance(data, dict) and data.get("name_in_body") is True
+        )
         raw_tools = [mcp.types.Tool.model_validate(d) for d in descriptors]
+        if not self._name_in_body:
+            raw_tools = [t for t in raw_tools if _is_tool_path_segment(t.name)]
         self._cache_tools(raw_tools)
         if isinstance(data, dict):
             self._tool_aliases.update(data["aliases"])
@@ -446,6 +473,7 @@ class GatewayMCPClient(MCPClient):
             mcp_name=self.name,
             tool=tool,
             provider_name=self._tool_aliases.get(tool.name),
+            name_in_body=self._name_in_body,
             gateway=self._gateway,
             agent_id=self._agent_id,
             session_id=self._session_id,

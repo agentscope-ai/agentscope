@@ -80,6 +80,7 @@ from ..model import (
     FinishedReason,
 )
 from ..message import (
+    MCPToolTarget,
     Msg,
     AssistantMsg,
     SystemMsg,
@@ -1734,7 +1735,8 @@ class Agent:
 
         # Get the input arguments for the chat model, including messages and
         # tools
-        kwargs = await self._prepare_model_input()
+        mcp_targets: dict[str, MCPToolTarget] = {}
+        kwargs = await self._prepare_model_input(mcp_targets)
 
         # Call the chat model
         res = await self._call_model(
@@ -1816,6 +1818,10 @@ class Agent:
             ),
             finished_reason=completed_response.finished_reason,
         )
+
+        for block in completed_response.content:
+            if isinstance(block, ToolCallBlock):
+                block.mcp_target = mcp_targets.get(block.name)
 
         self._save_to_context(
             list(completed_response.content),
@@ -1983,6 +1989,15 @@ class Agent:
 
                         # Update name and  input in case user modification is
                         # allowed
+                        if tool_call.name != confirmation.tool_call.name:
+                            targets: dict[str, MCPToolTarget] = {}
+                            await self.toolkit.get_tool_schemas(
+                                self.state.tool_context.activated_groups,
+                                mcp_targets=targets,
+                            )
+                            tool_call.mcp_target = targets.get(
+                                confirmation.tool_call.name,
+                            )
                         tool_call.name = confirmation.tool_call.name
                         tool_call.input = confirmation.tool_call.input
 
@@ -2115,7 +2130,10 @@ class Agent:
         # concurrently or not
         batches: list[_ToolCallBatch] = []
         for tool_call in tool_calls:
-            tool = await self.toolkit.get_tool(tool_call.name)
+            tool = await self.toolkit.get_tool(
+                tool_call.name,
+                mcp_target=tool_call.mcp_target,
+            )
 
             # Treat unregistered or unavailable tools as concurrent tools since
             # it will not generate side effects and be blocked with acting
@@ -2493,6 +2511,8 @@ class Agent:
             tool = await self.toolkit.check_tool_available(
                 tool_call.name,
                 self.state.tool_context.activated_groups,
+                mcp_target=tool_call.mcp_target,
+                require_mcp_target=True,
             )
 
             # Try to parse the input with the tool schema
@@ -2817,7 +2837,11 @@ class Agent:
                 Intermediate :class:`~agentscope.tool.ToolChunk` objects
                 followed by a final :class:`~agentscope.tool.ToolResponse`.
         """
-        async for chunk in self.toolkit.call_tool(tool_call, self.state):
+        async for chunk in self.toolkit.call_tool(
+            tool_call,
+            self.state,
+            require_mcp_target=True,
+        ):
             yield chunk
 
     async def _handle_error_tool_call(
@@ -3315,7 +3339,10 @@ class Agent:
 
         return result
 
-    async def _prepare_model_input(self) -> dict[str, Any]:
+    async def _prepare_model_input(
+        self,
+        mcp_targets: dict[str, MCPToolTarget] | None = None,
+    ) -> dict[str, Any]:
         """A unified method to prepare the chat model input according to
         the current context.
 
@@ -3346,6 +3373,7 @@ class Agent:
         # Get the tools schemas
         tools = await self.toolkit.get_tool_schemas(
             self.state.tool_context.activated_groups,
+            mcp_targets=mcp_targets,
         )
 
         return {

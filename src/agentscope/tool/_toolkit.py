@@ -31,6 +31,7 @@ from ..exception import (
 )
 from ..mcp import MCPClient
 from ..message import (
+    MCPToolTarget,
     ToolCallBlock,
     TextBlock,
     ToolResultState,
@@ -171,6 +172,8 @@ class Toolkit:
     async def get_tool_schemas(
         self,
         groups: list[str] | None = None,
+        *,
+        mcp_targets: dict[str, MCPToolTarget] | None = None,
     ) -> list[dict]:
         """Get the JSON schemas of the currently available tool functions
         based on the given activated tool groups.
@@ -183,6 +186,9 @@ class Toolkit:
                 A list of group names to filter the tool function. The "basic"
                 group will always be included regardless of the filter. If not
                 provided, only the "basic" group will be included.
+            mcp_targets (`dict | None`, optional):
+                Collect upstream identities from this same schema snapshot.
+                Bind returned model calls to these identities before execution.
 
         Example:
             .. code-block:: JSON
@@ -217,8 +223,12 @@ class Toolkit:
 
         # Get all available tools
         tools_dict = await self._get_available_tools(groups)
+        if mcp_targets is not None:
+            mcp_targets.clear()
         for tool in tools_dict.values():
             function_schemas.append(tool.get_tool_schema())
+            if mcp_targets is not None and tool.mcp_target is not None:
+                mcp_targets[tool.tool.name] = tool.mcp_target
 
         return function_schemas
 
@@ -226,6 +236,8 @@ class Toolkit:
         self,
         tool_call: ToolCallBlock,
         state: AgentState,
+        *,
+        require_mcp_target: bool = False,
     ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
         """Call the tool function, return the incremental tool result in
         a ToolChunk stream, and finally return the complete tool result in a
@@ -238,6 +250,8 @@ class Toolkit:
                 A tool call block.
             state (`AgentState`):
                 The current agent state, used to state injection.
+            require_mcp_target (`bool`):
+                Require a request-time binding for model-generated MCP calls.
 
         Yields:
             `ToolChunk | ToolResponse`:
@@ -246,52 +260,21 @@ class Toolkit:
         """
         tool_response = ToolResponse(id=tool_call.id)
 
-        # Check
-        available_tools = await self._get_available_tools(
-            state.tool_context.activated_groups,
-        )
-
-        if tool_call.name not in available_tools:
-            all_tools = await self._get_available_tools(
-                groups=[_.name for _ in self.tool_groups],
+        try:
+            tool_func = await self.check_tool_available(
+                tool_call.name,
+                state.tool_context.activated_groups,
+                mcp_target=tool_call.mcp_target,
+                require_mcp_target=require_mcp_target,
             )
-            # Not activate
-            if tool_call.name in all_tools:
-                group_name = all_tools[tool_call.name].group
-                chunk = ToolChunk(
-                    content=[
-                        TextBlock(
-                            text=(
-                                "ToolGroupInactiveError: The tool "
-                                f"'{tool_call.name}' in group '{group_name}' "
-                                "is currently inactive. You should first "
-                                "activate the group by calling the "
-                                f"'{self.builtin_meta_tool.tool.name}' tool."
-                            ),
-                        ),
-                    ],
-                    state=ToolResultState.ERROR,
-                )
-                yield chunk
-                yield tool_response.append_chunk(chunk)
-                return
-
-            # Not exist
+        except (ToolGroupInactiveError, ToolNotFoundError) as exc:
             chunk = ToolChunk(
-                content=[
-                    TextBlock(
-                        text=f"ToolNotFoundError: The tool named "
-                        f"'{tool_call.name}' doesn't exist.",
-                    ),
-                ],
+                content=[TextBlock(text=exc.message)],
                 state=ToolResultState.ERROR,
             )
             yield chunk
             yield tool_response.append_chunk(chunk)
             return
-
-        # Obtain the tool function
-        tool_func = available_tools[tool_call.name].tool
 
         # Async function
         try:
@@ -553,10 +536,27 @@ class Toolkit:
 
         return available_tools
 
+    @staticmethod
+    def _find_registered_tool(
+        tools: dict[str, RegisteredTool],
+        name: str,
+        target: MCPToolTarget | None,
+    ) -> RegisteredTool | None:
+        """Resolve a bound call by upstream identity in the live catalog."""
+        if target is None:
+            return tools.get(name)
+        return next(
+            (tool for tool in tools.values() if tool.mcp_target == target),
+            None,
+        )
+
     async def check_tool_available(
         self,
         tool_name: str,
         activated_groups: list[str],
+        *,
+        mcp_target: MCPToolTarget | None = None,
+        require_mcp_target: bool = False,
     ) -> ToolBase:
         """Check if the tool is available now. If not, raise the
         agent-oriented exception.
@@ -564,6 +564,10 @@ class Toolkit:
         Args:
             tool_name (`str`):
                 The name of the tool to be checked.
+            mcp_target (`MCPToolTarget | None`, optional):
+                The upstream identity advertised for this call.
+            require_mcp_target (`bool`):
+                Reject an MCP call with no recorded upstream identity.
             activated_groups (`list[str]`):
                 The currently activated tool groups.
 
@@ -574,7 +578,18 @@ class Toolkit:
                 error message.
         """
         tools = await self._get_available_tools(activated_groups)
-        if tool_name not in tools:
+        registered = self._find_registered_tool(tools, tool_name, mcp_target)
+        if (
+            require_mcp_target
+            and mcp_target is None
+            and registered is not None
+            and registered.mcp_target is not None
+        ):
+            raise ToolNotFoundError(
+                f"No upstream binding was recorded for {tool_name!r}. "
+                "Request the tool again with the current catalog.",
+            )
+        if registered is None:
             # The dict above is already filtered to the basic + activated
             # groups, so a tool from an inactive group is missing from it.
             # Look the name up across all registered groups to distinguish
@@ -584,27 +599,47 @@ class Toolkit:
             all_tools = await self._get_available_tools(
                 [_.name for _ in self.tool_groups],
             )
-            if tool_name in all_tools:
+            inactive = self._find_registered_tool(
+                all_tools,
+                tool_name,
+                mcp_target,
+            )
+            if inactive is not None and inactive.group not in [
+                "basic",
+                *activated_groups,
+            ]:
                 raise ToolGroupInactiveError(
                     f"ToolGroupInactiveError: The tool '{tool_name}' in "
-                    f"group '{all_tools[tool_name].group}' is currently "
+                    f"group '{inactive.group}' is currently "
                     f"inactive. You should first activate the group by "
                     f"calling the "
                     f"'{self.builtin_meta_tool.tool.name}' tool.",
+                )
+            if mcp_target is not None:
+                raise ToolNotFoundError(
+                    f"ToolNotFoundError: MCP tool {mcp_target.name!r} on "
+                    f"{mcp_target.server!r} is no longer available.",
                 )
             raise ToolNotFoundError(
                 f"ToolNotFoundError: The tool named '{tool_name}' doesn't "
                 f"exist.",
             )
 
-        return tools[tool_name].tool
+        return registered.tool
 
-    async def get_tool(self, name: str) -> ToolBase | None:
+    async def get_tool(
+        self,
+        name: str,
+        *,
+        mcp_target: MCPToolTarget | None = None,
+    ) -> ToolBase | None:
         """Get tool instance by its name.
 
         Args:
             name (`str`):
                 The name of the tool to be checked.
+            mcp_target (`MCPToolTarget | None`, optional):
+                The upstream identity advertised for this call.
 
         Returns:
             `ToolBase | None`:
@@ -613,7 +648,7 @@ class Toolkit:
         tools = await self._get_available_tools(
             [_.name for _ in self.tool_groups],
         )
-        registered_tool = tools.get(name, None)
+        registered_tool = self._find_registered_tool(tools, name, mcp_target)
         if registered_tool is None:
             return None
         return registered_tool.tool
