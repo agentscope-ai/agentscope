@@ -3,11 +3,15 @@
 """Unit tests for RedisStorage using fakeredis."""
 
 from datetime import datetime as DateTime
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import fakeredis.aioredis
 from redis.asyncio.client import Pipeline
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis.exceptions import WatchError
 
 from utils import AnyString, AnyValue
 
@@ -2254,4 +2258,76 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
         self.assertEqual(
             await storage._client.smembers(index_key),
             {"m-1"},
+        )
+
+    async def test_connection_failure_is_not_retried(self) -> None:
+        """Surface lost replies before MULTI and after EXEC without replay."""
+        for after_exec in (False, True):
+            for error_type in (RedisConnectionError, RedisTimeoutError):
+                with self.subTest(after_exec=after_exec, error=error_type):
+                    await self._check_lost_reply(
+                        after_exec,
+                        error_type("Lost Redis reply"),
+                    )
+
+    async def _check_lost_reply(
+        self,
+        after_exec: bool,
+        error: Exception,
+    ) -> None:
+        """Inject one lost reply and check the caller and stored state."""
+        msg = UserMsg(name="alice", content="hello")
+        session = msg.id
+        parse = Pipeline.parse_response
+        watches = 0
+
+        async def lose_reply(
+            pipe: Pipeline,
+            connection: Any,
+            command: str,
+            **options: Any,
+        ) -> Any:
+            nonlocal watches
+            reply = await parse(pipe, connection, command, **options)
+            if command == "WATCH":
+                watches += 1
+            # redis-py parses EXEC as the final array in the packed replies.
+            exec_reply = command == "_" and isinstance(reply, list)
+            target = exec_reply if after_exec else command == "EXISTS"
+            if watches == 1 and target:
+                raise error
+            return reply
+
+        with patch.object(Pipeline, "parse_response", lose_reply):
+            with self.assertRaises(WatchError) as caught:
+                await self.storage.upsert_message("u1", session, msg)
+        self.assertIs(
+            caught.exception.__cause__ or caught.exception.__context__,
+            error,
+        )
+        self.assertEqual(watches, 1)
+        self.assertEqual(
+            await self.storage.list_messages("u1", session),
+            ([msg] if after_exec else [], False),
+        )
+
+    async def test_repeated_conflicts_raise_last_error(self) -> None:
+        """Stop after four conflicting transactions."""
+        conflicts = [WatchError("Watched variable changed.") for _ in range(4)]
+        with patch.object(
+            Pipeline,
+            "_execute_transaction",
+            side_effect=[*conflicts, AssertionError("Unexpected fifth EXEC")],
+        ) as execute:
+            with self.assertRaises(WatchError) as caught:
+                await self.storage.upsert_message(
+                    "u1",
+                    "s1",
+                    UserMsg(name="alice", content="hello"),
+                )
+        self.assertIs(caught.exception, conflicts[-1])
+        self.assertEqual(execute.await_count, 4)
+        self.assertEqual(
+            await self.storage.list_messages("u1", "s1"),
+            ([], False),
         )
