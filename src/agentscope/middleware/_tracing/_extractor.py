@@ -263,6 +263,7 @@ def _get_llm_span_name(attributes: Dict[str, str]) -> str:
 
 def _get_llm_output_messages(
     chat_response: ChatResponse | None,
+    finish_reason: str | None,
 ) -> list[dict[str, Any]]:
     """Extract and format LLM output messages for tracing.
 
@@ -273,6 +274,7 @@ def _get_llm_output_messages(
         chat_response (` ChatResponse | None`):
             Chat response object with content blocks. Should be a ChatResponse
             instance containing content blocks (text, tool_use, etc.).
+        finish_reason (`str | None`): Finish reason for a final response.
 
     Returns:
         `list[dict[str, Any]]`:
@@ -297,42 +299,30 @@ def _get_llm_output_messages(
             ]
 
         parts = []
-        finish_reason = _get_chat_response_finish_reason(chat_response)
-
         for block in chat_response.content:
             part = _convert_block_to_part(block)
             if part:
                 parts.append(part)
 
-        output_message = {
-            "role": "assistant",
-            "parts": parts,
-            "finish_reason": finish_reason,
-        }
-
-        return [output_message]
-
     except Exception:
-        return [
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "text",
-                        "content": "<error processing response>",
-                    },
-                ],
-                "finish_reason": "error",
-            },
-        ]
+        parts = [{"type": "text", "content": "<error processing response>"}]
+        if finish_reason is not None:
+            finish_reason = "error"
+
+    output_message = {"role": "assistant", "parts": parts}
+    if finish_reason is not None:
+        output_message["finish_reason"] = finish_reason
+    return [output_message]
 
 
 def _get_chat_response_finish_reason(
     chat_response: ChatResponse | None,
-) -> str:
+) -> str | None:
     """Get the finish reason to record for a chat response."""
     if not isinstance(chat_response, ChatResponse):
         return "unknown"
+    if not chat_response.is_last:
+        return None
 
     if chat_response.finished_reason == FinishedReason.INTERRUPTED:
         return "interrupted"
@@ -365,10 +355,12 @@ def _get_llm_response_attributes(
             "id",
             "unknown_id",
         ),
-        SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS: _serialize_to_str(
-            [_get_chat_response_finish_reason(chat_response)],
-        ),
     }
+    finish_reason = _get_chat_response_finish_reason(chat_response)
+    if finish_reason is not None:
+        attributes[
+            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] = _serialize_to_str([finish_reason])
     if hasattr(chat_response, "usage") and chat_response.usage:
         usage = chat_response.usage
         attributes[
@@ -390,7 +382,7 @@ def _get_llm_response_attributes(
                 SpanAttributes.AGENTSCOPE_CACHE_CREATION_INPUT_TOKENS
             ] = cache_creation
 
-    output_messages = _get_llm_output_messages(chat_response)
+    output_messages = _get_llm_output_messages(chat_response, finish_reason)
     if output_messages:
         attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES] = _serialize_to_str(
             output_messages,
