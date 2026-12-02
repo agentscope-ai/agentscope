@@ -30,7 +30,6 @@
       "Write"
     ],
     "websiteURL": "https://docs.agentscope.io/",
-    "termsOfServiceURL": "https://github.com/agentscope-ai/agentscope/blob/main/LICENSE",
     "defaultPrompt": [
       "Install AgentScope and run a console agent with DashScope and the builtin filesystem tools.",
       "Add an MCP server to a Toolkit and call its tools from an Agent.",
