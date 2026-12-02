@@ -239,11 +239,7 @@ def _extract_input_schema(
 
         annotation = type_hints.get(name, param.annotation)
 
-        # Pydantic rejects model field names starting with an underscore
-        # (they read as private attributes), but such parameter names are
-        # legal Python and the tool is invoked with ``**kwargs``, so they
-        # can still arrive at call time. Build the model under a safe key
-        # and re-expose the original name as the JSON-schema alias.
+        # Use a unique Pydantic field name and preserve the parameter as alias.
         model_name = name
         if name.startswith("_"):
             model_name = f"arg{name}"

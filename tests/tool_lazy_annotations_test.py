@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from functools import partial
 from typing import TYPE_CHECKING, Annotated
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 
 from pydantic import BaseModel, Field
+from utils import AnyString
 
 from agentscope.tool import FunctionTool
 from agentscope.tool._utils import _extract_input_schema
@@ -90,6 +91,129 @@ def state_injected_tool(
 ) -> str:
     """Search with the injected agent state."""
     return query
+
+
+class UnderscoreParametersTest(IsolatedAsyncioTestCase):
+    """Keep underscore-prefixed tool parameters in generated schemas."""
+
+    async def test_underscore_parameter(self) -> None:
+        """Preserve parameter metadata and call with the original name."""
+
+        def search(_query: str, limit: int = 5) -> str:
+            """Search things.
+
+            Args:
+                _query: What to look for.
+                limit: Max hits.
+            """
+            return _query * limit
+
+        tool = FunctionTool(search)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "_query": {
+                        "type": "string",
+                        "description": "What to look for.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max hits.",
+                        "default": 5,
+                    },
+                },
+                "required": ["_query"],
+            },
+        )
+        result = await tool.call(_query="ab", limit=2)
+        self.assertEqual(
+            result.model_dump(),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "abab",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "state": "running",
+                "is_last": True,
+                "metadata": {},
+                "id": AnyString(),
+            },
+        )
+
+    def test_sanitized_names_do_not_collide(self) -> None:
+        """Avoid collisions with real parameters and other renamed fields."""
+
+        def collision(
+            _query: str,
+            arg_query: int,
+            arg_query_: float,
+            _query_: bool = True,
+        ) -> None:
+            pass
+
+        self.assertEqual(
+            _extract_input_schema(collision),
+            {
+                "type": "object",
+                "properties": {
+                    "_query": {"type": "string"},
+                    "arg_query": {"type": "integer"},
+                    "arg_query_": {"type": "number"},
+                    "_query_": {"type": "boolean", "default": True},
+                },
+                "required": ["_query", "arg_query", "arg_query_"],
+            },
+        )
+
+    def test_underscore_var_keyword(self) -> None:
+        """Preserve the keyword collector name and value type."""
+
+        def keyword_tool(**_kwargs: str) -> None:
+            pass
+
+        self.assertEqual(
+            _extract_input_schema(keyword_tool, include_var_keyword=True),
+            {
+                "type": "object",
+                "properties": {
+                    "_kwargs": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "default": {},
+                    },
+                },
+            },
+        )
+
+    def test_underscore_var_positional(self) -> None:
+        """Preserve the positional collector name and item type."""
+
+        def positional_tool(*_args: int) -> None:
+            pass
+
+        self.assertEqual(
+            _extract_input_schema(
+                positional_tool,
+                include_var_positional=True,
+            ),
+            {
+                "type": "object",
+                "properties": {
+                    "_args": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "default": [],
+                    },
+                },
+            },
+        )
 
 
 class LazyAnnotationsTest(TestCase):
