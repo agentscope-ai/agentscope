@@ -310,12 +310,13 @@ class MCPClient(BaseModel):
         client.headers.update(self._runtime_headers)
         self._http_client = client
 
+        session_scope = anyio.CancelScope()
         try:
             async with AsyncExitStack() as stack:
                 # Keep local pool closure shielded after the DELETE deadline.
                 client_scope = stack.enter_context(anyio.CancelScope())
                 await stack.enter_async_context(client)
-                session_scope = stack.enter_context(anyio.CancelScope())
+                stack.enter_context(session_scope)
                 transport = await stack.enter_async_context(
                     streamable_http_client(url=config.url, http_client=client),
                 )
@@ -327,14 +328,19 @@ class MCPClient(BaseModel):
                         session_scope.deadline = (
                             anyio.current_time() + cleanup_timeout
                         )
-            if session_scope.cancel_called:
-                raise TimeoutError(
-                    f"MCP '{self.name}' HTTP session cleanup "
-                    f"timed out after {cleanup_timeout} seconds.",
-                )
+        except asyncio.CancelledError:
+            # A cancelled handshake can also leave the stack by cancellation
+            # when the nested DELETE deadline expires.
+            if not session_scope.cancel_called:
+                raise
         finally:
             if self._http_client is client:
                 self._http_client = None
+        if session_scope.cancel_called:
+            raise TimeoutError(
+                f"MCP '{self.name}' HTTP session cleanup "
+                f"timed out after {cleanup_timeout} seconds.",
+            )
 
     async def set_runtime_headers(
         self,
