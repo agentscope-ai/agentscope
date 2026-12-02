@@ -32,57 +32,27 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable
 from contextvars import ContextVar
+from typing import TypeVar
 
 from ._document import Chunk
 from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
-from ._vdb._vector_store import _document_write
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
 from ._vdb import DocumentSummary
 
 
-_VectorSearch = Callable[
-    [list[float], int],
-    Awaitable[list[VectorSearchResult]],
-]
-_vector_search_scope: ContextVar[
-    tuple[tuple["KnowledgeBase", _VectorSearch], ...]
-] = ContextVar("knowledge_vector_search", default=())
-
-
-_existing_read: ContextVar["KnowledgeBase | None"] = ContextVar(
-    "existing_knowledge_read",
+_Result = TypeVar("_Result")
+_read_handle: ContextVar["KnowledgeBase | None"] = ContextVar(
+    "knowledge_base_read_handle",
     default=None,
 )
 
 
-@contextmanager
-def _use_existing_collection(handle: "KnowledgeBase") -> Iterator[None]:
-    """Skip lazy provisioning for reads on this handle in the current task."""
-    token = _existing_read.set(handle)
-    try:
-        yield
-    finally:
-        _existing_read.reset(token)
-
-
-@contextmanager
-def _use_vector_search(
-    handle: "KnowledgeBase",
-    search: _VectorSearch,
-) -> Iterator[None]:
-    """Scope candidate retrieval to this handle and async context."""
-    token = _vector_search_scope.set(
-        ((handle, search), *_vector_search_scope.get()),
-    )
-    try:
-        yield
-    finally:
-        _vector_search_scope.reset(token)
+class _MissingCollection(Exception):
+    """An existing collection was removed or has not been created yet."""
 
 
 class KnowledgeBase:
@@ -193,9 +163,6 @@ class KnowledgeBase:
     @property
     def collection(self) -> str:
         """The physical collection backing this knowledge base."""
-        write = _document_write.get()
-        if write is not None and write.handle is self:
-            return write.collection
         return self._collection
 
     @property
@@ -206,6 +173,24 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    async def read_existing(
+        self,
+        operation: Awaitable[list[_Result]],
+    ) -> list[_Result]:
+        """Run a read on this handle without creating a missing collection."""
+        token = _read_handle.set(self)
+        try:
+            return await operation
+        except _MissingCollection:
+            return []
+        except Exception:
+            # The collection may disappear after ensure_collection succeeds.
+            if not await self.vector_store.has_collection(self.collection):
+                return []
+            raise
+        finally:
+            _read_handle.reset(token)
 
     async def ensure_collection(self) -> None:
         """Idempotently create the backing collection if missing.
@@ -218,29 +203,23 @@ class KnowledgeBase:
         Looks up the collection via
         :meth:`VectorStoreBase.has_collection` and creates it with the
         embedding model's :attr:`~EmbeddingModelBase.dimensions` when
-        absent. Backends with asynchronous index creation also resume an
-        incomplete build before the collection is marked ready.
+        absent.
 
         Raises whatever the backend raises if the collection exists at
         an incompatible dimension (the backend is the authority on
         that; we do not double-check here).
         """
-        if _existing_read.get() is not self:
-            await self._ensure_collection()
-
-    async def _ensure_collection(self) -> None:
-        """Provision the physical collection for this handle."""
+        if _read_handle.get() is self:
+            if not await self.vector_store.has_collection(self.collection):
+                raise _MissingCollection
+            return
         if self._collection_ready:
             return
         async with self._collection_lock:
             # Another caller may have initialized while we waited for I/O.
             if self._collection_ready:
                 return
-            if not await self._vector_store.has_collection(
-                self._collection,
-            ) or not await self._vector_store.is_search_index_ready(
-                self._collection,
-            ):
+            if not await self._vector_store.has_collection(self._collection):
                 await self._vector_store.create_collection(
                     self._collection,
                     dimensions=self._embedding_model.dimensions,
@@ -308,13 +287,18 @@ class KnowledgeBase:
         await self.ensure_collection()
         response = await self._embedding_model(queries)
 
-        search = self._search_vector
-        for handle, retrieve in _vector_search_scope.get():
-            if handle is self:
-                search = retrieve
-                break
+        async def search_vector(
+            vector: list[float],
+        ) -> list[VectorSearchResult]:
+            return await self._vector_store.search(
+                collection=self._collection,
+                query_vector=vector,
+                top_k=top_k,
+                metadata_filter=self._metadata_filter,
+            )
+
         tasks = [
-            asyncio.create_task(search(vector, top_k))
+            asyncio.create_task(search_vector(vector))
             for vector in response.embeddings
         ]
         try:
@@ -358,19 +342,6 @@ class KnowledgeBase:
             reverse=True,
         )
         return merged[:top_k]
-
-    async def _search_vector(
-        self,
-        vector: list[float],
-        top_k: int,
-    ) -> list[VectorSearchResult]:
-        """Retrieve ranked hits for one already embedded query."""
-        return await self._vector_store.search(
-            collection=self.collection,
-            query_vector=vector,
-            top_k=top_k,
-            metadata_filter=self._metadata_filter,
-        )
 
     # ------------------------------------------------------------------
     # Document management
@@ -429,12 +400,6 @@ class KnowledgeBase:
             document_metadata,
         )
         await self.write_document_records(records)
-        if not chunks:
-            write = _document_write.get()
-            if write is not None and write.handle is self:
-                if document_id != write.document_id:
-                    raise ValueError("Empty insert targets another document.")
-                write.written = True
         return document_id
 
     async def prepare_document(
@@ -472,6 +437,14 @@ class KnowledgeBase:
                 f"vectors for {len(chunks)} chunks.",
             )
 
+        dimensions = getattr(self._embedding_model, "dimensions", None)
+        for vector in response.embeddings:
+            if dimensions is not None and len(vector) != dimensions:
+                raise ValueError(
+                    f"Expected {dimensions} embedding dimensions, "
+                    f"received {len(vector)}.",
+                )
+
         return [
             VectorRecord(
                 vector=vector,
@@ -504,7 +477,7 @@ class KnowledgeBase:
         await self.ensure_collection()
         if self._metadata_filter:
             await self._vector_store.delete(
-                self.collection,
+                self._collection,
                 document_id,
                 metadata_filter=self._metadata_filter,
             )
@@ -512,7 +485,7 @@ class KnowledgeBase:
             # Preserve compatibility with custom stores using the original
             # delete signature when no scoping is required.
             await self._vector_store.delete(
-                self.collection,
+                self._collection,
                 document_id,
             )
 
@@ -528,7 +501,7 @@ class KnowledgeBase:
         """
         await self.ensure_collection()
         return await self._vector_store.list_documents(
-            self.collection,
+            self._collection,
             metadata_filter=self._metadata_filter,
         )
 
@@ -565,7 +538,7 @@ class KnowledgeBase:
         """
         await self.ensure_collection()
         return await self._vector_store.list_chunks(
-            self.collection,
+            self._collection,
             document_id,
             offset=offset,
             limit=limit,

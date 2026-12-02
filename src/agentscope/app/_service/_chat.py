@@ -1607,11 +1607,9 @@ class ChatService:
                                 )
                             )
                             kb_manager = self._knowledge_base_manager
-                            knowledge = (
-                                await kb_manager.get_published_knowledge(
-                                    kb_record.user_id,
-                                    kb_id,
-                                )
+                            knowledge = await kb_manager.get_knowledge(
+                                kb_record.user_id,
+                                kb_id,
                             )
                         except Exception:  # pylint: disable=broad-except
                             # A KB the session referenced was deleted, its
@@ -1630,6 +1628,7 @@ class ChatService:
                         middlewares.append(
                             RAGMiddleware(
                                 knowledge_bases=knowledges,
+                                existing_collections_only=True,
                                 parameters=RAGMiddleware.Parameters(
                                     **(kb_cfg.parameters or {}),
                                 ),

@@ -120,11 +120,8 @@ class KnowledgeDocumentData(BaseModel):
 
     @property
     def requires_new_worker(self) -> bool:
-        """Whether only a publication-aware worker may claim this task."""
+        """Whether only a reindex-capable worker may claim this task."""
         return self.requires_configured_chunker or self.reindex_id is not None
-
-    alternate_index: bool = False
-    """Whether reads use the alternate vector slot for this document."""
 
     pending_since: datetime | None = None
     """Start of the current pending pass, in UTC; absent on legacy data."""

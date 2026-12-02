@@ -3,12 +3,14 @@
 """Regression tests for hosted upload and replacement workers."""
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -23,18 +25,15 @@ from pydantic import (
 )
 from rag_vdb_elasticsearch_test import _SnapshotESClient
 from rag_vdb_mongodb_test import (
-    _FakeAsyncIterator,
     _FakeMongoClient,
     _FixedKeyMongoStore,
 )
 from service_enqueue_index_task_test import _make_bus
-from service_knowledge_base_upload_test import _FakeKbManager, _FakeVectorStore
 from service_knowledge_base_update_test import (
     _AlternateApproxTokenChunker,
     _KnowledgeBaseServiceTestCase,
     _on_store,
     _token_config,
-    _text_chunk,
 )
 
 from agentscope.app._bus_ops import enqueue_index_task
@@ -62,9 +61,6 @@ from agentscope.rag import (
     VectorRecord,
 )
 from agentscope.message import TextBlock
-
-if find_spec("pymongo"):
-    from pymongo.errors import OperationFailure
 
 
 class _LegacyLeaseStorage(RedisStorage):
@@ -309,7 +305,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self._service._enable_chunker_updates = False
         async with QdrantStore(location=":memory:") as store:
             self._manager._vector_store = store
-            primary = await self._manager.get_write_knowledge(owner, kb)
+            primary = await self._manager.get_knowledge(owner, kb)
             await primary.ensure_collection()
             doc = await self._upload_text(kb, "note.txt", b"note")
             key = (owner, kb, doc.id)
@@ -334,17 +330,14 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             async with IndexTaskConsumer(self._bus, worker) as consumer:
                 await asyncio.gather(*consumer._inflight)
             row = await self._storage.get_knowledge_document(*key)
-            record = await self._storage.get_knowledge_base(owner, kb)
             chunks = await primary.list_chunks(doc.id)
             self.assertEqual(
                 (
                     retry.data.reindex_id,
                     row.status,
-                    row.data.alternate_index,
-                    record.data.version_collection_name,
                     [c.content.text for c in chunks],
                 ),
-                (None, "ready", False, None, ["note"]),
+                (None, "ready", ["note"]),
             )
             self.assertEqual(
                 await self._service.list_document_chunks(*key),
@@ -903,11 +896,11 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             pending_grace=timedelta(0),
         )._sweep_once()
         await check_route()
-        raw = await self._manager.get_write_knowledge(owner, kb)
+        raw = await self._manager.get_knowledge(owner, kb)
         raw.embedding_model.side_effect = RuntimeError("embedding failed")
         with patch.object(
             self._manager,
-            "get_write_knowledge",
+            "get_knowledge",
             return_value=raw,
         ):
             await worker.process(*key)
@@ -1326,150 +1319,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertIsNotNone(stored.data.reindex_id)
         self.assertEqual(updated.data.reindex_id, stored.data.reindex_id)
 
-    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_archive_survives_kb_deletion_and_companion_allocation(
-        self,
-    ) -> None:
-        """Preserve an independent archive before and after a rebuild."""
-        owner = "user-1"
-        async with QdrantStore(location=":memory:") as store:
-            self._manager._vector_store = store
-            manager = CollectionPerKbManager(
-                storage=self._storage,
-                vector_store=store,
-            )
-            template = await self._storage.get_knowledge_base(
-                owner,
-                self._knowledge_base_id,
-            )
-            for rebuild in (False, True):
-                record = await manager.create_knowledge_base(
-                    owner,
-                    "test",
-                    "",
-                    template.data.embedding_model_config,
-                )
-                kb = record.id
-                raw = await self._manager.get_write_knowledge(owner, kb)
-                archive = KnowledgeBase(
-                    "archive",
-                    "",
-                    raw.embedding_model,
-                    store,
-                    f"{raw.collection}_versions",
-                )
-                saved = _text_chunk("archive")
-                doc = await self._upload_text(
-                    kb,
-                    "note.txt",
-                    b"abcdefgh" * 5,
-                    "text/plain",
-                )
-                key = (owner, kb, doc.id)
-                await archive.insert_document([saved], doc.id)
-                worker = self.make_worker()
-                await worker.process(*key)
-                if rebuild:
-                    await self._service.update_knowledge_base(
-                        owner,
-                        kb,
-                        chunker_config=_token_config(1),
-                    )
-                    await worker.process(*key)
-                    row = await self._storage.get_knowledge_base(owner, kb)
-                    name = row.data.version_collection_name
-                    self.assertIsInstance(name, str)
-                    self.assertNotEqual(name, archive.collection)
-                    # The old API rewrites only fields known to its model.
-                    key_name = self._storage._key(
-                        self._storage.key_config.knowledge_base,
-                        user_id=owner,
-                        knowledge_base_id=kb,
-                    )
-                    legacy = json.loads(await self._redis.get(key_name))
-                    legacy["data"] = {
-                        field: legacy["data"][field]
-                        for field in (
-                            "name",
-                            "description",
-                            "embedding_model_config",
-                            "chunker_config",
-                            "collection_name",
-                        )
-                    }
-                    legacy["data"]["name"] = "renamed by old API"
-                    await self._redis.set(key_name, json.dumps(legacy))
-                    page, total = await self._service.list_document_chunks(
-                        *key,
-                    )
-                    self.assertEqual(
-                        ([c.content.text for c in page], total),
-                        (["abcd", "efgh"] * 5, 10),
-                    )
-                    await self._service.delete_document(*key)
-                await manager.delete_knowledge_base(owner, kb)
-                if rebuild:
-                    self.assertFalse(await store.has_collection(name))
-                self.assertEqual(await archive.list_chunks(doc.id), [saved])
-
-    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_hosted_search_keeps_array_matches(self) -> None:
-        """Preserve native tag matches while enforcing tenant scope."""
-        owner, kb = "user-1", self._knowledge_base_id
-        raw = await self._manager.get_write_knowledge(owner, kb)
-
-        class Tags(KnowledgeBase):
-            """Query the native store with a scalar array-element filter."""
-
-            async def search(self, queries: list, top_k: int = 5) -> list:
-                return await self.vector_store.search(
-                    self.collection,
-                    [0.0],
-                    top_k,
-                    {"tags": "red", "tenant": owner},
-                )
-
-        async with QdrantStore(location=":memory:") as store:
-            handle = Tags(
-                raw.name,
-                "",
-                raw.embedding_model,
-                store,
-                raw.collection,
-                {"tenant": owner, "tags": "blue"},
-            )
-            chunk = _text_chunk("tagged")
-            writer = KnowledgeBase(
-                raw.name,
-                "",
-                raw.embedding_model,
-                store,
-                raw.collection,
-                {"tenant": owner},
-            )
-            await writer.insert_document(
-                [chunk],
-                "doc",
-                {"tags": ["red", "blue"]},
-            )
-            foreign = KnowledgeBase(
-                raw.name,
-                "",
-                raw.embedding_model,
-                store,
-                raw.collection,
-                {"tenant": "other"},
-            )
-            await foreign.insert_document([chunk], "hidden", {"tags": ["red"]})
-            with self._route_knowledge(handle):
-                reader = await self._manager.get_published_knowledge(owner, kb)
-                expected = await handle.search(["q"])
-                self.assertEqual(
-                    [hit.document_id for hit in expected],
-                    ["doc"],
-                )
-                self.assertEqual(await reader.search(["q"]), expected)
-
     async def test_mongo_deduplicated_positions_can_be_updated(self) -> None:
         """Read two compacted chunks and upsert each by its published index."""
 
@@ -1495,7 +1344,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         await worker.process(*key)
         row = await self._storage.get_knowledge_document(*key)
         base = await self._manager.get_knowledge_base(owner, kb)
-        collection = base.data.version_collection_name
+        collection = base.data.collection_name
         self.assertEqual((row.status, row.data.chunk_count), ("ready", 2))
         self.assertEqual(
             [
@@ -1541,34 +1390,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             ),
         )
 
-        # If the hook cannot write at the published position, keep the
-        # previous ready data rather than publishing an unaddressable key.
-        insert = store.insert
-
-        async def keep_original_second(
-            target: str,
-            records: list[VectorRecord],
-        ) -> None:
-            selected = [r for r in records if r.chunk.chunk_index == 1]
-            if selected:
-                await insert(target, selected)
-
-        await self._configure_chunk_size(2)
-        with patch.object(store, "insert", keep_original_second):
-            await worker.process(*key)
-        row = await self._storage.get_knowledge_document(*key)
-        page, total = await self._service.list_document_chunks(*key)
-        self.assertEqual(
-            (
-                row.status,
-                row.data.alternate_index,
-                total,
-                [c.content.text for c in page],
-            ),
-            ("error", True, 2, ["updated-0", "updated-1"]),
-        )
-        self.assertIn("published index", row.data.error)
-
     async def test_first_upload_preserves_custom_mongo_key(self) -> None:
         """The SDK can update a compacted first upload by its published key."""
         owner = "user-1"
@@ -1584,7 +1405,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             template.data.embedding_model_config,
             _token_config(1),
         )
-        handle = await self._manager.get_write_knowledge(owner, kb.id)
+        handle = await self._manager.get_knowledge(owner, kb.id)
         insert = handle.insert_document
 
         async def retain_last(chunks: list[Chunk], **kwargs: object) -> str:
@@ -1625,7 +1446,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         owner, kb = "user-1", self._knowledge_base_id
         store = self._mongo_store()
         await self._configure_chunk_size(1)
-        handle = await self._manager.get_write_knowledge(owner, kb)
+        handle = await self._manager.get_knowledge(owner, kb)
         write = store.insert
         seen = []
 
@@ -1747,7 +1568,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         )
 
     async def _publish_two_chunks(self) -> str:
-        """Upload and rebuild onto the manager's private collection."""
+        """Upload and rebuild in the same collection."""
         owner, kb = "user-1", self._knowledge_base_id
         doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
         worker = self.make_worker()
@@ -1755,422 +1576,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         await self._configure_chunk_size(1)
         await worker.process(owner, kb, doc.id)
         return doc.id
-
-    async def test_lazy_creation_is_scoped_to_the_sdk_reader(self) -> None:
-        """Only standalone SDK reads provision a missing collection."""
-        owner, kb = "user-1", self._knowledge_base_id
-        raw = await self._manager.get_write_knowledge(owner, kb)
-        with self._route_knowledge(raw):
-            hosted = await self._manager.get_published_knowledge(owner, kb)
-        exists = raw.vector_store.has_collection
-        self.assertEqual(
-            (
-                await hosted.search(["q"]),
-                await hosted.list_documents(),
-                await hosted.list_chunks("doc"),
-                await exists(raw.collection),
-            ),
-            ([], [], [], False),
-        )
-        self.assertEqual(
-            (await raw.list_chunks("doc"), await exists(raw.collection)),
-            ([], True),
-        )
-
-    async def test_mongo_refill_preserves_custom_search(self) -> None:
-        """A partial rebuild preserves the store's selection and scores."""
-
-        class RankedStore(MongoDBStore):
-            """Select ranked matches using the original search signature."""
-
-            async def search(
-                self,
-                collection: str,
-                query_vector: list[float],
-                top_k: int = 5,
-                metadata_filter: dict | None = None,
-            ) -> list:
-                hits = await super().search(
-                    collection,
-                    query_vector,
-                    10,
-                    metadata_filter,
-                )
-                scores = {"first": 2.0, "second": 1.0}
-                ranked = [
-                    h.model_copy(
-                        update={"score": scores[h.chunk.content.text]},
-                    )
-                    for h in hits
-                    if h.chunk.content.text in scores
-                ]
-                return sorted(ranked, key=lambda h: -h.score)[:top_k]
-
-        owner, kb = "user-1", self._knowledge_base_id
-        self._mongo_store(RankedStore)
-        worker = self.make_worker()
-        docs = {}
-        for word in ("second", "first", "other"):
-            doc = await self._upload_text(kb, f"{word}.txt", word.encode())
-            docs[word] = doc.id
-            await worker.process(owner, kb, doc.id)
-        expected = [(docs["first"], 2.0), (docs["second"], 1.0)]
-
-        async def ranked_hits() -> list:
-            hits = await self._service.search(owner, kb, "query", 3)
-            return [(hit.document_id, hit.score) for hit in hits]
-
-        self.assertEqual(await ranked_hits(), expected)
-        await self._configure_chunk_size(64)
-        await worker.process(owner, kb, docs["first"])
-        self.assertEqual(await ranked_hits(), expected)
-
-    @skipUnless(find_spec("pymongo"), "pymongo is required")
-    async def test_mongodb_search_racing_kb_deletion(self) -> None:
-        """Read the published companion across a concurrent primary drop."""
-        owner, kb = "user-1", self._knowledge_base_id
-        store = self._mongo_store()
-        doc = await self._publish_two_chunks()
-        row = await self._storage.get_knowledge_base(owner, kb)
-        primary = row.data.collection_name
-        companion = row.data.version_collection_name
-        search = partial(self._service.search, owner, kb, "query")
-        before = await search()
-        self.assertEqual(
-            sorted((h.document_id, h.chunk.chunk_index) for h in before),
-            [(doc, 0), (doc, 1)],
-        )
-        source = store._col(primary)
-        collection = store._col
-        drop = store.delete_collection
-        missing = OperationFailure("NamespaceNotFound", code=26)
-
-        async def interleave_search(name: str) -> None:
-            if name != primary:
-                await drop(name)
-                return
-
-            async def drop_before_index_creation(_model: object) -> None:
-                await drop(primary)
-                raise missing
-
-            # Keep a PyMongo-style handle to the dropped namespace.
-            with patch.object(
-                store,
-                "_col",
-                side_effect=lambda n: source
-                if n == primary
-                else collection(n),
-            ), patch.object(
-                source,
-                "list_search_indexes",
-                side_effect=lambda _: _FakeAsyncIterator([]),
-            ) as lookup, patch.object(
-                source,
-                "create_search_index",
-                side_effect=drop_before_index_creation,
-            ) as create:
-                with self.subTest(stage="drop during index creation"):
-                    self.assertEqual(await search(), before)
-                create.assert_awaited_once()
-                create.reset_mock()
-                for result in (missing, lambda _: _FakeAsyncIterator([])):
-                    with self.subTest(lookup=result):
-                        lookup.side_effect = result
-                        self.assertEqual(await search(), before)
-                        create.assert_not_awaited()
-                self.assertEqual(
-                    (
-                        await store.has_collection(primary),
-                        await store.has_collection(companion),
-                    ),
-                    (False, True),
-                )
-
-        with patch.object(store, "delete_collection", interleave_search):
-            await self._service.delete_knowledge_base(owner, kb)
-        self.assertEqual(await store._db().list_collection_names(), [])
-
-    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_qdrant_reads_racing_kb_deletion(self) -> None:
-        """Qdrant raises when a physical slot vanishes after check."""
-        self._manager._vector_store = await self.enterAsyncContext(
-            QdrantStore(location=":memory:"),
-        )
-        owner, kb = "user-1", self._knowledge_base_id
-        doc = await self._publish_two_chunks()
-        row = await self._storage.get_knowledge_base(owner, kb)
-        store = self._manager._vector_store
-        primary = row.data.collection_name
-        companion = row.data.version_collection_name
-        native = CollectionPerKbManager(self._storage, store)
-        raw = await self._manager.get_write_knowledge(owner, kb)
-        self.enterContext(patch.object(self._service, "_manager", native))
-        self.enterContext(
-            patch.object(
-                self._storage,
-                "get_credential",
-                return_value=object(),
-            ),
-        )
-        self.enterContext(
-            patch(
-                "agentscope.app.rag.knowledge_base_manager._collection_per_kb."
-                "build_embedding_model",
-                return_value=raw.embedding_model,
-            ),
-        )
-        reader = await native.get_published_knowledge(owner, kb)
-        hits = await reader.search(["query"])
-        self.assertCountEqual(
-            [(h.document_id, h.chunk.chunk_index) for h in hits],
-            [(doc, 0), (doc, 1)],
-        )
-        waiting = 0
-        checked, resume = asyncio.Event(), asyncio.Event()
-        exists = store.has_collection
-
-        async def pause_after_check(name: str) -> bool:
-            nonlocal waiting
-            found = await exists(name)
-            if name == companion and not checked.is_set():
-                waiting += 1
-                if waiting == 3:
-                    checked.set()
-                await resume.wait()
-            return found
-
-        drop = store.delete_collection
-        during_delete = []
-
-        async def search_after_primary_drop(name: str) -> None:
-            await drop(name)
-            if name == primary:
-                during_delete.extend(
-                    await self._service.search(owner, kb, "query"),
-                )
-
-        with patch.object(
-            store,
-            "has_collection",
-            pause_after_check,
-        ), patch.object(
-            store,
-            "delete_collection",
-            search_after_primary_drop,
-        ):
-            results = asyncio.gather(
-                self._service.list_document_chunks(owner, kb, doc),
-                reader.search(["query"]),
-                reader.list_documents(),
-                return_exceptions=True,
-            )
-            try:
-                await asyncio.wait_for(checked.wait(), 5)
-                await asyncio.wait_for(
-                    self._service.delete_knowledge_base(owner, kb),
-                    5,
-                )
-            finally:
-                resume.set()
-                page_result, search, catalog = await asyncio.wait_for(
-                    results,
-                    5,
-                )
-        self.assertEqual(during_delete, hits)
-        self.assertIsInstance(page_result, HTTPException)
-        self.assertEqual(
-            (
-                page_result.status_code,
-                search,
-                catalog,
-                await reader.search(["query"]),
-                await exists(primary),
-                await exists(companion),
-            ),
-            (404, [], [], [], False, False),
-        )
-
-    async def test_audited_delete_without_embedding_credential(self) -> None:
-        """A delete-only override uses the manager's bound vector store."""
-        owner, kb = "user-1", self._knowledge_base_id
-        await self._publish_two_chunks()
-        row = await self._storage.get_knowledge_base(owner, kb)
-        store = self._manager._vector_store
-        audit = []
-
-        class AuditedManager(CollectionPerKbManager):
-            """Record each delete before delegating to the built-in manager."""
-
-            async def delete_knowledge_base(
-                self,
-                user_id: str,
-                knowledge_base_id: str,
-            ) -> bool:
-                audit.append((user_id, knowledge_base_id))
-                return await super().delete_knowledge_base(
-                    user_id,
-                    knowledge_base_id,
-                )
-
-        manager = AuditedManager(self._storage, store)
-        with patch.object(self._service, "_manager", manager), patch.object(
-            self._storage,
-            "get_credential",
-            return_value=None,
-        ) as credential:
-            await self._service.delete_knowledge_base(owner, kb)
-        self.assertEqual(
-            (
-                audit,
-                credential.await_count,
-                await self._storage.get_knowledge_base(owner, kb),
-                await self._storage.get_knowledge_cleanup(owner, kb),
-                await store.has_collection(row.data.collection_name),
-                await store.has_collection(row.data.version_collection_name),
-            ),
-            ([(owner, kb)], 0, None, None, False, False),
-        )
-
-    async def test_retry_requires_confirmed_manager_completion(self) -> None:
-        """Metadata removal alone cannot acknowledge an external callback."""
-        owner, kb = "user-1", self._knowledge_base_id
-        doc = await self._publish_two_chunks()
-        attempts = []
-        store = self._manager._vector_store
-        row = await self._storage.get_knowledge_base(owner, kb)
-
-        class FailingManager(CollectionPerKbManager):
-            """Fail the external audit after successful metadata removal."""
-
-            async def delete_knowledge_base(
-                self,
-                user_id: str,
-                knowledge_base_id: str,
-            ) -> bool:
-                deleted = await super().delete_knowledge_base(
-                    user_id,
-                    knowledge_base_id,
-                )
-                if deleted:
-                    attempts.append(knowledge_base_id)
-                    raise OSError("audit unavailable")
-                return deleted
-
-        manager = FailingManager(self._storage, store)
-        with patch.object(self._service, "_manager", manager), patch.object(
-            self,
-            "_manager",
-            manager,
-        ):
-            with self.assertRaisesRegex(OSError, "audit unavailable"):
-                await self._service.delete_knowledge_base(owner, kb)
-            receipt = await self._storage.get_knowledge_cleanup(owner, kb)
-            for _ in range(2):
-                with self.assertRaises(HTTPException) as conflict:
-                    await self._fresh_deletion_service().delete_knowledge_base(
-                        owner,
-                        kb,
-                    )
-                self.assertEqual(conflict.exception.status_code, 409)
-        self.assertEqual(
-            (
-                attempts,
-                receipt.manager_completed,
-                await self._storage.get_knowledge_cleanup(owner, kb),
-                await self._storage.get_knowledge_base(owner, kb),
-                await store.has_collection(row.data.version_collection_name),
-                len(list(Path(self._temporary_directory.name).rglob(doc))),
-            ),
-            ([kb], False, receipt, None, True, 1),
-        )
-
-    async def test_legacy_manager_deletes_worker_collection(self) -> None:
-        """Retry companion cleanup through a primary-only manager."""
-        owner, kb = "user-1", self._knowledge_base_id
-        doc_id = await self._publish_two_chunks()
-        row = await self._storage.get_knowledge_base(owner, kb)
-        name = row.data.version_collection_name
-        store = self._manager._vector_store
-        with patch.object(
-            self._manager,
-            "delete_knowledge_base",
-            side_effect=HTTPException(409, "retention policy"),
-        ), self.assertRaises(HTTPException) as refused:
-            await self._service.delete_knowledge_base(owner, kb)
-        chunks, total = await self._service.list_document_chunks(
-            owner,
-            kb,
-            doc_id,
-        )
-        self.assertEqual(
-            (
-                refused.exception.status_code,
-                total,
-                [c.content.text for c in chunks],
-            ),
-            (409, 2, ["abcd", "efgh"]),
-        )
-        events = []
-        original_delete = type(self._manager).delete_knowledge_base
-
-        async def delete_and_notify(
-            manager: _FakeKbManager,
-            user: str,
-            target: str,
-        ) -> bool:
-            deleted = await original_delete(manager, user, target)
-            if deleted:
-                events.append(await manager.get_knowledge_base(user, target))
-            return deleted
-
-        drop = store.delete_collection
-        attempts = []
-
-        async def fail_companion(collection: str) -> None:
-            attempts.append(collection)
-            if not await store.has_collection(collection):
-                raise ValueError("collection already deleted")
-            if collection == name and attempts.count(name) == 1:
-                raise OSError("private collection unavailable")
-            await drop(collection)
-
-        with patch.object(
-            type(self._manager),
-            "delete_knowledge_base",
-            delete_and_notify,
-        ), patch.object(store, "delete_collection", fail_companion):
-            with self.assertRaises(OSError):
-                await self._fresh_deletion_service().delete_knowledge_base(
-                    owner,
-                    kb,
-                )
-            self.assertEqual(
-                (
-                    events,
-                    attempts,
-                    await self._storage.get_knowledge_base(owner, kb),
-                    await store.has_collection(name),
-                ),
-                ([None], [row.data.collection_name, name], None, True),
-            )
-            receipt = await self._storage.get_knowledge_cleanup(owner, kb)
-            self.assertTrue(receipt.manager_completed)
-            retry = self._fresh_deletion_service()
-            with self.assertRaises(HTTPException) as denied:
-                await retry.delete_knowledge_base("stranger", kb)
-            self.assertEqual(denied.exception.status_code, 404)
-            await retry.delete_knowledge_base(owner, kb)
-        self.assertEqual(
-            (
-                events,
-                attempts,
-                await self._storage.get_knowledge_cleanup(owner, kb),
-                await store.has_collection(name),
-                list(Path(self._temporary_directory.name).rglob(doc_id)),
-            ),
-            ([None], [row.data.collection_name, name, name], None, False, []),
-        )
 
     async def test_builtin_delete_recovers_after_lost_commit_reply(
         self,
@@ -2201,12 +1606,11 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (
                 await self._storage.get_knowledge_base(owner, kb),
                 await store.has_collection(row.data.collection_name),
-                await store.has_collection(row.data.version_collection_name),
                 receipt.manager_completed,
                 receipt.blob_uris,
                 await blobs.exists(uri),
             ),
-            (None, False, False, True, [uri], True),
+            (None, False, True, [uri], True),
         )
         with patch.object(self, "_manager", native):
             await self._fresh_deletion_service().delete_knowledge_base(
@@ -2247,10 +1651,9 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (
                 transient.exception.status_code,
                 set(receipt.blob_uris),
-                receipt.companion_pending,
                 [uri for uri in uris if await blobs.exists(uri)],
             ),
-            (503, set(uris), False, [failed]),
+            (503, set(uris), [failed]),
         )
         retry = self._fresh_deletion_service()
         with patch.object(
@@ -2267,133 +1670,61 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (None, []),
         )
 
-    async def test_retry_routes_cleanup_to_original_store(self) -> None:
-        """Rebuild a custom store route after the live KB row is gone."""
-        owner, kb = "user-1", self._knowledge_base_id
-        primary = self._manager._vector_store
-        routed = _FakeVectorStore()
-
-        async def route(
-            manager: _FakeKbManager,
-            user: str,
-            target: str,
-        ) -> KnowledgeBase:
-            handle = await manager.get_knowledge(user, target)
-            return KnowledgeBase(
-                handle.name,
-                handle.description,
-                handle.embedding_model,
-                routed,
-                handle.collection,
-            )
-
-        with patch.object(type(self._manager), "get_write_knowledge", route):
-            await self._publish_two_chunks()
-            record = await self._storage.get_knowledge_base(owner, kb)
-            name = record.data.version_collection_name
-            await primary.create_collection(name, 1)
-            with patch.object(
-                routed,
-                "delete_collection",
-                side_effect=OSError("private collection unavailable"),
-            ), self.assertRaises(OSError):
-                await self._service.delete_knowledge_base(owner, kb)
-            await self._fresh_deletion_service().delete_knowledge_base(
-                owner,
-                kb,
-            )
-        self.assertEqual(
-            (
-                await primary.has_collection(name),
-                await routed.has_collection(name),
-                await self._storage.get_knowledge_cleanup(owner, kb),
-            ),
-            (True, False, None),
-        )
-
-    async def test_builtin_delete_fences_writes_before_primary_drop(
-        self,
-    ) -> None:
-        """A failed first drop fences writes and keeps the companion live."""
-        owner, kb = "user-1", self._knowledge_base_id
-        doc_id = await self._publish_two_chunks()
-        pending = await self._upload_text(kb, "queued.txt", b"queued")
-        row = await self._storage.get_knowledge_base(owner, kb)
-        primary = row.data.collection_name
-        name = row.data.version_collection_name
-        store = self._manager._vector_store
-        native = CollectionPerKbManager(self._storage, store)
-        drop = store.delete_collection
-        attempts = []
-
-        async def fail_primary(collection: str) -> None:
-            attempts.append(collection)
-            if attempts == [primary]:
-                raise OSError("primary unavailable")
-            if not await store.has_collection(collection):
-                raise ValueError("collection already deleted")
-            await drop(collection)
-
-        with patch.object(store, "delete_collection", fail_primary):
-            with patch.object(self._service, "_manager", native):
-                with self.assertRaises(OSError):
-                    await self._service.delete_knowledge_base(owner, kb)
-            # An older API rewrites just the primary KB JSON on rename.
-            key = self._storage._key(
-                self._storage.key_config.knowledge_base,
-                user_id=owner,
-                knowledge_base_id=kb,
-            )
-            legacy = json.loads(await self._redis.get(key))
-            del legacy["data"]["deletion_pending"]
-            del legacy["data"]["version_collection_name"]
-            await self._redis.set(key, json.dumps(legacy))
-            chunks, total = await self._service.list_document_chunks(
-                owner,
-                kb,
-                doc_id,
-            )
-            self.assertEqual(
-                (attempts, total, [c.content.text for c in chunks]),
-                ([primary], 2, ["abcd", "efgh"]),
-            )
-            with self.assertRaises(HTTPException) as rename:
-                await self._service.update_knowledge_base(owner, kb, name="x")
-            with self.assertRaises(HTTPException) as upload:
-                await self._upload_text(kb, "late.txt", b"late")
-            await self._store_document("failed", "error")
-            with self.assertRaises(HTTPException) as retry:
-                await self._service.retry_document(owner, kb, "failed")
-            await self.make_worker().process(owner, kb, pending.id)
-            self.assertEqual(
-                (
-                    rename.exception.status_code,
-                    upload.exception.status_code,
-                    retry.exception.status_code,
-                    await store.list_chunks(primary, pending.id),
-                ),
-                (409, 409, 409, []),
-            )
-            with patch.object(self, "_manager", native):
-                await self._fresh_deletion_service().delete_knowledge_base(
-                    owner,
-                    kb,
-                )
-        self.assertEqual(
-            (
-                attempts,
-                await self._storage.get_knowledge_base(owner, kb),
-                await store.has_collection(primary),
-                await store.has_collection(name),
-            ),
-            ([primary, primary, name], None, False, False),
-        )
-
     async def test_mongodb_upload_counts_only_hook_output(self) -> None:
         """Renumber native MongoDB hook output before publishing ready."""
         store = MongoDBStore("mongodb://mock", "test-db")
         store._client = _FakeMongoClient("test-db")
         await self._check_partial_upload(store)
+
+    @skipUnless(find_spec("milvus_lite"), "milvus-lite is required")
+    async def test_cancelled_milvus_write_finishes_before_document_delete(
+        self,
+    ) -> None:
+        """An admitted native upsert must finish before deletion proceeds."""
+        path = Path(self._temporary_directory.name) / "cancel.db"
+        async with MilvusLiteStore(uri=str(path)) as store:
+            self._manager._vector_store = store
+            owner, kb = self._kb_key
+            doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+            key = (owner, kb, doc.id)
+            worker = self.make_worker()
+            await worker.process(*key)
+            await self._configure_chunk_size(1)
+            entered, release = threading.Event(), threading.Event()
+            client = store.get_client()
+            upsert = client.upsert
+
+            def paused(**kwargs: Any) -> Any:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("Upsert was never released.")
+                return upsert(**kwargs)
+
+            with patch.object(client, "upsert", paused):
+                work = asyncio.create_task(worker.process(*key))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    work.cancel()
+                    deletion = asyncio.create_task(
+                        self._service.delete_document(*key),
+                    )
+                    done, _ = await asyncio.wait(
+                        {work, deletion},
+                        timeout=0.2,
+                    )
+                    self.assertEqual(done, set())
+                finally:
+                    release.set()
+                    await asyncio.gather(work, return_exceptions=True)
+                await deletion
+            reader = await self._manager.get_knowledge(owner, kb)
+            self.assertEqual(
+                (
+                    await self._storage.get_knowledge_document(*key),
+                    await reader.list_chunks(doc.id),
+                ),
+                (None, []),
+            )
 
     @skipUnless(find_spec("milvus_lite"), "milvus-lite is required")
     async def test_milvus_upload_counts_only_hook_output(self) -> None:
@@ -2419,7 +1750,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         store: MilvusLiteStore | MongoDBStore | ElasticsearchStore,
     ) -> None:
         owner, kb = "user-1", self._knowledge_base_id
-        raw = await self._manager.get_write_knowledge(owner, kb)
+        raw = await self._manager.get_knowledge(owner, kb)
         sizes = []
 
         class KeepOne(KnowledgeBase):
@@ -2507,7 +1838,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         doc = await self._upload_text(kb, "file.txt", content, "text/plain")
         key = (owner, kb, doc.id)
         await worker.process(*key)
-        reader = await self._manager.get_published_knowledge(owner, kb)
+        reader = await self._manager.get_knowledge(owner, kb)
         old = await reader.list_chunks(doc.id)
         target = StrictChunker
         config = ChunkerConfig(
@@ -2524,8 +1855,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         async def check_failure(message: str) -> None:
             row = await self._storage.get_knowledge_document(*key)
             self.assertEqual(
-                (row.status, row.data.alternate_index, row.data.chunk_count),
-                ("error", False, 1),
+                (row.status, row.data.chunk_count),
+                ("error", 1),
             )
             self.assertIn(message, row.data.error)
             self.assertEqual(await reader.list_chunks(doc.id), old)
@@ -2559,7 +1890,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
     async def test_upload_calls_custom_insert_document(self) -> None:
         """Run the same hook on uploads, replacements, and later uploads."""
         owner, kb = "user-1", self._knowledge_base_id
-        raw = await self._manager.get_write_knowledge(owner, kb)
+        raw = await self._manager.get_knowledge(owner, kb)
         calls = []
         staged, release = asyncio.Event(), asyncio.Event()
 
@@ -2604,7 +1935,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
 
         async def check_chunks(key: str, name: str, count: int) -> list:
             row = await self._storage.get_knowledge_document(owner, kb, key)
-            reader = await self._manager.get_published_knowledge(owner, kb)
+            reader = await self._manager.get_knowledge(owner, kb)
             chunks = await reader.list_chunks(key)
             self.assertEqual(
                 (row.status, row.data.chunk_count),
@@ -2626,15 +1957,15 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
 
         with self._route_knowledge(selected):
             first = await upload("a.txt", changed=False)
-            old = await check_chunks(first, "a.txt", 1)
+            await check_chunks(first, "a.txt", 1)
             await self._configure_chunk_size(1)
             selected.fail = True
             task = asyncio.create_task(worker.process(owner, kb, first))
             try:
                 await asyncio.wait_for(staged.wait(), timeout=5)
-                reader = await self._manager.get_published_knowledge(owner, kb)
+                reader = await self._manager.get_knowledge(owner, kb)
                 self.assertEqual(selected.collection, raw.collection)
-                self.assertEqual(await reader.list_chunks(first), old)
+                self.assertEqual(len(await reader.list_chunks(first)), 10)
             finally:
                 release.set()
                 await task
@@ -2644,10 +1975,10 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 first,
             )
             self.assertEqual(
-                (failed.status, failed.data.alternate_index),
-                ("error", False),
+                failed.status,
+                "error",
             )
-            self.assertEqual(await reader.list_chunks(first), old)
+            self.assertEqual(len(await reader.list_chunks(first)), 10)
             selected.fail = False
             await self._service.retry_document(owner, kb, first)
             await worker.process(owner, kb, first)
@@ -2655,15 +1986,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             second = await upload("b.txt", changed=True)
             await check_chunks(second, "b.txt", 10)
         primary = selected.collection
-        record = await self._storage.get_knowledge_base(owner, kb)
-        companion = record.data.version_collection_name
-        self.assertNotEqual(primary, companion)
         self.assertEqual(
             calls,
             [
                 (selected, first, primary),
-                (selected, first, companion),
-                (selected, first, companion),
+                (selected, first, primary),
+                (selected, first, primary),
                 (selected, second, primary),
             ],
         )
@@ -2676,7 +2004,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         metadata_filter: dict | None = None,
     ) -> AsyncIterator[KnowledgeBase]:
         """Install a custom KB on an isolated, in-memory Qdrant collection."""
-        raw = await self._manager.get_write_knowledge(
+        raw = await self._manager.get_knowledge(
             "user-1",
             self._knowledge_base_id,
         )
@@ -2778,14 +2106,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         )
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_rebuild_distinguishes_explicit_empty_insert(self) -> None:
-        """A no-op hook fails, while a deliberate empty insert publishes."""
+    async def test_rebuild_accepts_empty_hook_output(self) -> None:
+        """A hook that filters all chunks finishes with an empty document."""
         owner, kb = "user-1", self._knowledge_base_id
 
         class FilterShort(KnowledgeBase):
             """Keep chunks longer than four characters."""
-
-            skip = False
 
             async def insert_document(
                 self,
@@ -2793,16 +2119,13 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 document_id: str | None = None,
                 document_metadata: dict | None = None,
             ) -> str:
-                if self.skip:
-                    assert document_id is not None
-                    return document_id
                 return await super().insert_document(
                     [c for c in chunks if len(c.content.text) > 4],
                     document_id,
                     document_metadata,
                 )
 
-        async with self._qdrant_hook(FilterShort) as handle:
+        async with self._qdrant_hook(FilterShort):
             doc = await self._upload_text(
                 kb,
                 "note.txt",
@@ -2815,18 +2138,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             original = await self._service.list_document_chunks(*key)
             self.assertEqual(original[1], 1)
             await self._configure_chunk_size(1)
-            handle.skip = True
-            await worker.process(*key)
-            row = await self._storage.get_knowledge_document(*key)
-            self.assertEqual(
-                (
-                    row.status,
-                    await self._service.list_document_chunks(*key),
-                ),
-                ("error", original),
-            )
-            handle.skip = False
-            await self._service.retry_document(*key)
             await worker.process(*key)
             row = await self._storage.get_knowledge_document(*key)
             self.assertEqual(
@@ -2890,7 +2201,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             doc = await self._upload_text(kb, "prune.txt", b"abcd" * 10)
             key = (owner, kb, doc.id)
             await worker.process(*key)
-            original = await self._service.list_document_chunks(*key)
             await self._configure_chunk_size(1)
             selected.action = "fail"
             await worker.process(*key)
@@ -2898,7 +2208,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             self.assertEqual(failed.status, "error")
             self.assertEqual(
                 await self._service.list_document_chunks(*key),
-                original,
+                ([], 1),
             )
 
             selected.action = "restore"
@@ -3048,7 +2358,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertIn(target.chunker_type, row.data.error)
         await self._service.retry_document(*key)
         await self.make_worker([target]).process(*key)
-        reader = await self._manager.get_published_knowledge(owner, kb)
+        reader = await self._manager.get_knowledge(owner, kb)
         chunks = await reader.list_chunks(doc.id)
         row = await self._storage.get_knowledge_document(*key)
         self.assertEqual(

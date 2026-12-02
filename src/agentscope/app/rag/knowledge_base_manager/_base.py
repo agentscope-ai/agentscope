@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Self
 from ...storage._model._knowledge_base import KnowledgeBaseCleanup
 from ._dimension_policy import DimensionPolicy
 from ._errors import KnowledgeDeletionUnconfirmedError
-from ._published_knowledge import PublishedKnowledge
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -262,31 +261,9 @@ class KnowledgeBaseManagerBase(ABC):
         return await self._storage.upsert_knowledge_base(user_id, record)
 
     @property
-    def deletes_private_collection(self) -> bool:
-        """Whether the manager itself can resume both collection deletes."""
-        return False
-
-    @property
     def _metadata_delete_completes_manager(self) -> bool:
         """Whether the metadata transaction is the manager's final action."""
         return False
-
-    @property
-    def supports_hosted_delete_recovery(self) -> bool:
-        """Whether an interrupted companion delete can be retried."""
-        return (
-            self.deletes_private_collection
-            or self._storage.supports_knowledge_cleanup
-        )
-
-    async def _companion_store_for_delete(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-    ) -> "VectorStoreBase":
-        """Resolve the store selected by the manager's write route."""
-        knowledge = await self.get_write_knowledge(user_id, knowledge_base_id)
-        return knowledge.vector_store
 
     async def delete_hosted_knowledge_base(
         self,
@@ -294,69 +271,32 @@ class KnowledgeBaseManagerBase(ABC):
         knowledge_base_id: str,
         blob_uris: list[str],
     ) -> bool | KnowledgeBaseCleanup:
-        """Let the manager finish deletion before dropping the companion."""
-        store = self._vector_store
+        """Retain the source file URIs until hosted deletion finishes."""
         record = await self.get_knowledge_base(user_id, knowledge_base_id)
         if record is None:
             receipt = await self._storage.get_knowledge_cleanup(
                 user_id,
                 knowledge_base_id,
             )
-            if receipt is None:
-                return False
-            if not receipt.manager_completed:
+            if receipt and not receipt.manager_completed:
                 raise KnowledgeDeletionUnconfirmedError
-            record = receipt.record
-            if receipt.companion_pending and not receipt.uses_manager_store:
-                with self._storage.resolving_knowledge_cleanup(
-                    knowledge_base_id,
-                ):
-                    store = await self._companion_store_for_delete(
-                        user_id,
-                        knowledge_base_id,
-                    )
-        else:
-            companion_pending = (
-                bool(record.data.version_collection_name)
-                and not self.deletes_private_collection
-            )
-            if not companion_pending and not (
-                blob_uris and self._storage.supports_knowledge_cleanup
+            return receipt or False
+        if not blob_uris or not self._storage.supports_knowledge_cleanup:
+            return await self.delete_knowledge_base(user_id, knowledge_base_id)
+
+        receipt = KnowledgeBaseCleanup(
+            record=record,
+            blob_uris=blob_uris,
+            manager_completed=self._metadata_delete_completes_manager,
+        )
+        with self._storage.retain_knowledge_cleanup(receipt):
+            if not await self.delete_knowledge_base(
+                user_id,
+                knowledge_base_id,
             ):
-                return await self.delete_knowledge_base(
-                    user_id,
-                    knowledge_base_id,
-                )
-            if companion_pending:
-                store = await self._companion_store_for_delete(
-                    user_id,
-                    knowledge_base_id,
-                )
-            # Storage persists this receipt only when it deletes the KB row.
-            receipt = KnowledgeBaseCleanup(
-                record=record,
-                blob_uris=blob_uris,
-                uses_manager_store=store is self._vector_store,
-                companion_pending=companion_pending,
-                manager_completed=self._metadata_delete_completes_manager,
-            )
-            with self._storage.retain_knowledge_cleanup(receipt):
-                if not await self.delete_knowledge_base(
-                    user_id,
-                    knowledge_base_id,
-                ):
-                    return False
-            if not receipt.manager_completed:
-                receipt = receipt.model_copy(
-                    update={"manager_completed": True},
-                )
-                if not await self._storage.update_knowledge_cleanup(receipt):
-                    raise KnowledgeDeletionUnconfirmedError
-        name = record.data.version_collection_name
-        if receipt.companion_pending and name:
-            if await store.has_collection(name):
-                await store.delete_collection(name)
-            receipt = receipt.model_copy(update={"companion_pending": False})
+                return False
+        if not receipt.manager_completed:
+            receipt.manager_completed = True
             if not await self._storage.update_knowledge_cleanup(receipt):
                 raise KnowledgeDeletionUnconfirmedError
         return receipt
@@ -375,8 +315,6 @@ class KnowledgeBaseManagerBase(ABC):
         2. remove the KB's scope from its managed vector storage;
         3. remove the :class:`KnowledgeBaseRecord` from storage.
 
-        Hosted deletion also cleans up the worker's private companion.
-
         Args:
             user_id (`str`):
                 The owner user id.
@@ -392,33 +330,6 @@ class KnowledgeBaseManagerBase(ABC):
     # ------------------------------------------------------------------
     # KnowledgeBase runtime
     # ------------------------------------------------------------------
-
-    async def get_write_knowledge(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-    ) -> "KnowledgeBase":
-        """Return the underlying storage handle for the indexing worker."""
-        selected = await self.get_knowledge(user_id, knowledge_base_id)
-        if isinstance(selected, PublishedKnowledge):
-            return selected.primary
-        return selected
-
-    async def get_published_knowledge(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-    ) -> "KnowledgeBase":
-        """Resolve reads against each document's published vector slot."""
-        raw = await self.get_knowledge(user_id, knowledge_base_id)
-        if isinstance(raw, PublishedKnowledge):
-            return raw
-        return PublishedKnowledge(
-            raw,
-            self._storage,
-            user_id,
-            knowledge_base_id,
-        )
 
     @abstractmethod
     async def get_knowledge(

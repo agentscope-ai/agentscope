@@ -156,9 +156,4 @@ def _to_record(
                 row.dispatch.pending,
                 row.dispatch.chunker_config,
             )
-        if row.vector_binding is not None:
-            record.data.version_collection_name = (
-                row.vector_binding.collection_name
-            )
-            record.data.deletion_pending = row.vector_binding.deletion_pending
     return record

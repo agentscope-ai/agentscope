@@ -106,7 +106,7 @@ class _FakeVectorStore(VectorStoreBase):
         top_k: int = 5,
         metadata_filter: dict[str, Any] | None = None,
     ) -> list[VectorSearchResult]:
-        """Rank the newest rows first to exercise unpublished search hits."""
+        """Return the most recently written rows first."""
         return [
             VectorSearchResult(
                 document_id=row.document_id,
@@ -1001,14 +1001,6 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 self._kb_id,
             )
             self.assertEqual(len(records), 1)
-            self.assertEqual(
-                await storage.get_knowledge_vector_ownership(
-                    "user-1",
-                    self._kb_id,
-                    None,
-                ),
-                {records[0].id},
-            )
 
     async def _assert_persisted_blob(
         self,

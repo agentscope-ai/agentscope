@@ -50,7 +50,6 @@ class _StubStorage:
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-        alternate_index: bool | None = None,
     ) -> None:
         """Apply status updates with the storage backends' semantics."""
         del user_id, knowledge_base_id, document_id, expected_lease_token
@@ -58,8 +57,6 @@ class _StubStorage:
         self.record.status = status
         if error is not None:
             self.record.data.error = error
-        if alternate_index is not None:
-            self.record.data.alternate_index = alternate_index
         if chunk_count is not None:
             self.record.data.chunk_count = chunk_count
 
@@ -94,7 +91,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
                     ),
                 ),
             ),
-            get_write_knowledge=AsyncMock(return_value=knowledge),
+            get_knowledge=AsyncMock(return_value=knowledge),
         )
         self.worker = IndexWorker(
             message_bus=InMemoryMessageBus(),

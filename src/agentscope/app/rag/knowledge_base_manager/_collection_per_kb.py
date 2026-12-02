@@ -19,23 +19,20 @@ from typing import TYPE_CHECKING
 from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import KnowledgeBaseNotFoundError
-from ._published_knowledge import PublishedKnowledge
 from ...._logging import logger
 from ....rag import KnowledgeBase
 from ..._service._embedding import build_embedding_model
 from ...storage import KnowledgeBaseRecord, KnowledgeBaseData
 
 if TYPE_CHECKING:
-    from ....rag import VectorStoreBase
     from ...storage import ChunkerConfig, EmbeddingModelConfig
 
 
 class CollectionPerKbManager(KnowledgeBaseManagerBase):
     """One-collection-per-KB knowledge base manager.
 
-    Each knowledge base owns a primary collection. Rebuilding an upload
-    allocates a companion for its alternate version. Deleting the KB
-    drops both collections.
+    Uploads and rebuilds share the KB collection. Deleting the KB drops
+    that collection.
     """
 
     async def get_dimension_policy(self) -> DimensionPolicy:
@@ -113,33 +110,11 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             raise
 
     @property
-    def deletes_private_collection(self) -> bool:
-        """The built-in delete resumes cleanup of both collection addresses."""
-        return self._metadata_delete_completes_manager
-
-    @property
     def _metadata_delete_completes_manager(self) -> bool:
         """A delete override may still have external cleanup after commit."""
         return (
             getattr(self.delete_knowledge_base, "__func__", None)
             is CollectionPerKbManager.delete_knowledge_base
-        )
-
-    async def _companion_store_for_delete(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-    ) -> "VectorStoreBase":
-        """Use the bound store directly unless the write route was changed."""
-        if (
-            type(self).get_knowledge is CollectionPerKbManager.get_knowledge
-            and type(self).get_write_knowledge
-            is KnowledgeBaseManagerBase.get_write_knowledge
-        ):
-            return self._vector_store
-        return await super()._companion_store_for_delete(
-            user_id,
-            knowledge_base_id,
         )
 
     async def delete_knowledge_base(
@@ -167,26 +142,13 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        companion = record.data.version_collection_name
-        companion_store = self._vector_store
-        if self._storage.defers_companion_cleanup(user_id, knowledge_base_id):
-            # The hosted caller will drop it after the subclass returns.
-            companion = None
-        elif companion:
-            companion_store = await self._companion_store_for_delete(
-                user_id,
-                knowledge_base_id,
-            )
         if not record.data.deletion_pending:
             record.data.deletion_pending = True
             record.data.reindex_pending = False
             await self._storage.upsert_knowledge_base(user_id, record)
-        for store, collection in (
-            (self._vector_store, record.data.collection_name),
-            (companion_store, companion),
-        ):
-            if collection and await store.has_collection(collection):
-                await store.delete_collection(collection)
+        collection = record.data.collection_name
+        if collection and await self._vector_store.has_collection(collection):
+            await self._vector_store.delete_collection(collection)
         return await self._storage.delete_knowledge_base(
             user_id,
             knowledge_base_id,
@@ -248,17 +210,11 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             credential_record=credential_record,
             config=record.data.embedding_model_config,
         )
-        primary = KnowledgeBase(
+        return KnowledgeBase(
             name=record.data.name,
             description=record.data.description,
             embedding_model=embedding_model,
             vector_store=self._vector_store,
             collection=record.data.collection_name,
             metadata_filter=None,
-        )
-        return PublishedKnowledge(
-            primary,
-            self._storage,
-            user_id,
-            knowledge_base_id,
         )

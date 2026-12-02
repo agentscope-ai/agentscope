@@ -6,7 +6,6 @@ import json
 import warnings
 from datetime import datetime, timedelta
 from itertools import islice
-from uuid import uuid4
 from typing import Any, TYPE_CHECKING, Self
 
 from pydantic import BaseModel
@@ -49,14 +48,14 @@ else:
 
 
 # Old writers renew only the parent. Check its actual TTL atomically before
-# retiring companion data, and reschedule live bindings without a global scan.
+# retiring dispatch state, and reschedule live keys without a global scan.
 _REAP_KB_SIDECARS = """
 local now = tonumber(ARGV[1])
 local keys = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 256)
 for _, key in ipairs(keys) do
     local ttl = redis.call('PTTL', key)
     if ttl == -2 then
-        redis.call('DEL', key .. ':dispatch', key .. ':vector_binding')
+        redis.call('DEL', key .. ':dispatch')
         redis.call('SREM', KEYS[2], key)
         redis.call('ZREM', KEYS[1], key)
     else
@@ -2147,34 +2146,10 @@ class RedisStorage(StorageBase):
             user_id=user_id,
         )
         async with self._client.pipeline(transaction=True) as pipe:
-            pipe.set(
-                self._publication_revision_key(user_id, record.id),
-                uuid4().hex,
-                ex=self.key_ttl,
-            )
-            if (
-                record.data.version_collection_name
-                or record.data.deletion_pending
-            ):
-                # An old API can rename the KB and refresh its JSON TTL.
-                pipe.set(
-                    f"{key}:vector_binding",
-                    record.data.model_dump_json(
-                        include={
-                            "version_collection_name",
-                            "deletion_pending",
-                        },
-                    ),
-                    nx=not record.data.deletion_pending,
-                )
             pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
             pipe.sadd(index_key, record.id)
             self._save_dispatch(pipe, key, record.data)
-            if self.key_ttl and (
-                record.data.version_collection_name
-                or record.data.deletion_pending
-                or record.data.reindex_id
-            ):
+            if self.key_ttl and record.data.reindex_id:
                 deadline = record.updated_at.timestamp() + self.key_ttl
                 pipe.zadd(
                     self.key_config.knowledge_base_expiry_index,
@@ -2216,9 +2191,8 @@ class RedisStorage(StorageBase):
         key: str,
     ) -> KnowledgeBaseRecord | None:
         """Hydrate state that older writers omit when replacing KB JSON."""
-        raw, binding, dispatch = await self._client.mget(
+        raw, dispatch = await self._client.mget(
             key,
-            f"{key}:vector_binding",
             f"{key}:dispatch",
         )
         if not raw:
@@ -2226,12 +2200,6 @@ class RedisStorage(StorageBase):
         record = KnowledgeBaseRecord.model_validate_json(raw)
         if dispatch:
             record.data.restore_dispatch(**json.loads(dispatch))
-        if binding:
-            address = json.loads(binding)
-            record.data.version_collection_name = address[
-                "version_collection_name"
-            ]
-            record.data.deletion_pending = address["deletion_pending"]
         return record
 
     async def list_knowledge_bases(
@@ -2339,8 +2307,6 @@ class RedisStorage(StorageBase):
             else:
                 pipe.delete(key)
             pipe.delete(
-                self._publication_revision_key(user_id, knowledge_base_id),
-                f"{key}:vector_binding",
                 f"{key}:dispatch",
             )
             pipe.zrem(self.key_config.knowledge_base_expiry_index, key)
@@ -2432,64 +2398,6 @@ class RedisStorage(StorageBase):
         """Encode (user_id, kb_id, doc_id) for the global sweeper index."""
         return f"{user_id}:{knowledge_base_id}:{document_id}"
 
-    def _publication_revision_key(self, user_id: str, kb: str) -> str:
-        return f"{self._document_index_key(user_id, kb)}:publication_revision"
-
-    async def get_knowledge_publication_revision(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        live_ids: set[str] | None,
-    ) -> str | None:
-        """Check explicit mutations and TTL loss in one Redis round trip."""
-        kb_key = self._key(
-            self.key_config.knowledge_base,
-            user_id=user_id,
-            knowledge_base_id=knowledge_base_id,
-        )
-        keys = [
-            self._document_key(user_id, knowledge_base_id, doc_id)
-            for doc_id in live_ids or ()
-        ]
-        async with self._client.pipeline(transaction=True) as pipe:
-            pipe.get(
-                self._publication_revision_key(user_id, knowledge_base_id),
-            )
-            pipe.exists(kb_key, *keys)
-            revision, count = await pipe.execute()
-        if revision is None or count != len(keys) + 1:
-            return None
-        return _index_member(revision)
-
-    def _record_publication(
-        self,
-        pipe: Any,
-        doc: KnowledgeDocumentRecord,
-    ) -> None:
-        """Invalidate cached publication reads in the document transaction."""
-        pipe.set(
-            self._publication_revision_key(doc.user_id, doc.knowledge_base_id),
-            uuid4().hex,
-            ex=self.key_ttl,
-        )
-
-    async def get_knowledge_vector_ownership(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        ids: set[str] | None,
-    ) -> set[str]:
-        """Return exact managed IDs retained in the per-KB document index."""
-        index = self._document_index_key(user_id, knowledge_base_id)
-        if ids is None:
-            return set(map(_index_member, await self._client.smembers(index)))
-        keys = sorted(ids)
-        async with self._client.pipeline(transaction=True) as pipe:
-            for key in keys:
-                pipe.sismember(index, key)
-            matches = await pipe.execute()
-        return {key for key, hit in zip(keys, matches, strict=True) if hit}
-
     async def upsert_knowledge_document(
         self,
         user_id: str,
@@ -2537,7 +2445,6 @@ class RedisStorage(StorageBase):
                 ex=self.key_ttl,
             )
             pipe.sadd(self._document_index_key(user_id, kb), record.id)
-            self._record_publication(pipe, record)
             pipe.sadd(
                 self.key_config.knowledge_document_global_index,
                 self._document_global_token(user_id, kb, record.id),
@@ -2633,11 +2540,6 @@ class RedisStorage(StorageBase):
         key = self._document_key(user_id, knowledge_base_id, document_id)
         async with self._client.pipeline(transaction=True) as pipe:
             pipe.delete(key)
-            pipe.set(
-                self._publication_revision_key(user_id, knowledge_base_id),
-                uuid4().hex,
-                ex=self.key_ttl,
-            )
             pipe.srem(
                 self._document_index_key(user_id, knowledge_base_id),
                 document_id,
@@ -2663,7 +2565,6 @@ class RedisStorage(StorageBase):
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-        alternate_index: bool | None = None,
     ) -> None:
         """Atomically update status, optionally requiring lease ownership."""
         key = self._document_key(user_id, knowledge_base_id, document_id)
@@ -2687,11 +2588,8 @@ class RedisStorage(StorageBase):
                         record.data.error = error
                     if chunk_count is not None:
                         record.data.chunk_count = chunk_count
-                    if alternate_index is not None:
-                        record.data.alternate_index = alternate_index
                     record.updated_at = datetime.now()
                     pipe.multi()
-                    self._record_publication(pipe, record)
                     pipe.set(key, record.for_storage().model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)

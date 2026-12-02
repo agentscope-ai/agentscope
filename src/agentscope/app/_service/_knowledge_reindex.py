@@ -46,13 +46,10 @@ def supports_reindex_leases(storage: "StorageBase") -> bool:
         return False
 
 
-def supports_index_publication(storage: "StorageBase") -> bool:
-    """Publishing a replacement requires both fields in the same write."""
-    return supports_reindex_leases(storage) and {
-        "expected_lease_token",
-        "alternate_index",
-    }.issubset(
-        status_update_keywords(storage),
+def supports_rebuilds(storage: "StorageBase") -> bool:
+    """Require a reserved lease and ownership-checked status updates."""
+    return supports_reindex_leases(storage) and (
+        "expected_lease_token" in status_update_keywords(storage)
     )
 
 
@@ -76,8 +73,7 @@ async def resume_knowledge_base_reindex(
     if batch is None:
         return record
     if not (
-        message_bus.supports_queue_deduplication
-        and supports_index_publication(storage)
+        message_bus.supports_queue_deduplication and supports_rebuilds(storage)
     ):
         return record
     if documents is None:

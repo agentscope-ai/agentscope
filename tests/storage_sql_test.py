@@ -77,7 +77,6 @@ from agentscope.app.storage._sql._tables import (
     ChannelRow,
     KnowledgeBaseRow,
     KnowledgeReindexRow,
-    KnowledgeVectorBindingRow,
 )
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.credential import DashScopeCredential
@@ -1231,13 +1230,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             await self.storage.get_knowledge_documents("other", kb.id, ids),
             [],
         )
-        self.assertIsNone(
-            await self.storage.get_knowledge_publication_revision(
-                owner,
-                kb.id,
-                {doc.id for doc in docs},
-            ),
-        )
 
     async def test_pending_reindex_query_and_document_batch(self) -> None:
         """JSON batch markers survive SQL writes and status transitions."""
@@ -1263,7 +1255,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 exclude={
                     "reindex_id",
                     "reindex_pending",
-                    "version_collection_name",
                 },
             ),
         }
@@ -1422,8 +1413,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             ),
         )
         for token, expected in (
-            ("worker-B", ("pending", False)),
-            ("worker-A", ("ready", True)),
+            ("worker-B", "pending"),
+            ("worker-A", "ready"),
         ):
             await self.storage.update_knowledge_document_status(
                 "user-1",
@@ -1431,7 +1422,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 doc.id,
                 "ready",
                 expected_lease_token=token,
-                alternate_index=True,
             )
             row = await self.storage.get_knowledge_document(
                 "user-1",
@@ -1439,7 +1429,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 doc.id,
             )
             self.assertEqual(
-                (row.status, row.data.alternate_index),
+                row.status,
                 expected,
             )
 
@@ -1552,14 +1542,13 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         await self.storage.update_knowledge_document_status(
             *key,
             "ready",
-            alternate_index=True,
             expected_lease_token="second",
         )
         await self.storage.release_knowledge_document_lease(*key, "second")
         row = await self.storage.get_knowledge_document(*key)
         self.assertEqual(
-            (row.status, row.data.alternate_index, row.processing_node),
-            ("ready", True, None),
+            (row.status, row.processing_node),
+            ("ready", None),
         )
 
     async def test_configured_upload_requires_new_worker(self) -> None:
@@ -1581,45 +1570,14 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_old_kb_payload_update_preserves_vector_binding(
-        self,
-    ) -> None:
-        """A legacy SQL writer replaces only the JSON payload on rename."""
-        kb = _kb_record("user-1")
-        legacy_payload = {"data": kb.data.model_dump(mode="json")}
-        legacy_payload["data"].pop("version_collection_name")
-        legacy_payload["data"].pop("deletion_pending")
-        legacy_payload["data"]["name"] = "renamed"
-        kb.data.version_collection_name = "companion"
-        kb.data.deletion_pending = True
-        await self.storage.upsert_knowledge_base(kb.user_id, kb)
-        async with self.storage._session() as sess:
-            await sess.execute(
-                sa.update(KnowledgeBaseRow)
-                .where(KnowledgeBaseRow.id == kb.id)
-                .values(payload=legacy_payload),
-            )
-            await sess.commit()
-        record = await self.storage.get_knowledge_base(kb.user_id, kb.id)
-        self.assertEqual(
-            (
-                record.data.name,
-                record.data.version_collection_name,
-                record.data.deletion_pending,
-            ),
-            ("renamed", "companion", True),
-        )
-
     async def test_delete_retains_owner_scoped_cleanup(self) -> None:
         """Metadata disappears before the durable receipt is acknowledged."""
         owner = "user-1"
         kb = _kb_record(owner)
-        kb.data.version_collection_name = "companion"
         await self.storage.upsert_knowledge_base(owner, kb)
         receipt = KnowledgeBaseCleanup(
             record=kb,
             blob_uris=["local://file"],
-            uses_manager_store=True,
         )
         with self.storage.retain_knowledge_cleanup(receipt):
             self.assertFalse(
@@ -1711,7 +1669,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                     "chunk_count": 3,
                     "reindex_id": None,
                     "pending_since": None,
-                    "alternate_index": False,
                     "requires_configured_chunker": False,
                 },
             },
@@ -2131,7 +2088,7 @@ class KnowledgeIndexMigrationTest(TestCase):
                 str(url).replace("%", "%%"),
             )
             previous = "0006_session_list_index"
-            revision = "0007_knowledge_vector_bindings"
+            revision = "0007_knowledge_reindex"
             command.upgrade(config, previous)
             engine = sa.create_engine(url.set(drivername="sqlite"))
             stack.callback(engine.dispose)
@@ -2155,27 +2112,13 @@ class KnowledgeIndexMigrationTest(TestCase):
                         payload={"data": data},
                     ),
                 )
-            bindings = KnowledgeVectorBindingRow.__table__
             batches = KnowledgeReindexRow.__table__
             for _ in range(2):
                 command.upgrade(config, revision)
                 with engine.connect() as conn:
-                    columns = sa.inspect(conn).get_columns(bindings.name)
-                    self.assertEqual(
-                        [column["name"] for column in columns],
-                        [
-                            "knowledge_base_id",
-                            "collection_name",
-                            "deletion_pending",
-                        ],
-                    )
                     self.assertEqual(
                         conn.scalar(sa.select(KnowledgeBaseRow.payload)),
                         {"data": data},
-                    )
-                    self.assertEqual(
-                        conn.execute(sa.select(bindings)).all(),
-                        [],
                     )
                     self.assertEqual(
                         conn.execute(sa.select(batches)).all(),
@@ -2184,7 +2127,7 @@ class KnowledgeIndexMigrationTest(TestCase):
                 command.downgrade(config, previous)
                 tables = sa.inspect(engine).get_table_names()
                 self.assertTrue(
-                    {bindings.name, batches.name}.isdisjoint(tables),
+                    {"knowledge_cleanup", batches.name}.isdisjoint(tables),
                 )
 
 

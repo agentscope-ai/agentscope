@@ -4,20 +4,12 @@ from contextlib import AsyncExitStack
 from importlib.util import find_spec
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
 from unittest import skipUnless
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 from utils import AnyString
 
-from agentscope.app.rag.knowledge_base_manager._published_knowledge import (
-    PublishedKnowledge,
-)
-from agentscope.app.rag.knowledge_base_manager._vector_slots import (
-    version_knowledge,
-)
-from agentscope.app.storage import KnowledgeDocumentData
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
@@ -26,13 +18,6 @@ from agentscope.rag import (
     VectorRecord,
     VectorSearchResult,
 )
-
-if find_spec("qdrant_client"):
-    from grpc import StatusCode
-    from grpc.aio import AioRpcError
-    from httpx import Headers
-    from qdrant_client import models as qdrant_models
-    from qdrant_client.http.exceptions import UnexpectedResponse
 
 
 def _knowledge_base(
@@ -124,188 +109,6 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
         """Close the store after each test."""
         await self._exit_stack.aclose()
 
-    async def test_compact_upload_across_scroll_pages(self) -> None:
-        """Keep native vectors and payloads while moving overlapping IDs."""
-        store = self.store
-        collection = "tagged"
-        await store.create_collection(collection, dimensions=2)
-        records = [
-            _make_record(str(i), [1.0, 0.0], "doc", i, 258)
-            for i in range(1, 258)
-        ]
-        await store.insert(collection, records)
-        client = store.get_client()
-        # pylint: disable-next=protected-access
-        ids = [store._point_id(r) for r in records]
-        await client.set_payload(collection, {"custom": "last"}, [ids[-1]])
-        for _ in range(2):
-            self.assertEqual(
-                await store.finalize_document_upload(
-                    collection,
-                    "doc",
-                    None,
-                    258,
-                ),
-                257,
-            )
-        rows = await client.retrieve(
-            collection,
-            ids[-2:],
-            with_payload=True,
-            with_vectors=True,
-        )
-        expected = records[-1].chunk.model_dump(mode="json")
-        expected.update(chunk_index=256, total_chunks=257)
-        self.assertEqual(
-            [(r.id, r.vector, r.payload) for r in rows],
-            [
-                (
-                    ids[-2],
-                    [1.0, 0.0],
-                    {
-                        "document_id": "doc",
-                        "chunk": expected,
-                        "custom": "last",
-                    },
-                ),
-            ],
-        )
-
-    async def test_scoped_delete_and_page_prepare_payload_indexes(
-        self,
-    ) -> None:
-        """Repair missing indexes before filtering a new or existing slot."""
-        primary = _knowledge_base(self.store, {"tenant": "one"})
-        versions = version_knowledge(primary, "private_companion")
-        client = self.store.get_client()
-        info = client.get_collection
-        scroll = client.scroll
-        keyword = qdrant_models.PayloadSchemaType.KEYWORD
-        tenant = qdrant_models.KeywordIndexParams(
-            type="keyword",
-            is_tenant=True,
-        )
-        schema = {
-            "document_id": qdrant_models.PayloadIndexInfo(
-                data_type=keyword,
-                points=1,
-            ),
-            "chunk.metadata.tenant": qdrant_models.PayloadIndexInfo(
-                data_type=keyword,
-                params=tenant,
-                points=1,
-            ),
-            "chunk.chunk_index": qdrant_models.PayloadIndexInfo(
-                data_type=qdrant_models.PayloadSchemaType.INTEGER,
-                points=1,
-            ),
-        }
-        installed = {}
-        primary_schema = {
-            "chunk.metadata.tenant": schema["chunk.metadata.tenant"],
-        }
-
-        async def collection(name: str) -> qdrant_models.CollectionInfo:
-            result = await info(name)
-            result.payload_schema = (
-                primary_schema if name == primary.collection else installed
-            )
-            return result
-
-        async def create(
-            collection_name: str,
-            field_name: str,
-            field_schema: object,
-            wait: bool,
-        ) -> None:
-            index = schema[field_name]
-            self.assertEqual(
-                (collection_name, field_schema, wait),
-                (versions.collection, index.params or index.data_type, True),
-            )
-            installed[field_name] = index
-
-        async def delete(**_kwargs: object) -> None:
-            self.assertEqual(installed, schema)
-
-        async def strict_scroll(**kwargs: Any) -> tuple:
-            fields = {c.key: c for c in kwargs["scroll_filter"].must}
-            self.assertEqual(set(fields), set(schema))
-            interval = fields["chunk.chunk_index"].range
-            self.assertEqual((interval.gte, interval.lt), (1, 2))
-            self.assertEqual(installed, schema)
-            return await scroll(**kwargs)
-
-        with (
-            patch.object(client, "get_collection", side_effect=collection),
-            patch.object(
-                client,
-                "create_payload_index",
-                side_effect=create,
-            ) as create_index,
-            patch.object(client, "delete", side_effect=delete),
-            patch.object(client, "scroll", side_effect=strict_scroll),
-        ):
-            await versions.delete_document("doc")
-            self.assertEqual(create_index.await_count, 3)
-            rows = [
-                _make_record(str(i), [1.0, 0.0, 0.0], "doc", i, 3)
-                for i in range(3)
-            ]
-            for row in rows:
-                row.chunk.metadata["tenant"] = "one"
-            await self.store.insert(versions.collection, rows)
-            del installed["chunk.chunk_index"]
-            self.assertEqual(
-                await versions.list_chunks("doc", offset=1, limit=1),
-                [rows[1].chunk],
-            )
-            self.assertEqual(create_index.await_count, 4)
-            primary_schema.update(schema)
-            del installed["chunk.metadata.tenant"]
-            await versions.delete_document("doc")
-            await versions.delete_document("doc")
-            self.assertEqual(create_index.await_count, 5)
-
-            params = qdrant_models.IntegerIndexParams(
-                type="integer",
-                lookup=True,
-                range=False,
-                on_disk=True,
-            )
-            field = "chunk.chunk_index"
-            installed[field] = schema[field].model_copy(
-                update={"params": params},
-            )
-            schema[field] = schema[field].model_copy(
-                update={"params": params.model_copy(update={"range": True})},
-            )
-            self.assertEqual(
-                await versions.list_chunks("doc", offset=1, limit=1),
-                [rows[1].chunk],
-            )
-            await versions.ensure_collection()
-            self.assertEqual(create_index.await_count, 6)
-
-    async def test_unpublished_documents_do_not_consume_top_k(self) -> None:
-        """A lower-ranked published hit survives filtering before ranking."""
-        await self.store.create_collection("kb", dimensions=2)
-        await self.store.insert(
-            "kb",
-            [
-                _make_record("old", [0.9, 0.1], "doc"),
-                _make_record("new", [1.0, 0.0], "~doc"),
-            ],
-        )
-        hits = await self.store.search_excluding(
-            "kb",
-            [1.0, 0.0],
-            1,
-            None,
-            exclude_document_ids={"~doc"},
-        )
-        self.assertEqual([hit.document_id for hit in hits], ["doc"])
-
     async def test_existing_collection_metric_controls_ranking(self) -> None:
         """Reopened collections retain distance ranking and thresholds."""
 
@@ -358,122 +161,6 @@ class QdrantMetricTest(IsolatedAsyncioTestCase):
                         [hit.document_id for hit in filtered],
                         ["exact", "near"],
                     )
-                    versions = version_knowledge(kb, "private_companion")
-                    await versions.write_document_records(
-                        [
-                            VectorRecord(
-                                vector=[11.0, 0.0, 0.0],
-                                document_id="far",
-                                chunk=hits[-1].chunk,
-                            ),
-                        ],
-                    )
-                    far = SimpleNamespace(
-                        id="far",
-                        data=KnowledgeDocumentData(
-                            filename="far",
-                            size=1,
-                            blob_uri="local://far",
-                            alternate_index=True,
-                        ),
-                    )
-                    storage = AsyncMock()
-                    storage.get_knowledge_base.return_value = SimpleNamespace(
-                        data=SimpleNamespace(
-                            version_collection_name=versions.collection,
-                        ),
-                    )
-                    storage.get_knowledge_vector_ownership.return_value = set()
-                    storage.get_knowledge_documents.side_effect = (
-                        lambda _owner, _kb, ids, row=far: (
-                            [row] if row.id in ids else []
-                        )
-                    )
-                    published = PublishedKnowledge(kb, storage, "user", "kb")
-                    self.assertEqual(
-                        await published.search(["query"], top_k=3),
-                        hits,
-                    )
-                    await reader.delete_collection(kb.collection)
-                    self.assertEqual(
-                        await published.search(["query"], top_k=3),
-                        [hits[-1]],
-                    )
-                    self.assertFalse(
-                        await reader.has_collection(kb.collection),
-                    )
-                    # Recreate the primary with the opener's default metric.
-                    await reader.create_collection(kb.collection, 3)
-                    original = _make_record("SDK", [1.0, 0.0, 0.0], "SDK")
-                    await reader.insert(versions.collection, [original])
-                    with self.assertRaisesRegex(ValueError, "incompatible"):
-                        await published.search(["query"])
-                    with self.assertRaisesRegex(ValueError, "incompatible"):
-                        await versions.delete_document("SDK")
-                    self.assertEqual(
-                        await reader.list_chunks(versions.collection, "SDK"),
-                        [original.chunk],
-                    )
-
-    async def test_companion_dimension_mismatch_preserves_records(
-        self,
-    ) -> None:
-        """An existing companion with the wrong dimension stays intact."""
-        primary = _knowledge_base(self.store, None)
-        companion = version_knowledge(primary, "private_companion")
-        await self.store.create_collection(primary.collection, dimensions=3)
-        await self.store.create_collection(companion.collection, dimensions=2)
-        record = _make_record("saved", [1.0, 0.0], "saved")
-        await self.store.insert(companion.collection, [record])
-        with self.assertRaisesRegex(ValueError, "incompatible"):
-            await companion.ensure_collection()
-        await self.store.delete_collection(primary.collection)
-        with self.assertRaisesRegex(ValueError, "has 2 dimensions"):
-            await self.store.prepare_collection_search(
-                companion.collection,
-                3,
-                source=primary.collection,
-            )
-        self.assertEqual(
-            await self.store.list_chunks(companion.collection, "saved"),
-            [record.chunk],
-        )
-
-    async def test_companion_read_handles_source_transport_errors(
-        self,
-    ) -> None:
-        """Only a missing source allows the companion to rank by itself."""
-        await self.store.create_collection("companion", dimensions=3)
-        client = self.store.get_client()
-        info = await client.get_collection("companion")
-        for error, missing in (
-            (UnexpectedResponse(404, "Not Found", b"", Headers()), True),
-            (AioRpcError(StatusCode.NOT_FOUND), True),
-            (UnexpectedResponse(503, "Unavailable", b"", Headers()), False),
-            (AioRpcError(StatusCode.UNAVAILABLE), False),
-        ):
-            with self.subTest(error=error), patch.object(
-                client,
-                "get_collection",
-                side_effect=[error, info],
-            ) as lookup:
-                read = self.store.prepare_collection_search(
-                    "companion",
-                    3,
-                    source="primary",
-                )
-                if missing:
-                    await read
-                else:
-                    with self.assertRaises(type(error)) as raised:
-                        await read
-                    self.assertIs(raised.exception, error)
-                self.assertEqual(
-                    [call.args for call in lookup.await_args_list],
-                    [("primary",), ("companion",)]
-                    if missing
-                    else [("primary",)],
-                )
 
     async def test_metric_tracks_external_collection_recreation(self) -> None:
         """A live store does not retain a deleted collection's old metric."""
@@ -545,6 +232,53 @@ class QdrantStoreTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Close the store after each test."""
         await self._exit_stack.aclose()
+
+    async def test_compact_upload_across_scroll_pages(self) -> None:
+        """Keep native vectors and payloads while moving overlapping IDs."""
+        store = self.store
+        collection = "tagged"
+        await store.create_collection(collection, dimensions=2)
+        records = [
+            _make_record(str(i), [1.0, 0.0], "doc", i, 258)
+            for i in range(1, 258)
+        ]
+        await store.insert(collection, records)
+        client = store.get_client()
+        # pylint: disable-next=protected-access
+        ids = [store._point_id(r) for r in records]
+        await client.set_payload(collection, {"custom": "last"}, [ids[-1]])
+        for _ in range(2):
+            self.assertEqual(
+                await store.finalize_document_upload(
+                    collection,
+                    "doc",
+                    None,
+                    258,
+                ),
+                257,
+            )
+        rows = await client.retrieve(
+            collection,
+            ids[-2:],
+            with_payload=True,
+            with_vectors=True,
+        )
+        expected = records[-1].chunk.model_dump(mode="json")
+        expected.update(chunk_index=256, total_chunks=257)
+        self.assertEqual(
+            [(r.id, r.vector, r.payload) for r in rows],
+            [
+                (
+                    ids[-2],
+                    [1.0, 0.0],
+                    {
+                        "document_id": "doc",
+                        "chunk": expected,
+                        "custom": "last",
+                    },
+                ),
+            ],
+        )
 
     async def test_collection_lifecycle(self) -> None:
         """Collections can be created, checked, and deleted."""

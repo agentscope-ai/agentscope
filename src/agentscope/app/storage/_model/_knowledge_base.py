@@ -87,9 +87,6 @@ class KnowledgeBaseData(BaseModel):
     reindex_id: str | None = None
     """Latest chunker change, including changes to an empty KB."""
 
-    version_collection_name: str | None = None
-    """Private companion allocated for this KB by the indexing service."""
-
     deletion_pending: bool = False
     """Collection removal has started; further mutations must be rejected."""
 
@@ -185,6 +182,4 @@ class KnowledgeBaseCleanup(BaseModel):
 
     record: KnowledgeBaseRecord
     blob_uris: list[str]
-    uses_manager_store: bool
     manager_completed: bool = False
-    companion_pending: bool = True

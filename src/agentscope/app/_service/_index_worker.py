@@ -23,24 +23,18 @@ import asyncio
 import contextlib
 import mimetypes
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Coroutine
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
-from functools import partial
-from typing import Any, TYPE_CHECKING, TypedDict
+from typing import Any, TYPE_CHECKING, TypedDict, TypeVar
 
 from ..._logging import logger
 from ...message import DataBlock
 from ...rag import ApproxTokenChunker, KnowledgeBase
-from ...rag._vdb._vector_store import _stage_document_write
 from ..message_bus import MessageBusKeys
-from ..rag.knowledge_base_manager._vector_slots import (
-    allocate_version_collection,
-    version_knowledge,
-)
 from ._knowledge_reindex import (
     status_update_keywords,
-    supports_index_publication,
+    supports_rebuilds,
     supports_reindex_leases,
 )
 
@@ -49,7 +43,27 @@ if TYPE_CHECKING:
     from ..rag.blob_store import BlobStoreBase
     from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
     from ..storage import KnowledgeBaseRecord, StorageBase
-    from ...rag import ChunkerBase, ParserBase, Section, VectorRecord
+    from ...rag import ChunkerBase, ParserBase, Section
+
+
+_WriteResult = TypeVar("_WriteResult")
+
+
+async def _finish_write(
+    operation: Coroutine[Any, Any, _WriteResult],
+) -> _WriteResult:
+    """Keep the mutation lock until a dispatched backend write finishes."""
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Cancelling the waiter cannot stop a thread or retract an RPC.
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 class _LeaseOptions(TypedDict, total=False):
@@ -264,8 +278,8 @@ class IndexWorker:
 
     @property
     def supports_rebuilds(self) -> bool:
-        """Whether this worker can claim and publish a replacement."""
-        return supports_index_publication(self._storage)
+        """Whether this worker can safely overwrite a document in place."""
+        return supports_rebuilds(self._storage)
 
     @property
     def max_concurrency(self) -> int:
@@ -493,7 +507,7 @@ class IndexWorker:
             strict=data.requires_new_worker,
         )
         if replacing and not self.supports_rebuilds:
-            raise RuntimeError("Storage cannot publish a replacement index.")
+            raise RuntimeError("Storage cannot fence rebuild writes.")
         status_options: dict[str, Any] = {}
         if "expected_lease_token" in status_update_keywords(self._storage):
             status_options["expected_lease_token"] = lease_token
@@ -583,7 +597,7 @@ class IndexWorker:
             "indexing",
             **status_options,
         )
-        knowledge = await self._manager.get_write_knowledge(
+        knowledge = await self._manager.get_knowledge(
             user_id,
             knowledge_base_id,
         )
@@ -610,23 +624,14 @@ class IndexWorker:
                 )
                 for index, chunk in enumerate(text_chunks)
             ]
-        alternate = replacing and not data.alternate_index
         metadata = {
             "filename": data.filename,
             "media_type": media_type,
             "size_bytes": data.size,
         }
         records = None
-        insert = partial(
-            knowledge.insert_document,
-            chunks=chunks,
-            document_id=document_id,
-            document_metadata=metadata,
-        )
-        if (
-            getattr(knowledge.insert_document, "__func__", None)
-            is KnowledgeBase.insert_document
-        ):
+        insert = knowledge.insert_document
+        if getattr(insert, "__func__", None) is KnowledgeBase.insert_document:
             # Keep standard embedding outside the mutation lock. A custom
             # upload hook owns both embedding and insertion in one call.
             records = await knowledge.prepare_document(
@@ -655,10 +660,23 @@ class IndexWorker:
                 current is None
                 or current.status in {"ready", "error"}
                 or current.data.reindex_id != data.reindex_id
-                or current_kb is None
+            ):
+                return
+            if (
+                current_kb is None
+                or (
+                    replacing and current_kb.data.reindex_id != data.reindex_id
+                )
                 or current_kb.data.deletion_pending
             ):
                 return
+            store = (
+                knowledge.vector_store
+                if isinstance(knowledge, KnowledgeBase)
+                else None
+            )
+            if store is not None:
+                await store.prepare_for_replacement(knowledge.collection)
             # CAS renewal verifies ownership and refreshes the lease
             # immediately before writing; the heartbeat stays active.
             if not await self._storage.renew_knowledge_document_lease(
@@ -670,35 +688,28 @@ class IndexWorker:
             ):
                 return
             chunk_count = len(chunks)
-            if replacing:
-                name = await allocate_version_collection(
-                    knowledge,
-                    self._storage,
-                    current_kb,
+            await _finish_write(knowledge.delete_document(document_id))
+            if records is None:
+                await _finish_write(
+                    insert(
+                        chunks=chunks,
+                        document_id=document_id,
+                        document_metadata=metadata,
+                    ),
                 )
-                chunk_count = await _write_replacement(
-                    knowledge,
-                    document_id,
-                    records,
-                    alternate,
-                    insert,
-                    version_knowledge(knowledge, name),
-                )
-                status_options["alternate_index"] = alternate
             else:
-                await knowledge.delete_document(document_id)
-                if records is None:
-                    await insert()
-                    if isinstance(knowledge, KnowledgeBase):
-                        store = knowledge.vector_store
-                        chunk_count = await store.finalize_document_upload(
-                            knowledge.collection,
-                            document_id,
-                            knowledge.metadata_filter,
-                            chunk_count,
-                        )
-                else:
-                    await knowledge.write_document_records(records)
+                await _finish_write(knowledge.write_document_records(records))
+            if store is not None and (replacing or records is None):
+                chunk_count = await _finish_write(
+                    store.finalize_document_upload(
+                        knowledge.collection,
+                        document_id,
+                        knowledge.metadata_filter,
+                        chunk_count,
+                    ),
+                )
+            if replacing and store is not None:
+                await store.refresh_search(knowledge.collection)
             await self._storage.update_knowledge_document_status(
                 user_id,
                 knowledge_base_id,
@@ -893,49 +904,6 @@ class IndexWorker:
 # ----------------------------------------------------------------------
 # Module-level helpers (picklable for ProcessPoolExecutor)
 # ----------------------------------------------------------------------
-
-
-async def _write_replacement(
-    knowledge: KnowledgeBase,
-    document_id: str,
-    records: list["VectorRecord"] | None,
-    alternate: bool,
-    insert: Callable[[], Awaitable[str]],
-    versions: KnowledgeBase,
-) -> int:
-    """Recycle the inactive slot and discard any partial replacement."""
-    target = versions if alternate else knowledge
-    if not alternate and await knowledge.vector_store.has_collection(
-        versions.collection,
-    ):
-        await versions.ensure_collection()
-    await target.vector_store.prepare_for_replacement(target.collection)
-    await target.delete_document(document_id)
-    try:
-        if records is None:
-            with _stage_document_write(
-                knowledge,
-                target.collection,
-                document_id,
-            ) as staged:
-                await insert()
-            if not staged.written:
-                raise ValueError(
-                    "The insert hook produced no document records.",
-                )
-            records = staged.publication_records()
-        return await target.vector_store.insert_for_publication(
-            target.collection,
-            document_id,
-            records,
-            target.metadata_filter,
-        )
-    except Exception:
-        try:
-            await target.delete_document(document_id)
-        except Exception:
-            logger.exception("Failed to discard %s", document_id)
-        raise
 
 
 def _run_parser_sync(

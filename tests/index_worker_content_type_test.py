@@ -143,7 +143,7 @@ class _Manager:
             ),
         )
 
-    async def get_write_knowledge(self, *args: str) -> _Knowledge:
+    async def get_knowledge(self, *args: str) -> _Knowledge:
         """Return the vector-store facade."""
         del args
         return self.knowledge
@@ -340,7 +340,7 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
                         release_knowledge_document_lease=AsyncMock(),
                         create=True,
                     ),
-                    patch.object(manager, "get_write_knowledge") as get_writer,
+                    patch.object(manager, "get_knowledge") as get_writer,
                 ):
                     await worker.process("user-1", "kb-1", "doc-1")
 

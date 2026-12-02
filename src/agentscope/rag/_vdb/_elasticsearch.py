@@ -179,26 +179,6 @@ class ElasticsearchStore(VectorStoreBase):
         if self._refresh is False and await self.has_collection(collection):
             await self.refresh_search(collection)
 
-    async def insert_for_publication(
-        self,
-        collection: str,
-        document_id: str,
-        records: list[VectorRecord],
-        metadata_filter: dict[str, Any] | None,
-    ) -> int:
-        """Make the replacement and any preceding deletions searchable."""
-        count = await super().insert_for_publication(
-            collection,
-            document_id,
-            records,
-            metadata_filter,
-        )
-        if self._refresh is False:
-            # Refresh the target even for an empty replacement or shards
-            # that only held deleted chunks. A bulk write skips those shards.
-            await self.refresh_search(collection)
-        return count
-
     async def finalize_document_upload(
         self,
         collection: str,
@@ -349,8 +329,6 @@ class ElasticsearchStore(VectorStoreBase):
         query_vector: list[float],
         top_k: int = 5,
         metadata_filter: dict[str, Any] | None = None,
-        *,
-        exclude_document_ids: set[str] | None = None,
     ) -> list[VectorSearchResult]:
         """Run an approximate cosine kNN search."""
         if top_k <= 0:
@@ -368,22 +346,6 @@ class ElasticsearchStore(VectorStoreBase):
             "num_candidates": num_candidates,
         }
         filters = self._metadata_filters(metadata_filter)
-        if exclude_document_ids:
-            filters.append(
-                {
-                    "bool": {
-                        "must_not": [
-                            {
-                                "terms": {
-                                    "document_id": sorted(
-                                        exclude_document_ids,
-                                    ),
-                                },
-                            },
-                        ],
-                    },
-                },
-            )
         if filters:
             knn["filter"] = filters
 

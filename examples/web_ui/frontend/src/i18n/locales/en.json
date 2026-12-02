@@ -518,7 +518,7 @@
 		},
 		"reindex": {
 			"title": "The knowledge base will be reindexed",
-			"description": "Saving reindexes all existing documents and may incur embedding charges.",
+			"description": "Saving reindexes all existing documents and may incur embedding charges. Search results for a document can be incomplete while its chunks are replaced.",
 			"submit": "Save and reindex"
 		},
 		"errors": {

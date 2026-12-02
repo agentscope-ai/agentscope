@@ -310,10 +310,6 @@ class KnowledgeBaseRow(_JsonRecordMixin):
         lazy="joined",
         viewonly=True,
     )
-    vector_binding: Mapped["KnowledgeVectorBindingRow | None"] = relationship(
-        lazy="joined",
-        viewonly=True,
-    )
 
     _indexed_fields = ("user_id",)
 
@@ -329,19 +325,6 @@ class KnowledgeReindexRow(_Base):
     batch_id: Mapped[str] = mapped_column(String(_ID_LEN))
     pending: Mapped[bool] = mapped_column(Boolean, index=True)
     chunker_config: Mapped[dict | None] = mapped_column(JSON)
-
-
-class KnowledgeVectorBindingRow(_Base):
-    """A companion address preserved across older writers' KB updates."""
-
-    __tablename__ = "knowledge_vector_bindings"
-
-    knowledge_base_id: Mapped[str] = mapped_column(
-        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    collection_name: Mapped[str | None] = mapped_column(String(_NAME_LEN))
-    deletion_pending: Mapped[bool] = mapped_column(Boolean)
 
 
 class KnowledgeCleanupRow(_Base):

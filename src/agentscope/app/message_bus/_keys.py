@@ -566,7 +566,7 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
 
     @classmethod
     def reindex_tasks_queue(cls) -> str:
-        """Rebuilds that require a worker able to publish replacement slots."""
+        """Rebuilds requiring fenced writes and strict chunker resolution."""
         return "agentscope:index:rebuilds"
 
     @classmethod

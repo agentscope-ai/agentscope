@@ -60,7 +60,6 @@ from ._tables import (
     KnowledgeCleanupRow,
     KnowledgeDocumentRow,
     KnowledgeReindexRow,
-    KnowledgeVectorBindingRow,
     MCPRow,
     MessageRow,
     ScheduleRow,
@@ -412,26 +411,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
             await sess.execute(
                 self._upsert_stmt(row_cls, values, ["id"], update_cols),
             )
-            if isinstance(record, KnowledgeBaseRecord) and (
-                record.data.version_collection_name
-                or record.data.deletion_pending
-            ):
-                await sess.execute(
-                    self._upsert_stmt(
-                        KnowledgeVectorBindingRow,
-                        {
-                            "knowledge_base_id": record.id,
-                            "collection_name": (
-                                record.data.version_collection_name
-                            ),
-                            "deletion_pending": record.data.deletion_pending,
-                        },
-                        ["knowledge_base_id"],
-                        ("collection_name", "deletion_pending")
-                        if record.data.deletion_pending
-                        else ("collection_name",),
-                    ),
-                )
             if isinstance(record, KnowledgeBaseRecord):
                 await self._save_reindex_batch(sess, record)
             if preserve_created_at:
@@ -2315,7 +2294,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-        alternate_index: bool | None = None,
     ) -> None:
         """Update status and payload with an optional atomic token guard."""
         async with self._session() as sess:
@@ -2332,8 +2310,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 record.data.error = error
             if chunk_count is not None:
                 record.data.chunk_count = chunk_count
-            if alternate_index is not None:
-                record.data.alternate_index = alternate_index
             record.updated_at = _utcnow()
             new_row = _from_record(KnowledgeDocumentRow, record)
             statement = sa.update(KnowledgeDocumentRow).where(
@@ -2356,7 +2332,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
     @staticmethod
     def _lease_columns(token: str | None, deadline: datetime | None) -> dict:
-        """Keep a legacy-visible reservation throughout a versioned lease."""
+        """Keep a legacy-visible reservation throughout a rebuild lease."""
         reserved = KnowledgeDocumentRow.lease_expires_at == RESERVED_DEADLINE
         holder = (
             reindex_holder(deadline, token)

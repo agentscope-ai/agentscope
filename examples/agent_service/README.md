@@ -72,36 +72,32 @@ an existing knowledge base's chunker returns HTTP 409.
 
 Before enabling chunker changes for a knowledge base:
 
-1. Route its uploads, retries, searches, chat retrieval, document and chunk
-   browsing, and document and knowledge-base deletions to upgraded instances.
-   Include chat processes that retrieve from the knowledge base directly.
-   Drain in-flight requests on older instances.
-2. Start an upgraded index worker with the target chunker registered and
-   storage that supports publishing replacement indexes.
-3. Set `enable_chunker_updates=True` in `create_app(...)` on the upgraded API
-   instances. Only enable changes for knowledge bases covered by this routing.
+1. Route chunker changes, uploads, retries, and document and knowledge-base
+   deletions to upgraded instances. Drain in-flight writes on older instances.
+2. Start an upgraded index worker with the target chunker registered and a
+   storage backend that supports fenced reindex leases and status updates.
+3. Set `enable_chunker_updates=True` on the upgraded API instances.
 
-MongoDB stores whose custom `insert()` writes stable `_id` values use the
-top-level field `_agentscope_publication_generation` to verify rebuilt vectors.
-The worker adds this field as a `filter` to the target vector search index on
-first use. If operators manage the index, they can add the filter in advance.
-If an online index build outlasts the worker timeout, retry the document once
-the updated index is serving. The previous slot stays published until then.
+Reindexing replaces each document in its existing collection under the same
+document ID. File parsing, chunking, and the built-in embedding step finish
+before the worker deletes old chunks. A failure during preparation leaves
+the previous chunks searchable. A custom `insert_document()` hook runs in
+the replacement window and can perform its own embedding there.
 
-When a MongoDB hook leaves gaps in the chunk indices and supplies its own
-keys, the worker calls the hook again on the retained chunks at their final
-indices to obtain the same keys a subsequent SDK upsert will use. The hook
-must support that repeat call. The worker publishes the original hook output
-under the resulting keys, including its metadata and vectors.
+Once replacement starts, searches and chunk browsing may return no chunks
+or a partial result for that document. An `error` status records a failed
+attempt. The stored chunk count describes the last successful write.
+The source file is retained, and retry clears the document's current vectors
+before writing the complete result again.
 
-During a rollback, set the flag to `False` to block further changes. Keep the
-upgraded routes and workers for affected knowledge bases. Disabling the flag
-preserves both the configured chunker and the published collection for each
-document. Older instances read only the primary collection and can serve stale
-or missing chunks. Deleting a knowledge base through an older instance leaves
-its private collection behind. A full rollback requires restoring consistent,
-old-version-compatible knowledge-base records and indexes before sending this
-traffic back to older instances.
+When a MongoDB store hook supplies custom keys and leaves gaps in chunk
+indices, the worker invokes the store hook again with the final positions.
+The hook must accept those retained chunks so subsequent SDK upserts can
+address the same records.
+
+During rollback, disable chunker changes first and let upgraded workers drain
+protected tasks. Keep uploads for changed knowledge bases on instances with
+their configured chunkers registered.
 
 ## What Next
 

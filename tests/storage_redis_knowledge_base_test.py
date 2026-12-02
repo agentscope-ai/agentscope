@@ -82,7 +82,6 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
         storage.key_ttl = 60
         row = make_record("user-1")
         row.data.reindex_id = "batch"
-        row.data.version_collection_name = "private"
         owner, kb = row.user_id, row.id
         await storage.upsert_knowledge_base(owner, row)
         key = storage._key(
@@ -99,7 +98,6 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
                 "data": {
                     "reindex_id",
                     "reindex_pending",
-                    "version_collection_name",
                 },
             },
         )
@@ -111,9 +109,8 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
             (
                 renewed.data.name,
                 renewed.data.reindex_id,
-                renewed.data.version_collection_name,
             ),
-            ("renamed", "batch", "private"),
+            ("renamed", "batch"),
         )
         next_due = await redis.zscore(index, key)
         self.assertGreater(next_due, first_due)
@@ -126,11 +123,10 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
             (
                 await redis.mget(
                     f"{key}:dispatch",
-                    f"{key}:vector_binding",
                 ),
                 await redis.zscore(index, key),
             ),
-            ([None, None], None),
+            ([None], None),
         )
 
     async def test_upsert_get_list_delete(self) -> None:

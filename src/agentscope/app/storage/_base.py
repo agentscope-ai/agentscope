@@ -1180,31 +1180,6 @@ class StorageBase(ABC):
                 All knowledge base records belonging to the user.
         """
 
-    async def get_knowledge_publication_revision(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        live_ids: set[str] | None,
-    ) -> str | None:
-        """Return a catalog revision, or None to require a full reread.
-
-        Return None if any previously observed live row has since expired.
-        Backends providing this shortcut must invalidate the revision when
-        upload ownership or publication routing changes.
-        """
-        del user_id, knowledge_base_id, live_ids
-        return None
-
-    async def get_knowledge_vector_ownership(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        ids: set[str] | None,
-    ) -> set[str]:
-        """Return exact managed IDs retained after their records expire."""
-        del user_id, knowledge_base_id, ids
-        return set()
-
     @property
     def supports_reindex_recovery(self) -> bool:
         """Whether this backend can enumerate unfinished dispatches."""
@@ -1251,7 +1226,7 @@ class StorageBase(ABC):
         """
         if not self.supports_knowledge_cleanup:
             raise NotImplementedError(
-                "Hosted companion cleanup requires durable deletion receipts.",
+                "Blob cleanup requires durable deletion receipts.",
             )
         token = _pending_cleanup.set(cleanup)
         try:
@@ -1272,11 +1247,6 @@ class StorageBase(ABC):
         ):
             return receipt
         return None
-
-    def defers_companion_cleanup(self, owner: str, kb: str) -> bool:
-        """Whether a hosted caller owns companion cleanup for this delete."""
-        receipt = self._cleanup_for_delete(owner, kb)
-        return receipt is not None and receipt.companion_pending
 
     @staticmethod
     @contextmanager
@@ -1466,7 +1436,6 @@ class StorageBase(ABC):
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-        alternate_index: bool | None = None,
     ) -> None:
         """Update only the status-related fields of a document record.
 
@@ -1476,9 +1445,8 @@ class StorageBase(ABC):
         races with concurrent lease writes by touching only the status
         / error / chunk_count fields.
 
-        To support reindexing, declare both ``expected_lease_token`` and
-        ``alternate_index`` in the backend method signature and apply them
-        atomically. Backends with the original signature support uploads.
+        To support reindexing, check ``expected_lease_token`` atomically
+        with the status update. The original signature supports uploads.
 
         Args:
             user_id (`str`):
@@ -1496,8 +1464,6 @@ class StorageBase(ABC):
             chunk_count (`int | None`, optional):
                 The final chunk count, set when ``status == 'ready'``.
                 ``None`` leaves the existing value unchanged.
-            alternate_index (`bool | None`, optional):
-                Publish this vector slot atomically with the ready status.
             expected_lease_token (`str | None`, optional):
                 Atomically update only if ``processing_node`` matches
                 this token. A missing record or mismatched token is a
@@ -1518,7 +1484,7 @@ class StorageBase(ABC):
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
 
-        Only publication-aware workers opt into versioned rebuild leases.
+        Only workers supporting fenced rebuilds opt into these leases.
         Terminal documents (``ready`` / ``error``) cannot be acquired.
         A retry must first reset them to ``pending``. Otherwise succeeds
         only if no other worker currently holds a live lease —

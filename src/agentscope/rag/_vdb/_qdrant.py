@@ -15,14 +15,11 @@ constructor arguments:
 """
 import math
 import uuid
-from collections.abc import Callable, Iterable, Iterator
-from inspect import signature
+from collections.abc import Iterable, Iterator
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ._vector_store import (
-    _PublishPoints,
-    _ReadHits,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -32,7 +29,6 @@ from .._document import Chunk
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
-    from qdrant_client.models import CollectionInfo, Distance, VectorParams
 
 
 _PointItem = TypeVar("_PointItem")
@@ -123,9 +119,9 @@ class QdrantStore(VectorStoreBase):
                 The shared async client instance.
         """
         if self._client is None:
-            from ._qdrant_client import _QdrantClient
+            from qdrant_client import AsyncQdrantClient
 
-            self._client = _QdrantClient(
+            self._client = AsyncQdrantClient(
                 location=self._location,
                 url=self._url,
                 path=self._path,
@@ -133,17 +129,6 @@ class QdrantStore(VectorStoreBase):
                 **self._client_kwargs,
             )
         return self._client
-
-    async def _read_published_points(
-        self,
-        collection: str,
-        read: _ReadHits,
-        publish: _PublishPoints,
-    ) -> tuple[list[VectorSearchResult], bool]:
-        """Supply published candidates to a custom backend's native query."""
-        from ._qdrant_client import read_published_points
-
-        return await read_published_points(self, collection, read, publish)
 
     async def __aexit__(
         self,
@@ -187,167 +172,6 @@ class QdrantStore(VectorStoreBase):
                 distance=models.Distance(self._distance),
             ),
         )
-
-    async def _vector_params(
-        self,
-        name: str,
-        info: "CollectionInfo | None" = None,
-    ) -> "VectorParams":
-        """Read the actual unnamed dense vector configuration."""
-        from qdrant_client import models
-
-        if info is None:
-            info = await self.get_client().get_collection(name)
-        vectors = info.config.params.vectors
-        if isinstance(vectors, dict):
-            vectors = vectors.get("")
-        if not isinstance(vectors, models.VectorParams):
-            raise ValueError(
-                f"Collection {name!r} requires an unnamed dense vector.",
-            )
-        return vectors
-
-    @staticmethod
-    def _score_sign(distance: "Distance") -> int:
-        """Normalize scores using the actual collection distance metric."""
-        from qdrant_client import models
-
-        return (
-            -1
-            if distance in (models.Distance.EUCLID, models.Distance.MANHATTAN)
-            else 1
-        )
-
-    async def ensure_compatible_collection(
-        self,
-        name: str,
-        source: str,
-        dimensions: int,
-    ) -> None:
-        """Create or validate a companion using the source's actual schema."""
-        await self._prepare_companion(name, source, dimensions, create=True)
-
-    async def prepare_collection_search(
-        self,
-        name: str,
-        dimensions: int,
-        *,
-        source: str | None = None,
-    ) -> None:
-        """Check the existing slot's scoring configuration before merging."""
-        if source is not None:
-            await self._prepare_companion(
-                name,
-                source,
-                dimensions,
-                create=False,
-            )
-
-    async def _existing_source(self, name: str) -> "CollectionInfo | None":
-        """Return the source schema unless the collection was deleted."""
-        from grpc import StatusCode
-        from grpc.aio import AioRpcError
-        from qdrant_client.http.exceptions import UnexpectedResponse
-
-        client = self.get_client()
-        try:
-            return await client.get_collection(name)
-        except UnexpectedResponse as exc:
-            if exc.status_code != 404:
-                raise
-        except AioRpcError as exc:
-            if exc.code() != StatusCode.NOT_FOUND:
-                raise
-        except ValueError:
-            # The in-process client reports missing collections as ValueError.
-            if await client.collection_exists(name):
-                raise
-        return None
-
-    async def _prepare_companion(
-        self,
-        name: str,
-        source: str,
-        dimensions: int,
-        *,
-        create: bool,
-    ) -> None:
-        from qdrant_client.models import IntegerIndexParams, PayloadSchemaType
-
-        client = self.get_client()
-        primary = (
-            await client.get_collection(source)
-            if create
-            else await self._existing_source(source)
-        )
-        reference = source if primary is not None else name
-        params = await self._vector_params(reference, primary)
-        if params.size != dimensions:
-            raise ValueError(
-                f"Collection {reference!r} has {params.size} dimensions, "
-                f"incompatible with the embedding size {dimensions}.",
-            )
-        if primary is None:
-            # Only the companion can contribute scores in this window.
-            return
-        if create and not await client.collection_exists(name):
-            try:
-                await client.create_collection(name, vectors_config=params)
-            except Exception:
-                # Another handle may have won creation. Validate its schema.
-                if not await client.collection_exists(name):
-                    raise
-        companion = await client.get_collection(name)
-        other = await self._vector_params(name, companion)
-        if (params.size, params.distance) != (other.size, other.distance):
-            raise ValueError(
-                f"Qdrant collection {name!r} has incompatible vector "
-                f"configuration ({other.size}, {other.distance.value}) for "
-                f"{source!r} ({params.size}, {params.distance.value}).",
-            )
-        if not create:
-            return
-        # Strict mode requires indexes even for a delete on an empty slot.
-        # Reconcile existing companions too, including interrupted creation.
-        missing = {
-            field: index.params or index.data_type
-            for field, index in primary.payload_schema.items()
-            if field not in companion.payload_schema
-        }
-        # Older primaries can allow unindexed filtering on document IDs.
-        document_index = primary.payload_schema.get("document_id")
-        if "document_id" not in companion.payload_schema and (
-            not document_index
-            or document_index.data_type != PayloadSchemaType.KEYWORD
-        ):
-            missing["document_id"] = PayloadSchemaType.KEYWORD
-        installed = companion.payload_schema.get("document_id")
-        if installed and installed.data_type != PayloadSchemaType.KEYWORD:
-            raise ValueError(
-                f"Collection {name!r} needs a keyword index on document_id.",
-            )
-        # Chunk detail pages use a range predicate, including the first page.
-        field = "chunk.chunk_index"
-        installed = companion.payload_schema.get(field)
-        if (
-            installed is None
-            or installed.data_type != PayloadSchemaType.INTEGER
-            or getattr(installed.params, "range", None) is False
-        ):
-            template = installed or primary.payload_schema.get(field)
-            params = template.params if template else None
-            missing[field] = (
-                params.model_copy(update={"range": True})
-                if isinstance(params, IntegerIndexParams)
-                else PayloadSchemaType.INTEGER
-            )
-        for field, field_schema in missing.items():
-            await client.create_payload_index(
-                collection_name=name,
-                field_name=field,
-                field_schema=field_schema,
-                wait=True,
-            )
 
     async def delete_collection(self, name: str) -> None:
         """Delete a collection and all its data.
@@ -486,29 +310,6 @@ class QdrantStore(VectorStoreBase):
             conditions.extend(base_filter.must)
         return models.Filter(must=conditions)
 
-    async def insert_for_publication(
-        self,
-        collection: str,
-        document_id: str,
-        records: list[VectorRecord],
-        metadata_filter: dict[str, Any] | None,
-    ) -> int:
-        """Compact a custom insert's surviving points before publication."""
-        count = await super().insert_for_publication(
-            collection,
-            document_id,
-            records,
-            metadata_filter,
-        )
-        if getattr(self.insert, "__func__", None) is QdrantStore.insert:
-            return count
-        return await self.finalize_document_upload(
-            collection,
-            document_id,
-            metadata_filter,
-            count,
-        )
-
     async def finalize_document_upload(
         self,
         collection: str,
@@ -546,33 +347,11 @@ class QdrantStore(VectorStoreBase):
             sorted(positions, key=lambda row: row[0]),
         ):
             if old != index or total != count:
-                # Keep custom point IDs. Move store-generated IDs with their
-                # chunk so later upserts still address the same position.
-                target = point_id
-                if old != index and point_id == _chunk_point_id(
-                    document_id,
-                    old,
-                ):
-                    target = _chunk_point_id(document_id, index)
-                changes[point_id] = (index, target)
+                changes[point_id] = index
         if not changes:
             return count
 
         old_ids = {row[2] for row in positions}
-        final_ids = old_ids.difference(changes)
-        final_ids.update(target for _, target in changes.values())
-        if len(final_ids) != count:
-            raise ValueError("Compaction would overwrite a custom point ID.")
-        # A custom hook may share the collection with another metadata scope.
-        for batch in _point_batches(final_ids - old_ids):
-            if await client.retrieve(
-                collection,
-                batch,
-                with_payload=False,
-                with_vectors=False,
-            ):
-                raise ValueError("A target point ID is outside this upload.")
-
         # Snapshot changed points before overwriting any overlapping IDs.
         replacements = []
         for batch in _point_batches(changes):
@@ -583,8 +362,26 @@ class QdrantStore(VectorStoreBase):
                 with_vectors=True,
             )
             for point in points:
-                index, target = changes[point.id]
-                point.payload["chunk"].update(
+                index = changes[point.id]
+                chunk = point.payload["chunk"]
+                target = point.id
+                if self._point_id is QdrantStore._point_id:
+                    if target == _chunk_point_id(
+                        document_id,
+                        chunk["chunk_index"],
+                    ):
+                        target = _chunk_point_id(document_id, index)
+                elif isinstance(point.vector, list):
+                    record = VectorRecord(
+                        document_id=document_id,
+                        vector=point.vector,
+                        chunk=chunk,
+                    )
+                    if target == self._point_id(record):
+                        record.chunk.chunk_index = index
+                        record.chunk.total_chunks = count
+                        target = self._point_id(record)
+                chunk.update(
                     chunk_index=index,
                     total_chunks=count,
                 )
@@ -597,6 +394,20 @@ class QdrantStore(VectorStoreBase):
                 )
         if len(replacements) != len(changes):
             raise RuntimeError("Uploaded points changed during publication.")
+        final_ids = old_ids.difference(changes)
+        final_ids.update(point.id for point in replacements)
+        if len(final_ids) != count:
+            raise ValueError("Compaction would overwrite a custom point ID.")
+        # A custom hook may share the collection with another metadata scope.
+        for batch in _point_batches(final_ids - old_ids):
+            if await client.retrieve(
+                collection,
+                batch,
+                with_payload=False,
+                with_vectors=False,
+            ):
+                raise ValueError("A target point ID is outside this upload.")
+
         for batch in _point_batches(replacements):
             await client.upsert(collection, batch, wait=True)
         for batch in _point_batches(old_ids - final_ids):
@@ -613,8 +424,6 @@ class QdrantStore(VectorStoreBase):
         query_vector: list[float],
         top_k: int = 5,
         metadata_filter: dict[str, Any] | None = None,
-        *,
-        exclude_document_ids: set[str] | None = None,
     ) -> list[VectorSearchResult]:
         """Find the most similar records to a query vector.
 
@@ -638,24 +447,30 @@ class QdrantStore(VectorStoreBase):
         from qdrant_client import models
 
         client = self.get_client()
-        sign = self._score_sign(
-            (await self._vector_params(collection)).distance,
-        )
-        query_filter = self._build_metadata_filter(metadata_filter)
-        if exclude_document_ids:
-            query_filter = query_filter or models.Filter()
-            query_filter.must_not = [
-                models.FieldCondition(
-                    key="document_id",
-                    match=models.MatchAny(any=sorted(exclude_document_ids)),
-                ),
-            ]
+        collection_info = await client.get_collection(collection)
+        vectors = collection_info.config.params.vectors
+        if isinstance(vectors, dict):
+            vectors = vectors.get("")
+        if not isinstance(vectors, models.VectorParams):
+            raise ValueError(
+                "QdrantStore.search requires an unnamed dense vector.",
+            )
+        # The constructor's metric only applies to newly created collections.
+        # Read the actual schema, including after an external recreation.
+        distance = vectors.distance
         response = await client.query_points(
             collection_name=collection,
             query=query_vector,
             limit=top_k,
             with_payload=True,
-            query_filter=query_filter,
+            query_filter=self._build_metadata_filter(metadata_filter),
+        )
+        # ``Euclid`` / ``Manhattan`` are distances, so negate them to
+        # keep ``score`` higher-is-better like ``Cosine`` / ``Dot``.
+        sign = (
+            -1
+            if distance in (models.Distance.EUCLID, models.Distance.MANHATTAN)
+            else 1
         )
         return [
             VectorSearchResult(
@@ -807,28 +622,6 @@ class QdrantStore(VectorStoreBase):
             scroll_offset = next_offset
 
         return [by_index[index] for index in sorted(by_index)][:limit]
-
-    def staged_metadata_matcher(
-        self,
-        *filters: dict | None,
-    ) -> Callable[[Chunk], bool]:
-        """Evaluate pending payloads with Qdrant's own local filter engine."""
-        from qdrant_client import models
-        from qdrant_client.local.payload_filters import check_filter
-
-        predicates = [self._build_metadata_filter(f) for f in filters if f]
-        if not predicates:
-            return lambda chunk: True
-        query = models.Filter(must=predicates)
-        # Older clients evaluate payload filters without vector presence.
-        supports_vectors = "has_vector" in signature(check_filter).parameters
-        options = {"has_vector": {}} if supports_vectors else {}
-
-        def matches(chunk: Chunk) -> bool:
-            payload = chunk.model_dump(mode="json", include={"metadata"})
-            return check_filter(query, {"chunk": payload}, 0, **options)
-
-        return matches
 
     @staticmethod
     def _build_metadata_filter(

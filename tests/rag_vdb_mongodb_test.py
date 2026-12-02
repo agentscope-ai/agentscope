@@ -19,12 +19,10 @@ from utils import AnyString
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
-    KnowledgeBase,
     MongoDBStore,
     VectorRecord,
     VectorSearchResult,
 )
-from agentscope.rag._vdb._vector_store import _stage_document_write
 
 
 if find_spec("pymongo"):
@@ -32,7 +30,6 @@ if find_spec("pymongo"):
     from bson.binary import Binary
     from bson.codec_options import DEFAULT_CODEC_OPTIONS
     from pymongo import UpdateOne
-    from pymongo.errors import OperationFailure
 
 
 def _dump_results(results: list[VectorSearchResult]) -> list[dict]:
@@ -199,6 +196,9 @@ class _FakeMongoCollection:
                     operation._filter,
                 ):
                     self._docs[selector] = deepcopy(operation._doc)
+                continue
+            if "_id" in operation._doc:
+                self._docs[selector] = deepcopy(operation._doc)
                 continue
             row_id = operation._doc["$setOnInsert"]["_id"]
             if isinstance(selector, re.Pattern):
@@ -505,163 +505,6 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         await self.store.delete_collection("kb-1")
         self.assertEqual(await self.store.has_collection("kb-1"), False)
 
-    async def test_companion_recovers_missing_index(self) -> None:
-        """Retry a partial creation and wait for the named index to serve."""
-        await self.store.create_collection("kb", 2)
-        db = self._fake_client["test-db"]
-        companion = await db.create_collection("versions")
-        companion.indexes["unrelated"] = {"fields": []}
-        with patch.object(
-            companion,
-            "create_search_index",
-            side_effect=RuntimeError("failed"),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "failed"):
-                await self.store.ensure_compatible_collection(
-                    "versions",
-                    "kb",
-                    2,
-                )
-        self.assertEqual(companion.indexes, {"unrelated": {"fields": []}})
-        with patch.object(
-            companion,
-            "create_search_index",
-            wraps=companion.create_search_index,
-        ) as create:
-            await self.store.ensure_compatible_collection("versions", "kb", 2)
-            companion._index_queryable = False
-
-            async def finish_build(_delay: float) -> None:
-                companion._index_queryable = True
-
-            with patch("asyncio.sleep", side_effect=finish_build) as wait:
-                await self.store.ensure_compatible_collection(
-                    "versions",
-                    "kb",
-                    2,
-                )
-            self.assertEqual((create.await_count, wait.await_count), (1, 1))
-
-    async def test_primary_handle_resumes_partial_creation(self) -> None:
-        """A physical collection may exist after its index creation failed."""
-        kb = KnowledgeBase(
-            name="kb",
-            description="",
-            embedding_model=SimpleNamespace(dimensions=2),
-            vector_store=self.store,
-            collection="kb",
-        )
-        with patch.object(
-            _FakeMongoCollection,
-            "create_search_index",
-            side_effect=RuntimeError("failed"),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "failed"):
-                await kb.ensure_collection()
-        await kb.ensure_collection()
-        self.assertTrue(await self.store.is_search_index_ready("kb"))
-
-    async def test_companion_uses_persisted_similarity(self) -> None:
-        """Reopening a Euclidean index must preserve comparable scores."""
-        original = MongoDBStore(
-            "mongodb://mock",
-            "test-db",
-            distance="euclidean",
-        )
-        await original.create_collection("kb", 2)
-        await self.store.ensure_compatible_collection("versions", "kb", 2)
-        db = self._fake_client["test-db"]
-        self.assertEqual(db["versions"].indexes, db["kb"].indexes)
-        exact = _make_record("exact", [1.0, 0.0], "exact")
-        far = _make_record("far", [100.0, 0.0], "far")
-        await self.store.insert("kb", [exact, far])
-        before = await self.store.search("kb", exact.vector)
-        await self.store.insert("versions", [far])
-        primary = await self.store.search(
-            "kb",
-            exact.vector,
-            exclude_document_ids={"far"},
-        )
-        alternate = await self.store.search("versions", exact.vector)
-        self.assertEqual(
-            sorted(
-                primary + alternate,
-                key=lambda hit: hit.score,
-                reverse=True,
-            ),
-            before,
-        )
-        self.assertEqual(
-            [(h.document_id, h.score) for h in before],
-            [("exact", 1.0), ("far", 0.01)],
-        )
-        await self.store.create_collection("wrong", 2)
-        await self.store.insert("wrong", [far])
-        with self.assertRaisesRegex(ValueError, "incompatible"):
-            await self.store.ensure_compatible_collection("wrong", "kb", 2)
-        self.assertEqual(
-            db["wrong"].indexes["vector_index"]["fields"][0]["similarity"],
-            "cosine",
-        )
-        self.assertEqual(
-            await self.store.list_chunks("wrong", "far"),
-            [far.chunk],
-        )
-        with self.assertRaisesRegex(ValueError, "incompatible"):
-            await self.store.ensure_compatible_collection("unused", "kb", 3)
-        self.assertFalse(await self.store.has_collection("unused"))
-
-        # During an online edit, latestDefinition describes the staged index.
-        active = db["kb"].indexes["vector_index"]
-        staged = db["wrong"].indexes["vector_index"]
-        view = {
-            "status": "BUILDING",
-            "queryable": True,
-            "latestDefinition": staged,
-            "statusDetail": [
-                {"mainIndex": {"queryable": True, "definition": active}},
-            ],
-        }
-        with patch.object(
-            db["kb"],
-            "list_search_indexes",
-            side_effect=lambda _name: _FakeAsyncIterator([view]),
-        ):
-            await self.store.ensure_compatible_collection("reopened", "kb", 2)
-        self.assertEqual(db["reopened"].indexes, {"vector_index": active})
-
-    async def test_companion_search_preserves_index_failures(self) -> None:
-        """Propagate lookup and repair failures and check surviving vectors."""
-        await self.store.create_collection("primary", 3)
-        await self.store.create_collection("versions", 2)
-        primary = self.store._col("primary")
-        denied = OperationFailure("Unauthorized", code=13)
-        for operation in ("list_search_indexes", "create_search_index"):
-            with self.subTest(operation=operation), patch.object(
-                primary,
-                operation,
-                side_effect=denied,
-            ):
-                primary.indexes.clear()
-                with self.assertRaises(OperationFailure) as raised:
-                    await self.store.prepare_collection_search(
-                        "versions",
-                        3,
-                        source="primary",
-                    )
-                self.assertIs(raised.exception, denied)
-
-        with patch.object(
-            primary,
-            "list_search_indexes",
-            side_effect=OperationFailure("NamespaceNotFound", code=26),
-        ), self.assertRaisesRegex(ValueError, "'versions'.*dimension 3"):
-            await self.store.prepare_collection_search(
-                "versions",
-                3,
-                source="primary",
-            )
-
     async def test_insert_and_search(self) -> None:
         """Inserted records are searchable, ordered by similarity."""
         await self.store.create_collection("kb-1", dimensions=3)
@@ -800,46 +643,6 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     {"document_id": "doc"},
                 )
 
-    async def test_staged_delete_by_array_element(self) -> None:
-        """Only remove pending rows matching both the tag and tenant."""
-        kb = KnowledgeBase(
-            "test",
-            "",
-            SimpleNamespace(dimensions=1),
-            self.store,
-            "shared",
-            {"tenant": "alpha"},
-        )
-        records = []
-        for i, (tenant, tag) in enumerate(
-            [("alpha", "drop"), ("alpha", "keep"), ("beta", "drop")],
-        ):
-            row = _make_record(str(i), [1.0], "doc", i, 3)
-            row.chunk.metadata = {"tenant": tenant, "tags": [tag, "old"]}
-            records.append(row)
-        scope = {"tags": "drop"}
-        with _stage_document_write(kb, "shared", "doc") as staged:
-            await self.store.insert("shared", records)
-            for tags, expected in (
-                ("drop", [records[0].chunk]),
-                ("old", [r.chunk for r in records[:2]]),
-                (["drop", "old"], [records[0].chunk]),
-                (["old", "drop"], []),
-            ):
-                with self.subTest(tags=tags):
-                    chunks = await self.store.list_chunks(
-                        "shared",
-                        "doc",
-                        metadata_filter={"tags": tags},
-                    )
-                    self.assertEqual(chunks, expected)
-            await self.store.delete("shared", "doc", metadata_filter=scope)
-            self.assertEqual(
-                await self.store.list_chunks("shared", "doc"),
-                [records[1].chunk],
-            )
-        self.assertEqual(list(staged.records.values()), records[1:])
-
     async def test_none_metadata_filter_value_is_rejected(self) -> None:
         """None would also match records that lack the key, so it raises."""
         unreachable = AssertionError("the filter must fail before any query")
@@ -932,38 +735,6 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_search_excludes_staging_within_scope(self) -> None:
-        collection = SimpleNamespace(
-            aggregate=AsyncMock(return_value=_FakeAsyncIterator([])),
-        )
-        with (
-            patch.object(
-                self.store,
-                "_ensure_index_ready",
-                return_value={
-                    "fields": [{"type": "filter", "path": "document_id"}],
-                },
-            ),
-            patch.object(self.store, "_col", return_value=collection),
-        ):
-            await self.store.search_excluding(
-                "kb",
-                [1.0],
-                1,
-                {"tenant": "a"},
-                exclude_document_ids={"~doc"},
-            )
-        pipeline = collection.aggregate.await_args.args[0]
-        self.assertEqual(
-            pipeline[0]["$vectorSearch"]["filter"],
-            {
-                "$and": [
-                    {"chunk.metadata.tenant": {"$eq": "a"}},
-                    {"document_id": {"$nin": ["~doc"]}},
-                ],
-            },
-        )
-
     async def test_published_chunks_keep_their_sdk_key(self) -> None:
         """SDK upserts keep string and ordered BSON keys after publication."""
         store = _FixedKeyMongoStore("mongodb://mock", "test-db")
@@ -976,11 +747,12 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             with self.subTest(doc=doc_id):
                 record = _make_record("first", [1], doc_id, index, index + 1)
                 record.chunk.metadata["sdk_key"] = key
-                count = await store.insert_for_publication(
+                await store.insert("kb", [record])
+                count = await store.finalize_document_upload(
                     "kb",
                     doc_id,
-                    [record],
                     None,
+                    1,
                 )
                 [chunk] = await store.list_chunks("kb", doc_id)
                 chunk.content = TextBlock(text="updated")
@@ -1006,25 +778,6 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     ),
                     (1, 0, 1, [BSON.encode({"_id": key})], [chunk], [chunk]),
                 )
-
-    async def test_publication_rejects_reordered_compound_id(self) -> None:
-        """A stale index hit can differ only in BSON field order."""
-        store = _FixedKeyMongoStore("mongodb://mock", "test-db")
-        await store.create_collection("kb", 1)
-        record = _make_record("current", [1], "doc")
-        record.chunk.metadata["sdk_key"] = {"doc": "doc", "i": 0}
-        stale = {"i": 0, "doc": "doc"}
-        col = store._col("kb")
-        with (
-            patch.object(store, "_publication_timeout", 0.05),
-            patch.object(
-                col,
-                "aggregate",
-                side_effect=lambda _: _FakeAsyncIterator([{"_id": stale}]),
-            ),
-            self.assertRaisesRegex(TimeoutError, "replacement chunks"),
-        ):
-            await store.insert_for_publication("kb", "doc", [record], None)
 
     @skipUnless(
         find_spec("pymongo") and hasattr(Binary, "as_vector"),
@@ -1076,7 +829,8 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             _make_record("same", v, "doc", i, 2)
             for i, v in enumerate(([2.0, 3.0], original))
         ]
-        count = await store.insert_for_publication("kb", "doc", records, None)
+        await store.insert("kb", records)
+        count = await store.finalize_document_upload("kb", "doc", None, 2)
         col = store._col("kb")
         [chunk] = await store.list_chunks("kb", "doc")
         self.assertEqual(
@@ -1107,218 +861,6 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             ),
             (["doc-0"], [chunk]),
         )
-
-    async def test_publication_filter_waits_for_serving_definition(
-        self,
-    ) -> None:
-        """Keep an operator's staged changes and wait for the new filter."""
-        await self.store.create_collection("kb", 2)
-        col = self.store._col("kb")
-        original = col.indexes["vector_index"]
-        edited = {
-            **original,
-            "fields": [
-                *original["fields"],
-                {"type": "filter", "path": "chunk.metadata.tenant"},
-            ],
-        }
-        marked = {
-            **edited,
-            "fields": [
-                *edited["fields"],
-                {
-                    "type": "filter",
-                    "path": "_agentscope_publication_generation",
-                },
-            ],
-        }
-
-        def index(active: dict, latest: dict) -> dict:
-            return {
-                "queryable": True,
-                "status": "READY" if active == latest else "BUILDING",
-                "latestDefinition": latest,
-                "statusDetail": [
-                    {"mainIndex": {"queryable": True, "definition": active}},
-                ],
-            }
-
-        with (
-            patch.object(
-                self.store,
-                "_named_index",
-                side_effect=[
-                    index(original, edited),
-                    index(edited, edited),
-                    index(edited, marked),
-                    index(marked, marked),
-                ],
-            ),
-            patch.object(col, "update_search_index") as update,
-        ):
-            actual = await self.store._ensure_index_ready(
-                "kb",
-                require_generation=True,
-            )
-        self.assertEqual(actual, marked)
-        update.assert_awaited_once_with("vector_index", marked)
-
-    async def test_legacy_publication_probe_and_sdk_upsert(self) -> None:
-        """Post-filter legacy indexes and preserve logical chunk IDs."""
-        store = MongoDBStore(
-            "mongodb://mock",
-            "test-db",
-            filter_fields=["chunk.metadata.tenant"],
-        )
-        await store.create_collection("kb", dimensions=2)
-        col = store._col("kb")
-        doc_id = "~doc.[1]"
-        scope = {"tenant": "A"}
-        other = _make_record("other tenant", [1, 0], doc_id, chunk_index=1)
-        other.chunk.metadata.update({"tenant": "B"})
-        await store.insert("kb", [other, _make_record("other", [1, 0], "x")])
-        record = _make_record("rebuild", [0, 1], doc_id)
-        record.chunk.metadata.update(scope)
-        with (
-            patch.object(store, "_max_search_limit", 2),
-            patch.object(col, "aggregate", wraps=col.aggregate) as probe,
-        ):
-            await store.insert_for_publication("kb", doc_id, [record], scope)
-        self.assertEqual(
-            probe.await_args.args[0],
-            [
-                {
-                    "$vectorSearch": {
-                        "index": "vector_index",
-                        "path": "vector",
-                        "queryVector": [1.0, 0.0],
-                        "limit": 4,
-                        "exact": True,
-                    },
-                },
-                {
-                    "$match": {
-                        "$and": [
-                            {"document_id": doc_id},
-                            {"chunk.metadata.tenant": {"$eq": "A"}},
-                        ],
-                    },
-                },
-                {"$project": {"_id": 1}},
-            ],
-        )
-        row_ids = set(col._docs)
-        edit = _make_record("updated", [1, 0], doc_id)
-        edit.chunk.metadata.update(scope)
-        await store.insert("kb", [edit])
-        self.assertEqual(set(col._docs), row_ids)
-        self.assertEqual(
-            await store.list_chunks("kb", doc_id, metadata_filter=scope),
-            [edit.chunk],
-        )
-
-    async def test_legacy_index_search_finds_published_chunks(self) -> None:
-        store = MongoDBStore(
-            uri="mongodb://mock",
-            database="test-db",
-            filter_fields=["chunk.metadata.tenant"],
-        )
-        await store.create_collection("kb", dimensions=2)
-        collection = self._fake_client["test-db"]["kb"]
-
-        def search(stage: dict) -> list[dict]:
-            limit = stage["limit"]
-            self.assertGreater(limit, limits[-1] if limits else 0)
-            limits.append(limit)
-            return ranked[:limit]
-
-        hidden = _make_record("staged", [1.0, 0.0], "~doc")
-        staged = {"score": 1.0, "document_id": "~doc", "chunk": hidden.chunk}
-        for staged_count, visible_count in [
-            (5_120, 5),
-            (9_998, 5),
-            (10_000, 5),
-            (10_000, 2),
-            (10_000, 0),
-        ]:
-            with self.subTest(staged=staged_count, visible=visible_count):
-                scope = {"tenant": f"{staged_count}-{visible_count}"}
-                hidden.chunk.metadata.update(scope)
-                records = [
-                    _make_record("live", [0.8, 0.6], f"live-{i}")
-                    for i in range(visible_count)
-                ]
-                for record in records:
-                    record.chunk.metadata.update(scope)
-                await store.insert("kb", [hidden, *records])
-                published = [
-                    {
-                        "score": 0.9,
-                        "document_id": record.document_id,
-                        "chunk": record.chunk.model_dump(),
-                    }
-                    for record in records
-                ]
-                ranked = [staged] * staged_count + published
-                limits: list[int] = []
-
-                with patch.object(collection, "_vector_search", search):
-                    results = await store.search_excluding(
-                        "kb",
-                        [1.0, 0.0],
-                        5,
-                        scope,
-                        exclude_document_ids={"~doc"},
-                    )
-                self.assertEqual(limits[-1], 10_000)
-                self.assertEqual(
-                    _dump_results(results),
-                    published,
-                )
-
-    async def test_legacy_index_exact_search_scores(self) -> None:
-        for metric, middle, far, expected in [
-            ("cosine", [3.0, 4.0], [-1.0, 0.0], 0.8),
-            ("dotProduct", [0.6, 0.8], [-1.0, 0.0], 0.8),
-            ("euclidean", [4.0, 4.0], [-10.0, 0.0], 1 / 6),
-        ]:
-            with self.subTest(metric=metric):
-                store = MongoDBStore(
-                    uri="mongodb://mock",
-                    database="test-db",
-                    distance=metric,
-                    filter_fields=["chunk.metadata.tenant"],
-                )
-                await store.create_collection(metric, dimensions=2)
-                query = [1.0, 0.0]
-                records = [
-                    _make_record("staged", query, "~doc", i, 2)
-                    for i in range(2)
-                ]
-                lowest = _make_record("far", far, "far")
-                second = _make_record("mid", middle, "middle")
-                first = _make_record("near", query, "nearest")
-                await store.insert(metric, [*records, lowest, second, first])
-                # Reopen with defaults, including a different filter schema.
-                with patch.object(self.store, "_max_search_limit", 2):
-                    results = await self.store.search_excluding(
-                        metric,
-                        query,
-                        2,
-                        None,
-                        exclude_document_ids={"~doc"},
-                    )
-                self.assertEqual(
-                    results,
-                    [
-                        VectorSearchResult(
-                            score=score,
-                            document_id=record.document_id,
-                            chunk=record.chunk,
-                        )
-                        for record, score in [(first, 1.0), (second, expected)]
-                    ],
-                )
 
     async def test_search_candidate_limits(self) -> None:
         """Search caps candidates while preserving the requested limit."""

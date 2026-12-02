@@ -35,12 +35,6 @@ from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._errors import (
     KnowledgeDeletionUnconfirmedError,
 )
-from ..rag.knowledge_base_manager._published_knowledge import (
-    PublishedKnowledge,
-)
-from ..rag.knowledge_base_manager._vector_slots import (
-    version_knowledge,
-)
 from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
@@ -61,7 +55,7 @@ from ._access import (
 )
 from ._knowledge_reindex import (
     resume_knowledge_base_reindex,
-    supports_index_publication,
+    supports_rebuilds,
     supports_reindex_leases,
 )
 
@@ -515,26 +509,21 @@ class KnowledgeBaseService:
             documents=documents,
         )
 
-    def _require_index_publication(self) -> None:
+    def _require_rebuild_worker(self) -> None:
         """Reject a rebuild before any configuration or document changes."""
-        if not supports_index_publication(self._storage):
+        if not supports_rebuilds(self._storage):
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail="Storage cannot safely isolate and publish a rebuild.",
+                detail="Storage cannot fence rebuild writes.",
             )
 
     def _require_recoverable_reindex(self) -> None:
-        """Check both publication and crash recovery before saving a batch."""
-        self._require_index_publication()
+        """Check worker ownership and crash recovery before saving a batch."""
+        self._require_rebuild_worker()
         if not self._storage.supports_reindex_recovery:
             raise HTTPException(
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="Storage cannot recover reindex batches.",
-            )
-        if not self._manager.supports_hosted_delete_recovery:
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail="Manager cannot recover private collection deletion.",
             )
 
     def _validate_chunker_config(
@@ -798,7 +787,7 @@ class KnowledgeBaseService:
                 if (
                     batch
                     and knowledge_base.data.reindex_pending
-                    and supports_index_publication(self._storage)
+                    and supports_rebuilds(self._storage)
                 ):
                     # Recovery must not reset uploads made during dispatch.
                     record.data.reindex_id = batch
@@ -842,10 +831,8 @@ class KnowledgeBaseService:
     ) -> tuple[list[KnowledgeDocumentRecord], int]:
         """List documents of a knowledge base, filtered and paginated.
 
-        Service-mode source of truth: reads from storage, NOT the
-        vector store.  Documents in ``pending`` / ``parsing`` /
-        ``chunking`` / ``indexing`` / ``error`` show up here even
-        though they have no chunks in the vector store yet.
+        Read document status from storage. A failed rebuild may leave
+        the previous chunks or a partial replacement in the vector store.
 
         Args:
             user_id (`str`):
@@ -1001,12 +988,8 @@ class KnowledgeBaseService:
     ) -> tuple[list[Chunk], int]:
         """List one page of a document's chunks in ``chunk_index`` order.
 
-        ``page`` / ``page_size`` translate to the dense-``chunk_index``
-        slice ``[(page - 1) * page_size, page * page_size)``. The
-        total comes from the document record's ``chunk_count`` rather
-        than a vector-store count, so a document that is still
-        indexing reports the chunks persisted so far with a total
-        of ``0`` until it turns ``ready``.
+        Return currently readable chunks and the last successful chunk
+        count. An in-place rebuild can temporarily change page contents.
 
         Args:
             user_id (`str`):
@@ -1037,41 +1020,29 @@ class KnowledgeBaseService:
             document_id,
         )
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        offset = (page - 1) * page_size
-        while True:
-            before = document.data.model_copy()
-            created_at = document.created_at
-            try:
-                if (
-                    getattr(knowledge.list_chunks, "__func__", None)
-                    is PublishedKnowledge.list_chunks
-                ):
-                    chunks = await knowledge.list_record_chunks(
-                        document,
-                        offset=offset,
-                        limit=page_size,
-                    )
-                else:
-                    chunks = await knowledge.list_chunks(
-                        document_id,
-                        offset=offset,
-                        limit=page_size,
-                    )
-            except NotImplementedError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                    detail=(
-                        "The configured vector store does not support "
-                        "chunk listing."
-                    ),
-                ) from exc
+        try:
+            chunks = await knowledge.read_existing(
+                knowledge.list_chunks(
+                    document_id,
+                    offset=(page - 1) * page_size,
+                    limit=page_size,
+                ),
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=(
+                    "The configured vector store does not support "
+                    "chunk listing."
+                ),
+            ) from exc
+        if not chunks:
             document = await self.get_document(
                 user_id,
                 knowledge_base_id,
                 document_id,
             )
-            if document.created_at == created_at and document.data == before:
-                return chunks, document.data.chunk_count
+        return chunks, document.data.chunk_count
 
     async def stream_document_content(
         self,
@@ -1186,7 +1157,7 @@ class KnowledgeBaseService:
             if doc.data.requires_new_worker:
                 self._require_protected_upload()
             if doc.data.reindex_id is not None:
-                self._require_index_publication()
+                self._require_rebuild_worker()
             doc.status = "pending"
             doc.data.error = None
             doc.data.pending_since = datetime.now(timezone.utc)
@@ -1268,12 +1239,12 @@ class KnowledgeBaseService:
             # document is already gone.
             return
 
-        kb = await self._get_mutable_knowledge_base(
+        await self._get_mutable_knowledge_base(
             owner_id,
             knowledge_base_id,
         )
         try:
-            knowledge = await self._manager.get_write_knowledge(
+            knowledge = await self._manager.get_knowledge(
                 owner_id,
                 knowledge_base_id,
             )
@@ -1282,26 +1253,11 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
-        targets = [knowledge]
-        if kb.data.version_collection_name:
-            versions = version_knowledge(
-                knowledge,
-                kb.data.version_collection_name,
-            )
-            # Delete the published slot only after the inactive one is clean.
-            if record.data.alternate_index:
-                targets.append(versions)
-            else:
-                targets.insert(0, versions)
-        for target in targets:
-            store = target.vector_store
-            if not await store.has_collection(target.collection):
-                continue
-            # A snapshot-based delete must see even unrefreshed uploads.
-            await store.refresh_search(target.collection)
-            await target.delete_document(document_id)
-            # Once the upload record is gone, residual hits look like SDK rows.
-            await store.refresh_search(target.collection)
+        store = knowledge.vector_store
+        if await store.has_collection(knowledge.collection):
+            await store.prepare_for_replacement(knowledge.collection)
+            await knowledge.delete_document(document_id)
+            await store.refresh_search(knowledge.collection)
         await self._storage.delete_knowledge_document(
             owner_id,
             knowledge_base_id,
@@ -1342,7 +1298,15 @@ class KnowledgeBaseService:
                 caller.
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        return await knowledge.search(queries=[query], top_k=top_k)
+        hits = await knowledge.read_existing(
+            knowledge.search(queries=[query], top_k=top_k),
+        )
+        if not hits:
+            await self._access.resolve_knowledge_base(
+                user_id,
+                knowledge_base_id,
+            )
+        return hits
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1404,7 +1368,7 @@ class KnowledgeBaseService:
             knowledge_base_id,
         )
         try:
-            return await self._manager.get_published_knowledge(
+            return await self._manager.get_knowledge(
                 record.user_id,
                 knowledge_base_id,
             )

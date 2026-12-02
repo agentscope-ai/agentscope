@@ -324,11 +324,9 @@ class RealtimeService:
                     user_id,
                     knowledge_id,
                 )
-                knowledge = (
-                    await self._knowledge_base_manager.get_published_knowledge(
-                        record.user_id,
-                        knowledge_id,
-                    )
+                knowledge = await self._knowledge_base_manager.get_knowledge(
+                    record.user_id,
+                    knowledge_id,
                 )
             except Exception:  # noqa: BLE001
                 logger.exception(
@@ -343,6 +341,7 @@ class RealtimeService:
             middlewares.append(
                 RAGMiddleware(
                     knowledge_bases=knowledges,
+                    existing_collections_only=True,
                     parameters=RAGMiddleware.Parameters(
                         **(config.parameters or {}),
                     ),
