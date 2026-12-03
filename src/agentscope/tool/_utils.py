@@ -6,7 +6,8 @@ from functools import partial
 from typing import Any, Dict, Callable
 
 from docstring_parser import parse
-from pydantic import BaseModel, Field, create_model, ConfigDict
+from pydantic import AliasChoices, BaseModel, Field, create_model, ConfigDict
+from pydantic.fields import FieldInfo
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -230,6 +231,16 @@ def _build_param_field(
     return Field(default=default, **kwargs)
 
 
+def _has_flat_input_alias(annotation: Any) -> bool:
+    """Check whether Pydantic can use an input alias as a schema key."""
+    if typing.get_origin(annotation) is not typing.Annotated:
+        return False
+    alias = FieldInfo.from_annotation(annotation).validation_alias
+    if isinstance(alias, AliasChoices):
+        return any(len(path) == 1 for path in alias.convert_to_aliases())
+    return isinstance(alias, str)
+
+
 def _extract_input_schema(
     tool_func: Callable,
     include_var_positional: bool = False,
@@ -319,6 +330,13 @@ def _extract_input_schema(
             )
 
         else:
+            # Preserve explicit input aliases on renamed BaseModel members.
+            if (
+                alias is not None
+                and not name.startswith("_")
+                and _has_flat_input_alias(annotation)
+            ):
+                alias = None
             fields[model_name] = (
                 Any if annotation == inspect.Parameter.empty else annotation,
                 _build_param_field(

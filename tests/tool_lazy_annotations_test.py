@@ -12,7 +12,7 @@ from functools import lru_cache, partial, update_wrapper
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
 from unittest import IsolatedAsyncioTestCase, TestCase
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, Field
 from utils import AnyString
 
 from agentscope.tool import FunctionTool
@@ -316,6 +316,62 @@ class UnderscoreParametersTest(IsolatedAsyncioTestCase):
 
 class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
     """Keep tool parameter names that collide with BaseModel members."""
+
+    async def test_explicit_input_alias(self) -> None:
+        """Keep the public keyword accepted by an existing wrapper."""
+
+        def capture(
+            json: Annotated[str, Field(alias="payload")] = "",
+            **kwargs: str,
+        ) -> str:
+            return kwargs.get("payload", json)
+
+        tool = FunctionTool(capture)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"payload": {"type": "string", "default": ""}},
+            },
+        )
+        result = await tool.call(payload="abc")
+        self.assertEqual(result.content[0].text, "abc")
+
+    def test_validation_aliases_and_constraints(self) -> None:
+        """Expose flat input aliases or the original parameter name."""
+
+        def inspect_dump(
+            model_dump: Annotated[str, Field(min_length=1)],
+            json: Annotated[str, Field(validation_alias="payload")],
+            schema: Annotated[
+                str,
+                Field(validation_alias=AliasChoices("spec", "legacy")),
+            ],
+            model_validate: Annotated[
+                str,
+                Field(validation_alias=AliasPath("nested", "value")),
+            ],
+        ) -> None:
+            pass
+
+        self.assertEqual(
+            FunctionTool(inspect_dump).input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "model_dump": {"type": "string", "minLength": 1},
+                    "payload": {"type": "string"},
+                    "spec": {"type": "string"},
+                    "model_validate": {"type": "string"},
+                },
+                "required": [
+                    "model_dump",
+                    "payload",
+                    "spec",
+                    "model_validate",
+                ],
+            },
+        )
 
     async def test_model_dump_parameter(self) -> None:
         """Preserve the original keyword without overwriting other fields."""
