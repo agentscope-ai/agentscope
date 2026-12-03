@@ -64,22 +64,6 @@ After that, you can set the API endpoint `http://localhost:8000` in the Web UI a
 
 <img src="https://gw.alicdn.com/imgextra/i2/O1CN01Phmg1G1brIVC8WXyU_!!6000000003518-2-tps-2938-1736.png" alt="Web UI Screenshot" width="100%">
 
-## Changing a knowledge base's chunker
-
-During a rolling upgrade, leave `enable_chunker_updates` at its default of `False`.
-Hold knowledge-base DELETE requests and route all other writes, including renames and description edits,
-to upgraded APIs. Once in-flight writes on older instances finish, route DELETE requests to the upgraded APIs.
-
-Register the target chunker on upgraded workers and use storage that supports fenced reindex leases
-and status updates. Then set `enable_chunker_updates=True` on the upgraded APIs.
-
-Reindexing replaces each document in place. Searches and chunk listings may temporarily return
-partial or empty results for that document. If indexing fails, a retry uses the retained source file.
-
-To roll back, disable chunker updates, let upgraded workers drain protected tasks, and finish interrupted
-knowledge-base deletions on the upgraded APIs before routing writes back. Keep uploads for changed
-knowledge bases on instances with their configured chunker registered.
-
 ## What Next
 
 - You can customize the service in `main.py` by adding your own MCPs, middlewares, or workspace manager implementations.
