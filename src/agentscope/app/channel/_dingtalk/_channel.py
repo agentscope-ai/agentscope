@@ -11,8 +11,9 @@ import base64
 import binascii
 import json
 import mimetypes
+import re
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import quote_plus
 
 from pydantic import BaseModel, Field
@@ -28,20 +29,29 @@ from ....message import (
     ToolCallBlock,
     ToolResultBlock,
 )
+from .._approval import (
+    CHANNEL_APPROVAL_UNAVAILABLE,
+    WEB_UI_APPROVAL_NOTICE,
+    approval_id_for,
+)
 from .._base import (
+    _EVENT_ADAPTER,
     ChannelBase,
     ChannelCapability,
     ChannelConfirmationResultEvent,
+    ChannelDecisionStatus,
     ChannelEvent,
     ChannelStatus,
     ChatKind,
-    _EVENT_ADAPTER,
+    WikiDocument,
+    WikiNode,
+    WikiPage,
+    WikiSpace,
 )
 from ._card import (
     _approval_card_data,
     _parse_card_callback,
     _resolved_card_data,
-    _tracking_id,
 )
 from ._openapi import _DingTalkOpenAPI
 
@@ -49,6 +59,10 @@ if TYPE_CHECKING:
     from ....tool import ToolBase
     from ....workspace import WorkspaceBase
 
+# One tool result should stay readable to the model; a longer document is
+# read across several calls instead.
+_MAX_DOCUMENT_CHARS = 20_000
+_LAST_BLOCK_INDEX = 2**31 - 1
 _CHATBOT_TOPIC = "/v1.0/im/bot/messages/get"
 _CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback"
 _GROUP_CONVERSATION = "2"
@@ -151,6 +165,7 @@ class DingTalkChannel(ChannelBase):
         interactive=True,
         streaming=False,
         max_message_length=_MAX_LEN,
+        wiki=True,
     )
 
     def __init__(
@@ -184,7 +199,7 @@ class DingTalkChannel(ChannelBase):
         self._emit: (
             Callable[
                 [ChannelEvent | ChannelConfirmationResultEvent],
-                Awaitable[None],
+                Awaitable[ChannelDecisionStatus | None],
             ]
             | None
         ) = None
@@ -199,7 +214,7 @@ class DingTalkChannel(ChannelBase):
         self,
         emit: Callable[
             [ChannelEvent | ChannelConfirmationResultEvent],
-            Awaitable[None],
+            Awaitable[ChannelDecisionStatus | None],
         ],
     ) -> None:
         """Start the DingTalk Stream connection until cancelled.
@@ -510,12 +525,15 @@ class DingTalkChannel(ChannelBase):
     async def list_tools(
         self,
         workspace: "WorkspaceBase",
+        channel_user_id: str | None = None,
     ) -> list["ToolBase"]:
-        """Expose DingTalk discovery and target-send tools to the agent.
+        """Expose DingTalk tools to the agent.
 
         Args:
             workspace (`WorkspaceBase`): Calling session workspace whose
                 backend is used for file reads.
+            channel_user_id (`str | None`, optional): The DingTalk user the
+                session acts as, passed through to the inherited wiki tools.
 
         Returns:
             `list[ToolBase]`: DingTalk agent tools.
@@ -535,7 +553,7 @@ class DingTalkChannel(ChannelBase):
             SendMessage(self, backend),
             SendFile(self, backend),
             SendImage(self, backend),
-        ]
+        ] + await super().list_tools(workspace, channel_user_id)
 
     async def search_users(
         self,
@@ -552,6 +570,124 @@ class DingTalkChannel(ChannelBase):
             `list[dict[str, Any]]`: Basic visible user profiles.
         """
         return await self._api().search_users(query, limit)
+
+    async def list_wiki_spaces(
+        self,
+        channel_user_id: str,
+        limit: int,
+        next_token: str | None = None,
+    ) -> WikiPage[WikiSpace]:
+        """List the DingTalk knowledge bases one user can read.
+
+        Args:
+            channel_user_id (`str`): Staff id from the inbound event.
+            limit (`int`): Maximum spaces to return.
+            next_token (`str | None`, optional): Token from a previous page.
+
+        Returns:
+            `WikiPage[WikiSpace]`: One page of knowledge bases.
+
+        Raises:
+            `RuntimeError`: If DingTalk rejects the lookup.
+        """
+        payload = await self._api().list_wiki_workspaces(
+            channel_user_id,
+            limit,
+            next_token,
+        )
+        return WikiPage(
+            items=[
+                WikiSpace(
+                    space_id=item["workspaceId"],
+                    name=item.get("name") or "",
+                    root_node_id=item.get("rootNodeId") or "",
+                    description=item.get("description") or None,
+                    url=item.get("url") or None,
+                )
+                for item in payload.get("workspaces") or []
+                if isinstance(item, dict) and item.get("workspaceId")
+            ],
+            next_token=payload.get("nextToken") or None,
+        )
+
+    async def list_wiki_nodes(
+        self,
+        channel_user_id: str,
+        parent_node_id: str,
+        limit: int,
+        next_token: str | None = None,
+    ) -> WikiPage[WikiNode]:
+        """List the children of one DingTalk knowledge node.
+
+        Args:
+            channel_user_id (`str`): Staff id from the inbound event.
+            parent_node_id (`str`): Knowledge-base root or folder node id.
+            limit (`int`): Maximum children to return.
+            next_token (`str | None`, optional): Token from a previous page.
+
+        Returns:
+            `WikiPage[WikiNode]`: One page of child entries.
+
+        Raises:
+            `RuntimeError`: If DingTalk rejects the lookup.
+        """
+        payload = await self._api().list_wiki_nodes(
+            channel_user_id,
+            parent_node_id,
+            limit,
+            next_token,
+        )
+        return WikiPage(
+            items=[
+                _wiki_node(item)
+                for item in payload.get("nodes") or []
+                if isinstance(item, dict) and item.get("nodeId")
+            ],
+            next_token=payload.get("nextToken") or None,
+        )
+
+    async def read_wiki_document(
+        self,
+        channel_user_id: str,
+        node_id: str,
+        start_index: int,
+        max_blocks: int,
+    ) -> WikiDocument | None:
+        """Read a bounded block range of one DingTalk document.
+
+        Args:
+            channel_user_id (`str`): Staff id from the inbound event.
+            node_id (`str`): Wiki node id, which is also the document key.
+            start_index (`int`): First block index to read.
+            max_blocks (`int`): Maximum blocks to read.
+
+        Returns:
+            `WikiDocument | None`: The range read, or ``None`` when the
+            node is not an ``ALIDOC`` document.
+
+        Raises:
+            `RuntimeError`: If DingTalk rejects the lookup.
+        """
+        node = await self._api().get_wiki_node(channel_user_id, node_id)
+        if not _wiki_node(node).is_document:
+            return None
+        blocks = await self._api().read_document_blocks(
+            channel_user_id,
+            node_id,
+            start_index,
+            start_index + max_blocks - 1,
+        )
+        markdown, next_start_index = _render_blocks(
+            blocks,
+            start_index,
+            max_blocks,
+        )
+        return WikiDocument(
+            node_id=node.get("nodeId") or node_id,
+            name=node.get("name") or "",
+            content=[TextBlock(type="text", text=markdown)],
+            next_start_index=next_start_index,
+        )
 
     async def send_message_to(self, target: str, text: str) -> bool:
         """Send Markdown text to an encoded DingTalk target.
@@ -808,21 +944,31 @@ class DingTalkChannel(ChannelBase):
         request: RequireUserConfirmEvent,
         agent_name: str,
     ) -> None:
-        """Create one approval card for each pending tool call.
+        """Present channel approval cards or a Web UI approval notice.
 
         Args:
             event (`ChannelEvent`): Chat receiving the cards.
             request (`RequireUserConfirmEvent`): Pending tool calls.
             agent_name (`str`): The agent that asked for approval.
         """
+        # Web UI/background runs, or DingTalk messages without staffId,
+        # still require confirmation but have no channel approval token.
+        approvals = []
+        for tool in request.tool_calls:
+            approval_id = approval_id_for(request, tool.id)
+            if approval_id:
+                approvals.append((tool, approval_id))
+        if len(approvals) != len(request.tool_calls):
+            await self._api().send_text(event.chat_id, WEB_UI_APPROVAL_NOTICE)
+        if not approvals:
+            return
+
         template_id = self._config.approval_card_template_id
         if not template_id:
             logger.error(
                 "DingTalk '%s' cannot deliver tool approval cards",
                 self._channel_id,
             )
-            # The run is parked on an approval nobody can give. Say so
-            # here, or the chat simply goes quiet.
             await self._api().send_text(
                 event.chat_id,
                 "无法展示工具审批卡片：审批卡片模板为空，请管理员配置。",
@@ -833,13 +979,14 @@ class DingTalkChannel(ChannelBase):
             if event.chat_id.startswith("user:")
             else ""
         )
-        for tool in request.tool_calls:
+        for tool, approval_id in approvals:
             out_track_id = await self._api().create_approval_card(
                 event.chat_id,
                 approver_id,
                 template_id,
-                _approval_card_data(tool, agent_name),
-                _tracking_id(tool.id),
+                _approval_card_data(tool, agent_name, approval_id),
+                # DingTalk echoes this tracking ID on every card callback.
+                approval_id,
             )
             if out_track_id is None:
                 await self._api().send_text(
@@ -866,18 +1013,42 @@ class DingTalkChannel(ChannelBase):
             return
         if self._emit is None:
             return
-        await self._emit(
-            ChannelConfirmationResultEvent(
-                channel_id=self._channel_id,
-                chat_id=decision.chat_id,
-                channel_user_id=decision.user_id,
-                agent_id=decision.agent_id,
-                session_id=decision.session_id,
-                tool_call_id=decision.tool_call_id,
-                approved=decision.approved,
-                actor=decision.user_id,
-            ),
+        event = ChannelConfirmationResultEvent(
+            channel_id=self._channel_id,
+            chat_id="",
+            channel_user_id=decision.user_id,
+            approved=decision.approved,
+            actor=decision.user_id,
+            approval_id=decision.out_track_id,
         )
+        status = await self._emit(event)
+        status = status or ChannelDecisionStatus.ACCEPTED
+        if status is not ChannelDecisionStatus.ACCEPTED:
+            if not event.chat_id:
+                # The gateway could not resolve a destination for this card.
+                logger.warning(
+                    "DingTalk '%s' rejected approval without a verified chat",
+                    self._channel_id,
+                )
+                return
+            if status is ChannelDecisionStatus.UNAUTHORIZED:
+                notice = (
+                    "Only the requester can approve or deny this tool call."
+                )
+            elif status is ChannelDecisionStatus.STALE:
+                notice = "This approval request is no longer pending."
+            else:
+                notice = (
+                    "Your approval permission could not be verified. Please "
+                    "try again later."
+                )
+            if not await self._api().send_text(event.chat_id, notice):
+                logger.warning(
+                    "DingTalk '%s' could not deliver approval rejection "
+                    "notice",
+                    self._channel_id,
+                )
+            return
         await self._api().update_approval_card(
             decision.out_track_id,
             _resolved_card_data(decision.approved),
@@ -899,9 +1070,8 @@ class DingTalkChannel(ChannelBase):
         ):
             return
 
-        user_id = str(
-            payload.get("senderStaffId") or payload.get("senderId") or "",
-        )
+        staff_id = str(payload.get("senderStaffId") or "")
+        user_id = staff_id or str(payload.get("senderId") or "")
         conversation_id = str(payload.get("conversationId") or "")
         target_id = conversation_id if is_group else user_id
         if not user_id or not target_id:
@@ -931,6 +1101,10 @@ class DingTalkChannel(ChannelBase):
                 metadata={
                     "chat_type": "group" if is_group else "private",
                     "conversation_type": conversation_type,
+                    # senderId can route inbound messages, but card callbacks
+                    # identify the clicker by enterprise userid. Without
+                    # senderStaffId, direct tool approvals to the Web UI.
+                    CHANNEL_APPROVAL_UNAVAILABLE: not staff_id,
                 },
             ),
         )
@@ -1104,3 +1278,121 @@ class DingTalkChannel(ChannelBase):
     def _safe_file_name(file_name: str) -> str:
         """Strip directory components from a platform filename."""
         return file_name.replace("\\", "/").rsplit("/", 1)[-1] or "file"
+
+
+def _wiki_node(node: dict[str, Any]) -> WikiNode:
+    """Map one DingTalk wiki node onto the platform-neutral model.
+
+    Args:
+        node (`dict[str, Any]`): Raw node from the DingTalk wiki API.
+
+    Returns:
+        `WikiNode`: The neutral entry. ``ALIDOC`` is the only document
+        type the block reader below understands.
+    """
+    return WikiNode(
+        node_id=node.get("nodeId") or "",
+        name=node.get("name") or "",
+        has_children=bool(node.get("hasChildren")),
+        is_document=(
+            str(node.get("type") or "").upper() == "FILE"
+            and str(node.get("category") or "ALIDOC").upper() == "ALIDOC"
+        ),
+        url=node.get("url") or None,
+        updated_at=node.get("modifiedTime") or None,
+    )
+
+
+def _render_blocks(
+    blocks: list[dict[str, Any]],
+    start_index: int,
+    max_blocks: int,
+) -> tuple[str, int | None]:
+    """Render DingTalk document blocks as Markdown within a budget.
+
+    Args:
+        blocks (`list[dict[str, Any]]`): Raw blocks in document order.
+        start_index (`int`): The index the read started at.
+        max_blocks (`int`): The number of blocks that were requested.
+
+    Returns:
+        `tuple[str, int | None]`: The Markdown, and where a follow-up read
+        resumes — ``None`` once the document is exhausted.
+    """
+    parts: list[str] = []
+    total = 0
+    last_index = start_index - 1
+    for block in sorted(blocks, key=_block_index):
+        rendered = _render_block(block)
+        added = len(rendered) + (2 if parts else 0)
+        # Stop before the block that would overflow, never inside one: the
+        # resume index counts whole blocks, so a split tail is unreachable.
+        if parts and total + added > _MAX_DOCUMENT_CHARS:
+            return "\n\n".join(parts), last_index + 1
+        parts.append(rendered)
+        last_index = _block_index(block)
+        total += added
+    exhausted = len(blocks) < max_blocks
+    return "\n\n".join(parts), None if exhausted else last_index + 1
+
+
+def _render_block(block: dict[str, Any]) -> str:
+    """Render one DingTalk block, naming the ones Markdown cannot carry."""
+    block_type = str(block.get("blockType") or "unknown")
+    detail = block.get(block_type)
+    detail = detail if isinstance(detail, dict) else {}
+    text = str(detail.get("text") or block.get("text") or "")
+    if block_type == "heading":
+        match = re.search(r"([1-6])$", str(detail.get("level") or "1"))
+        return f"{'#' * int(match.group(1) if match else 1)} {text}".rstrip()
+    if block_type in ("paragraph", "callout"):
+        return text
+    if block_type == "unorderedList":
+        return f"- {text}".rstrip()
+    if block_type == "orderedList":
+        return f"1. {text}".rstrip()
+    if block_type == "blockquote":
+        return f"> {text}".rstrip()
+    if block_type == "table":
+        return _render_table(detail)
+    return f"[Unsupported block: {block_type}]"
+
+
+def _render_table(detail: dict[str, Any]) -> str:
+    """Render a DingTalk table block as a Markdown table.
+
+    DingTalk carries the cell text inside the block as a 2-D array, so a
+    table reaches the agent whole rather than as a placeholder, and counts
+    as the single block its index refers to.
+    """
+    rows = [
+        [
+            str(cell)
+            .replace("\\", "\\\\")
+            .replace("|", "\\|")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            for cell in row
+        ]
+        for row in detail.get("cells") or []
+        if isinstance(row, list)
+    ]
+    if not rows:
+        size = f"{detail.get('rowSize', '?')}x{detail.get('colSize', '?')}"
+        return f"[Table: {size}, no cell content]"
+    width = max(len(row) for row in rows)
+    header, *body = [row + [""] * (width - len(row)) for row in rows]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---"] * width) + " |",
+        *("| " + " | ".join(row) + " |" for row in body),
+    ]
+    return "\n".join(lines)
+
+
+def _block_index(block: dict[str, Any]) -> int:
+    """Return a sortable block index, putting malformed values last."""
+    try:
+        return int(block.get("index", _LAST_BLOCK_INDEX))
+    except (TypeError, ValueError):
+        return _LAST_BLOCK_INDEX

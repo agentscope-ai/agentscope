@@ -39,12 +39,18 @@ manager handles cache, TTL eviction and metadata-based reattachment.
 
 import asyncio
 import shlex
+import time
 from typing import Any
 
 from ..._logging import logger
 from ...mcp import MCPClient
+from .._lease import SandboxLeaseLost, validate_renew_interval
 from .._sandboxed_base import SandboxedWorkspaceBase
-from .._utils import _GATEWAY_BASE_REQUIREMENTS, DEFAULT_WORKSPACE_INSTRUCTIONS
+from .._utils import (
+    UV_VERSION,
+    _GATEWAY_BASE_REQUIREMENTS,
+    DEFAULT_WORKSPACE_INSTRUCTIONS,
+)
 from ._constants import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_TEMPLATE,
@@ -55,8 +61,15 @@ from ._constants import (
 )
 from ._e2b_backend import E2BBackend
 
-
 # ── the workspace ──────────────────────────────────────────────────
+
+
+def _is_not_found(error: Exception) -> bool:
+    """Recognize both SDK and HTTP sandbox-not-found errors."""
+    from e2b import NotFoundException
+
+    status = getattr(error, "status_code", None)
+    return isinstance(error, NotFoundException) or status in (404, "404")
 
 
 class E2BWorkspace(SandboxedWorkspaceBase):
@@ -80,6 +93,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         api_key: str = "",
         domain: str = "",
         timeout_seconds: int = DEFAULT_TIMEOUT,
+        renew_interval_seconds: float | None = None,
         gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         sandbox_metadata: dict[str, str] | None = None,
@@ -104,7 +118,12 @@ class E2BWorkspace(SandboxedWorkspaceBase):
             domain (`str`, defaults to `""`):
                 Optional custom E2B domain.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Sandbox keep-alive timeout.
+                Sandbox lease in seconds. Commands renew while running.
+                Idle gaps between accesses must fit within the lease.
+            renew_interval_seconds (`float | None`, optional):
+                Seconds between renewals. Defaults to half the lease.
+                Zero renews on each access and halfway through the lease
+                while a command is running.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -146,6 +165,89 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         # ── runtime state (E2B-only) ────────────────────────────
         self._sandbox: Any = None  # e2b.AsyncSandbox
         self._backend: E2BBackend | None = None
+        validate_renew_interval(timeout_seconds, renew_interval_seconds)
+        self.renew_interval_seconds = (
+            max(0.0, timeout_seconds * 0.5)
+            if renew_interval_seconds is None
+            else renew_interval_seconds
+        )
+        self._lease_expires_at: float | None = None
+        self._next_renew_at: float | None = None
+        self._lease_lost = False
+        self._renew_lock = asyncio.Lock()
+        self._clock = time.monotonic
+
+    async def prepare_for_reuse(self) -> bool:
+        """Renew on access, returning False if the sandbox is gone.
+
+        Transient errors keep the handle available for a later retry.
+        """
+        return await self._renew_lease(force=self.renew_interval_seconds == 0)
+
+    @property
+    def lease_lost(self) -> bool:
+        """Whether renewal has confirmed that the sandbox is gone."""
+        return self._lease_lost
+
+    async def _renew_lease(self, *, force: bool = False) -> bool:
+        """Serialize SDK renewals across tools and active commands."""
+        async with self._renew_lock:
+            if self._sandbox is None or self._lease_lost:
+                return False
+            now = self._clock()
+            if (
+                not force
+                and self._next_renew_at is not None
+                and now < self._next_renew_at
+            ):
+                return True
+            try:
+                await self._sandbox.set_timeout(self.timeout_seconds)
+            except Exception as exc:
+                if _is_not_found(exc):
+                    self._lease_lost = True
+                    logger.warning("E2B sandbox %r is gone", self.sandbox_id)
+                    return False
+                logger.warning(
+                    "Failed to renew E2B workspace %r: %s",
+                    self.workspace_id,
+                    exc,
+                )
+                now = self._clock()
+                delay = min(5.0, self._command_renew_interval)
+                if self._lease_expires_at is not None:
+                    remaining = self._lease_expires_at - now
+                    if remaining > 0:
+                        delay = min(delay, remaining / 2)
+                self._next_renew_at = now + delay
+            else:
+                self._note_lease_granted(now)
+            return True
+
+    def _note_lease_granted(self, requested_at: float) -> None:
+        """Count the lease from the request, including SDK readiness waits."""
+        self._lease_expires_at = requested_at + self.timeout_seconds
+        self._next_renew_at = requested_at + self._command_renew_interval
+        self._lease_lost = False
+
+    @property
+    def _command_renew_interval(self) -> float:
+        """Keep zero-interval access checks from busy-looping mid-command."""
+        return self.renew_interval_seconds or max(
+            0.1,
+            self.timeout_seconds / 2,
+        )
+
+    async def _maintain_command_lease(self) -> None:
+        """Renew until the backend finishes or cancels its command."""
+        sandbox = self._sandbox
+        while sandbox is self._sandbox and not self._lease_lost:
+            deadline = self._next_renew_at
+            if deadline is not None:
+                await asyncio.sleep(max(0.0, deadline - self._clock()))
+            if sandbox is not self._sandbox or not await self._renew_lease():
+                break
+        raise SandboxLeaseLost("E2B sandbox is unavailable during command")
 
     # ── lifecycle hooks ─────────────────────────────────────────
 
@@ -164,7 +266,12 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         so an interrupted bootstrap re-runs cleanly.
         """
         await self._attach_or_create_sandbox()
-        self._backend = E2BBackend(self._sandbox, workdir=SANDBOX_WORKDIR)
+        self._backend = E2BBackend(
+            self._sandbox,
+            workdir=SANDBOX_WORKDIR,
+            prepare_for_reuse=self.prepare_for_reuse,
+            maintain_command_lease=self._maintain_command_lease,
+        )
 
     async def _teardown_backend(self) -> None:
         """Pause the sandbox (keep filesystem) and drop the handle.
@@ -173,12 +280,22 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         :meth:`initialize` can reattach via metadata lookup and
         auto-resume. Errors are swallowed.
         """
-        if self._sandbox is not None:
-            try:
-                await self._sandbox.pause()
-            except Exception as e:
-                logger.warning("E2BWorkspace: pause failed: %s", e)
+        async with self._renew_lock:
+            if self._sandbox is not None:
+                try:
+                    await self._sandbox.pause()
+                except Exception as e:
+                    if self._lease_lost and _is_not_found(e):
+                        logger.debug(
+                            "E2B sandbox %r already gone",
+                            self.sandbox_id,
+                        )
+                    else:
+                        logger.warning("E2BWorkspace: pause failed: %s", e)
             self._sandbox = None
+            self._lease_expires_at = None
+            self._next_renew_at = None
+            self._lease_lost = False
 
     # ── instructions ────────────────────────────────────────────
 
@@ -213,6 +330,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         existing = await self._find_existing_sandbox()
 
         api_opts = self._api_opts()
+        requested_at = self._clock()
         if existing is not None:
             self._sandbox = await AsyncSandbox.connect(
                 sandbox_id=existing.sandbox_id,
@@ -235,6 +353,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
 
             self._sandbox = await AsyncSandbox.create(**create_kwargs)
 
+        self._note_lease_granted(requested_at)
         await self._wait_until_running()
 
     async def _wait_until_running(self, timeout: float = 30.0) -> None:
@@ -252,9 +371,9 @@ class E2BWorkspace(SandboxedWorkspaceBase):
                 Hard ceiling in seconds. Raises :class:`RuntimeError`
                 if envd is still not routable after this long.
         """
-        deadline = asyncio.get_event_loop().time() + timeout
+        deadline = self._clock() + timeout
         delay = 0.1
-        while asyncio.get_event_loop().time() < deadline:
+        while self._clock() < deadline:
             try:
                 if await self._sandbox.is_running():
                     return
@@ -333,7 +452,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
 
         ``--no-deps`` on agentscope is mandatory: the gateway only
         imports :class:`agentscope.mcp.MCPClient` whose transitive
-        needs (``mcp / pydantic / httpx``) are already installed via
+        needs (``mcp / pydantic / httpx / httpx2``) are installed via
         the gateway base requirements. Pulling the full dep tree
         drags in heavy / Rust-built packages the E2B image cannot
         compile.
@@ -349,9 +468,11 @@ class E2BWorkspace(SandboxedWorkspaceBase):
             # at /usr/local/bin (on PATH — no absolute-path plumbing
             # needed downstream).
             "sudo apt-get update -qq "
-            "&& sudo apt-get install -y --no-install-recommends ripgrep "
+            "&& sudo apt-get install -y --no-install-recommends "
+            "curl ca-certificates ripgrep "
+            "&& sudo update-ca-certificates "
             "&& sudo rm -rf /var/lib/apt/lists/*",
-            "curl -LsSf https://astral.sh/uv/install.sh "
+            f"curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh "
             "| sudo env UV_INSTALL_DIR=/usr/local/bin "
             "INSTALLER_NO_MODIFY_PATH=1 sh",
             # 2. Gateway venv + base requirements + agentscope.

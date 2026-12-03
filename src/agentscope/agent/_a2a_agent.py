@@ -362,8 +362,9 @@ class A2AAgent:
             input_msgs = []
 
         # Observed messages are earlier context, so they lead this input.
+        # They stay cached until the reply is committed to sending below,
+        # so a rejected pre-flight keeps them for the retry.
         input_msgs = [*self.state.observed_context, *input_msgs]
-        self.state.observed_context.clear()
 
         if not input_msgs:
             raise ValueError(
@@ -394,6 +395,11 @@ class A2AAgent:
                 if not _awaiting_input(task.status.state):
                     self.state.task_id = None
 
+        # Build the request before anything is committed, so an input it
+        # rejects neither consumes the observed messages nor leaves a
+        # reply started without an end.
+        request = self._build_request(input_msgs)
+
         reply_id = _generate_id()
         # The reply message is assembled from the very events streamed to
         # the caller, so the two can never disagree.
@@ -412,9 +418,10 @@ class A2AAgent:
         finished_reason = ReplyFinishedReason.COMPLETED
         run = _TextRun()
 
-        async for response in self._client.send_message(
-            self._build_request(input_msgs),
-        ):
+        # The message is going out now: consume the observed messages.
+        self.state.observed_context.clear()
+
+        async for response in self._client.send_message(request):
             events: list[AgentEvent] = []
             match response.WhichOneof("payload"):
                 case "message":
@@ -472,12 +479,16 @@ class A2AAgent:
                         update.status.state,
                     )
 
-                    events += _parts_to_events(
-                        update.status.message.parts,
-                        reply_id,
-                        {"a2a": {"task_id": update.task_id}},
-                        run,
-                    )
+                    # A status update only carries a message when the peer
+                    # has one to add. An empty one must not end the text
+                    # block the previous artifact chunk left open.
+                    if update.status.message.parts:
+                        events += _parts_to_events(
+                            update.status.message.parts,
+                            reply_id,
+                            {"a2a": {"task_id": update.task_id}},
+                            run,
+                        )
 
                 case "task":
                     # A full Task snapshot, the only payload the

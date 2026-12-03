@@ -8,6 +8,7 @@ from pydantic import Field
 from ._model_response import ChatResponse, FinishedReason
 from ._model_usage import ChatUsage
 from .._logging import logger
+from .._utils._audio import _finalize_streaming_wav
 from ..message import (
     Base64Source,
     DataBlock,
@@ -16,6 +17,11 @@ from ..message import (
     ToolCallBlock,
     URLSource,
 )
+
+
+# The name the chat-model adapters record for a tool-call delta that carries
+# no name; it is replaced as soon as a delta supplies the real one.
+_UNKNOWN_TOOL_NAME = "unknown"
 
 
 class _AccTextBlock(TextBlock):
@@ -88,8 +94,10 @@ class _AccToolCallBlock(ToolCallBlock):
         """
         self.input.append(block.input)
         # Most providers carry ``name`` on the opening delta only, but some
-        # send an empty one first and fill the name in afterwards.
-        if not self.name and block.name:
+        # send an empty one first and fill the name in afterwards. The
+        # adapters record ``"unknown"`` for a delta without a name, so that
+        # placeholder must not win over a name that arrives later.
+        if block.name and self.name in ("", _UNKNOWN_TOOL_NAME):
             self.name = block.name
 
     def build(self) -> ToolCallBlock:
@@ -125,8 +133,13 @@ class _AccBase64Source(Base64Source):
 
     def build(self) -> Base64Source:
         """Join the raw bytes and base64-encode them once."""
+        data = b"".join(self.data)
+        if self.media_type == "audio/wav":
+            # The stream began with the placeholder WAV header; now that
+            # the buffer is complete, declare its real chunk sizes.
+            data = _finalize_streaming_wav(data)
         return Base64Source(
-            data=base64.b64encode(b"".join(self.data)).decode("ascii"),
+            data=base64.b64encode(data).decode("ascii"),
             media_type=self.media_type,
         )
 

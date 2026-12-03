@@ -5,10 +5,13 @@ import inspect
 import os
 from abc import abstractmethod, ABC
 from pathlib import Path
-from typing import AsyncGenerator, Any, Callable, List
+from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
+
+import jsonschema
 
 from pydantic import BaseModel
 
+from ..message import ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
 from ..permission import (
     PermissionContext,
@@ -18,6 +21,25 @@ from ..permission import (
 )
 from ._response import ToolChunk
 from ._utils import _remove_title_field
+
+if TYPE_CHECKING:
+    from ..message import ToolResultBlock
+
+
+def _windows_name(
+    name: str,
+    *,
+    literal: bool = False,
+    intermediate: bool = False,
+) -> str:
+    """Match streams by their owning file and preserve verbatim names."""
+    owner = name.partition(":")[0]
+    if literal:
+        return owner
+    if intermediate:
+        # Only a single trailing period is removed before a separator.
+        return owner if owner.endswith("..") else owner.removesuffix(".")
+    return owner.rstrip(". ")
 
 
 class ParamsBase(BaseModel):
@@ -113,6 +135,15 @@ class ToolBase(ABC):
     the state will be injected by an argument named `_agent_state`. Note your
     tool should be able to accept such argument.
     """
+    metadata_schema: dict[str, Any] | None = None
+    """What an external executor must put in
+    :attr:`~..message.ToolResultBlock.metadata`, as a JSON schema.
+
+    The counterpart of :attr:`input_schema`: that one tells the model how
+    to call the tool, this one tells whoever executes it how to answer.
+    ``output`` stays whatever reads well to the model — this is the half
+    a caller may depend on. ``None`` means nothing is promised."""
+
     is_mcp: bool = False
     """If this tool is an MCP tool, which will be used in the permission"""
     mcp_name: str | None = None
@@ -206,8 +237,10 @@ class ToolBase(ABC):
                 return self.call(**kwargs)
             return await self.call(**kwargs)
 
+        # Keep the private cursor separate from tool arguments named "index".
         async def execute_chain(
             index: int = 0,
+            /,
             **chain_kwargs: Any,
         ) -> AsyncGenerator[ToolChunk, None]:
             """Execute the tool middleware chain."""
@@ -255,6 +288,31 @@ class ToolBase(ABC):
     ) -> PermissionDecision:
         """Check permissions for the tool usage."""
 
+    async def check_external_result(
+        self,
+        result: "ToolResultBlock",
+    ) -> None:
+        """Reject a result an external executor sent back.
+
+        Called only for externally executed calls — a tool that produced
+        its own result has nothing to check. Shape only, against
+        :attr:`metadata_schema`; whether the content is any good is the
+        caller's judgement, not this tool's, since a user who answers
+        "no idea" has produced a perfectly valid result. Only successful
+        results are checked, since the schema describes a successful run.
+
+        Raises:
+            `jsonschema.ValidationError`:
+                If the metadata does not match what the tool promised its
+                caller. The reply stays parked, so the executor can fix
+                what it sent and try again.
+        """
+        if (
+            self.metadata_schema is not None
+            and result.state == ToolResultState.SUCCESS
+        ):
+            jsonschema.validate(result.metadata, self.metadata_schema)
+
     async def check_read_only(
         self,
         tool_input: dict[str, Any],
@@ -278,6 +336,19 @@ class ToolBase(ABC):
                 ``True`` if this invocation is read-only, ``False`` otherwise.
         """
         return self.is_read_only
+
+    def get_permission_inputs(
+        self,
+        tool_input: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Return the inputs that must each be covered by permission rules.
+
+        Compound tools may split an invocation into individual operations.
+        Deny and ask rules apply when any operation matches; allow rules
+        must cover every operation. Safety checks still receive the
+        original input. The returned list must not be empty.
+        """
+        return [tool_input]
 
     async def match_rule(
         self,
@@ -351,6 +422,7 @@ class ToolBase(ABC):
         self,
         file_path: str,
         context: PermissionContext,
+        base_dir: str | None = None,
     ) -> bool:
         """Check if a file path is within any allowed working directory.
 
@@ -369,37 +441,55 @@ class ToolBase(ABC):
                 The file path to check.
             context (`PermissionContext`):
                 The permission context containing the working directories.
+            base_dir (`str | None`, optional):
+                Directory a relative ``file_path`` is resolved against.
+                Defaults to the process's current directory, which is
+                what in-process tools such as Write and Edit use.
 
         Returns:
             `bool`:
                 True if ``file_path`` is within any allowed working
                 directory.
         """
-        current_dir = os.getcwd()
+        # A tool that runs in its own directory (e.g. Bash on a backend)
+        # works there, so that directory replaces the process cwd.
+        current_dir = base_dir if base_dir is not None else os.getcwd()
         additional_dirs = list(context.working_directories.keys())
         all_working_dirs = [current_dir] + additional_dirs
 
-        abs_file_path = os.path.realpath(os.path.expanduser(file_path))
+        expanded_path = os.path.expanduser(file_path)
+        if base_dir is not None and not os.path.isabs(expanded_path):
+            expanded_path = os.path.join(base_dir, expanded_path)
+        abs_file_path = os.path.realpath(expanded_path)
 
         for working_dir in all_working_dirs:
             abs_working_dir = os.path.realpath(
                 os.path.expanduser(working_dir),
             )
             try:
-                os.path.relpath(abs_file_path, abs_working_dir)
-                if (
-                    abs_file_path.startswith(abs_working_dir + os.sep)
-                    or abs_file_path == abs_working_dir
-                ):
-                    return True
+                relative = os.path.relpath(abs_file_path, abs_working_dir)
             except ValueError:
                 # On Windows, relpath raises ValueError if paths are on
                 # different drives.
                 continue
+            # A plain prefix test misses every filesystem root: for
+            # ``/`` it builds ``"//"`` and for ``D:\`` it builds
+            # ``"D:\\"``, neither of which a real path starts with. The
+            # relative path is ``"."`` for the directory itself and
+            # otherwise only escapes upwards when it begins with
+            # ``".."``.
+            if relative != os.pardir and not relative.startswith(
+                os.pardir + os.sep,
+            ):
+                return True
 
         return False
 
-    def _is_dangerous_path(self, file_path: str) -> bool:
+    def _is_dangerous_path(
+        self,
+        file_path: str,
+        base_dir: str | None = None,
+    ) -> bool:
         """Check if a file path is dangerous (sensitive file or directory).
 
         A path is considered dangerous if:
@@ -412,6 +502,9 @@ class ToolBase(ABC):
         Args:
             file_path (`str`):
                 The file path to check
+            base_dir (`str | None`, optional):
+                Directory a relative ``file_path`` is resolved against.
+                Defaults to the process's current directory.
 
         Returns:
             `bool`:
@@ -427,23 +520,51 @@ class ToolBase(ABC):
             False
         """
 
-        # Normalize path
-        abs_path = os.path.abspath(os.path.expanduser(file_path))
+        # Resolve symlinks so an alias is judged by its target
+        expanded_path = os.path.expanduser(file_path)
+        if base_dir is not None and not os.path.isabs(expanded_path):
+            expanded_path = os.path.join(base_dir, expanded_path)
+        abs_path = os.path.realpath(expanded_path)
 
         # Split path into segments
         path_parts = Path(abs_path).parts
+        filename = os.path.basename(abs_path)
+        dangerous_files = self.dangerous_files
+        dangerous_directories = self.dangerous_directories
+        backend = getattr(self, "_backend", None)
+        if os.name == "nt" and getattr(backend, "os_name", "nt") == "nt":
+            # Missing names may retain aliases after realpath(). Preserve
+            # the anchor and distinguish directory segments from the leaf.
+            literal = expanded_path.startswith("\\\\?\\")
+            filename = _windows_name(filename, literal=literal)
+            parents = tuple(
+                _windows_name(part, literal=literal, intermediate=True)
+                for part in path_parts[1:-1]
+            )
+            path_parts = (*path_parts[:1], *parents, filename)
+
+            # Protect both the configured spelling and its ordinary alias.
+            dangerous_files = [
+                _windows_name(name, literal=verbatim)
+                for name in dangerous_files
+                for verbatim in (False, True)
+            ]
+            dangerous_directories = [
+                _windows_name(name, literal=verbatim, intermediate=True)
+                for name in dangerous_directories
+                for verbatim in (False, True)
+            ]
         path_parts_lower = [p.lower() for p in path_parts]
 
         # Check if filename matches dangerous files (case-insensitive)
-        filename = os.path.basename(abs_path)
         filename_lower = filename.lower()
-        for dangerous_file in self.dangerous_files:
+        for dangerous_file in dangerous_files:
             if filename_lower == dangerous_file.lower():
                 return True
 
         # Check if any path segment matches dangerous directories
         # (case-insensitive)
-        for dangerous_dir in self.dangerous_directories:
+        for dangerous_dir in dangerous_directories:
             dangerous_dir_lower = dangerous_dir.lower()
             if dangerous_dir_lower in path_parts_lower:
                 return True

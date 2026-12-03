@@ -10,12 +10,13 @@ import {
 	Plus,
 	Settings2,
 	Trash2,
+	Users,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
 import { ChatViewport } from './ChatViewport';
-import type { SessionRecord, SessionSource } from '@/api';
+import type { SessionRecord, SessionSourceKind } from '@/api';
 import { AgentDialog } from '@/components/dialog/AgentDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditAgentDialog } from '@/components/dialog/EditAgentDialog';
@@ -54,6 +55,7 @@ import { AudioProvider } from '@/context/AudioContext';
 import { useAgents } from '@/hooks/useAgents';
 import { useSessions } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n.ts';
+import { clearClientExternalToolSelection } from '@/lib/client-external-tool-store';
 
 /**
  * The chat page's outer shell. Responsibilities split cleanly:
@@ -77,10 +79,11 @@ import { useTranslation } from '@/i18n/useI18n.ts';
  * @returns The chat page JSX.
  */
 // Icon per session origin, shown only when a sidebar mixes sources.
-const SOURCE_ICON: Record<SessionSource, LucideIcon> = {
+const SOURCE_ICON: Record<SessionSourceKind, LucideIcon> = {
 	user: BotMessageSquare,
 	schedule: CalendarClock,
 	channel: Cable,
+	team: Users,
 };
 
 /** localStorage keys holding the last (agent, session) the user viewed. */
@@ -120,7 +123,7 @@ const ChatPageInner = () => {
 	const currentView = sessions.find((v) => v.session.id === urlSessionId) ?? null;
 	// Show a per-origin icon only when sessions actually mix sources —
 	// a uniform list needs no disambiguation.
-	const showSourceIcons = new Set(sessions.map((v) => v.session.source)).size > 1;
+	const showSourceIcons = new Set(sessions.map((v) => v.session.origin.type)).size > 1;
 
 	// "Inner focus" — when the URL carries a third `:memberId` segment
 	// the user is drilling into a team member's chat. The main sidebar
@@ -195,6 +198,9 @@ const ChatPageInner = () => {
 			...(seedConfig?.fallback_chat_model_config
 				? { fallback_chat_model_config: seedConfig.fallback_chat_model_config }
 				: {}),
+			...(seedConfig?.realtime_model_config
+				? { realtime_model_config: seedConfig.realtime_model_config }
+				: {}),
 		});
 		navigate(`/chat/${urlAgentId}/${res.session_id}`);
 	};
@@ -206,6 +212,7 @@ const ChatPageInner = () => {
 
 	const handleDeleteSession = async (sessionId: string) => {
 		await removeSession(sessionId);
+		if (urlAgentId) clearClientExternalToolSelection(urlAgentId, sessionId);
 		// If we just removed the session the URL is pointing at, fall
 		// back to the parent /chat/:agentId path; the redirect effect
 		// will then pick the next available session.
@@ -334,7 +341,7 @@ const ChatPageInner = () => {
 													{todaySessions.map((view) => {
 														const session = view.session;
 														const SourceIcon =
-															SOURCE_ICON[session.source] ??
+															SOURCE_ICON[session.origin.type] ??
 															BotMessageSquare;
 														return (
 															<SidebarMenuItem key={session.id}>
@@ -426,7 +433,7 @@ const ChatPageInner = () => {
 													{earlierSessions.map((view) => {
 														const session = view.session;
 														const SourceIcon =
-															SOURCE_ICON[session.source] ??
+															SOURCE_ICON[session.origin.type] ??
 															BotMessageSquare;
 														return (
 															<SidebarMenuItem key={session.id}>

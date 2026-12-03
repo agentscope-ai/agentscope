@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """Unittests for the schema-guided repair of the tool call arguments."""
+
+import json
 import unittest
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -113,6 +116,113 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             ),
             {"count": "42", "verbse": True},
         )
+        # ...also when the dropped argument sits in a nested object
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"opts": {"unit": "C", "verbse": true}}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "opts": {
+                            "type": "object",
+                            "properties": {"unit": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+            ),
+            {"opts": {"unit": "C", "verbse": True}},
+        )
+        # ...or in an object inside an array
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"items": [{"unit": "C", "verbse": true}]}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"unit": {"type": "string"}},
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                },
+            ),
+            {"items": [{"unit": "C", "verbse": True}]},
+        )
+        # ...and when the repair truncates an array itself
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"items": [1, 2, 3], "name": "x"}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "prefixItems": [{"type": "integer"}],
+                            "items": False,
+                        },
+                    },
+                },
+            ),
+            {"items": [1, 2, 3], "name": "x"},
+        )
+        # Type repairs inside a nested object still happen
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"opts": {"unit": 123}}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "opts": {
+                            "type": "object",
+                            "properties": {"unit": {"type": "string"}},
+                        },
+                    },
+                },
+            ),
+            {"opts": {"unit": "123"}},
+        )
+
+    def test_keep_arguments_when_repair_truncates_arrays(self) -> None:
+        """Preserve arguments when repair drops array elements."""
+        cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+            (
+                "truncated",
+                {"items": [1, 2, 3], "name": "x"},
+                {"items": [1], "name": "x"},
+            ),
+            (
+                "emptied",
+                {"items": [1]},
+                {"items": []},
+            ),
+            (
+                "nested",
+                {"groups": [{"items": [1, 2]}]},
+                {"groups": [{"items": [1]}]},
+            ),
+        ]
+        for case_name, original, repaired in cases:
+            with self.subTest(case_name=case_name):
+                # Schema repair behavior varies across dependency versions.
+                with patch("json_repair.repair_json", return_value=repaired):
+                    self.assertDictEqual(
+                        _json_loads_with_repair(
+                            json.dumps(original),
+                            {"type": "object"},
+                        ),
+                        original,
+                    )
+
+    def test_empty_arguments_are_an_empty_object(self) -> None:
+        """Test that an empty argument payload is parsed as no arguments."""
+        for json_str in ["", "   "]:
+            with self.subTest(json_str=json_str):
+                self.assertDictEqual(_json_loads_with_repair(json_str), {})
 
     def test_reject_invalid_arguments(self) -> None:
         """Test the arguments that cannot be loaded into a valid dict."""
@@ -133,6 +243,13 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                             "properties": {"ratio": {"type": "number"}},
                         },
                     )
+
+        # The same guard applies on the schema-less path: its early return
+        # used to bypass it, letting NaN reserialize into invalid JSON
+        for json_str in ['{"ratio": NaN}', '{"ratio": Infinity}']:
+            with self.subTest(json_str=json_str, schema=None):
+                with self.assertRaises(ToolJSONDecodeError):
+                    _json_loads_with_repair(json_str)
 
 
 class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
@@ -250,7 +367,7 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
                     "id": "record_call_0",
                     "name": "record",
                     "output": "Input validation failed for tool 'record': "
-                    "'many' is not of type 'integer'",
+                    "'many' is not of type 'integer' (at $.value)",
                     "state": "error",
                     "metadata": {},
                     "created_at": AnyString(),
@@ -258,6 +375,105 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_nested_validation_errors_include_instance_paths(
+        self,
+    ) -> None:
+        """Test that nested validation errors identify their instance paths."""
+        cases = [
+            (
+                "nested_type",
+                {
+                    "type": "object",
+                    "properties": {"city": {"type": "integer"}},
+                    "required": ["city"],
+                },
+                '{"value": {"city": "many"}}',
+                "'many' is not of type 'integer' (at $.value.city)",
+            ),
+            (
+                "array_item",
+                {"type": "array", "items": {"type": "integer"}},
+                '{"value": ["many"]}',
+                "'many' is not of type 'integer' (at $.value[0])",
+            ),
+            (
+                "nested_array_object",
+                {
+                    "type": "object",
+                    "properties": {
+                        "locations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "city": {"type": "integer"},
+                                },
+                                "required": ["city"],
+                            },
+                        },
+                    },
+                    "required": ["locations"],
+                },
+                '{"value": {"locations": [{"city": 1}, '
+                + '{"city": "many"}]}}',
+                "'many' is not of type 'integer' "
+                "(at $.value.locations[1].city)",
+            ),
+            (
+                "missing_nested",
+                {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+                '{"value": {}}',
+                "'city' is a required property (at $.value)",
+            ),
+        ]
+
+        for case_name, value_schema, raw_input, expected_error in cases:
+            with self.subTest(case_name):
+                tool = _RecordTool(value_schema)
+                tool_call = ToolCallBlock(
+                    id=f"record_call_{case_name}",
+                    name="record",
+                    input=raw_input,
+                )
+                model = MockModel()
+                model.set_responses(
+                    [
+                        ChatResponse(content=[tool_call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="Done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="You're a helpful assistant.",
+                    model=model,
+                    toolkit=Toolkit(tools=[tool]),
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+
+                await agent.reply(
+                    UserMsg(name="user", content="Record nested value"),
+                )
+
+                result = agent.state.context[-1].get_content_blocks(
+                    "tool_result",
+                )[0]
+                self.assertEqual(
+                    result.output,
+                    "Input validation failed for tool 'record': "
+                    + expected_error,
+                )
+                self.assertListEqual(tool.permission_inputs, [])
+                self.assertListEqual(tool.executed, [])
 
 
 if __name__ == "__main__":
