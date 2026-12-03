@@ -262,6 +262,23 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
         self.assertEqual(LocalBackend().os_name, os.name)
         self.assertEqual(_PosixSandboxBackend().os_name, "posix")
 
+    async def test_native_resolver_needs_no_python(self) -> None:
+        """Use the backend's single-path resolver without a subprocess."""
+
+        class NativeBackend(_PosixSandboxBackend):
+            async def realpath(self, path: str) -> str:
+                return self.normpath(path)
+
+        backend = NativeBackend()
+        decision = await Bash(backend=backend).check_permissions(
+            {"command": "touch notes.txt"},
+            PermissionContext(mode=PermissionMode.DONT_ASK),
+        )
+        self.assertEqual(
+            (decision.behavior, backend.commands),
+            (PermissionBehavior.ALLOW, []),
+        )
+
     async def test_explicit_cwd_controls_relative_removal_check(self) -> None:
         """Check relative removal using backend paths and the Bash cwd."""
         backend = _PosixSandboxBackend()

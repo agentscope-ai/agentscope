@@ -425,6 +425,8 @@ class ToolBase(ABC):
         paths: list[str],
         context: PermissionContext,
         base_dir: str | None = None,
+        *,
+        entry_paths: set[str] | None = None,
     ) -> tuple[PermissionDecision | None, bool]:
         """Return a safety decision and eligibility for workspace edits.
 
@@ -447,22 +449,40 @@ class ToolBase(ABC):
             for path in paths + roots:
                 expanded = await backend.expanduser(path)
                 absolute.append(backend.join_path(cwd, expanded))
-            resolved = await backend.realpaths(absolute)
+            # Resolve the parent separately for operations on a link itself.
+            # This preserves its basename without reintroducing ".." aliases.
+            entries = []
+            for index, path in enumerate(paths):
+                if not entry_paths or path not in entry_paths:
+                    continue
+                name = backend.basename(absolute[index])
+                if name not in ("", ".", ".."):
+                    entries.append((path, name))
+                    absolute.append(backend.dirname(absolute[index]))
+            resolved = await backend._resolve_permission_paths(absolute)
         except (OSError, RuntimeError, ValueError):
+            reason = (
+                "Backend path resolution failed. Check the backend's "
+                "realpaths() or realpath() implementation. "
+                "The default resolver requires python3 in the workspace."
+            )
             decision = PermissionDecision(
                 behavior=PermissionBehavior.ASK,
-                message="Permission required: backend path resolution failed",
-                decision_reason="Safety check: unresolved workspace paths",
+                message=f"Permission required: {reason}",
+                decision_reason=reason,
                 bypass_immune=True,
             )
             return decision, False
 
-        targets = resolved[: len(paths)]
-        sensitive = [
+        root_end = len(paths) + len(roots)
+        targets = list(zip(paths, resolved[: len(paths)], strict=True))
+        for (path, name), parent in zip(entries, resolved[root_end:]):
+            targets.append((path, backend.join_path(parent, name)))
+        sensitive = dict.fromkeys(
             original
-            for original, target in zip(paths, targets, strict=True)
+            for original, target in targets
             if self._matches_dangerous_path(target, backend.os_name)
-        ]
+        )
         if sensitive:
             decision = PermissionDecision(
                 behavior=PermissionBehavior.ASK,
@@ -473,10 +493,10 @@ class ToolBase(ABC):
             )
             return decision, False
 
-        working_dirs = resolved[len(paths) :]
+        working_dirs = resolved[len(paths) : root_end]
         within = all(
             any(backend.is_within(target, root) for root in working_dirs)
-            for target in targets
+            for _, target in targets
         )
         return None, within
 

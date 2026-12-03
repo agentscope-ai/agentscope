@@ -747,6 +747,56 @@ class BackendDangerousPathTest(IsolatedAsyncioTestCase):
                     backend.realpaths.assert_awaited_once_with([path, "/work"])
                     self.assertEqual(decision.behavior, expected)
 
+    async def test_bash_checks_remote_link_and_target(self) -> None:
+        """Check both sides of a remote link without running any command."""
+        backend = self._backend("posix")
+        links = {
+            "/work/report.txt": "/work/plain.txt",
+            "/work/alias": "/work/sub/report.txt",
+            "/work/protected/link": "/work/plain.txt",
+            "/outside/link": "/work/plain.txt",
+        }
+        backend.realpaths.side_effect = lambda paths: [
+            links.get(path, posixpath.normpath(path)) for path in paths
+        ]
+        bash = Bash(
+            backend=backend,
+            dangerous_files=["report.txt"],
+            dangerous_directories=["protected"],
+        )
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+        )
+        for command in (
+            "rm report.txt",
+            "mv report.txt notes.txt",
+            "mv notes.txt report.txt",
+            "rm alias",
+            "rm protected/link",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    bash,
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
+
+        engine.context.mode = PermissionMode.DONT_ASK
+        for command, expected in (
+            ("rm report.txt", PermissionBehavior.DENY),
+            ("mv /outside/link notes.txt", PermissionBehavior.DENY),
+            ("mv protected/../plain.txt notes.txt", PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    bash,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, expected)
+
     async def test_resolution_failure_requires_confirmation(self) -> None:
         """An unresolved target cannot receive automatic approval."""
         backend = self._backend("posix")
@@ -762,6 +812,7 @@ class BackendDangerousPathTest(IsolatedAsyncioTestCase):
                 {"file_path": "/work/notes.txt"},
             )
             self.assertEqual(decision.behavior, expected)
+            self.assertIn("python3", decision.decision_reason)
 
     async def test_windows_intermediate_names(self) -> None:
         """A space before a separator belongs to the directory name."""

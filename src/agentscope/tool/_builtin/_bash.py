@@ -338,14 +338,19 @@ easier to review tool calls and give permission.
         # against the effective directory the command will run in, not the
         # launcher's process cwd.
         effective_cwd = await self._get_effective_cwd()
-        targets = [
-            path for _, path in self._bash_parser.extract_file_paths(command)
-        ]
+        operands = self._bash_parser.extract_file_paths(command)
+        # These operations can remove or replace the directory entry itself.
+        entry_paths = {
+            path
+            for operation, path in operands
+            if operation in {"rm", "rmdir", "mv", "cp", "ln", "sed"}
+        }
         safety, within = await self._check_paths(
             self._backend,
-            targets,
+            [path for _, path in operands],
             context,
             base_dir=effective_cwd,
+            entry_paths=entry_paths,
         )
         if safety is not None:
             return safety
