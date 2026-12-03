@@ -67,16 +67,21 @@ After that, you can set the API endpoint `http://localhost:8000` in the Web UI a
 ## Changing a knowledge base's chunker
 
 During a rolling upgrade, keep `enable_chunker_updates` at its default
-of `False`. Uploads and renames remain available. A PATCH that changes
-an existing knowledge base's chunker returns HTTP 409.
+of `False`. An upgraded API returns HTTP 409 for a PATCH that changes an
+existing knowledge base's chunker while this flag is disabled.
 
-Before enabling chunker changes for a knowledge base:
+Switch API traffic for each knowledge base in the following order.
 
-1. Route chunker changes, uploads, retries, and document and knowledge-base
-   deletions to upgraded instances. Drain in-flight writes on older instances.
-2. Start an upgraded index worker with the target chunker registered and a
-   storage backend that supports fenced reindex leases and status updates.
-3. Set `enable_chunker_updates=True` on the upgraded API instances.
+1. Hold knowledge-base DELETE requests and route all other writes to the
+   upgraded API instances. Include name and description edits, chunker changes,
+   uploads, retries, and document deletions.
+2. Let in-flight writes on older API instances finish, then route knowledge-base
+   DELETE requests to the upgraded instances. This ordering applies even with
+   chunker updates disabled. An older API handling a rename or description edit
+   can overwrite the deletion marker after the vector collection has been removed.
+3. To enable chunker changes, start an upgraded index worker with the target
+   chunker registered and a storage backend that supports fenced reindex leases
+   and status updates. Then set `enable_chunker_updates=True` on the upgraded API.
 
 Reindexing replaces each document in its existing collection under the same
 document ID. File parsing, chunking, and the built-in embedding step finish
@@ -96,7 +101,9 @@ The hook must accept those retained chunks so subsequent SDK upserts can
 address the same records.
 
 During rollback, disable chunker changes first and let upgraded workers drain
-protected tasks. Keep uploads for changed knowledge bases on instances with
+protected tasks. Complete any interrupted knowledge-base deletions on the
+upgraded API before routing writes back to older instances. Keep uploads
+for changed knowledge bases on instances with
 their configured chunkers registered.
 
 ## What Next

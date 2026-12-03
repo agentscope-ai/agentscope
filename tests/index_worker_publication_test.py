@@ -7,7 +7,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from functools import partial
+from functools import partial, wraps
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,7 @@ from agentscope.rag import (
     QdrantStore,
     TextParser,
     VectorRecord,
+    ZvecStore,
 )
 from agentscope.message import TextBlock
 
@@ -920,6 +921,71 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             2,
         )
 
+    async def test_sweep_recovers_rebuild_after_status_writes_fail(
+        self,
+    ) -> None:
+        """Recover a parsing document and allow the next KB rebuild."""
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+
+        async def consume() -> None:
+            async with IndexTaskConsumer(self._bus, worker) as consumer:
+                await asyncio.gather(*consumer._inflight)
+
+        await consume()
+        batch = await self._configure_chunk_size(1)
+        update = self._storage.update_knowledge_document_status
+        failed = []
+
+        @wraps(update)
+        async def fail_status(*args: Any, **kwargs: Any) -> None:
+            status = args[3]
+            if status in {"chunking", "error"}:
+                failed.append(status)
+                raise OSError("Status storage unavailable")
+            await update(*args, **kwargs)
+
+        with patch.object(
+            self._storage,
+            "update_knowledge_document_status",
+            fail_status,
+        ):
+            await consume()
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (failed, row.status, row.processing_node is not None),
+            (["chunking", "error"], "parsing", True),
+        )
+        sweeper = IndexSweeper(self._storage, self._bus)
+        queue = MessageBusKeys.reindex_tasks_queue()
+        await sweeper._sweep_once()
+        self.assertEqual(await self._bus.queue_read(queue), [])
+
+        after_expiry = row.lease_expires_at + timedelta(seconds=1)
+        with patch(
+            "agentscope.app._service._index_sweeper.datetime",
+        ) as sweep_clock, patch(
+            "agentscope.app.storage._redis_storage.datetime",
+        ) as redis_clock:
+            sweep_clock.now.return_value = after_expiry
+            redis_clock.now.return_value = after_expiry
+            await sweeper._sweep_once()
+            entries = await self._bus.queue_read(queue)
+            self.assertEqual(
+                [(p["document_id"], p["reindex_id"]) for _, p in entries],
+                [(doc.id, batch.data.reindex_id)],
+            )
+            await consume()
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual((row.status, row.data.chunk_count), ("ready", 2))
+        next_batch = await self._configure_chunk_size(2)
+        self.assertNotEqual(next_batch.data.reindex_id, batch.data.reindex_id)
+        await consume()
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual((row.status, row.data.chunk_count), ("ready", 1))
+
     async def test_retry_joins_interrupted_rebuild_dispatch(self) -> None:
         """Recovery must not reset a retried document a second time."""
         owner, kb = "user-1", self._knowledge_base_id
@@ -1441,45 +1507,153 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 ([f"{doc.id}-0"], [(0, "new")]),
             )
 
-    async def test_first_upload_filters_standard_mongo_keys_once(self) -> None:
-        """Keep the second input with a hook that delegates its keys."""
-        owner, kb = "user-1", self._knowledge_base_id
-        store = self._mongo_store()
+    async def test_mongo_store_hook_compacts_upload_and_rebuild(self) -> None:
+        """Keep the last input using only the store's insert hook."""
+        await self._check_store_insert_hook(self._mongo_store())
+
+    @skipUnless(find_spec("zvec"), "zvec is required")
+    async def test_zvec_store_hook_compacts_upload_and_rebuild(self) -> None:
+        """Filtered Zvec output is pageable without scanning the collection."""
+        async with ZvecStore(path=self._temporary_directory.name) as store:
+            self._manager._vector_store = store
+            with patch.object(store, "_scan_documents") as scan:
+                await self._check_store_insert_hook(store)
+                scan.assert_not_called()
+
+    async def _check_store_insert_hook(
+        self,
+        store: MongoDBStore | ZvecStore,
+    ) -> None:
+        owner, kb = self._kb_key
         await self._configure_chunk_size(1)
-        handle = await self._manager.get_knowledge(owner, kb)
         write = store.insert
         seen = []
 
-        async def keep_second(collection: str, records: list) -> None:
+        async def keep_last(collection: str, records: list) -> None:
             seen.append([r.chunk.chunk_index for r in records])
-            await write(
-                collection,
-                [r for r in records if r.chunk.chunk_index == 1],
-            )
+            await write(collection, records[-1:])
 
-        with self._route_knowledge(handle):
-            doc = await self._upload_text(kb, "note.txt", b"1234abcd")
-            key = (owner, kb, doc.id)
-            with patch.object(store, "insert", keep_second), patch.object(
-                handle,
-                "insert_document",
-                wraps=handle.insert_document,
-            ):
-                await self.make_worker().process(*key)
-            row = await self._storage.get_knowledge_document(*key)
-            page, total = await self._service.list_document_chunks(*key)
-            self.assertEqual(
-                (
-                    seen,
-                    row.status,
-                    total,
-                    [
-                        (c.chunk_index, c.total_chunks, c.content.text)
-                        for c in page
-                    ],
-                ),
-                ([[0, 1]], "ready", 1, [(0, 1, "abcd")]),
-            )
+        doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        with patch.object(store, "insert", keep_last):
+            for size, expected in [(1, "mnop"), (2, "ijklmnop")]:
+                if size == 2:
+                    await self._configure_chunk_size(size)
+                await worker.process(*key)
+                row = await self._storage.get_knowledge_document(*key)
+                page, total = await self._service.list_document_chunks(
+                    *key,
+                    page_size=1,
+                )
+                self.assertEqual(
+                    (
+                        row.status,
+                        row.data.chunk_count,
+                        total,
+                        [
+                            (c.chunk_index, c.total_chunks, c.content.text)
+                            for c in page
+                        ],
+                    ),
+                    ("ready", 1, 1, [(0, 1, expected)]),
+                )
+        self.assertEqual(seen, [[0, 1, 2, 3], [0, 1]])
+
+    @skipUnless(find_spec("zvec"), "zvec is required")
+    async def test_zvec_expanding_hook_counts_upload_and_rebuild(self) -> None:
+        """Publish every output chunk when the hook splits each input."""
+
+        class SplitChunks(KnowledgeBase):
+            """Split each input text in half at write time."""
+
+            async def insert_document(
+                self,
+                chunks: list[Chunk],
+                document_id: str | None = None,
+                document_metadata: dict | None = None,
+            ) -> str:
+                expanded = []
+                for chunk in chunks:
+                    text = chunk.content.text
+                    mid = len(text) // 2
+                    for part in (text[:mid], text[mid:]):
+                        expanded.append(
+                            chunk.model_copy(
+                                update={
+                                    "content": TextBlock(text=part),
+                                    "chunk_index": len(expanded),
+                                    "total_chunks": len(chunks) * 2,
+                                },
+                            ),
+                        )
+                return await super().insert_document(
+                    expanded,
+                    document_id,
+                    document_metadata,
+                )
+
+        owner, kb = self._kb_key
+        template = await self._manager.get_knowledge(owner, kb)
+        async with ZvecStore(path=self._temporary_directory.name) as store:
+            handle = _on_store(template, store, knowledge_type=SplitChunks)
+            with self._route_knowledge(handle):
+                doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+                key = (owner, kb, doc.id)
+                worker = self.make_worker()
+                for rebuild, expected in [
+                    (False, ["abcd", "efgh"]),
+                    (True, ["ab", "cd", "ef", "gh"]),
+                ]:
+                    if rebuild:
+                        await self._configure_chunk_size(1)
+                    await worker.process(*key)
+                    row = await self._storage.get_knowledge_document(*key)
+                    total = len(expected)
+                    self.assertEqual(
+                        (row.status, row.data.chunk_count),
+                        ("ready", total),
+                    )
+                    list_page = self._service.list_document_chunks
+                    for i, text in enumerate([*expected, None]):
+                        chunks, count = await list_page(
+                            *key,
+                            page=i + 1,
+                            page_size=1,
+                        )
+                        actual = [
+                            (c.chunk_index, c.total_chunks, c.content.text)
+                            for c in chunks
+                        ]
+                        self.assertEqual(
+                            (count, actual),
+                            (total, [(i, total, text)] if text else []),
+                        )
+
+    @skipUnless(find_spec("zvec"), "zvec is required")
+    async def test_zvec_standard_rebuild_uses_written_count(self) -> None:
+        """Standard writes publish each document without rereading vectors."""
+        owner, kb = self._kb_key
+        async with ZvecStore(path=self._temporary_directory.name) as store:
+            self._manager._vector_store = store
+            worker = self.make_worker()
+            with patch.object(store, "finalize_document_upload") as finish:
+                docs = [
+                    await self._upload_text(kb, name, b"abcdefgh")
+                    for name in ("one.txt", "two.txt")
+                ]
+                for doc in docs:
+                    await worker.process(owner, kb, doc.id)
+                await self._configure_chunk_size(1)
+                for doc in docs:
+                    key = (owner, kb, doc.id)
+                    await worker.process(*key)
+                    row = await self._storage.get_knowledge_document(*key)
+                    self.assertEqual(
+                        (row.status, row.data.chunk_count),
+                        ("ready", 2),
+                    )
+                finish.assert_not_called()
 
     async def test_patch_requires_acknowledged_batch(self) -> None:
         """A permissive manager cannot acknowledge a batch it ignored."""
@@ -2159,7 +2333,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         observed = []
 
         class PruningKnowledge(KnowledgeBase):
-            """Remove staged chunks, optionally restoring the first one."""
+            """Delete the written chunks and optionally restore the first."""
 
             action = "upload"
 
@@ -2234,7 +2408,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_array_tag_delete_and_published_pagination(self) -> None:
-        """Compare native and staged deletes, then page the surviving text."""
+        """Check tag deletion and pagination on upload and rebuild."""
         owner, kb = "user-1", self._knowledge_base_id
         observed = []
 

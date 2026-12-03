@@ -74,6 +74,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
         )
         self.vectors = create_autospec(VectorStoreBase, instance=True)
         self.vectors.has_collection.return_value = True
+        self.vectors.finalize_document_upload.return_value = 1
         knowledge = KnowledgeBase(
             name="kb-1",
             description="Test knowledge base",

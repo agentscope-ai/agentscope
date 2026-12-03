@@ -30,7 +30,15 @@ from typing import Any, TYPE_CHECKING, TypedDict, TypeVar
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker, KnowledgeBase
+from ...rag import (
+    ApproxTokenChunker,
+    ElasticsearchStore,
+    KnowledgeBase,
+    MilvusLiteStore,
+    MongoDBStore,
+    QdrantStore,
+    ZvecStore,
+)
 from ..message_bus import MessageBusKeys
 from ._knowledge_reindex import (
     status_update_keywords,
@@ -47,6 +55,31 @@ if TYPE_CHECKING:
 
 
 _WriteResult = TypeVar("_WriteResult")
+
+# These implementations upsert every prepared chunk at its original index.
+_NATIVE_INSERTS = {
+    store: store.insert
+    for store in (
+        ElasticsearchStore,
+        MilvusLiteStore,
+        MongoDBStore,
+        QdrantStore,
+        ZvecStore,
+    )
+}
+
+
+def _writes_prepared_chunks_unchanged(knowledge: KnowledgeBase) -> bool:
+    """Recognize built-in writes that preserve chunk positions and count."""
+    store = knowledge.vector_store
+    return (
+        getattr(store.insert, "__func__", store.insert)
+        is _NATIVE_INSERTS.get(type(store))
+        and getattr(knowledge.prepare_document, "__func__", None)
+        is KnowledgeBase.prepare_document
+        and getattr(knowledge.write_document_records, "__func__", None)
+        is KnowledgeBase.write_document_records
+    )
 
 
 async def _finish_write(
@@ -303,7 +336,8 @@ class IndexWorker:
            keeps the lease alive while parsing runs.
         4. **Finalise** — on success mark ``ready`` with the final
            chunk count; on failure mark ``error`` with a sanitised
-           message.  The lease is released regardless.
+           message. If the error write fails, the lease expires so the
+           sweeper can recover the interrupted stage.
 
         Args:
             user_id (`str`):
@@ -390,7 +424,6 @@ class IndexWorker:
             ),
             name=f"lease-renew:{document_id}",
         )
-        release_lease = True
         try:
             # Race the pipeline against the heartbeat: if the heartbeat
             # returns first, the lease was stolen mid-flight (e.g. the
@@ -426,7 +459,6 @@ class IndexWorker:
             await pipeline_task
         except asyncio.CancelledError:
             # The sweeper recovers interrupted stages by their expired lease.
-            release_lease = False
             pipeline_task.cancel()
             heartbeat_task.cancel()
             await asyncio.gather(
@@ -436,23 +468,22 @@ class IndexWorker:
             )
             raise
         except Exception as exc:  # noqa: BLE001 — terminal error sink
-            await self._mark_error(
+            if not await self._mark_error(
                 user_id,
                 knowledge_base_id,
                 document_id,
                 exc,
                 lease_token,
-            )
-        finally:
-            # The holder identifies this attempt, not just this worker.
-            # Delayed cleanup cannot release a newer attempt's lease.
-            if release_lease:
-                await self._storage.release_knowledge_document_lease(
-                    user_id=user_id,
-                    knowledge_base_id=knowledge_base_id,
-                    document_id=document_id,
-                    processing_node=lease_token,
-                )
+            ):
+                # An interrupted stage needs its deadline for recovery.
+                return
+
+        await self._storage.release_knowledge_document_lease(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            processing_node=lease_token,
+        )
 
     # ------------------------------------------------------------------
     # Pipeline
@@ -699,7 +730,12 @@ class IndexWorker:
                 )
             else:
                 await _finish_write(knowledge.write_document_records(records))
-            if store is not None and (replacing or records is None):
+            if store is not None and (
+                records is None
+                or not _writes_prepared_chunks_unchanged(
+                    knowledge,
+                )
+            ):
                 chunk_count = await _finish_write(
                     store.finalize_document_upload(
                         knowledge.collection,
@@ -865,8 +901,8 @@ class IndexWorker:
         document_id: str,
         exc: BaseException,
         lease_token: str,
-    ) -> None:
-        """Mark failed only while this attempt still owns the lease."""
+    ) -> bool:
+        """Return whether the error write completed under the lease."""
         logger.exception(
             "Indexing failed for %s/%s",
             knowledge_base_id,
@@ -885,7 +921,7 @@ class IndexWorker:
                 processing_node=lease_token,
                 lease_ttl=self._lease_ttl,
             ):
-                return
+                return False
             await self._storage.update_knowledge_document_status(
                 user_id,
                 knowledge_base_id,
@@ -894,11 +930,13 @@ class IndexWorker:
                 error=message,
                 **status_options,
             )
+            return True
         except Exception:  # noqa: BLE001 — last-resort log
             logger.exception(
                 "Failed to persist error status for %s",
                 document_id,
             )
+            return False
 
 
 # ----------------------------------------------------------------------
