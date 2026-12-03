@@ -2,6 +2,8 @@
 """The OpenAI embedding model."""
 from __future__ import annotations
 
+import base64
+import struct
 from datetime import datetime
 from typing import Any, Type
 
@@ -164,11 +166,7 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             if not isinstance(index, int):
                 index = pos
             if 0 <= index < len(inputs):
-                embeddings[index] = item.embedding or getattr(
-                    item,
-                    "dense_embedding",
-                    None,
-                )
+                embeddings[index] = _decode_embedding(item)
 
         if self.embedding_cache:
             await self.embedding_cache.store(
@@ -187,3 +185,24 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 time=time,
             ),
         )
+
+
+def _decode_embedding(item: Any) -> list[float] | None:
+    """Return a numeric vector for one embedding item.
+
+    ``encoding_format="base64"`` makes the API return each vector as a
+    base64-encoded little-endian float32 buffer, while the float format
+    returns a list. ``Embedding`` (and every cache and ``VectorRecord``
+    downstream) expects a list of floats, so decode the base64 form here
+    rather than letting the string travel into the cache.
+    """
+    embedding = item.embedding or getattr(item, "dense_embedding", None)
+    if isinstance(embedding, str):
+        raw = base64.b64decode(embedding)
+        if len(raw) % 4 != 0:
+            raise ValueError(
+                "base64 embedding payload is not a multiple of 4 bytes: "
+                f"{len(raw)} bytes",
+            )
+        return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+    return embedding
