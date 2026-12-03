@@ -15,7 +15,7 @@ import fakeredis.aioredis
 import httpx
 from fastapi import FastAPI
 from service_enqueue_index_task_test import _make_bus
-from storage_redis_knowledge_base_test import make_record
+from storage_redis_knowledge_base_test import make_record, make_storage
 
 from agentscope.app._router._knowledge_base import knowledge_base_router
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
@@ -73,7 +73,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.storage = await self.enterAsyncContext(
+        self.storage: StorageBase = await self.enterAsyncContext(
             AsyncSQLAlchemyStorage(
                 "sqlite+aiosqlite:///"
                 + (Path(self.tmp.name) / "api.db").as_posix(),
@@ -85,37 +85,13 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(fr.aclose)
         self.bus = await self.enterAsyncContext(_make_bus(fr))
-        self.service = KnowledgeBaseService(
-            self.storage,
-            cast(KnowledgeBaseManagerBase, object()),
-            self.blobs,
-            self.bus,
-            ResourceAccessService(self.storage, _KBPolicy()),
-        )
-        kb = make_record("owner")
-        kb.id = "kb"
-        await self.storage.upsert_knowledge_base("owner", kb)
-        uri = await self.blobs.write_stream("source.txt", io.BytesIO(b"retry"))
-        self.doc = KnowledgeDocumentRecord(
-            id="doc",
-            user_id="owner",
-            knowledge_base_id="kb",
-            status="error",
-            data=KnowledgeDocumentData(
-                filename="source.txt",
-                size=5,
-                blob_uri=uri,
-                error="transient fixture failure",
-            ),
-        )
-        await self.storage.upsert_knowledge_document("owner", self.doc)
-        self.actor = "owner"
+        await self._setup_service("owner")
         app = FastAPI()
         app.include_router(knowledge_base_router)
         app.dependency_overrides[get_current_user_id] = lambda: self.actor
-        app.dependency_overrides[
-            get_knowledge_base_service
-        ] = lambda: self.service
+        app.dependency_overrides[get_knowledge_base_service] = (
+            lambda: self.service
+        )
         self.client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -123,20 +99,78 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             ),
         )
 
+    async def _setup_service(self, owner: str) -> None:
+        """Create an old failed document eligible for the default sweep."""
+        self.service = KnowledgeBaseService(
+            self.storage,
+            cast(KnowledgeBaseManagerBase, object()),
+            self.blobs,
+            self.bus,
+            ResourceAccessService(self.storage, _KBPolicy()),
+        )
+        kb = make_record(owner)
+        kb.id = "kb"
+        await self.storage.upsert_knowledge_base(owner, kb)
+        uri = await self.blobs.write_stream("source.txt", io.BytesIO(b"retry"))
+        self.doc = KnowledgeDocumentRecord(
+            id="doc",
+            user_id=owner,
+            knowledge_base_id="kb",
+            status="error",
+            created_at=datetime.now() - timedelta(minutes=10),
+            data=KnowledgeDocumentData(
+                filename="source.txt",
+                size=5,
+                blob_uri=uri,
+                error="transient fixture failure",
+            ),
+        )
+        await self.storage.upsert_knowledge_document(owner, self.doc)
+        self.actor = owner
+
+    async def _assert_pending(self) -> KnowledgeDocumentRecord:
+        """Check the entire record, including the retained upload metadata."""
+        stored = await self.storage.get_knowledge_document(
+            self.doc.user_id,
+            "kb",
+            "doc",
+        )
+        self.assertGreaterEqual(stored.updated_at, self.doc.updated_at)
+        expected = self.doc.model_copy(deep=True)
+        expected.updated_at = stored.updated_at
+        expected.status = "pending"
+        expected.data.error = None
+        expected.data.chunk_count = 0
+        self.assertEqual(stored, expected)
+        return stored
+
+    @staticmethod
+    def _expected_view(stored: KnowledgeDocumentRecord) -> dict:
+        """Specify every public field of the pending or ready fixture."""
+        return {
+            "id": "doc",
+            "filename": "source.txt",
+            "size": 5,
+            "content_type": None,
+            "status": stored.status,
+            "error": None,
+            "chunk_count": 0,
+            "created_at": stored.created_at.isoformat(),
+            "updated_at": stored.updated_at.isoformat(),
+        }
+
     async def test_editor_retries_once_without_reupload(self) -> None:
         """An editor dispatches under the KB owner, with unchanged identity."""
         self.actor = "editor"
         url = "/knowledge_bases/kb/documents/doc/retry"
         response = await self.client.post(url)
         self.assertEqual(response.status_code, 202, response.text)
-        payload = response.json()
-        self.assertEqual(
-            (payload["id"], payload["status"]),
-            ("doc", "pending"),
-        )
-        self.assertNotIn("blob_uri", payload)
+        stored = await self._assert_pending()
+        expected = self._expected_view(stored)
+        self.assertEqual(response.json(), expected)
         again = await self.client.post(url)
         self.assertEqual(again.status_code, 202, again.text)
+        self.assertEqual(again.json(), expected)
         queued = await self.bus.queue_drain(
             MessageBusKeys.index_tasks_queue(),
             max_count=10,
@@ -151,13 +185,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
-        stored = await self.storage.get_knowledge_document(
-            "owner",
-            "kb",
-            "doc",
-        )
-        self.assertEqual(stored.data.blob_uri, self.doc.data.blob_uri)
-        self.assertIsNone(stored.data.error)
+        self.assertEqual(await self._assert_pending(), stored)
         self.assertTrue(await self.blobs.exists(stored.data.blob_uri))
 
     async def test_readonly_and_hidden_access_leave_error_unchanged(
@@ -175,7 +203,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             "kb",
             "doc",
         )
-        self.assertEqual(stored.status, "error")
+        self.assertEqual(stored, self.doc)
         self.assertEqual(
             await self.bus.queue_drain(
                 MessageBusKeys.index_tasks_queue(),
@@ -199,7 +227,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             "kb",
             "doc",
         )
-        self.assertEqual(stored.status, "error")
+        self.assertEqual(stored, self.doc)
 
     async def test_missing_document_and_ready_are_not_reindexed(self) -> None:
         """Missing ids stay missing and ready records are idempotent reads."""
@@ -213,7 +241,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             "/knowledge_bases/kb/documents/doc/retry",
         )
         self.assertEqual(response.status_code, 202, response.text)
-        self.assertEqual(response.json()["status"], "ready")
+        self.assertEqual(response.json(), self._expected_view(self.doc))
         self.assertEqual(
             await self.bus.queue_drain(
                 MessageBusKeys.index_tasks_queue(),
@@ -226,42 +254,42 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         """Push or signal failure cannot undo accepted pending work."""
         for method in ("queue_push", "publish"):
             with self.subTest(method=method):
-                self.doc.created_at = datetime.now() - timedelta(minutes=10)
                 await self.storage.upsert_knowledge_document("owner", self.doc)
-                with patch.object(
-                    self.bus,
-                    method,
-                    side_effect=OSError("injected"),
-                ):
-                    response = await self.client.post(
-                        "/knowledge_bases/kb/documents/doc/retry",
-                    )
-                self.assertEqual(response.status_code, 202, response.text)
-                saved = await self.storage.get_knowledge_document(
-                    "owner",
-                    "kb",
-                    "doc",
-                )
-                self.assertEqual(saved.status, "pending")
-                # Discard any already-pushed entry, then exercise the
-                # production recovery path.
-                await self.bus.queue_drain(
-                    MessageBusKeys.index_tasks_queue(),
-                    max_count=10,
-                )
-                await IndexSweeper(
-                    storage=self.storage,
-                    message_bus=self.bus,
-                    pending_grace=timedelta(minutes=-10),
-                )._sweep_once()
-                queued = await self.bus.queue_drain(
-                    MessageBusKeys.index_tasks_queue(),
-                    max_count=10,
-                )
-                self.assertEqual(
-                    [item[1]["document_id"] for item in queued],
-                    ["doc"],
-                )
+                await self._check_recovery(method)
+
+    async def test_redis_recovery_with_namespaced_owner(self) -> None:
+        """The sweeper must preserve colons in the original owner id."""
+        redis = make_storage()
+        self.addAsyncCleanup(redis._client.aclose)
+        self.storage = redis
+        await self._setup_service("tenant:alice")
+        await self._check_recovery("queue_push")
+
+    async def _check_recovery(self, method: str) -> None:
+        """Check both initial delivery and recovery after a bus failure."""
+        with patch.object(self.bus, method, side_effect=OSError("injected")):
+            response = await self.client.post(
+                "/knowledge_bases/kb/documents/doc/retry",
+            )
+        self.assertEqual(response.status_code, 202, response.text)
+        stored = await self._assert_pending()
+        self.assertEqual(response.json(), self._expected_view(stored))
+        expected = [
+            {
+                "user_id": self.doc.user_id,
+                "knowledge_base_id": "kb",
+                "document_id": "doc",
+            }
+        ]
+        queue = MessageBusKeys.index_tasks_queue()
+        queued = await self.bus.queue_drain(queue, max_count=10)
+        self.assertEqual(
+            [item[1] for item in queued],
+            expected if method == "publish" else [],
+        )
+        await IndexSweeper(self.storage, self.bus)._sweep_once()
+        queued = await self.bus.queue_drain(queue, max_count=10)
+        self.assertEqual([item[1] for item in queued], expected)
 
     async def test_cancel_after_transition_does_not_rollback(self) -> None:
         """Cancellation after persistence must leave pending work."""
@@ -272,8 +300,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(asyncio.CancelledError):
                 await self.service.retry_document("owner", "kb", "doc")
-        saved = await self.storage.get_knowledge_document("owner", "kb", "doc")
-        self.assertEqual(saved.status, "pending")
+        await self._assert_pending()
 
     async def test_unsupported_backend_fails_closed(self) -> None:
         """Old custom backends do not fall back to an unsafe upsert."""
@@ -287,4 +314,4 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             )
         self.assertEqual(response.status_code, 503, response.text)
         saved = await self.storage.get_knowledge_document("owner", "kb", "doc")
-        self.assertEqual(saved.status, "error")
+        self.assertEqual(saved, self.doc)

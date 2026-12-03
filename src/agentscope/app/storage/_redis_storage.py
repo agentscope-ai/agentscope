@@ -2567,6 +2567,21 @@ class RedisStorage(StorageBase):
                 except _watch_error():
                     continue
 
+    async def _get_indexed_document(
+        self,
+        token: str,
+    ) -> KnowledgeDocumentRecord | None:
+        """Resolve a sweeper entry without splitting a namespaced owner."""
+        # Generated KB and document IDs contain no colons.
+        parts = token.rsplit(":", 2)
+        if len(parts) != 3:
+            return None
+        record = await self.get_knowledge_document(*parts)
+        if record is None and ":" in parts[0]:
+            # Older callers may have supplied a colon in the document ID.
+            return await self.get_knowledge_document(*token.split(":", 2))
+        return record
+
     async def list_knowledge_documents_with_expired_lease(
         self,
         now: datetime | None = None,
@@ -2588,16 +2603,9 @@ class RedisStorage(StorageBase):
         )
         records: list[KnowledgeDocumentRecord] = []
         for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
+            record = await self._get_indexed_document(token)
+            if record is None:
                 continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
             if record.status in terminal:
                 continue
             if record.processing_node is None:
@@ -2619,16 +2627,9 @@ class RedisStorage(StorageBase):
         )
         records: list[KnowledgeDocumentRecord] = []
         for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
+            record = await self._get_indexed_document(token)
+            if record is None:
                 continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
             if record.status != "pending":
                 continue
             if record.created_at < threshold:

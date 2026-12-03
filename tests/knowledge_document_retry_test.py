@@ -48,13 +48,23 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
             ),
         )
         for storage in self.stores:
-            await storage.upsert_knowledge_base("owner", kb)
-            await storage.upsert_knowledge_document("owner", self.doc)
+            await storage.upsert_knowledge_base(
+                "owner", kb.model_copy(deep=True)
+            )
+            await storage.upsert_knowledge_document(
+                "owner",
+                self.doc.model_copy(deep=True),
+            )
 
     async def test_concurrent_retry_has_one_winner(self) -> None:
         """Two retry requests must not both transition or change identity."""
         for storage in self.stores:
             with self.subTest(storage=type(storage).__name__):
+                before = await storage.get_knowledge_document(
+                    "owner",
+                    "kb",
+                    "doc",
+                )
                 results = await asyncio.gather(
                     *[
                         storage.retry_knowledge_document("owner", "kb", "doc")
@@ -67,21 +77,27 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
                     "kb",
                     "doc",
                 )
-                self.assertEqual(doc.status, "pending")
-                self.assertEqual(doc.data.blob_uri, self.doc.data.blob_uri)
-                self.assertEqual(doc.id, self.doc.id)
-                self.assertIsNone(doc.data.error)
-                self.assertEqual(doc.data.chunk_count, 0)
-                self.assertIsNone(doc.processing_node)
+                self.assertGreaterEqual(doc.updated_at, before.updated_at)
+                expected = before.model_copy(deep=True)
+                expected.updated_at = doc.updated_at
+                expected.status = "pending"
+                expected.data.error = None
+                expected.data.chunk_count = 0
+                self.assertEqual(doc, expected)
                 pending = await storage.list_knowledge_documents_pending_since(
                     datetime.now() + timedelta(minutes=10),
                 )
-                self.assertEqual([d.id for d in pending], ["doc"])
+                self.assertEqual(pending, [expected])
 
     async def test_wrong_owner_kb_and_deleted_are_unchanged(self) -> None:
         """A conditional write cannot expose or resurrect another record."""
         for storage in self.stores:
             with self.subTest(storage=type(storage).__name__):
+                before = await storage.get_knowledge_document(
+                    "owner",
+                    "kb",
+                    "doc",
+                )
                 self.assertFalse(
                     await storage.retry_knowledge_document(
                         "other",
@@ -95,6 +111,10 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
                         "other",
                         "doc",
                     ),
+                )
+                self.assertEqual(
+                    await storage.get_knowledge_document("owner", "kb", "doc"),
+                    before,
                 )
                 await storage.delete_knowledge_document("owner", "kb", "doc")
                 self.assertFalse(
@@ -146,5 +166,20 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
                         "kb",
                         "doc",
                     )
-                    self.assertEqual(current.status, state)
-                    self.assertEqual(current.processing_node, holder)
+                    self.assertEqual(current, doc)
+
+    async def test_redis_expired_leases_with_colons(self) -> None:
+        """Find namespaced owners and legacy custom document IDs."""
+        redis = self.stores[1]
+        expected = []
+        for owner, doc_id in (("team:alice", "doc"), ("owner", "old:doc")):
+            doc = self.doc.model_copy(deep=True)
+            doc.user_id = owner
+            doc.id = doc_id
+            doc.status = "parsing"
+            doc.processing_node = "worker"
+            doc.lease_expires_at = datetime.now() - timedelta(minutes=1)
+            await redis.upsert_knowledge_document(owner, doc)
+            expected.append(doc)
+        expired = await redis.list_knowledge_documents_with_expired_lease()
+        self.assertCountEqual(expired, expected)
