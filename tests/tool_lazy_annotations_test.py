@@ -317,28 +317,50 @@ class UnderscoreParametersTest(IsolatedAsyncioTestCase):
 class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
     """Keep tool parameter names that collide with BaseModel members."""
 
-    async def test_explicit_input_alias(self) -> None:
-        """Keep the public keyword accepted by an existing wrapper."""
+    async def test_schema_keyword_binds_to_aliased_parameter(self) -> None:
+        """Call a required parameter using the generated schema key."""
+
+        def read_dump(
+            model_dump: Annotated[str, Field(alias="payload")],
+        ) -> str:
+            return model_dump
+
+        tool = FunctionTool(read_dump)
+        (key,) = tool.input_schema["properties"]
+        result = await tool.call(**{key: "abc"})
+        self.assertEqual(result.content[0].text, "abc")
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"model_dump": {"type": "string"}},
+                "required": ["model_dump"],
+            },
+        )
+
+    async def test_schema_keyword_binds_despite_extra_kwargs(self) -> None:
+        """An extra keyword collector must not swallow the supplied value."""
 
         def capture(
             json: Annotated[str, Field(alias="payload")] = "",
             **kwargs: str,
         ) -> str:
-            return kwargs.get("payload", json)
+            return json
 
         tool = FunctionTool(capture)
+        (key,) = tool.input_schema["properties"]
+        result = await tool.call(**{key: "abc"})
+        self.assertEqual(result.content[0].text, "abc")
         self.assertEqual(
             tool.input_schema,
             {
                 "type": "object",
-                "properties": {"payload": {"type": "string", "default": ""}},
+                "properties": {"json": {"type": "string", "default": ""}},
             },
         )
-        result = await tool.call(payload="abc")
-        self.assertEqual(result.content[0].text, "abc")
 
     def test_validation_aliases_and_constraints(self) -> None:
-        """Expose flat input aliases or the original parameter name."""
+        """Keep callable parameter names and annotated constraints."""
 
         def inspect_dump(
             model_dump: Annotated[str, Field(min_length=1)],
@@ -360,14 +382,14 @@ class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
                 "type": "object",
                 "properties": {
                     "model_dump": {"type": "string", "minLength": 1},
-                    "payload": {"type": "string"},
-                    "spec": {"type": "string"},
+                    "json": {"type": "string"},
+                    "schema": {"type": "string"},
                     "model_validate": {"type": "string"},
                 },
                 "required": [
                     "model_dump",
-                    "payload",
-                    "spec",
+                    "json",
+                    "schema",
                     "model_validate",
                 ],
             },
