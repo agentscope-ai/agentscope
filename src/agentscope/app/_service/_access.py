@@ -389,8 +389,6 @@ class ResourceAccessService:
             resource_kind,
             resource_id,
         ):
-            if ref.resource_id != resource_id:
-                continue
             record = await self._get_owned(
                 resource_kind,
                 ref.owner_id,
@@ -432,8 +430,6 @@ class ResourceAccessService:
             ResourceKind.CREDENTIAL,
             credential_id,
         ):
-            if ref.resource_id != credential_id:
-                continue
             record = await self._storage.get_credential(
                 ref.owner_id,
                 ref.resource_id,
@@ -479,8 +475,6 @@ class ResourceAccessService:
             ResourceKind.AGENT,
             agent_id,
         ):
-            if ref.resource_id != agent_id:
-                continue
             record = await self._storage.get_agent(
                 ref.owner_id,
                 ref.resource_id,
@@ -509,8 +503,6 @@ class ResourceAccessService:
             ResourceKind.KNOWLEDGE_BASE,
             knowledge_base_id,
         ):
-            if ref.resource_id != knowledge_base_id:
-                continue
             record = await self._storage.get_knowledge_base(
                 ref.owner_id,
                 ref.resource_id,
@@ -553,8 +545,6 @@ class ResourceAccessService:
             return viewer_id, own
 
         for ref in await self._resolve_refs(viewer_id, kind, resource_id):
-            if ref.resource_id != resource_id:
-                continue
             record = await self._get_owned(
                 kind,
                 ref.owner_id,
@@ -633,13 +623,10 @@ class ResourceAccessService:
         if resolver is None:
             # Structural policies predating this hook may only implement
             # list_accessible without inheriting ResourceAccessPolicyBase.
-            refs = await self._policy.list_accessible(
-                viewer_id,
-                kind,
-                self._storage,
-            )
-        else:
-            refs = await resolver(viewer_id, kind, resource_id, self._storage)
+            refs = await self._list_refs(viewer_id, kind)
+            return [ref for ref in refs if ref.resource_id == resource_id]
+
+        refs = await resolver(viewer_id, kind, resource_id, self._storage)
         return [
             ref
             for ref in refs

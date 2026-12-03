@@ -5,6 +5,7 @@ from typing import cast
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from fastapi import HTTPException
+from pydantic import SecretStr
 from utils import AnyValue
 
 from agentscope.app.access import (
@@ -18,6 +19,7 @@ from agentscope.app._service import ResourceAccessService
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
+    AsyncSQLAlchemyStorage,
     CredentialRecord,
     EmbeddingModelConfig,
     KnowledgeBaseData,
@@ -25,6 +27,7 @@ from agentscope.app.storage import (
 )
 from agentscope.app.storage import StorageBase
 from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.credential import DashScopeCredential
 
 
 class _EditPolicy(ResourceAccessPolicyBase):
@@ -496,4 +499,213 @@ class ResourceAccessServiceTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             (ctx.exception.status_code, ctx.exception.detail),
             (404, "Credential 'missing' not found."),
+        )
+
+
+class _IndexedPolicy(ResourceAccessPolicyBase):
+    """Return direct lookup candidates only for the authorized viewer."""
+
+    def __init__(self, refs: list[ResourceRef]) -> None:
+        self.refs = refs
+        self.calls: list[tuple[str, ResourceKind, str, StorageBase]] = []
+
+    async def list_accessible(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        storage: StorageBase,
+    ) -> list[ResourceRef]:
+        """Fail if a direct lookup enumerates shares."""
+        raise AssertionError("By-ID reads must not enumerate shares")
+
+    async def resolve_accessible(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        resource_id: str,
+        storage: StorageBase,
+    ) -> list[ResourceRef]:
+        """Leave kind and ID filtering to the service under test."""
+        self.calls.append((viewer_id, kind, resource_id, storage))
+        return self.refs if viewer_id == "viewer" else []
+
+
+class ResourceResolutionTest(IsolatedAsyncioTestCase):
+    """Use SQLite records rather than mocked storage calls."""
+
+    async def asyncSetUp(self) -> None:
+        self.storage = await self.enterAsyncContext(
+            AsyncSQLAlchemyStorage("sqlite+aiosqlite:///:memory:"),
+        )
+        await self.storage.upsert_credential(
+            "owner",
+            DashScopeCredential(
+                id="key",
+                name="Shared",
+                api_key=SecretStr("fixture"),
+            ),
+        )
+        self.ref = ResourceRef(
+            kind=ResourceKind.CREDENTIAL,
+            owner_id="owner",
+            resource_id="key",
+        )
+
+    async def test_direct_runtime_read_and_masked_view(self) -> None:
+        """Unknown owners can be resolved without listing every share."""
+        access = ResourceAccessService(
+            self.storage,
+            _IndexedPolicy([self.ref]),
+        )
+        raw = await access.resolve_credential("viewer", "key")
+        self.assertEqual(raw.data["api_key"], "fixture")
+        view = await access.get_resource("viewer", "credential", "key")
+        self.assertEqual(
+            view.data,
+            {"type": raw.data["type"], "name": "Shared"},
+        )
+        self.assertFalse(view.editable)
+
+    async def test_lookup_is_scoped_to_viewer(self) -> None:
+        """The same ID must resolve only for the authorized viewer."""
+        policy = _IndexedPolicy([self.ref])
+        access = ResourceAccessService(self.storage, policy)
+        record = await access.resolve_credential("viewer", "key")
+        self.assertEqual((record.user_id, record.id), ("owner", "key"))
+        with self.assertRaises(HTTPException) as error:
+            await access.resolve_credential("other", "key")
+        self.assertEqual(error.exception.status_code, 404)
+        self.assertEqual(
+            policy.calls,
+            [
+                ("viewer", ResourceKind.CREDENTIAL, "key", self.storage),
+                ("other", ResourceKind.CREDENTIAL, "key", self.storage),
+            ],
+        )
+
+    async def test_owner_read_bypasses_policy(self) -> None:
+        """Owner access must not depend on policy enumeration."""
+        policy = _IndexedPolicy([])
+        access = ResourceAccessService(self.storage, policy)
+        self.assertEqual(
+            (await access.resolve_credential("owner", "key")).user_id,
+            "owner",
+        )
+        self.assertEqual(policy.calls, [])
+
+    async def test_wrong_kind_or_id_does_not_authorize(self) -> None:
+        """An unrelated policy ref must not expose another record."""
+        wrong_kind = self.ref.model_copy(update={"kind": ResourceKind.AGENT})
+        for requested_id, refs in (
+            ("key", [wrong_kind]),
+            ("other", [self.ref]),
+            ("key", []),
+        ):
+            with self.subTest(requested_id=requested_id, refs=refs):
+                access = ResourceAccessService(
+                    self.storage,
+                    _IndexedPolicy(refs),
+                )
+                with self.assertRaises(HTTPException) as error:
+                    await access.resolve_credential("viewer", requested_id)
+                self.assertEqual(error.exception.status_code, 404)
+
+    async def test_direct_knowledge_base_read(self) -> None:
+        """A shared knowledge base resolves without enumerating shares."""
+        record = KnowledgeBaseRecord(
+            id="kb",
+            user_id="owner",
+            data=_make_kb_data("Shared"),
+        )
+        await self.storage.upsert_knowledge_base("owner", record)
+        ref = ResourceRef(
+            kind=ResourceKind.KNOWLEDGE_BASE,
+            owner_id="owner",
+            resource_id="kb",
+        )
+        policy = _IndexedPolicy([ref])
+        access = ResourceAccessService(self.storage, policy)
+        self.assertEqual(
+            await access.resolve_knowledge_base("viewer", "kb"),
+            await self.storage.get_knowledge_base("owner", "kb"),
+        )
+        self.assertEqual(
+            policy.calls,
+            [("viewer", ResourceKind.KNOWLEDGE_BASE, "kb", self.storage)],
+        )
+
+    async def test_stale_candidate_falls_through(self) -> None:
+        """A stale owner must not hide a later authorized candidate."""
+        access = ResourceAccessService(
+            self.storage,
+            _IndexedPolicy(
+                [
+                    self.ref.model_copy(update={"owner_id": "deleted"}),
+                    self.ref,
+                ],
+            ),
+        )
+        self.assertEqual(
+            (await access.resolve_credential("viewer", "key")).user_id,
+            "owner",
+        )
+
+    async def test_direct_resolution_preserves_edit_permission(self) -> None:
+        """READ remains insufficient for mutations through the new hook."""
+        access = ResourceAccessService(
+            self.storage,
+            _IndexedPolicy([self.ref]),
+        )
+        with self.assertRaises(HTTPException) as error:
+            await access.resolve_for_edit(
+                "viewer",
+                ResourceKind.CREDENTIAL,
+                "key",
+            )
+        self.assertEqual(error.exception.status_code, 403)
+        self.ref.permission = ResourcePermission.EDIT
+        owner, record = await access.resolve_for_edit(
+            "viewer",
+            ResourceKind.CREDENTIAL,
+            "key",
+        )
+        self.assertEqual((owner, record.id), ("owner", "key"))
+
+    async def test_default_policy_still_hides_shared_record(self) -> None:
+        """Existing deny-all policies remain owner isolated."""
+        access = ResourceAccessService(
+            self.storage,
+            DenyAllResourceAccessPolicy(),
+        )
+        with self.assertRaises(HTTPException) as error:
+            await access.resolve_credential("viewer", "key")
+        self.assertEqual(error.exception.status_code, 404)
+
+    async def test_direct_agent_read_still_hides_shared_team_workers(
+        self,
+    ) -> None:
+        """The direct hook must not bypass the team sharing restriction."""
+        agent = AgentRecord(
+            id="agent",
+            user_id="owner",
+            source="team",
+            data=_make_agent_data("Team"),
+        )
+        await self.storage.upsert_agent("owner", agent)
+        ref = ResourceRef(
+            kind=ResourceKind.AGENT,
+            owner_id="owner",
+            resource_id="agent",
+        )
+        access = ResourceAccessService(self.storage, _IndexedPolicy([ref]))
+        self.assertIsNone(await access.try_resolve_agent("viewer", "agent"))
+        self.assertEqual(
+            (await access.resolve_agent("owner", "agent")).source,
+            "team",
+        )
+        agent.source = "user"
+        await self.storage.upsert_agent("owner", agent)
+        self.assertEqual(
+            (await access.resolve_agent("viewer", "agent")).id,
+            "agent",
         )
