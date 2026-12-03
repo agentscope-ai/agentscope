@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import mcp.types
+from fastapi.routing import APIRoute
 
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.message import ToolResultState
@@ -28,12 +29,20 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         )
         result = await tool()
         self.assertEqual(result.state, ToolResultState.ERROR)
-        self.assertIn("Upgrade", result.content[0].text)
+        for step in ("_mcp_gateway_app.py", "restart", "image", "recreate"):
+            self.assertIn(step, result.content[0].text)
         request.assert_awaited_once_with(
             "POST",
             "/mcps/files/tools",
             params={"agent_id": "", "session_id": ""},
             body={"tool": "read?file", "arguments": {}},
+        )
+
+    async def test_legacy_path_round_trip(self) -> None:
+        """Path-safe punctuation must work on a pre-JSON gateway."""
+        await self._assert_round_trip(
+            ["search+filters", "read.file", "v2:read@!$&'()*,;=~"],
+            legacy=True,
         )
 
     async def test_raw_names_round_trip(self) -> None:
@@ -48,6 +57,13 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             ".",
             "..",
         ]
+        await self._assert_round_trip(names)
+
+    async def _assert_round_trip(
+        self,
+        names: list[str],
+        legacy: bool = False,
+    ) -> None:
         tools = [mcp.types.Tool(name=n, inputSchema={}) for n in names]
         sdk = AsyncMock()
         sdk.list_tools.return_value = mcp.types.ListToolsResult(tools=tools)
@@ -67,9 +83,20 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
                 mcp_config=HttpMCPConfig(url="https://example.com/mcp"),
             ),
         }
+        app = _build_app(state)
+        if legacy:
+            # Older gateways only expose GET on the tools collection.
+            route = next(
+                r
+                for r in app.routes
+                if isinstance(r, APIRoute)
+                and r.path == "/mcps/{name}/tools"
+                and "POST" in r.methods
+            )
+            app.router.routes.remove(route)
         http = await self.enterAsyncContext(
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=_build_app(state)),
+                transport=httpx.ASGITransport(app=app),
                 base_url="http://gateway",
             ),
         )

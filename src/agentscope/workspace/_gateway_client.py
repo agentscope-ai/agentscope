@@ -163,8 +163,9 @@ class GatewayMCPTool(ToolBase):
         name = self._tool.name
         path = f"/mcps/{self.mcp_name}/tools"
         payload: dict[str, Any] = {"arguments": kwargs}
-        # Keep simple names compatible with older sandbox images.
-        if name not in ("", ".", "..") and quote(name, safe=":") == name:
+        # RFC 3986 path-segment characters, excluding percent escapes.
+        encoded = quote(name, safe="!$&'()*+,;=:@")
+        if encoded == name and name not in ("", ".", ".."):
             path += "/" + name
         else:
             payload["tool"] = name
@@ -180,7 +181,12 @@ class GatewayMCPTool(ToolBase):
         if status >= 400:
             detail = _safe_detail(status, body)
             if status == 405 and "tool" in payload:
-                detail += ". Upgrade the sandbox gateway for JSON dispatch."
+                detail += (
+                    ". JSON tool dispatch requires a newer gateway. "
+                    "Replace the persisted _mcp_gateway_app.py with the "
+                    "host's copy and restart the gateway. For a bundled "
+                    "gateway, update the image and recreate the sandbox."
+                )
             return ToolChunk(
                 content=[{"type": "text", "text": detail}],
                 state=ToolResultState.ERROR,
