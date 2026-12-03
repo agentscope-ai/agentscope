@@ -591,6 +591,46 @@ class BashToolTest(IsolatedAsyncioTestCase):
         self.assertEqual(timeout_schema["minimum"], 1)
 
 
+    async def test_quoted_outside_target_not_auto_allowed(self) -> None:
+        """Quoting an outside target must not hide it from containment."""
+        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+            with self.subTest(mode=mode):
+                decision = await self.bash_tool.check_permissions(
+                    {
+                        "command": "cp '/tmp/agentscope-outside.txt' ./decoy.txt",
+                    },
+                    PermissionContext(mode=mode),
+                )
+                self.assertEqual(
+                    decision.behavior,
+                    PermissionBehavior.PASSTHROUGH,
+                )
+
+    async def test_dynamic_path_not_auto_allowed(self) -> None:
+        """A runtime-expanded argument cannot be treated as in-workspace."""
+        for command in (
+            'cp "$HOME/secret.txt" ./decoy.txt',
+            "cp $(pwd)/secret.txt ./decoy.txt",
+        ):
+            with self.subTest(command=command):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": command},
+                    PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+                )
+                self.assertNotEqual(
+                    decision.behavior,
+                    PermissionBehavior.ALLOW,
+                )
+
+    async def test_quoted_inside_target_still_auto_allowed(self) -> None:
+        """Quoted paths that stay in the workspace keep the fast path."""
+        decision = await self.bash_tool.check_permissions(
+            {"command": "cp 'inside.txt' ./copy.txt"},
+            PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+
 @unittest.skipIf(
     sys.platform == "win32",
     "Bash tool is not supported on Windows",

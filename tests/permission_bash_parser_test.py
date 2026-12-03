@@ -793,11 +793,11 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     async def test_quoted_paths(self) -> None:
         """Test file path extraction with quoted paths."""
         test_cases = [
-            ('rm "file with spaces.txt"', []),  # Quoted paths not extracted
-            ("rm 'file.txt'", []),  # Quoted paths not extracted
+            ('rm "file with spaces.txt"', [("rm", "file with spaces.txt")]),
+            ("rm 'file.txt'", [("rm", "file.txt")]),
             (
                 'mv "old file.txt" "new file.txt"',
-                [],  # Quoted paths not extracted
+                [("mv", "old file.txt"), ("mv", "new file.txt")],
             ),
         ]
         for cmd, expected in test_cases:
@@ -842,6 +842,46 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.parser = None
+
+
+    async def test_quoted_paths_are_extracted(self) -> None:
+        """Single, double, concatenated and ANSI-C quoting are paths too."""
+        cases = [
+            (
+                "cp '/tmp/outside.txt' ./a.txt",
+                [("cp", "/tmp/outside.txt"), ("cp", "./a.txt")],
+            ),
+            (
+                'cp "/tmp/outside.txt" ./a.txt',
+                [("cp", "/tmp/outside.txt"), ("cp", "./a.txt")],
+            ),
+            (
+                "cp /tmp/out'.txt' ./a.txt",
+                [("cp", "/tmp/out.txt"), ("cp", "./a.txt")],
+            ),
+            (
+                "rm '/tmp/victim.txt' ./decoy",
+                [("rm", "/tmp/victim.txt"), ("rm", "./decoy")],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+
+    async def test_dynamic_arguments_are_flagged(self) -> None:
+        """Expansions cannot be resolved at parse time."""
+        for command in (
+            'cp "$HOME/x" ./a',
+            "cp $(pwd)/x ./a",
+            "cp /tmp/x$RANDOM ./a",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(
+                    self.parser.has_indeterminate_file_paths(command),
+                )
 
 
 @unittest.skipIf(

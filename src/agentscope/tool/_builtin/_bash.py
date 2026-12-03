@@ -422,13 +422,19 @@ easier to review tool calls and give permission.
                 # actionable (or the command has no args) — in that case
                 # we fall through to PASSTHROUGH rather than blindly
                 # allowing.
-                if target_paths and all(
-                    self._path_in_allowed_working_path(
-                        path,
-                        context,
-                        base_dir=effective_cwd,
+                if (
+                    target_paths
+                    and not self._bash_parser.has_indeterminate_file_paths(
+                        command,
                     )
-                    for path in target_paths
+                    and all(
+                        self._path_in_allowed_working_path(
+                            path,
+                            context,
+                            base_dir=effective_cwd,
+                        )
+                        for path in target_paths
+                    )
                 ):
                     return PermissionDecision(
                         behavior=PermissionBehavior.ALLOW,

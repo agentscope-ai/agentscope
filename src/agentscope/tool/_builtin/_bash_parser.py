@@ -153,6 +153,68 @@ _LITERAL_SHELL_TEXT = re.compile(
 )
 
 
+# Shell argument nodes that can name a path. Quoting changes the node type
+# (``string``/``raw_string``), and adjacent pieces become ``concatenation``,
+# so extracting only ``word`` silently drops quoted targets.
+_PATH_ARG_NODE_TYPES = frozenset(
+    {"word", "string", "raw_string", "ansi_c_string", "concatenation"},
+)
+# Values that cannot be resolved while parsing: expansion, substitution,
+# process substitution and arithmetic. They must fail closed downstream.
+_DYNAMIC_NODE_TYPES = frozenset(
+    {
+        "simple_expansion",
+        "expansion",
+        "command_substitution",
+        "process_substitution",
+        "arithmetic_expansion",
+    },
+)
+
+
+def _shell_path_value(node: Node) -> tuple[str | None, bool]:
+    """Decode a shell argument node into a path candidate.
+
+    Returns ``(value, indeterminate)``. ``indeterminate`` is true when the
+    value depends on runtime expansion, so callers must not treat it as a
+    literal path.
+    """
+    node_type = node.type
+    text = node.text.decode("utf8")
+
+    if node_type == "word":
+        if "$" in text or "`" in text:
+            return None, True
+        return text, False
+    if node_type == "raw_string":
+        return text[1:-1], False
+    if node_type == "string":
+        dynamic = any(child.type in _DYNAMIC_NODE_TYPES for child in node.children)
+        inner = text[1:-1]
+        if dynamic or "\\" in inner:
+            return None, True
+        return inner, False
+    if node_type == "ansi_c_string":
+        inner = text[2:-1]
+        if "\\" in inner:
+            return None, True
+        return inner, False
+    if node_type == "concatenation":
+        parts: list[str] = []
+        indeterminate = False
+        for child in node.children:
+            value, child_indeterminate = _shell_path_value(child)
+            if child_indeterminate:
+                indeterminate = True
+                continue
+            if value is not None:
+                parts.append(value)
+        if indeterminate:
+            return None, True
+        return "".join(parts), False
+    return None, True
+
+
 class BashCommandParser:
     """Parse Bash commands using tree-sitter for accurate syntax analysis."""
 
@@ -336,7 +398,7 @@ class BashCommandParser:
             root = tree.root_node
 
             # Extract paths from commands
-            self._extract_paths_from_node(root, paths)
+            self._extract_paths_from_node(root, paths, [False])
 
         except Exception:
             # Fallback to simple token-based extraction
@@ -344,10 +406,31 @@ class BashCommandParser:
 
         return paths
 
+    def has_indeterminate_file_paths(self, command: str) -> bool:
+        """Whether a filesystem argument depends on runtime expansion.
+
+        Quoted and concatenated literals can be checked normally, but values
+        such as ``$HOME/x`` or ``$(pwd)/x`` cannot be resolved at parse time.
+        Returning true tells the permission layer to fail closed instead of
+        treating them as in-workspace paths.
+        """
+        indeterminate = [False]
+        try:
+            tree = self.parser.parse(bytes(command, "utf8"))
+            self._extract_paths_from_node(
+                tree.root_node,
+                [],
+                indeterminate,
+            )
+        except Exception:
+            return False
+        return indeterminate[0]
+
     def _extract_paths_from_node(
         self,
         node: Node,
         paths: List[Tuple[str, str]],
+        indeterminate: List[bool],
     ) -> None:
         """Recursively extract file paths from AST nodes.
 
@@ -361,9 +444,13 @@ class BashCommandParser:
         if node.type == "file_redirect":
             # Extract the target file
             for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    paths.append(("redirect", path.strip("'\"")))
+                if child.type not in _PATH_ARG_NODE_TYPES:
+                    continue
+                path, dynamic = _shell_path_value(child)
+                if dynamic:
+                    indeterminate[0] = True
+                elif path is not None:
+                    paths.append(("redirect", path))
         # Check for commands
         if node.type == "command":
             # Extract command name and arguments
@@ -373,9 +460,20 @@ class BashCommandParser:
             for child in node.children:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
-                elif child.type == "word" and cmd_name:
-                    arg = child.text.decode("utf8")
-                    args.append(arg.strip("'\""))
+                elif cmd_name and (
+                    child.type == "word"
+                    or (
+                        child.type in _PATH_ARG_NODE_TYPES
+                        # sed's first positional argument is its script, so
+                        # quoted scripts must not become path candidates.
+                        and cmd_name != "sed"
+                    )
+                ):
+                    arg, dynamic = _shell_path_value(child)
+                    if dynamic:
+                        indeterminate[0] = True
+                    elif arg is not None:
+                        args.append(arg)
 
             # Check if this is a file-manipulating command
             if cmd_name in [
@@ -398,7 +496,7 @@ class BashCommandParser:
 
         # Recursively process children
         for child in node.children:
-            self._extract_paths_from_node(child, paths)
+            self._extract_paths_from_node(child, paths, indeterminate)
 
     def _extract_paths_fallback(
         self,
