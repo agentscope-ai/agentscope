@@ -66,45 +66,19 @@ After that, you can set the API endpoint `http://localhost:8000` in the Web UI a
 
 ## Changing a knowledge base's chunker
 
-During a rolling upgrade, keep `enable_chunker_updates` at its default
-of `False`. An upgraded API returns HTTP 409 for a PATCH that changes an
-existing knowledge base's chunker while this flag is disabled.
+During a rolling upgrade, leave `enable_chunker_updates` at its default of `False`.
+Hold knowledge-base DELETE requests and route all other writes, including renames and description edits,
+to upgraded APIs. Once in-flight writes on older instances finish, route DELETE requests to the upgraded APIs.
 
-Switch API traffic for each knowledge base in the following order.
+Register the target chunker on upgraded workers and use storage that supports fenced reindex leases
+and status updates. Then set `enable_chunker_updates=True` on the upgraded APIs.
 
-1. Hold knowledge-base DELETE requests and route all other writes to the
-   upgraded API instances. Include name and description edits, chunker changes,
-   uploads, retries, and document deletions.
-2. Let in-flight writes on older API instances finish, then route knowledge-base
-   DELETE requests to the upgraded instances. This ordering applies even with
-   chunker updates disabled. An older API handling a rename or description edit
-   can overwrite the deletion marker after the vector collection has been removed.
-3. To enable chunker changes, start an upgraded index worker with the target
-   chunker registered and a storage backend that supports fenced reindex leases
-   and status updates. Then set `enable_chunker_updates=True` on the upgraded API.
+Reindexing replaces each document in place. Searches and chunk listings may temporarily return
+partial or empty results for that document. If indexing fails, a retry uses the retained source file.
 
-Reindexing replaces each document in its existing collection under the same
-document ID. File parsing, chunking, and the built-in embedding step finish
-before the worker deletes old chunks. A failure during preparation leaves
-the previous chunks searchable. A custom `insert_document()` hook runs in
-the replacement window and can perform its own embedding there.
-
-Once replacement starts, searches and chunk browsing may return no chunks
-or a partial result for that document. An `error` status records a failed
-attempt. The stored chunk count describes the last successful write.
-The source file is retained, and retry clears the document's current vectors
-before writing the complete result again.
-
-When a MongoDB store hook supplies custom keys and leaves gaps in chunk
-indices, the worker invokes the store hook again with the final positions.
-The hook must accept those retained chunks so subsequent SDK upserts can
-address the same records.
-
-During rollback, disable chunker changes first and let upgraded workers drain
-protected tasks. Complete any interrupted knowledge-base deletions on the
-upgraded API before routing writes back to older instances. Keep uploads
-for changed knowledge bases on instances with
-their configured chunkers registered.
+To roll back, disable chunker updates, let upgraded workers drain protected tasks, and finish interrupted
+knowledge-base deletions on the upgraded APIs before routing writes back. Keep uploads for changed
+knowledge bases on instances with their configured chunker registered.
 
 ## What Next
 
