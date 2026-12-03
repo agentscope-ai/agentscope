@@ -9,6 +9,7 @@ and bypass-immune safety checks.
 import functools
 import ntpath
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ from agentscope.tool import (
     Bash,
     Write,
     Edit,
+    LocalBackend,
     ToolBase,
 )
 
@@ -670,12 +672,14 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = None
 
 
-class WindowsNameMatchingTest(unittest.TestCase):
+class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
     """Exercise Windows comparisons independently of the host filesystem."""
 
-    def test_unresolved_names(self) -> None:
+    async def test_unresolved_names(self) -> None:
         """Preserve literal names and skip Windows aliases for POSIX."""
+        backend = LocalBackend()
         tool = Write(
+            backend=backend,
             dangerous_files=["report.txt"],
             dangerous_directories=["private", "archive "],
         )
@@ -687,7 +691,7 @@ class WindowsNameMatchingTest(unittest.TestCase):
             host.path.expanduser.side_effect = lambda path: path
             host.path.realpath.side_effect = lambda path: path
             host.path.basename.side_effect = ntpath.basename
-            for backend, path, expected in (
+            for os_name, path, protected in (
                 ("nt", r"C:\work\report.txt.", True),
                 ("nt", r"C:\work\private.\notes.txt", True),
                 ("nt", r"C:\work\private \notes.txt", False),
@@ -698,12 +702,21 @@ class WindowsNameMatchingTest(unittest.TestCase):
                 ("posix", r"C:\work\report.txt:metadata", False),
                 ("posix", r"C:\work\report.txt", True),
             ):
-                with self.subTest(backend=backend, path=path):
-                    with patch.object(tool._backend, "os_name", backend):
-                        self.assertEqual(
-                            tool._is_dangerous_path(path),
-                            expected,
-                        )
+                with self.subTest(backend=os_name, path=path):
+                    backend.os_name = os_name
+                    decision = await tool.check_permissions(
+                        {"file_path": path},
+                        PermissionContext(),
+                    )
+                    expected = (
+                        (PermissionBehavior.ASK, True)
+                        if protected
+                        else (PermissionBehavior.PASSTHROUGH, False)
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        expected,
+                    )
 
 
 @unittest.skipUnless(
@@ -716,9 +729,8 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up a working directory without the dangerous files."""
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.tmp = directory.name
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
         self.context = PermissionContext(
             mode=PermissionMode.ACCEPT_EDITS,
             working_directories={
