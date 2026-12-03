@@ -7,7 +7,7 @@ from fastapi import HTTPException, status
 from ._access import ResourceAccessService
 from ..storage import ChatModelConfig, RealtimeModelConfig
 from ...credential import CredentialBase, CredentialFactory
-from ...model import ChatModelBase
+from ...model import ChatModelBase, ModelCard
 from ...realtime import RealtimeModelBase
 from ..._logging import logger
 
@@ -42,7 +42,7 @@ def _resolve_chat_model_class(
 def _find_model_card(
     model_cls: Type[ChatModelBase],
     model: str,
-):
+) -> ModelCard | None:
     """Return the model card for ``model``, or ``None`` when unknown.
 
     A failed lookup degrades to no card instead of raising, so callers
@@ -65,7 +65,7 @@ def _find_model_card(
         return None
 
 
-def _card_parameter_defaults(card) -> dict:
+def _card_parameter_defaults(card: ModelCard | None) -> dict:
     """Extract the ``parameters_overrides`` defaults of a model card."""
     if card is None:
         return {}
@@ -127,7 +127,10 @@ async def validate_chat_model_config(
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid chat model parameters for model {config.model!r}.",
+            detail=(
+                f"Invalid chat model parameters for model "
+                f"{config.model!r}."
+            ),
         ) from exc
 
 
