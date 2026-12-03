@@ -909,6 +909,122 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ModelDisconnectedError):
                 await pending
 
+    async def test_reconnect_waits_for_previous_reader(self) -> None:
+        """A slow transport close must finish before the next startup."""
+        old, new = _FakeWebSocket(), _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        closing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_close() -> None:
+            closing.set()
+            await release.wait()
+            await _FakeWebSocket.close(old)
+
+        with (
+            patch("websockets.connect", AsyncMock(side_effect=[old, new])),
+            patch.object(old, "close", slow_close),
+        ):
+            await model.connect("First.")
+            reader = model._reader
+            assert reader is not None
+            shutdown = asyncio.create_task(model.close())
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            reconnect = asyncio.create_task(model.connect("Second."))
+            try:
+                await asyncio.sleep(0)
+                sent_during_close = list(new.sent)
+            finally:
+                release.set()
+                await asyncio.wait_for(
+                    asyncio.gather(shutdown, reconnect),
+                    timeout=1,
+                )
+
+        self.assertEqual(
+            (sent_during_close, reader.done(), model._closed.is_set()),
+            ([], True, False),
+        )
+        self.assertEqual(
+            await asyncio.wait_for(anext(model.events()), timeout=1),
+            SessionStartedEvent(session_id="live_1"),
+        )
+
+    async def test_queued_commands_cannot_cross_sessions(self) -> None:
+        """Reject commands from the old session and the disconnected gap."""
+        old, new = _FakeWebSocket(), _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        with patch("websockets.connect", AsyncMock(side_effect=[old, new])):
+            await model.connect("First.")
+            async with model._send_lock:
+                queued = asyncio.create_task(model.push_audio(bytes(2)))
+                await asyncio.sleep(0)
+                await model._abort()
+                late = asyncio.create_task(
+                    model.send_delegation_result("old", "Old result."),
+                )
+                await asyncio.sleep(0)
+                disconnected = late.done()
+                reconnect = asyncio.create_task(model.connect("Second."))
+                await asyncio.sleep(0)
+
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    queued,
+                    late,
+                    reconnect,
+                    return_exceptions=True,
+                ),
+                timeout=1,
+            )
+        self.assertEqual(
+            (
+                disconnected,
+                [type(result) for result in results],
+                [frame["type"] for frame in new.sent],
+            ),
+            (
+                True,
+                [ModelDisconnectedError, ModelDisconnectedError, type(None)],
+                ["session.start"],
+            ),
+        )
+
+    async def test_split_result_stays_on_original_socket(self) -> None:
+        """A reconnect during the first chunk must not receive the rest."""
+        old, new = _FakeWebSocket(), _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        sent = asyncio.Event()
+        release = asyncio.Event()
+
+        async def held_send(raw: str) -> None:
+            await _FakeWebSocket.send(old, raw)
+            sent.set()
+            await release.wait()
+
+        with patch("websockets.connect", AsyncMock(side_effect=[old, new])):
+            await model.connect("First.")
+            with patch.object(old, "send", held_send):
+                sending = asyncio.create_task(
+                    model.send_delegation_result("old", "x" * 500),
+                )
+                await asyncio.wait_for(sent.wait(), timeout=1)
+                await model._abort()
+                reconnect = asyncio.create_task(model.connect("Second."))
+                await asyncio.sleep(0)
+                release.set()
+                await asyncio.wait_for(reconnect, timeout=1)
+                with self.assertRaises(ModelDisconnectedError):
+                    await sending
+
+        self.assertEqual(
+            [frame["type"] for frame in new.sent],
+            ["session.start"],
+        )
+
 
 class RealtimeAgentLiveTest(unittest.IsolatedAsyncioTestCase):
     """Minimal projection of overlapping Live transcript and audio."""

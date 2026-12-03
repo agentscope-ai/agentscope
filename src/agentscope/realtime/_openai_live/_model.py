@@ -110,6 +110,7 @@ class OpenAILiveModel(RealtimeModelBase):
         self._reader: asyncio.Task | None = None
         self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
         self._send_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._started: asyncio.Future[str] | None = None
         self._closed = asyncio.Event()
         self._session_id = ""
@@ -166,7 +167,8 @@ class OpenAILiveModel(RealtimeModelBase):
         self._closing = False
         self._usage_seconds = 0.0
         self._context_usage_ratio = None
-        self._started = asyncio.get_running_loop().create_future()
+        started = asyncio.get_running_loop().create_future()
+        self._started = started
 
         credential: OpenAICredential = self.credential  # type: ignore
         base_url = (credential.base_url or _OPENAI_BASE_URL).rstrip("/")
@@ -195,34 +197,37 @@ class OpenAILiveModel(RealtimeModelBase):
                 await self._send(
                     self._session_start(instructions),
                 )
-                await asyncio.shield(self._started)
+                await asyncio.shield(started)
         except (Exception, asyncio.CancelledError):
-            await self._abort()
+            async with self._close_lock:
+                if self._started is started:
+                    await self._abort()
             raise
 
     async def close(self) -> None:
         """Gracefully finalize usage, then release the WebSocket."""
-        if self._ws is None and self._reader is None:
-            return
-        self._closing = True
-        try:
-            if (
-                self._ws is not None
-                and self._session_id
-                and not self._finalized
-            ):
-                try:
+        # A detached reader can still update the queue and startup future.
+        async with self._close_lock:
+            if self._ws is None and self._reader is None:
+                return
+            self._closing = True
+            try:
+                if (
+                    self._ws is not None
+                    and self._session_id
+                    and not self._finalized
+                ):
                     await self._send({"type": "session.close"})
                     await asyncio.wait_for(
                         self._closed.wait(),
                         timeout=self.parameters.close_timeout_s,
                     )
-                except (asyncio.TimeoutError, ModelDisconnectedError):
-                    logger.warning(
-                        "OpenAILiveModel: session close was not finalized",
-                    )
-        finally:
-            await self._abort()
+            except (asyncio.TimeoutError, ModelDisconnectedError):
+                logger.warning(
+                    "OpenAILiveModel: session close was not finalized",
+                )
+            finally:
+                await self._abort()
 
     async def events(self) -> AsyncIterator[me.ModelEvent]:
         """Yield normalized Live events until the connection ends."""
@@ -321,7 +326,10 @@ class OpenAILiveModel(RealtimeModelBase):
             raise ValueError("A GPT-Live delegation id is required.")
         if not content.strip():
             raise ValueError("A GPT-Live delegation result is required.")
+        ws = self._ws
         for chunk in self._commentary_chunks(content):
+            if self._ws is not ws:
+                raise ModelDisconnectedError("GPT-Live connection changed.")
             await self._send(
                 {
                     "type": "session.commentary.append",
@@ -376,11 +384,15 @@ class OpenAILiveModel(RealtimeModelBase):
         """Send one ordered JSON command."""
         from websockets.exceptions import ConnectionClosed
 
+        ws = self._ws
+        if ws is None:
+            raise ModelDisconnectedError("GPT-Live is not connected.")
         try:
             async with self._send_lock:
-                ws = self._ws
-                if ws is None:
-                    raise ModelDisconnectedError("GPT-Live is not connected.")
+                if self._ws is not ws:
+                    raise ModelDisconnectedError(
+                        "GPT-Live connection changed.",
+                    )
                 await ws.send(
                     json.dumps(payload, ensure_ascii=False),
                 )
