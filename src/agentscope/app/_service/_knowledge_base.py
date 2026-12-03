@@ -54,6 +54,7 @@ from ._access import (
     ResourceAccessService,
 )
 from ._knowledge_reindex import (
+    finish_write,
     resume_knowledge_base_reindex,
     supports_rebuilds,
     supports_reindex_leases,
@@ -1216,10 +1217,12 @@ class KnowledgeBaseService:
                 knowledge_base_id,
             ),
         ):
-            await self._delete_document_locked(
-                owner_id,
-                knowledge_base_id,
-                document_id,
+            await finish_write(
+                self._delete_document_locked(
+                    owner_id,
+                    knowledge_base_id,
+                    document_id,
+                ),
             )
 
     async def _delete_document_locked(

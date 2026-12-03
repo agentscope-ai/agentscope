@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """Resumable dispatch of a persisted knowledge-base reindex batch."""
 
+import asyncio
+import contextlib
 import inspect
+from collections.abc import Coroutine
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .._bus_ops import enqueue_index_tasks
 from ..message_bus import MessageBusKeys
@@ -15,6 +18,26 @@ if TYPE_CHECKING:
         KnowledgeDocumentRecord,
         StorageBase,
     )
+
+
+_WriteResult = TypeVar("_WriteResult")
+
+
+async def finish_write(
+    operation: Coroutine[Any, Any, _WriteResult],
+) -> _WriteResult:
+    """Keep the mutation lock until a dispatched backend write finishes."""
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Cancelling the waiter cannot stop a thread or retract an RPC.
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 def status_update_keywords(storage: "StorageBase") -> set[str]:

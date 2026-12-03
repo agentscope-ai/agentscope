@@ -250,6 +250,17 @@ class MongoDBStore(VectorStoreBase):
     # Data operations
     # ------------------------------------------------------------------
 
+    def record_id(self, document_id: str, chunk: Chunk) -> Any:
+        """Return the BSON upsert key for a chunk without performing I/O.
+
+        Use this method in custom inserts that choose their own keys.
+        Given the original chunk, it must reproduce the stored key. Given
+        the renumbered chunk, it must return the key for future SDK writes.
+        If the original key cannot be reproduced, compaction fails before
+        modifying the stored rows.
+        """
+        return f"{document_id}_{chunk.chunk_index}"
+
     async def insert(
         self,
         collection: str,
@@ -275,19 +286,16 @@ class MongoDBStore(VectorStoreBase):
         from pymongo import ReplaceOne
 
         col = self._col(collection)
-        operations = [
-            ReplaceOne(
-                {"_id": f"{record.document_id}_{record.chunk.chunk_index}"},
-                {
-                    "_id": f"{record.document_id}_{record.chunk.chunk_index}",
-                    "document_id": record.document_id,
-                    "vector": record.vector,
-                    "chunk": record.chunk.model_dump(mode="json"),
-                },
-                upsert=True,
-            )
-            for record in records
-        ]
+        operations = []
+        for record in records:
+            key = self.record_id(record.document_id, record.chunk)
+            row = {
+                "_id": key,
+                "document_id": record.document_id,
+                "vector": record.vector,
+                "chunk": record.chunk.model_dump(mode="json"),
+            }
+            operations.append(ReplaceOne({"_id": key}, row, upsert=True))
         await col.bulk_write(operations, ordered=False)
 
     async def finalize_document_upload(
@@ -318,8 +326,9 @@ class MongoDBStore(VectorStoreBase):
             for index, (old, key) in enumerate(positions)
             if old != index
         ]
-        if moved and any(
-            key != f"{document_id}_{old}" for old, key in positions
+        if moved and (
+            type(self).record_id is not MongoDBStore.record_id
+            or any(key != f"{document_id}_{old}" for old, key in positions)
         ):
             await self._rewrite_custom_keys(collection, query, total)
             return total
@@ -350,8 +359,8 @@ class MongoDBStore(VectorStoreBase):
         query: dict,
         total: int,
     ) -> None:
-        """Let the hook key the retained rows exactly as an SDK edit would."""
-        from bson.binary import Binary
+        """Rekey raw BSON rows after checking the entire move for conflicts."""
+        from bson import BSON
         from pymongo import ReplaceOne
 
         col = self._col(collection)
@@ -359,46 +368,59 @@ class MongoDBStore(VectorStoreBase):
             row async for row in col.find(query).sort("chunk.chunk_index", 1)
         ]
         if len(rows) != total:
-            raise RuntimeError("Replacement rows changed during publication.")
-        for index, row in enumerate(rows):
-            row["chunk"].update(chunk_index=index, total_chunks=total)
+            raise RuntimeError("Uploaded rows changed during compaction.")
 
-        # A new key can be another survivor's old key. Keep all first-pass
-        # payloads and vectors before clearing and reinserting the document.
-        records = []
-        for row in rows:
-            vector = row["vector"]
-            if isinstance(vector, Binary):
-                vector = vector.as_vector().data
-            record = VectorRecord(
-                document_id=row["document_id"],
-                chunk=row["chunk"],
-                vector=vector,
+        def encoded(key: Any) -> bytes:
+            # BSON preserves the field order of compound document keys.
+            return BSON.encode({"_id": key}, codec_options=col.codec_options)
+
+        old_ids = {encoded(row["_id"]): row["_id"] for row in rows}
+        new_ids = {}
+        updates = []
+        for index, row in enumerate(rows):
+            chunk = row["chunk"]
+            key = row["_id"]
+            if index != chunk["chunk_index"]:
+                old = Chunk.model_validate(chunk)
+                original_key = self.record_id(row["document_id"], old)
+                if encoded(original_key) != encoded(key):
+                    raise ValueError(
+                        "Override MongoDBStore.record_id to match the "
+                        "custom insert key before renumbering chunks.",
+                    )
+                new = old.model_copy(
+                    update={"chunk_index": index, "total_chunks": total},
+                )
+                key = self.record_id(row["document_id"], new)
+            new_ids[encoded(key)] = key
+            if (chunk["chunk_index"], chunk["total_chunks"]) != (index, total):
+                row["_id"] = key
+                chunk.update(chunk_index=index, total_chunks=total)
+                updates.append(
+                    ReplaceOne(
+                        {**query, "_id": key},
+                        row,
+                        upsert=True,
+                    ),
+                )
+
+        if len(new_ids) != total:
+            raise ValueError("Compaction would produce duplicate MongoDB IDs.")
+        fresh = [new_ids[k] for k in new_ids.keys() - old_ids.keys()]
+        for start in range(0, len(fresh), 256):
+            batch = fresh[start : start + 256]
+            if await col.count_documents({"_id": {"$in": batch}}):
+                raise ValueError("A target MongoDB ID is outside this upload.")
+
+        # Targets may overlap other survivors' old IDs. Write from the
+        # snapshot, then delete only IDs absent from the final layout.
+        for start in range(0, len(updates), 256):
+            await col.bulk_write(updates[start : start + 256], ordered=True)
+        obsolete = [old_ids[k] for k in old_ids.keys() - new_ids.keys()]
+        for start in range(0, len(obsolete), 256):
+            await col.delete_many(
+                {**query, "_id": {"$in": obsolete[start : start + 256]}},
             )
-            records.append(record.model_copy(deep=True))
-        await col.delete_many(query)
-        await self.insert(collection, records)
-        cursor = col.find(query, {"chunk.chunk_index": 1})
-        keyed = [
-            (row["chunk"]["chunk_index"], row["_id"])
-            async for row in cursor.sort("chunk.chunk_index", 1)
-        ]
-        if len(keyed) != total or any(
-            index != position for position, (index, _) in enumerate(keyed)
-        ):
-            raise ValueError(
-                "The MongoDB insert hook must upsert every retained chunk "
-                "at its published index.",
-            )
-        # Keep the keys from the replay, but publish the first-pass data so
-        # hook transformations are applied only once to the stored contents.
-        for start in range(0, total, 256):
-            updates = []
-            for index, row_id in keyed[start : start + 256]:
-                row = rows[index]
-                row["_id"] = row_id
-                updates.append(ReplaceOne({**query, "_id": row_id}, row))
-            await col.bulk_write(updates, ordered=True)
 
     async def delete(
         self,

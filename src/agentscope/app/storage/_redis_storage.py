@@ -2304,16 +2304,7 @@ class RedisStorage(StorageBase):
                 ``True`` if the record existed and was deleted,
                 ``False`` if not found.
         """
-        # Cascade: drop every document record so the sweeper does not
-        # later try to redispatch leases for a KB that no longer exists.
         index = self._document_index_key(user_id, knowledge_base_id)
-        for document_id in await self._client.smembers(index):
-            await self.delete_knowledge_document(
-                user_id,
-                knowledge_base_id,
-                _index_member(document_id),
-            )
-
         key = self._key(
             self.key_config.knowledge_base,
             user_id=user_id,
@@ -2324,6 +2315,13 @@ class RedisStorage(StorageBase):
             user_id=user_id,
         )
         async with self._client.pipeline(transaction=True) as pipe:
+            # An interrupted cascade must retain either the documents or
+            # the complete receipt used to retry source file cleanup.
+            await pipe.watch(index)
+            document_ids = [
+                _index_member(member) for member in await pipe.smembers(index)
+            ]
+            pipe.multi()
             receipt = self._cleanup_for_delete(user_id, knowledge_base_id)
             if receipt:
                 pipe.eval(
@@ -2336,16 +2334,30 @@ class RedisStorage(StorageBase):
                 )
             else:
                 pipe.delete(key)
-            pipe.delete(
-                f"{key}:dispatch",
-            )
+            for start in range(0, len(document_ids), 256):
+                batch = document_ids[start : start + 256]
+                pipe.delete(
+                    *[
+                        self._document_key(user_id, knowledge_base_id, doc)
+                        for doc in batch
+                    ],
+                )
+                pipe.srem(
+                    self.key_config.knowledge_document_global_index,
+                    *[
+                        self._document_global_token(
+                            user_id,
+                            knowledge_base_id,
+                            doc,
+                        )
+                        for doc in batch
+                    ],
+                )
+            pipe.delete(index, f"{key}:dispatch")
             pipe.zrem(self.key_config.knowledge_base_expiry_index, key)
+            pipe.srem(index_key, knowledge_base_id)
+            pipe.srem(self.key_config.knowledge_base_reindex_index, key)
             deleted = (await pipe.execute())[0]
-        await self._client.srem(index_key, knowledge_base_id)
-        await self._client.srem(
-            self.key_config.knowledge_base_reindex_index,
-            key,
-        )
         return deleted > 0
 
     async def get_knowledge_cleanup(

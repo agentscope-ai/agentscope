@@ -1507,6 +1507,54 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 ([f"{doc.id}-0"], [(0, "new")]),
             )
 
+    async def test_mongo_odd_chunk_hook_runs_once_per_write(self) -> None:
+        """A positional key can move without filtering the survivor again."""
+
+        class OddChunks(_FixedKeyMongoStore):
+            """Only write odd-numbered input chunks."""
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                await super().insert(
+                    collection,
+                    [r for r in records if r.chunk.chunk_index % 2],
+                )
+
+        store = self._mongo_store(OddChunks)
+        owner, kb = self._kb_key
+        await self._configure_chunk_size(2)
+        doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        for attempt, expected in enumerate(
+            (["ijklmnop"], ["efgh", "mnop"]),
+            1,
+        ):
+            if attempt == 2:
+                await self._configure_chunk_size(1)
+            await worker.process(*key)
+            row = await self._storage.get_knowledge_document(*key)
+            page, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (
+                    store.writes,
+                    row.status,
+                    row.data.chunk_count,
+                    total,
+                    [(c.chunk_index, c.content.text) for c in page],
+                ),
+                (
+                    attempt,
+                    "ready",
+                    len(expected),
+                    len(expected),
+                    list(enumerate(expected)),
+                ),
+            )
+
     async def test_mongo_store_hook_compacts_upload_and_rebuild(self) -> None:
         """Keep the last input using only the store's insert hook."""
         await self._check_store_insert_hook(self._mongo_store())
@@ -1799,6 +1847,46 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (False, None),
         )
 
+    async def test_redis_cascade_failure_preserves_blob_manifest(self) -> None:
+        """A failed KB delete can retry cleanup of every uploaded file."""
+        owner, kb = self._kb_key
+        docs = [
+            await self._upload_text(kb, name, b"original")
+            for name in ("one.txt", "two.txt")
+        ]
+        manager = CollectionPerKbManager(
+            self._storage,
+            self._manager._vector_store,
+        )
+        pipeline_type = type(self._redis.pipeline())
+        execute = pipeline_type.execute
+
+        async def fail_commit(pipe: Any) -> Any:
+            if any(
+                args[0] == "EVAL"
+                and args[2] == 2
+                and args[4].endswith(":cleanup")
+                for args, _ in pipe.command_stack
+            ):
+                raise OSError("cascade interrupted")
+            return await execute(pipe)
+
+        with patch.object(self._service, "_manager", manager):
+            with patch.object(pipeline_type, "execute", fail_commit):
+                with self.assertRaisesRegex(OSError, "cascade interrupted"):
+                    await self._service.delete_knowledge_base(owner, kb)
+            remaining = await self._storage.list_knowledge_documents(owner, kb)
+            await self._service.delete_knowledge_base(owner, kb)
+        blobs = self._service._blob_store
+        self.assertEqual(
+            (
+                {row.id for row in remaining},
+                [await blobs.exists(doc.data.blob_uri) for doc in docs],
+                await self._storage.get_knowledge_cleanup(owner, kb),
+            ),
+            ({doc.id for doc in docs}, [False, False], None),
+        )
+
     async def test_retry_blob_cleanup_after_rebuild(self) -> None:
         """Resume blob cleanup in a fresh service after a partial deletion."""
         await self._publish_two_chunks()
@@ -1849,6 +1937,58 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         store = MongoDBStore("mongodb://mock", "test-db")
         store._client = _FakeMongoClient("test-db")
         await self._check_partial_upload(store)
+
+    @skipUnless(find_spec("zvec"), "zvec is required")
+    async def test_cancelled_document_delete_finishes_before_rebuild(
+        self,
+    ) -> None:
+        """An admitted native deletion must finish before rebuild can write."""
+        async with ZvecStore(path=self._temporary_directory.name) as store:
+            self._manager._vector_store = store
+            owner, kb = self._kb_key
+            doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+            key = (owner, kb, doc.id)
+            worker = self.make_worker()
+            await worker.process(*key)
+            await self._configure_chunk_size(1)
+            reader = await self._manager.get_knowledge(owner, kb)
+            handle = await store._get_collection(reader.collection)
+            delete = handle.delete_by_filter
+            entered, release = threading.Event(), threading.Event()
+
+            def paused(expression: str) -> None:
+                if not entered.is_set():
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("Delete was never released.")
+                delete(expression)
+
+            with patch.object(handle, "delete_by_filter", paused):
+                deletion = asyncio.create_task(
+                    self._service.delete_document(*key),
+                )
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                    deletion.cancel()
+                    rebuild = asyncio.create_task(worker.process(*key))
+                    done, _ = await asyncio.wait(
+                        {deletion, rebuild},
+                        timeout=0.1,
+                    )
+                finally:
+                    release.set()
+                    await asyncio.gather(deletion, return_exceptions=True)
+                await rebuild
+            self.assertEqual(
+                (
+                    done,
+                    deletion.cancelled(),
+                    await self._storage.get_knowledge_document(*key),
+                    await reader.list_chunks(doc.id),
+                    await self._service._blob_store.exists(doc.data.blob_uri),
+                ),
+                (set(), True, None, [], False),
+            )
 
     @skipUnless(find_spec("milvus_lite"), "milvus-lite is required")
     async def test_cancelled_milvus_write_finishes_before_document_delete(

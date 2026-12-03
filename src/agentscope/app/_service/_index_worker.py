@@ -23,10 +23,9 @@ import asyncio
 import contextlib
 import mimetypes
 import uuid
-from collections.abc import Coroutine
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
-from typing import Any, TYPE_CHECKING, TypedDict, TypeVar
+from typing import Any, TYPE_CHECKING, TypedDict
 
 from ..._logging import logger
 from ...message import DataBlock
@@ -41,6 +40,7 @@ from ...rag import (
 )
 from ..message_bus import MessageBusKeys
 from ._knowledge_reindex import (
+    finish_write,
     status_update_keywords,
     supports_rebuilds,
     supports_reindex_leases,
@@ -53,8 +53,6 @@ if TYPE_CHECKING:
     from ..storage import KnowledgeBaseRecord, StorageBase
     from ...rag import ChunkerBase, ParserBase, Section
 
-
-_WriteResult = TypeVar("_WriteResult")
 
 # These implementations upsert every prepared chunk at its original index.
 _NATIVE_INSERTS = {
@@ -80,23 +78,6 @@ def _writes_prepared_chunks_unchanged(knowledge: KnowledgeBase) -> bool:
         and getattr(knowledge.write_document_records, "__func__", None)
         is KnowledgeBase.write_document_records
     )
-
-
-async def _finish_write(
-    operation: Coroutine[Any, Any, _WriteResult],
-) -> _WriteResult:
-    """Keep the mutation lock until a dispatched backend write finishes."""
-    task = asyncio.create_task(operation)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # Cancelling the waiter cannot stop a thread or retract an RPC.
-        while not task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({task})
-        if not task.cancelled():
-            task.exception()
-        raise
 
 
 class _LeaseOptions(TypedDict, total=False):
@@ -719,9 +700,9 @@ class IndexWorker:
             ):
                 return
             chunk_count = len(chunks)
-            await _finish_write(knowledge.delete_document(document_id))
+            await finish_write(knowledge.delete_document(document_id))
             if records is None:
-                await _finish_write(
+                await finish_write(
                     insert(
                         chunks=chunks,
                         document_id=document_id,
@@ -729,14 +710,14 @@ class IndexWorker:
                     ),
                 )
             else:
-                await _finish_write(knowledge.write_document_records(records))
+                await finish_write(knowledge.write_document_records(records))
             if store is not None and (
                 records is None
                 or not _writes_prepared_chunks_unchanged(
                     knowledge,
                 )
             ):
-                chunk_count = await _finish_write(
+                chunk_count = await finish_write(
                     store.finalize_document_upload(
                         knowledge.collection,
                         document_id,

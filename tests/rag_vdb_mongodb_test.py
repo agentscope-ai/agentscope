@@ -438,6 +438,12 @@ class _FixedKeyMongoStore(MongoDBStore):
 
     writes = 0
 
+    def record_id(self, document_id: str, chunk: Chunk) -> Any:
+        return chunk.metadata.get(
+            "sdk_key",
+            f"{document_id}-{chunk.chunk_index}",
+        )
+
     async def insert(
         self,
         collection: str,
@@ -446,10 +452,7 @@ class _FixedKeyMongoStore(MongoDBStore):
         self.writes += 1
         operations = []
         for record in records:
-            row_id = record.chunk.metadata.get(
-                "sdk_key",
-                f"{record.document_id}-{record.chunk.chunk_index}",
-            )
+            row_id = self.record_id(record.document_id, record.chunk)
             operations.append(
                 UpdateOne(
                     {"_id": row_id},
@@ -779,18 +782,39 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     (1, 0, 1, [BSON.encode({"_id": key})], [chunk], [chunk]),
                 )
 
+    async def test_unrecognized_key_leaves_sparse_rows_intact(self) -> None:
+        """Fail before moving an opaque ID with an unknown positional rule."""
+        store = _FixedKeyMongoStore("mongodb://mock", "test-db")
+        await store.create_collection("kb", 1)
+        record = _make_record("retained", [1], "doc", 1, 2)
+        await store.insert("kb", [record])
+        with patch.object(type(store), "record_id", MongoDBStore.record_id):
+            with self.assertRaisesRegex(ValueError, "record_id"):
+                await store.finalize_document_upload("kb", "doc", None, 2)
+        self.assertEqual(
+            (
+                store.writes,
+                list(store._col("kb")._docs),
+                await store.list_chunks("kb", "doc"),
+            ),
+            (1, ["doc-1"], [record.chunk]),
+        )
+
     @skipUnless(
         find_spec("pymongo") and hasattr(Binary, "as_vector"),
         "PyMongo BSON vector support is required",
     )
-    async def test_replay_float32_bindata(self) -> None:
-        """Pass numeric vectors to the hook and keep its BSON bytes on disk."""
+    async def test_compact_float32_bindata(self) -> None:
+        """Preserve raw BSON vectors while rekeying without a second insert."""
         from bson.binary import BinaryVectorDtype
 
         vectors = []
 
         class BinaryStore(MongoDBStore):
             """Keep the last duplicate under a positional string key."""
+
+            def record_id(self, document_id: str, chunk: Chunk) -> str:
+                return f"{document_id}-{chunk.chunk_index}"
 
             async def insert(
                 self,
@@ -800,7 +824,7 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                 by_text = {r.chunk.content.text: r for r in records}
                 for r in by_text.values():
                     vectors.append(r.vector)
-                    key = f"{r.document_id}-{r.chunk.chunk_index}"
+                    key = self.record_id(r.document_id, r.chunk)
                     vector = Binary.from_vector(
                         r.vector,
                         BinaryVectorDtype.FLOAT32,
@@ -843,7 +867,7 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
             ),
             (
                 1,
-                [original, original],
+                [original],
                 0,
                 1,
                 Binary.from_vector(original, BinaryVectorDtype.FLOAT32),
