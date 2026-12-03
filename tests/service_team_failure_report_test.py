@@ -28,6 +28,7 @@ from agentscope.app.storage import (
     TeamData,
     TeamRecord,
 )
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.event import ReplyEndEvent, ReplyStartEvent
 from agentscope.message import AssistantMsg, ToolCallBlock, ToolCallState
 from agentscope.types import ErrorInfo, ErrorType, ReplyFinishedReason
@@ -94,7 +95,7 @@ class _Storage:
         self.messages.append(message)
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -102,7 +103,7 @@ class _WorkspaceManager:
         return SimpleNamespace(workdir="/tmp/agentscope-team-failure-test")
 
 
-class _FailingWorkspaceManager:
+class _FailingWorkspaceManager(LocalWorkspaceManager):
     """A backend that is down — assembly dies before the agent exists."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -194,7 +195,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             team=self.team,
         )
         self.bus = InMemoryMessageBus()
-        self.workspace_manager: object = _WorkspaceManager()
+        self.workspace_manager: object = _WorkspaceManager(".")
 
     async def _run(
         self,
@@ -218,7 +219,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             return object()
 
         if workspace_fails:
-            self.workspace_manager = _FailingWorkspaceManager()
+            self.workspace_manager = _FailingWorkspaceManager(".")
         if persist_fails:
             self.storage.fail_writes = True
 

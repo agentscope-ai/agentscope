@@ -49,24 +49,27 @@ _GENERIC_MEDIA_TYPE = "application/octet-stream"
 # Windows associates ``.csv`` with the legacy Excel type, both in
 # browsers' multipart uploads and in ``mimetypes.guess_type``.
 _LEGACY_EXCEL_MEDIA_TYPE = "application/vnd.ms-excel"
-_XLSX_MEDIA_TYPE = (
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-)
 _CSV_MEDIA_TYPE = "text/csv"
-
-# Canonical workbook media types for Excel extensions that minimal
-# platform MIME tables may omit.  ``ExcelParser`` declares both types,
-# so the single-type declaration fallback below skips it.
-_FALLBACK_MEDIA_TYPES_BY_EXTENSION = {
-    ".xlsx": _XLSX_MEDIA_TYPE,
-    ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
-}
 
 
 def _filename_extension(filename: str) -> str:
     """Return the lower-cased extension of ``filename``, ``""`` if none."""
     _, dot, suffix = filename.rpartition(".")
     return f".{suffix}".lower() if dot and suffix else ""
+
+
+# Text and workbook formats that may be missing from the system MIME table.
+_EXTENSION_MEDIA_TYPES: dict[str, str] = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".rst": "text/x-rst",
+    ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+}
 
 
 def _build_parser_registry(
@@ -437,9 +440,29 @@ class IndexWorker:
             if parser is not None:
                 media_type = guessed_type
             else:
-                inferred = self._resolve_fallback_parser(data.filename)
-                if inferred is not None:
-                    media_type, parser = inferred
+                # Prefer a unique parser declaration. Leave ties unresolved.
+                extension = _filename_extension(data.filename)
+                registry = self._parsers_by_media_type
+                matches = []
+                for known, candidate in registry.items():
+                    extensions = getattr(
+                        candidate,
+                        "supported_extensions",
+                        None,
+                    )
+                    if (
+                        extension
+                        and extensions
+                        and extension in extensions()
+                        and candidate.supported_media_types == [known]
+                    ):
+                        matches.append((known, candidate))
+                if len(matches) == 1:
+                    media_type, parser = matches[0]
+                elif not matches:
+                    mapped_type = _EXTENSION_MEDIA_TYPES.get(extension)
+                    if mapped_type is not None and mapped_type in registry:
+                        media_type, parser = mapped_type, registry[mapped_type]
         if not media_type:
             raise ValueError(
                 f"Cannot determine media type for {data.filename!r}.",
@@ -534,6 +557,9 @@ class IndexWorker:
             },
         )
 
+        # Insertion can succeed while the vector index is unavailable.
+        await knowledge.ensure_collection()
+
         # ---- ready ----
         await self._storage.update_knowledge_document_status(
             user_id,
@@ -542,36 +568,6 @@ class IndexWorker:
             "ready",
             chunk_count=len(chunks),
         )
-
-    def _resolve_fallback_parser(
-        self,
-        filename: str,
-    ) -> "tuple[str, ParserBase] | None":
-        """Infer a registered ``(media_type, parser)`` from ``filename``.
-
-        Platform MIME tables may lack Office formats.  Check canonical
-        workbook media types first so multi-type parsers like
-        ``ExcelParser`` resolve unambiguously, then fall back to parsers
-        declaring a single media type for the extension.
-        """
-        extension = _filename_extension(filename)
-        if not extension:
-            return None
-        fallback_type = _FALLBACK_MEDIA_TYPES_BY_EXTENSION.get(extension)
-        if fallback_type is not None:
-            fallback_parser = self._parsers_by_media_type.get(fallback_type)
-            if fallback_parser is not None:
-                return fallback_type, fallback_parser
-        matches = []
-        for known, candidate in self._parsers_by_media_type.items():
-            extensions = getattr(candidate, "supported_extensions", None)
-            if (
-                extensions
-                and extension in extensions()
-                and candidate.supported_media_types == [known]
-            ):
-                matches.append((known, candidate))
-        return matches[0] if len(matches) == 1 else None
 
     def _csv_media_type(
         self,

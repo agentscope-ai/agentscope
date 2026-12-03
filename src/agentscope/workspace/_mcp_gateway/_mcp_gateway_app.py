@@ -18,6 +18,7 @@ Endpoints::
     DELETE /mcps/{name}
     PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
+    POST   /mcps/{name}/tools          # body: {tool: name, arguments: {...}}
     POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
 Every endpoint except ``/health`` takes ``?agent_id=&session_id=``.
@@ -36,7 +37,7 @@ import secrets
 from typing import Any
 
 import anyio
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from agentscope.mcp import MCPClient
@@ -210,6 +211,17 @@ def _build_app(
         raw = await client.list_raw_tools()
         return [t.model_dump(mode="json") for t in raw]
 
+    @app.post("/mcps/{name}/tools")
+    async def _call_tool_by_name(
+        name: str,
+        tool: str = Body(...),
+        arguments: dict[str, Any] = Body(default_factory=dict),
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        client = _lookup(agent_id, session_id, name)
+        return await _dispatch(client, tool, arguments)
+
     @app.post("/mcps/{name}/tools/{tool}")
     async def _call_tool(
         name: str,
@@ -220,7 +232,13 @@ def _build_app(
     ) -> dict[str, Any]:
         client = _lookup(agent_id, session_id, name)
         body = await request.json()
-        arguments = body.get("arguments") or {}
+        return await _dispatch(client, tool, body.get("arguments") or {})
+
+    async def _dispatch(
+        client: MCPClient,
+        tool: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
         try:
             tool_obj = await client.get_tool(tool)
             # Sandbox calls return only the final result in this gateway.
