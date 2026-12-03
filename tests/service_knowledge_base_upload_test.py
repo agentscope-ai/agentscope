@@ -149,9 +149,6 @@ class _FakeKnowledge:
         self._vector_store = vector_store
         self._collection_name = collection_name
 
-    async def ensure_collection(self) -> None:
-        """The in-memory collection is immediately searchable."""
-
     async def insert_document(
         self,
         chunks: list,

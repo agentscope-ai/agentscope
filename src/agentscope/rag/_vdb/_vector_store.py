@@ -17,6 +17,7 @@ Lifecycle is managed via the async context manager protocol
 (``__aenter__`` / ``__aexit__``), which the app lifespan calls
 automatically.
 """
+import asyncio
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -25,6 +26,30 @@ from typing import Any, Awaitable, Callable, Self
 from pydantic import BaseModel, Field
 
 from .._document import Chunk
+from ..._logging import logger
+
+
+async def _rollback_collection(
+    name: str,
+    rollback: Callable[[], Awaitable[None]],
+) -> None:
+    """Finish cleanup before propagating any further cancellation."""
+
+    async def cleanup() -> None:
+        try:
+            await rollback()
+        except Exception:
+            logger.exception("Failed to roll back collection %r", name)
+
+    task = asyncio.create_task(cleanup())
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    if cancellation is not None:
+        raise cancellation
 
 
 class VectorRecord(BaseModel):

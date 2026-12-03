@@ -15,13 +15,13 @@ The collection name is generated as ``kb_<uuid_hex>`` (no user id is
 encoded, since storage does the user-scoped authorisation).
 """
 import asyncio
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import KnowledgeBaseNotFoundError
-from ...._logging import logger
 from ....rag import KnowledgeBase
+from ....rag._vdb._vector_store import _rollback_collection
 from ..._service._embedding import build_embedding_model
 from ...storage import KnowledgeBaseRecord, KnowledgeBaseData
 
@@ -100,25 +100,14 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 dimensions,
             )
         except (Exception, asyncio.CancelledError):
-            await self._drop_orphan_collection(collection, rollback)
+            await _rollback_collection(collection, rollback)
             raise
 
         try:
             return await self._storage.upsert_knowledge_base(user_id, record)
         except Exception:
-            await self._drop_orphan_collection(collection, rollback)
+            await _rollback_collection(collection, rollback)
             raise
-
-    async def _drop_orphan_collection(
-        self,
-        collection: str,
-        rollback: Callable[[], Awaitable[None]],
-    ) -> None:
-        """Release the unregistered collection and preserve the error."""
-        try:
-            await rollback()
-        except Exception:
-            logger.exception("Failed to drop orphan collection %r", collection)
 
     async def delete_knowledge_base(
         self,

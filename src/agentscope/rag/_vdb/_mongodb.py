@@ -25,9 +25,9 @@ from ._vector_store import (
     VectorSearchResult,
     VectorStoreBase,
     _reject_none_metadata_values,
+    _rollback_collection,
 )
 from .._document import Chunk
-from ..._logging import logger
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
@@ -193,21 +193,10 @@ class MongoDBStore(VectorStoreBase):
         except asyncio.CancelledError:
 
             async def undo() -> None:
-                try:
-                    rollback = await allocation
-                    await rollback()
-                except Exception:
-                    logger.exception(
-                        "Could not roll back cancelled allocation of %r",
-                        name,
-                    )
+                rollback = await allocation
+                await rollback()
 
-            cleanup = asyncio.create_task(undo())
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    continue
+            await _rollback_collection(name, undo)
             raise
 
     async def _allocate_collection(

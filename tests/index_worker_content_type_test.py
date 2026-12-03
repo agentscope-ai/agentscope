@@ -106,9 +106,6 @@ class _Knowledge:
         """Accept the worker's cleanup call."""
         del document_id
 
-    async def ensure_collection(self) -> None:
-        """The in-memory collection is immediately searchable."""
-
     async def insert_document(
         self,
         *,

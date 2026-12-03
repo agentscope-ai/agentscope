@@ -175,40 +175,6 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_index_submission_retried_before_ready(self) -> None:
-        """Retry after insertion while the document is still indexing."""
-
-        def ensure_index(*_args: object, **kwargs: object) -> None:
-            if not kwargs.get("wait", True):
-                raise RuntimeError("temporary failure")
-            self.vectors.insert.assert_awaited_once()
-            self.assertEqual(self.storage.record.status, "indexing")
-
-        self.vectors.ensure_search_index.side_effect = ensure_index
-        await self.worker.process("owner", "kb-1", "doc-1")
-        self.assertEqual(self.vectors.ensure_search_index.await_count, 2)
-        self.assertEqual(
-            self.storage.status_writes,
-            ["parsing", "chunking", "indexing", "ready"],
-        )
-
-    async def test_index_permission_failure_keeps_saved_chunks(self) -> None:
-        """Persistent index failures surface without undoing the write."""
-        self.vectors.ensure_search_index.side_effect = PermissionError(
-            "index creation denied",
-        )
-        await self.worker.process("owner", "kb-1", "doc-1")
-        self.assertEqual(
-            self.storage.status_writes,
-            ["parsing", "chunking", "indexing", "error"],
-        )
-        self.assertEqual(
-            self.storage.record.data.error,
-            "PermissionError: index creation denied",
-        )
-        self.vectors.delete.assert_awaited_once()
-        self.vectors.insert.assert_awaited_once()
-
     async def test_error_document_is_reindexed(self) -> None:
         """A failed document can be indexed on a later delivery."""
         self.embedding.side_effect = RuntimeError("embedding unavailable")

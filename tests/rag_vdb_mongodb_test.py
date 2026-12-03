@@ -527,19 +527,50 @@ class MongoDBKbCreationTest(_MongoDBStoreTestCase):
             [record.data.collection_name],
         )
 
-    async def test_cancelled_index_wait_releases_collection(self) -> None:
-        with patch.object(
-            self.store,
-            "_wait_for_index_ready",
-            side_effect=asyncio.CancelledError,
+    async def test_repeated_cancellation_during_index_rollback(self) -> None:
+        db = self._fake_client["test-db"]
+        command = db.command
+        waiting = asyncio.Event()
+        dropping = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def wait_for_index(*_args: Any) -> None:
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def paused_drop(request: dict) -> dict:
+            dropping.set()
+            await resume.wait()
+            return await command(request)
+
+        with (
+            patch.object(self.store, "_wait_for_index_ready", wait_for_index),
+            patch.object(db, "command", side_effect=paused_drop) as drop,
         ):
+            task = asyncio.create_task(self._create_kb())
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+                [name] = await db.list_collection_names()
+                collection_uuid = db[name].uuid
+                task.cancel()
+                await asyncio.wait_for(dropping.wait(), timeout=2)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                resume.set()
             with self.assertRaises(asyncio.CancelledError):
-                await self._create_kb()
-        self.assertEqual(
-            await self._fake_client["test-db"].list_collection_names(),
-            [],
-        )
+                await task
+            drop.assert_awaited_once_with(
+                {"drop": name, "collectionUUID": collection_uuid},
+            )
+        self.assertEqual(await db.list_collection_names(), [])
         self.storage.upsert_knowledge_base.assert_not_awaited()
+        record = await self._create_kb()
+        self.assertEqual(
+            await db.list_collection_names(),
+            [record.data.collection_name],
+        )
 
     async def test_create_success_for_unowned_collection(self) -> None:
         db = self._fake_client["test-db"]
