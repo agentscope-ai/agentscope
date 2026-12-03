@@ -97,14 +97,18 @@ class TeamCleanupTest(IsolatedAsyncioTestCase):
             await asyncio.wait_for(tool.cleaning.wait(), timeout=5)
             task.cancel()
             tool.release.set()
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
             self.assertTrue(tool.cleaned.is_set())
             self.assertFalse(
                 leader.state.has_awaiting_tool_calls(leader.name),
             )
         finally:
             tool.release.set()
-            await asyncio.gather(task, return_exceptions=True)
+            if not task.done():
+                task.cancel()
+            # Bound teardown without masking the original test failure.
+            completion = asyncio.gather(task, return_exceptions=True)
+            await asyncio.wait({completion}, timeout=5)
 
     async def test_model_failure_joins_all_siblings(self) -> None:
         """Preserve the original failure after every sibling has cleaned up.
