@@ -313,9 +313,14 @@ class MongoDBStore(VectorStoreBase):
             **(self._build_metadata_filter(metadata_filter) or {}),
         }
         col = self._col(collection)
+        projection = {"chunk.chunk_index": 1, "chunk.total_chunks": 1}
         positions = [
-            (row["chunk"]["chunk_index"], row["_id"])
-            async for row in col.find(query, {"chunk.chunk_index": 1}).sort(
+            (
+                row["chunk"]["chunk_index"],
+                row["chunk"]["total_chunks"],
+                row["_id"],
+            )
+            async for row in col.find(query, projection).sort(
                 "chunk.chunk_index",
                 1,
             )
@@ -323,12 +328,15 @@ class MongoDBStore(VectorStoreBase):
         total = len(positions)
         moved = [
             (index, key)
-            for index, (old, key) in enumerate(positions)
+            for index, (old, _, key) in enumerate(positions)
             if old != index
         ]
-        if moved and (
+        numbering_changed = bool(moved) or any(
+            old_total != total for _, old_total, _ in positions
+        )
+        if numbering_changed and (
             type(self).record_id is not MongoDBStore.record_id
-            or any(key != f"{document_id}_{old}" for old, key in positions)
+            or any(key != f"{document_id}_{old}" for old, _, key in positions)
         ):
             await self._rewrite_custom_keys(collection, query, total)
             return total
@@ -380,7 +388,7 @@ class MongoDBStore(VectorStoreBase):
         for index, row in enumerate(rows):
             chunk = row["chunk"]
             key = row["_id"]
-            if index != chunk["chunk_index"]:
+            if (chunk["chunk_index"], chunk["total_chunks"]) != (index, total):
                 old = Chunk.model_validate(chunk)
                 original_key = self.record_id(row["document_id"], old)
                 if encoded(original_key) != encoded(key):
@@ -392,8 +400,6 @@ class MongoDBStore(VectorStoreBase):
                     update={"chunk_index": index, "total_chunks": total},
                 )
                 key = self.record_id(row["document_id"], new)
-            new_ids[encoded(key)] = key
-            if (chunk["chunk_index"], chunk["total_chunks"]) != (index, total):
                 row["_id"] = key
                 chunk.update(chunk_index=index, total_chunks=total)
                 updates.append(
@@ -403,6 +409,7 @@ class MongoDBStore(VectorStoreBase):
                         upsert=True,
                     ),
                 )
+            new_ids[encoded(key)] = key
 
         if len(new_ids) != total:
             raise ValueError("Compaction would produce duplicate MongoDB IDs.")

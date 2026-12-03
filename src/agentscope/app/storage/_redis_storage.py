@@ -2301,8 +2301,8 @@ class RedisStorage(StorageBase):
 
         Returns:
             `bool`:
-                ``True`` if the record existed and was deleted,
-                ``False`` if not found.
+                ``True`` if the record was deleted or its authorized cleanup
+                receipt was saved after expiry. Otherwise ``False``.
         """
         index = self._document_index_key(user_id, knowledge_base_id)
         key = self._key(
@@ -2323,17 +2323,11 @@ class RedisStorage(StorageBase):
             ]
             pipe.multi()
             receipt = self._cleanup_for_delete(user_id, knowledge_base_id)
-            if receipt:
-                pipe.eval(
-                    "if redis.call('DEL', KEYS[1]) == 0 then return 0 end "
-                    "redis.call('SET', KEYS[2], ARGV[1]) return 1",
-                    2,
-                    key,
-                    f"{key}:cleanup",
-                    receipt.model_dump_json(),
-                )
-            else:
-                pipe.delete(key)
+            pipe.delete(key)
+            if receipt is not None:
+                # The manager authorized deletion before vector cleanup.
+                # Keep the manifest even if the parent expired meanwhile.
+                pipe.set(f"{key}:cleanup", receipt.model_dump_json())
             for start in range(0, len(document_ids), 256):
                 batch = document_ids[start : start + 256]
                 pipe.delete(
@@ -2358,7 +2352,7 @@ class RedisStorage(StorageBase):
             pipe.srem(index_key, knowledge_base_id)
             pipe.srem(self.key_config.knowledge_base_reindex_index, key)
             deleted = (await pipe.execute())[0]
-        return deleted > 0
+        return deleted > 0 or receipt is not None
 
     async def get_knowledge_cleanup(
         self,

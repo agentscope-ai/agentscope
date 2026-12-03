@@ -1802,7 +1802,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
     async def test_builtin_delete_recovers_after_lost_commit_reply(
         self,
     ) -> None:
-        """Retry blob cleanup after the metadata delete committed."""
+        """Recover the manifest after KB expiry and a lost commit reply."""
         owner, kb = "user-1", self._knowledge_base_id
         doc = await self._publish_two_chunks()
         row = await self._storage.get_knowledge_base(owner, kb)
@@ -1813,6 +1813,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         delete = self._storage.delete_knowledge_base
 
         async def lose_reply(user: str, target: str) -> bool:
+            parent_key = self._storage._key(
+                self._storage.key_config.knowledge_base,
+                user_id=user,
+                knowledge_base_id=target,
+            )
+            self.assertTrue(await self._redis.pexpire(parent_key, 0))
             self.assertTrue(await delete(user, target))
             raise OSError("lost commit reply")
 
@@ -1863,9 +1869,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
 
         async def fail_commit(pipe: Any) -> Any:
             if any(
-                args[0] == "EVAL"
-                and args[2] == 2
-                and args[4].endswith(":cleanup")
+                args[0] == "SET" and args[1].endswith(":cleanup")
                 for args, _ in pipe.command_stack
             ):
                 raise OSError("cascade interrupted")

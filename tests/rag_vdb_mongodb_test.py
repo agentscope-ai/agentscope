@@ -782,6 +782,46 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
                     (1, 0, 1, [BSON.encode({"_id": key})], [chunk], [chunk]),
                 )
 
+    async def test_sdk_key_tracks_total_when_first_chunk_survives(
+        self,
+    ) -> None:
+        """Updating a compacted chunk replaces the surviving MongoDB row."""
+
+        class FirstChunk(_FixedKeyMongoStore):
+            """Keep one chunk under a key that includes its published count."""
+
+            def record_id(self, document_id: str, chunk: Chunk) -> str:
+                return (
+                    f"{document_id}:{chunk.chunk_index}:{chunk.total_chunks}"
+                )
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                await super().insert(collection, records[:1])
+
+        store = FirstChunk("mongodb://mock", "test-db")
+        await store.create_collection("kb", 1)
+        first = _make_record("first", [1], "doc", 0, 2)
+        second = _make_record("next", [1], "doc", 1, 2)
+        await store.insert("kb", [first, second])
+        count = await store.finalize_document_upload("kb", "doc", None, 2)
+        [chunk] = await store.list_chunks("kb", "doc")
+        chunk.content = TextBlock(text="updated")
+        await store.insert("kb", [first.model_copy(update={"chunk": chunk})])
+        self.assertEqual(
+            (
+                count,
+                chunk.total_chunks,
+                store.writes,
+                list(store._col("kb")._docs),
+                await store.list_chunks("kb", "doc"),
+            ),
+            (1, 1, 2, ["doc:0:1"], [chunk]),
+        )
+
     async def test_unrecognized_key_leaves_sparse_rows_intact(self) -> None:
         """Fail before moving an opaque ID with an unknown positional rule."""
         store = _FixedKeyMongoStore("mongodb://mock", "test-db")
