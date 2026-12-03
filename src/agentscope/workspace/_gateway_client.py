@@ -12,7 +12,7 @@ Three classes:
   ``connect`` / ``close`` / ``list_raw_tools`` / ``get_tool`` all
   round-trip through ``/mcps``.
 * :class:`GatewayMCPTool` — :class:`ToolBase` whose ``__call__``
-  invokes the upstream tool via ``POST /mcps/{name}/tools/{tool}``.
+  invokes the upstream tool through the gateway's tool routes.
 
 Every request runs inside the sandbox: the host writes an optional
 body to a sandbox tempfile, spawns a small Python shim via
@@ -28,7 +28,7 @@ import json
 import secrets
 import uuid
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import mcp.types
 from pydantic import PrivateAttr
@@ -153,25 +153,42 @@ class GatewayMCPTool(ToolBase):
         )
 
     async def __call__(self, **kwargs: Any) -> ToolChunk:
-        """Relay ``POST /mcps/{mcp}/tools/{tool}`` to the gateway.
+        """Relay a tool call without interpreting its name as URL syntax.
 
         4xx / 5xx responses come back as ``ToolChunk(state=ERROR)`` so
         the agent loop can reason about failure. Raises
         :class:`RuntimeError` only if the gateway returns 2xx with no
         ``chunk`` payload (protocol violation).
         """
+        name = self._tool.name
+        path = f"/mcps/{self.mcp_name}/tools"
+        payload: dict[str, Any] = {"arguments": kwargs}
+        # RFC 3986 path-segment characters, excluding percent escapes.
+        encoded = quote(name, safe="!$&'()*+,;=:@")
+        if encoded == name and name not in ("", ".", ".."):
+            path += "/" + name
+        else:
+            payload["tool"] = name
         status, body = await self._gateway.exec_request(
             "POST",
-            f"/mcps/{self.mcp_name}/tools/{self._tool.name}",
+            path,
             params={
                 "agent_id": self._agent_id,
                 "session_id": self._session_id,
             },
-            body={"arguments": kwargs},
+            body=payload,
         )
         if status >= 400:
+            detail = _safe_detail(status, body)
+            if status == 405 and "tool" in payload:
+                detail += (
+                    ". JSON tool dispatch requires a newer gateway. "
+                    "Replace the persisted _mcp_gateway_app.py with the "
+                    "host's copy and restart the gateway. For a bundled "
+                    "gateway, update the image and recreate the sandbox."
+                )
             return ToolChunk(
-                content=[{"type": "text", "text": _safe_detail(status, body)}],
+                content=[{"type": "text", "text": detail}],
                 state=ToolResultState.ERROR,
             )
         payload = json.loads(body)
