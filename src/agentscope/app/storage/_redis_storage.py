@@ -2179,6 +2179,23 @@ class RedisStorage(StorageBase):
             pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
             pipe.sadd(index_key, record.id)
             self._save_dispatch(pipe, key, record.data)
+            if record.data.deletion_pending:
+                receipt = self._cleanup_for_delete(user_id, record.id)
+                if receipt and receipt.manager_completed:
+                    # The built-in manager can retry its collection delete.
+                    # Its route and manifest must outlive the parent key.
+                    intent = receipt.model_copy(
+                        update={
+                            "record": record,
+                            "manager_completed": False,
+                            "vector_cleanup_pending": True,
+                        },
+                    )
+                    pipe.set(
+                        f"{key}:cleanup",
+                        intent.model_dump_json(),
+                        nx=True,
+                    )
             if self.key_ttl and record.data.reindex_id:
                 deadline = record.updated_at.timestamp() + self.key_ttl
                 pipe.zadd(

@@ -183,3 +183,4 @@ class KnowledgeBaseCleanup(BaseModel):
     record: KnowledgeBaseRecord
     blob_uris: list[str]
     manager_completed: bool = False
+    vector_cleanup_pending: bool = False

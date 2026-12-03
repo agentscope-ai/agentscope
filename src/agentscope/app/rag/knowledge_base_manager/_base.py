@@ -273,14 +273,25 @@ class KnowledgeBaseManagerBase(ABC):
     ) -> bool | KnowledgeBaseCleanup:
         """Retain the source file URIs until hosted deletion finishes."""
         record = await self.get_knowledge_base(user_id, knowledge_base_id)
-        if record is None:
+        if record is None or record.data.deletion_pending:
             receipt = await self._storage.get_knowledge_cleanup(
                 user_id,
                 knowledge_base_id,
             )
-            if receipt and not receipt.manager_completed:
-                raise KnowledgeDeletionUnconfirmedError
-            return receipt or False
+            if receipt and receipt.vector_cleanup_pending:
+                if not self._metadata_delete_completes_manager:
+                    raise KnowledgeDeletionUnconfirmedError
+                # The metadata transaction will commit the completed receipt.
+                receipt.vector_cleanup_pending = False
+                receipt.manager_completed = True
+                with self._storage.resolving_knowledge_cleanup(
+                    knowledge_base_id,
+                ):
+                    return await self._delete_with_receipt(receipt)
+            if record is None:
+                if receipt and not receipt.manager_completed:
+                    raise KnowledgeDeletionUnconfirmedError
+                return receipt or False
         if not blob_uris or not self._storage.supports_knowledge_cleanup:
             return await self.delete_knowledge_base(user_id, knowledge_base_id)
 
@@ -289,10 +300,17 @@ class KnowledgeBaseManagerBase(ABC):
             blob_uris=blob_uris,
             manager_completed=self._metadata_delete_completes_manager,
         )
+        return await self._delete_with_receipt(receipt)
+
+    async def _delete_with_receipt(
+        self,
+        receipt: KnowledgeBaseCleanup,
+    ) -> bool | KnowledgeBaseCleanup:
+        """Commit the manifest with metadata, then confirm manager success."""
         with self._storage.retain_knowledge_cleanup(receipt):
             if not await self.delete_knowledge_base(
-                user_id,
-                knowledge_base_id,
+                receipt.record.user_id,
+                receipt.record.id,
             ):
                 return False
         if not receipt.manager_completed:

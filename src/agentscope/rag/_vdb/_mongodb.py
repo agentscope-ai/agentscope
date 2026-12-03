@@ -331,13 +331,16 @@ class MongoDBStore(VectorStoreBase):
             for index, (old, _, key) in enumerate(positions)
             if old != index
         ]
-        numbering_changed = bool(moved) or any(
-            old_total != total for _, old_total, _ in positions
-        )
-        if numbering_changed and (
-            type(self).record_id is not MongoDBStore.record_id
-            or any(key != f"{document_id}_{old}" for old, _, key in positions)
-        ):
+        custom_id = type(self).record_id is not MongoDBStore.record_id
+        if custom_id:
+            rekey = bool(moved) or any(
+                old_total != total for _, old_total, _ in positions
+            )
+        else:
+            rekey = bool(moved) and any(
+                key != f"{document_id}_{old}" for old, _, key in positions
+            )
+        if rekey:
             await self._rewrite_custom_keys(collection, query, total)
             return total
 
@@ -388,7 +391,11 @@ class MongoDBStore(VectorStoreBase):
         for index, row in enumerate(rows):
             chunk = row["chunk"]
             key = row["_id"]
-            if (chunk["chunk_index"], chunk["total_chunks"]) != (index, total):
+            moved = chunk["chunk_index"] != index
+            changed = moved or chunk["total_chunks"] != total
+            if moved or (
+                changed and type(self).record_id is not MongoDBStore.record_id
+            ):
                 old = Chunk.model_validate(chunk)
                 original_key = self.record_id(row["document_id"], old)
                 if encoded(original_key) != encoded(key):
@@ -400,6 +407,7 @@ class MongoDBStore(VectorStoreBase):
                     update={"chunk_index": index, "total_chunks": total},
                 )
                 key = self.record_id(row["document_id"], new)
+            if changed:
                 row["_id"] = key
                 chunk.update(chunk_index=index, total_chunks=total)
                 updates.append(

@@ -142,7 +142,13 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        if not record.data.deletion_pending:
+        # A previous direct delete may have marked the KB without a manifest.
+        if not record.data.deletion_pending or not (
+            await self._storage.get_knowledge_cleanup(
+                user_id,
+                knowledge_base_id,
+            )
+        ):
             record.data.deletion_pending = True
             record.data.reindex_pending = False
             await self._storage.upsert_knowledge_base(user_id, record)

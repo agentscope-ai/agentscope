@@ -63,6 +63,9 @@ from agentscope.rag import (
 )
 from agentscope.message import TextBlock
 
+if find_spec("pymongo"):
+    from pymongo import ReplaceOne
+
 
 class _LegacyLeaseStorage(RedisStorage):
     """Forward the original lease contract to Redis."""
@@ -1456,6 +1459,67 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             ),
         )
 
+    async def test_first_upload_with_legacy_mongo_key(self) -> None:
+        """A count-only change preserves an insert hook's fixed BSON key."""
+
+        class FirstChunk(MongoDBStore):
+            """Keep the first chunk under a stable application key."""
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                first = records[0]
+                await self._col(collection).bulk_write(
+                    [
+                        ReplaceOne(
+                            {"_id": "fixed"},
+                            {"_id": "fixed", **first.model_dump()},
+                            upsert=True,
+                        ),
+                    ],
+                )
+
+        self._service._enable_chunker_updates = False
+        store = self._mongo_store(FirstChunk)
+        owner, kb = self._kb_key
+        template = await self._storage.get_knowledge_base(owner, kb)
+        created = await self._manager.create_knowledge_base(
+            owner,
+            "legacy",
+            "",
+            template.data.embedding_model_config,
+            _token_config(1),
+        )
+        doc = await self._upload_text(created.id, "note.txt", b"abcdefgh")
+        key = (owner, created.id, doc.id)
+        await self.make_worker().process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        page, total = await self._service.list_document_chunks(*key)
+        self.assertEqual(
+            (
+                row.status,
+                row.data.chunk_count,
+                total,
+                [
+                    (c.chunk_index, c.total_chunks, c.content.text)
+                    for c in page
+                ],
+            ),
+            ("ready", 1, 1, [(0, 1, "abcd")]),
+        )
+        page[0].content = TextBlock(text="updated")
+        handle = await self._manager.get_knowledge(owner, created.id)
+        await handle.insert_document(page, doc.id)
+        self.assertEqual(
+            (
+                list(store._col(handle.collection)._docs),
+                await store.list_chunks(handle.collection, doc.id),
+            ),
+            (["fixed"], page),
+        )
+
     async def test_first_upload_preserves_custom_mongo_key(self) -> None:
         """The SDK can update a compacted first upload by its published key."""
         owner = "user-1"
@@ -1853,6 +1917,55 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (False, None),
         )
 
+    async def test_expired_kb_retries_interrupted_vector_delete(self) -> None:
+        """Retry a lost vector delete reply after Redis expires the parent."""
+        owner, kb = self._kb_key
+        doc = await self._publish_two_chunks()
+        second = await self._upload_text(kb, "second.txt", b"another file")
+        first = await self._storage.get_knowledge_document(owner, kb, doc)
+        uris = [first.data.blob_uri, second.data.blob_uri]
+        store = self._manager._vector_store
+        manager = CollectionPerKbManager(self._storage, store)
+        delete = store.delete_collection
+        parent = self._storage._key(
+            self._storage.key_config.knowledge_base,
+            user_id=owner,
+            knowledge_base_id=kb,
+        )
+
+        async def lose_reply(collection: str) -> None:
+            await delete(collection)
+            await self._redis.pexpire(parent, 0)
+            raise OSError("lost vector delete reply")
+
+        with patch.object(self._service, "_manager", manager):
+            with patch.object(store, "delete_collection", lose_reply):
+                with self.assertRaisesRegex(OSError, "lost vector"):
+                    await self._service.delete_knowledge_base(owner, kb)
+        blobs = self._service._blob_store
+        self.assertEqual(
+            [await blobs.exists(uri) for uri in uris],
+            [True, True],
+        )
+        # The retry must use the original manifest even after a document TTL.
+        await self._redis.pexpire(
+            self._storage._document_key(owner, kb, second.id),
+            0,
+        )
+        with patch.object(self, "_manager", manager):
+            await self._fresh_deletion_service().delete_knowledge_base(
+                owner,
+                kb,
+            )
+        self.assertEqual(
+            (
+                await self._storage.list_knowledge_documents(owner, kb),
+                await self._storage.get_knowledge_cleanup(owner, kb),
+                [await blobs.exists(uri) for uri in uris],
+            ),
+            ([], None, [False, False]),
+        )
+
     async def test_redis_cascade_failure_preserves_blob_manifest(self) -> None:
         """A failed KB delete can retry cleanup of every uploaded file."""
         owner, kb = self._kb_key
@@ -1866,12 +1979,14 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         )
         pipeline_type = type(self._redis.pipeline())
         execute = pipeline_type.execute
+        parent = self._storage._key(
+            self._storage.key_config.knowledge_base,
+            user_id=owner,
+            knowledge_base_id=kb,
+        )
 
         async def fail_commit(pipe: Any) -> Any:
-            if any(
-                args[0] == "SET" and args[1].endswith(":cleanup")
-                for args, _ in pipe.command_stack
-            ):
+            if any(args == ("DEL", parent) for args, _ in pipe.command_stack):
                 raise OSError("cascade interrupted")
             return await execute(pipe)
 
