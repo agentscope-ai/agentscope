@@ -12,7 +12,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ._endpoints import _qwen_http_url
 from .._tts_base import TTSModelBase
@@ -57,6 +57,8 @@ class DashScopeTTSModel(TTSModelBase):
 
     class Parameters(BaseModel):
         """Frontend-exposed parameters for DashScope TTS models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         voice: str = Field(
             default="Cherry",

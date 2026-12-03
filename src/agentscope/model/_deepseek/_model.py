@@ -4,7 +4,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
@@ -31,6 +31,8 @@ class DeepSeekChatModel(ChatModelBase):
 
     class Parameters(BaseModel):
         """The parameters for the DeepSeek chat model."""
+
+        model_config = ConfigDict(extra="forbid")
 
         max_tokens: int | None = Field(
             default=None,

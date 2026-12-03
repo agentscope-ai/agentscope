@@ -6,7 +6,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any, AsyncGenerator, List, Literal, Type, TYPE_CHECKING
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..._utils._audio import _build_streaming_wav_header
 from ..._utils._common import _generate_id
@@ -47,6 +47,8 @@ class DashScopeChatModel(ChatModelBase):
 
     class Parameters(BaseModel):
         """The parameters for DashScope LLM API."""
+
+        model_config = ConfigDict(extra="forbid")
 
         max_tokens: int | None = Field(
             default=None,

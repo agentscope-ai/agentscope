@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase
@@ -28,6 +28,8 @@ class OllamaChatModel(ChatModelBase):
 
     class Parameters(BaseModel):
         """The parameters for the Ollama chat model."""
+
+        model_config = ConfigDict(extra="forbid")
 
         max_tokens: int | None = Field(
             default=None,

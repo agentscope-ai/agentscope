@@ -6,7 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from ._events import ModelEvent
 from ._model_card import RealtimeModelCard
@@ -36,6 +36,8 @@ class RealtimeModelBase(ABC):
     class Parameters(BaseModel):
         """Provider-specific tuneables, surfaced to the UI through the
         card's ``parameter_schema``."""
+
+        model_config = ConfigDict(extra="forbid")
 
     # ------------------------------------------------------------------
     # Adapter facts — constant across every model of this API

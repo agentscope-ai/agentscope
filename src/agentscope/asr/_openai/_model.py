@@ -3,7 +3,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...credential import OpenAICredential
 from ...message import TextBlock
@@ -16,6 +16,8 @@ class OpenAIASRModel(ASRModelBase):
 
     class Parameters(BaseModel):
         """Options supported by OpenAI transcription models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         language: str | None = Field(
             default=None,

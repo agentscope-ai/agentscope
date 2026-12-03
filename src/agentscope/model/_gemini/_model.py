@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..._logging import logger
 from ..._utils._common import _generate_id, _flatten_json_schema
@@ -373,6 +373,8 @@ class GeminiChatModel(ChatModelBase):
 
     class Parameters(BaseModel):
         """The parameters for the Gemini chat model."""
+
+        model_config = ConfigDict(extra="forbid")
 
         max_tokens: int | None = Field(
             default=None,

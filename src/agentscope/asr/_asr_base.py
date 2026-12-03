@@ -6,7 +6,7 @@ import inspect
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .._logging import logger
 from ..credential import CredentialBase
@@ -35,6 +35,8 @@ class ASRModelBase(ABC):
         Concrete ASR implementations should override this class with the
         parameters supported by their provider.
         """
+
+        model_config = ConfigDict(extra="forbid")
 
     credential: CredentialBase
     """The credential used to authenticate against the ASR provider."""

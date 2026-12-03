@@ -8,7 +8,7 @@ from typing import Any, AsyncGenerator, Literal, TYPE_CHECKING
 from urllib.parse import urlsplit
 import wave
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._tts_base import TTSModelBase
 from .._tts_model_card import TTSModelCard
@@ -41,6 +41,8 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
 
     class Parameters(BaseModel):
         """Frontend-exposed parameters for DashScope CosyVoice TTS models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         voice: str = Field(
             default="longanhuan",

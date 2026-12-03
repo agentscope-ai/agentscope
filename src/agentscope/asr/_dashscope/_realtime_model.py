@@ -7,7 +7,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...credential import DashScopeCredential
 from ...message import TextBlock
@@ -34,6 +34,8 @@ class DashScopeRealtimeASRModel(ASRModelBase):
 
     class Parameters(BaseModel):
         """Options supported by Qwen Audio streaming ASR models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         sample_rate: int = Field(
             default=16000,
