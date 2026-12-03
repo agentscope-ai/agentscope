@@ -556,8 +556,12 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
 
         stream = await self.model(messages=self.messages)
         responses = [chunk async for chunk in stream]
-        expected = deltas[0].content[0].model_copy(
-            update={"name": "unknown", "input": "{}"},
+        expected = (
+            deltas[0]
+            .content[0]
+            .model_copy(
+                update={"name": "unknown", "input": "{}"},
+            )
         )
         self.assertEqual(responses[-1].content, [expected])
 
