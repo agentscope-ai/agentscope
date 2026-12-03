@@ -196,6 +196,24 @@ def _json_loads_with_repair(
             res = parsed
 
         if isinstance(res, dict):
+            if parsed is None:
+                # ``stream_stable`` can substitute a scalar rather than drop
+                # it (``tru`` -> ``"tru, "``). A stable repair of the same
+                # text is the reference: if the two disagree, the stream
+                # repair changed a value and must not reach the tool.
+                try:
+                    stable = repair_json(
+                        json_str,
+                        stream_stable=False,
+                        schema=schema,
+                        return_objects=True,
+                    )
+                except ValueError:
+                    stable = res
+                if stable != res:
+                    raise ValueError(
+                        "stream-stable repair changed the parsed values",
+                    )
             if isinstance(parsed, dict) and _has_dropped_keys(parsed, res):
                 # Dropping arguments, e.g. under `additionalProperties:
                 # false`, is a rewrite rather than a type repair.

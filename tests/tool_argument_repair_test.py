@@ -92,6 +92,27 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             {"count": "42"},
         )
 
+    def test_reject_stream_stable_substitutions(self) -> None:
+        """A stream repair must not absorb syntax into string values."""
+        for raw in (
+            '{"enabled": tru, "count": 3}',
+            '{"a": {"b": nul}}',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ToolJSONDecodeError):
+                    _json_loads_with_repair(raw)
+
+    def test_stream_stable_still_completes_truncated_arguments(self) -> None:
+        """Syntax completion keeps working; only value rewrites are rejected."""
+        self.assertDictEqual(
+            _json_loads_with_repair('{"a": "ok'),
+            {"a": "ok"},
+        )
+        self.assertDictEqual(
+            _json_loads_with_repair('{"a": 1, "b": [1, 2'),
+            {"a": 1, "b": [1, 2]},
+        )
+
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""
         self.assertDictEqual(
