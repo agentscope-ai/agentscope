@@ -365,7 +365,8 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
                 if name == "list":
                     self.assertEqual(states, [ToolResultState.SUCCESS])
                     self.assertEqual(
-                        self.sdk.call_tool.await_args.args, (name,)
+                        self.sdk.call_tool.await_args.args,
+                        (name,),
                     )
                     self.assertEqual(
                         grants[call.name][0].mcp_target,

@@ -21,6 +21,7 @@ from agentscope.model import (
     OpenAIChatModel,
     OpenAIResponseModel,
     XAIChatModel,
+    ZhipuChatModel,
 )
 from agentscope.realtime import RealtimeModelCard
 from agentscope.tts import TTSModelCard
@@ -233,6 +234,24 @@ class ModelCardTest(TestCase):
                 ("openai_chat", "GPT-4o"),
                 ("openai_response", "GPT-4o (Responses API)"),
             ],
+        )
+
+    def test_zhipu_thinking_parameters(self) -> None:
+        """Expose only the supported thinking controls for each model."""
+        expected = {
+            "glm-4.6": {"thinking_enable"},
+            "glm-5.3": {"reasoning_effort"},
+        }
+        thinking_parameters = {"thinking_enable", "reasoning_effort"}
+        self.assertEqual(
+            {
+                card.name: thinking_parameters.intersection(
+                    card.parameter_schema["properties"],
+                )
+                for card in ZhipuChatModel.list_models()
+                if card.name in expected
+            },
+            expected,
         )
 
     def test_openai_effort_visible_without_thinking_toggle(self) -> None:

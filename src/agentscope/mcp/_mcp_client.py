@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """Unified MCP client implementation for AgentScope."""
 import asyncio
+import math
 import re
 from contextlib import (
     AbstractAsyncContextManager,
+    AsyncExitStack,
     asynccontextmanager,
 )
 from typing import Any, AsyncGenerator, ClassVar, TYPE_CHECKING
 from urllib.parse import urlsplit
 
+import anyio
 import httpx2
 import mcp.types
 from mcp import Client as SDKClient, stdio_client, StdioServerParameters
@@ -19,7 +22,7 @@ from mcp.client.streamable_http import (
 )
 from pydantic import Field, BaseModel, PrivateAttr
 
-from ._config import StdioMCPConfig, HttpMCPConfig
+from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
 from .._utils._mcp_tool_names import _mcp_tool_aliases
 from .._logging import logger
 
@@ -28,6 +31,10 @@ if TYPE_CHECKING:
 else:
     MCPTool = Any
     ToolBase = Any
+
+
+class _HTTPSessionCleanupTimeout(TimeoutError):
+    """A DELETE timeout, chained from any operation that triggered teardown."""
 
 
 class MCPClient(BaseModel):
@@ -43,6 +50,7 @@ class MCPClient(BaseModel):
     - _client: The connected MCP SDK client for stateful connections
     - _lifecycle_task: Owns the stateful client context from enter to exit
     - _close_requested: Signals the lifecycle task to exit the client context
+    - _handshake_scope: Interrupts SDK entry while respecting cleanup shields
     - _is_connected: Connection state flag
     - _cached_tools: Cached list of tools, invalidated when runtime headers
       change or the server announces a tools/list_changed notification
@@ -148,6 +156,7 @@ class MCPClient(BaseModel):
     _client: SDKClient | None = PrivateAttr(default=None)
     _lifecycle_task: asyncio.Task[None] | None = PrivateAttr(default=None)
     _close_requested: asyncio.Event | None = PrivateAttr(default=None)
+    _handshake_scope: anyio.CancelScope | None = PrivateAttr(default=None)
     _is_connected: bool = PrivateAttr(default=False)
     _cached_tools: list[mcp.types.Tool] | None = PrivateAttr(default=None)
     _tool_aliases: dict[str, str] = PrivateAttr(default_factory=dict)
@@ -291,30 +300,60 @@ class MCPClient(BaseModel):
     ) -> AsyncGenerator[Any, None]:
         """Create an owned HTTP client that runtime headers can update."""
         config = self.mcp_config
+        timeout = config.timeout
+        cleanup_timeout = (
+            timeout
+            if timeout is not None and math.isfinite(timeout)
+            else DEFAULT_HTTP_TIMEOUT
+        )
         # Use the SDK factory to keep the transport's own client defaults
         client = create_mcp_http_client(
             headers=config.headers,
-            timeout=(
-                httpx2.Timeout(config.timeout)
-                if config.timeout is not None
-                else None
-            ),
+            timeout=httpx2.Timeout(timeout) if timeout is not None else None,
         )
         # Snapshot before overlaying: clearing runtime headers restores it.
         self._static_headers = httpx2.Headers(client.headers)
         client.headers.update(self._runtime_headers)
         self._http_client = client
 
+        session_scope = anyio.CancelScope()
+        operation_error: Exception | None = None
         try:
-            async with client:
-                async with streamable_http_client(
-                    url=config.url,
-                    http_client=client,
-                ) as transport:
+            async with AsyncExitStack() as stack:
+                # Keep local pool closure shielded after the DELETE deadline.
+                client_scope = stack.enter_context(anyio.CancelScope())
+                await stack.enter_async_context(client)
+                stack.enter_context(session_scope)
+                transport = await stack.enter_async_context(
+                    streamable_http_client(url=config.url, http_client=client),
+                )
+                try:
                     yield transport
+                except Exception as error:
+                    operation_error = error
+                    raise
+                finally:
+                    if self.is_stateful:
+                        client_scope.shield = True
+                        session_scope.deadline = (
+                            anyio.current_time() + cleanup_timeout
+                        )
+        except asyncio.CancelledError:
+            # A cancelled handshake can also leave the stack by cancellation
+            # when the nested DELETE deadline expires.
+            if not session_scope.cancel_called:
+                raise
         finally:
             if self._http_client is client:
                 self._http_client = None
+        if session_scope.cancel_called:
+            timeout_error = _HTTPSessionCleanupTimeout(
+                f"MCP '{self.name}' HTTP session cleanup "
+                f"timed out after {cleanup_timeout} seconds.",
+            )
+            if operation_error is not None:
+                operation_error.add_note(str(timeout_error))
+            raise timeout_error from operation_error
 
     async def set_runtime_headers(
         self,
@@ -402,7 +441,8 @@ class MCPClient(BaseModel):
         For stateless connections, this method does nothing.
 
         Raises:
-            RuntimeError: If already connected or a connection is in progress.
+            RuntimeError: If already connected, connecting, or closed during
+                the handshake.
         """
         if not self.is_stateful:
             logger.debug(
@@ -422,64 +462,103 @@ class MCPClient(BaseModel):
             )
 
         client = self._create_sdk_client()
-        ready = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[SDKClient] = loop.create_future()
         close_requested = asyncio.Event()
-        startup_result: list[SDKClient | BaseException] = []
+        handshake_scope = anyio.CancelScope()
+        self._handshake_scope = handshake_scope
         lifecycle_task = asyncio.create_task(
             self._run_client_lifecycle(
                 client,
                 ready,
                 close_requested,
-                startup_result,
+                handshake_scope,
             ),
         )
         self._lifecycle_task = lifecycle_task
         self._close_requested = close_requested
+        lifecycle_task.add_done_callback(self._on_lifecycle_done)
 
         try:
-            await asyncio.shield(ready.wait())
-            result = startup_result[0]
-            if isinstance(result, BaseException):
-                raise result
-            self._client = result
-            self._is_connected = True
-            logger.info("MCP connected: %s", self.name)
-        except BaseException:
-            if not lifecycle_task.done():
-                lifecycle_task.cancel()
-            try:
-                await asyncio.shield(lifecycle_task)
-            except BaseException:
-                pass
+            # A close can cancel the task before it even enters the SDK.
+            await asyncio.wait(
+                (ready, lifecycle_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            if not close_requested.is_set():
+                close_requested.set()
+                if not ready.done():
+                    handshake_scope.cancel()
+            # A cancelled AnyIO scope also cancels each subsequent wait.
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait((lifecycle_task,))
+            raise
+
+        if lifecycle_task.done() and not lifecycle_task.cancelled():
+            error = lifecycle_task.exception()
+            if (
+                isinstance(error, _HTTPSessionCleanupTimeout)
+                and error.__cause__ is not None
+            ):
+                # Report the handshake failure to the caller starting it.
+                raise error.__cause__
+            lifecycle_task.result()  # Propagate the original handshake error.
+        if close_requested.is_set():
+            raise RuntimeError(
+                f"MCP '{self.name}' was closed while connecting.",
+            )
+        if lifecycle_task.cancelled():
+            raise asyncio.CancelledError
+        self._client = ready.result()
+        self._is_connected = True
+        logger.info("MCP connected: %s", self.name)
+
+    async def _run_client_lifecycle(
+        self,
+        client: SDKClient,
+        ready: asyncio.Future[SDKClient],
+        close_requested: asyncio.Event,
+        handshake_scope: anyio.CancelScope,
+    ) -> None:
+        """Own one stateful client context from initialization to close."""
+        if close_requested.is_set():
+            return
+        # Transport cleanup uses AnyIO shields during failed entry.
+        # Cancelling this scope respects that shield, including during reap.
+        with handshake_scope:
+            async with client as connected_client:
+                self._handshake_scope = None
+                ready.set_result(connected_client)
+                await close_requested.wait()
+
+    def _on_lifecycle_done(self, task: asyncio.Task[None]) -> None:
+        """Release ownership only after SDK teardown has finished."""
+        error = None if task.cancelled() else task.exception()
+        if self._lifecycle_task is task:
+            if (
+                error is not None
+                and self._is_connected
+                and self._close_requested is not None
+                and not self._close_requested.is_set()
+            ):
+                logger.error(
+                    "MCP '%s' transport failed after connecting.",
+                    self.name,
+                    exc_info=error,
+                )
             self._client = None
             self._lifecycle_task = None
             self._close_requested = None
+            self._handshake_scope = None
             self._is_connected = False
-            raise
-
-    @staticmethod
-    async def _run_client_lifecycle(
-        client: SDKClient,
-        ready: asyncio.Event,
-        close_requested: asyncio.Event,
-        startup_result: list[SDKClient | BaseException],
-    ) -> None:
-        """Own one stateful client context from initialization to close."""
-        try:
-            async with client as connected_client:
-                startup_result.append(connected_client)
-                ready.set()
-                await close_requested.wait()
-        except BaseException as error:
-            if not ready.is_set():
-                startup_result.append(error)
-                ready.set()
-            raise
+            self._cached_tools = None
 
     async def close(self, ignore_errors: bool = True) -> None:
         """Close the MCP connection (for stateful connections only).
 
         For stateless connections, this method does nothing.
+        Closing during a handshake interrupts it and waits for cleanup.
         Overlapping closes only clear the connection they started closing,
         even if another caller reconnects after its close returns.
 
@@ -487,7 +566,9 @@ class MCPClient(BaseModel):
             ignore_errors: Whether to ignore errors during cleanup.
 
         Raises:
-            RuntimeError: If not connected.
+            RuntimeError: If neither connected nor connecting.
+            TimeoutError: If HTTP session cleanup exceeds its time limit and
+                ``ignore_errors`` is false.
         """
         if not self.is_stateful:
             logger.debug(
@@ -496,41 +577,28 @@ class MCPClient(BaseModel):
             )
             return
 
-        if not self._is_connected:
-            raise RuntimeError(
-                f"MCP '{self.name}' is not connected. "
-                "Call connect() first.",
-            )
-
         lifecycle_task = self._lifecycle_task
         close_requested = self._close_requested
+        handshake_scope = self._handshake_scope
         if lifecycle_task is None or close_requested is None:
             raise RuntimeError(
-                f"MCP '{self.name}' lifecycle is not initialized.",
+                f"MCP '{self.name}' is not connected. Call connect() first.",
             )
 
-        close_requested.set()
+        if not close_requested.is_set():
+            close_requested.set()
+            if handshake_scope is not None:
+                handshake_scope.cancel()
+
+        # A cancelled waiter must not interrupt another task's SDK cleanup.
+        await asyncio.wait((lifecycle_task,))
         try:
-            await lifecycle_task
-        except Exception as e:
+            lifecycle_task.result()
+        except Exception as error:
             if not ignore_errors:
-                raise e
-            logger.warning(
-                "Error closing MCP '%s': %s",
-                self.name,
-                str(e),
-            )
-        finally:
-            # Another waiter may have closed this lifecycle and started a
-            # replacement while this close was waiting for the same task.
-            if self._lifecycle_task is lifecycle_task:
-                self._client = None
-                self._lifecycle_task = None
-                self._close_requested = None
-                self._is_connected = False
-                # Rediscover tools after reconnecting.
-                self._cached_tools = None
-                logger.info("MCP closed: %s", self.name)
+                raise
+            logger.warning("Error closing MCP '%s': %s", self.name, error)
+        logger.info("MCP closed: %s", self.name)
 
     def _get_client_gen(self) -> AbstractAsyncContextManager[Any]:
         """Build a fresh MCP SDK client for a stateless operation."""
