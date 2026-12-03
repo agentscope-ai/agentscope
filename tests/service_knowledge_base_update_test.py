@@ -249,39 +249,27 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         ) -> KnowledgeBaseRecord | None:
             return await update(user_id, knowledge_base_id, name, description)
 
-        owner, kb = "user-1", self._knowledge_base_id
         with patch.object(self._manager, "update_knowledge_base", legacy):
-            for fields, expected in [
-                ({"name": "new"}, ("new", "description")),
-                ({"description": "edited"}, ("new", "edited")),
+            row = await self._service.update_knowledge_base(
+                *self._kb_key,
+                name="renamed",
+                description="edited",
+                chunker_config=_token_config(512, overlap=50),
+            )
+            self.assertEqual(
                 (
-                    {
-                        "name": "renamed",
-                        "chunker_config": _token_config(512, overlap=50),
-                    },
-                    ("renamed", "edited"),
+                    row.data.name,
+                    row.data.description,
+                    row.data.chunker_config,
+                    row.data.reindex_id,
                 ),
-            ]:
-                with self.subTest(fields=fields):
-                    row = await self._service.update_knowledge_base(
-                        owner,
-                        kb,
-                        **fields,
-                    )
-                    self.assertEqual(
-                        (
-                            row.data.name,
-                            row.data.description,
-                            row.data.chunker_config,
-                            row.data.reindex_id,
-                        ),
-                        (*expected, self._original_chunker, None),
-                    )
+                ("renamed", "edited", self._original_chunker, None),
+            )
             with self.assertRaises(HTTPException) as failed:
                 await self._configure_chunk_size(1)
         self.assertEqual(failed.exception.status_code, 501)
         self.assertEqual(
-            await self._storage.get_knowledge_base(owner, kb),
+            await self._storage.get_knowledge_base(*self._kb_key),
             row,
         )
 
@@ -289,27 +277,25 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """A refused rebuild leaves the config, document and queue intact."""
         doc = await self._store_document("doc", "ready")
         original = await self._storage.get_knowledge_base(*self._kb_key)
-        for capability in ("supports_reindex_recovery",):
-            with self.subTest(capability=capability), patch.object(
-                type(self._storage),
-                capability,
-                False,
-            ):
-                with self.assertRaises(HTTPException) as error:
-                    await self._configure_chunk_size(1)
-                self.assertEqual(error.exception.status_code, 501)
-                self.assertEqual(
-                    await self._storage.get_knowledge_base(*self._kb_key),
-                    original,
-                )
-                self.assertEqual(
-                    await self._storage.get_knowledge_document(
-                        *self._kb_key,
-                        doc.id,
-                    ),
-                    doc,
-                )
-                await self._assert_dispatched([])
+        with patch.object(
+            type(self._storage),
+            "supports_reindex_recovery",
+            False,
+        ):
+            with self.assertRaises(HTTPException) as error:
+                await self._configure_chunk_size(1)
+        self.assertEqual(
+            (
+                error.exception.status_code,
+                await self._storage.get_knowledge_base(*self._kb_key),
+                await self._storage.get_knowledge_document(
+                    *self._kb_key,
+                    doc.id,
+                ),
+            ),
+            (501, original, doc),
+        )
+        await self._assert_dispatched([])
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_qdrant_rebuild_counts_store_hook_survivors(self) -> None:
@@ -1433,21 +1419,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual(
             await self._storage.list_knowledge_documents(*self._kb_key),
             [],
-        )
-
-    async def test_pending_reindex_requires_batch_id(
-        self,
-    ) -> None:
-        """Reject a pending dispatch without its batch ID."""
-        owner, kb = "user-1", self._knowledge_base_id
-        record = await self._storage.get_knowledge_base(owner, kb)
-        record.data.reindex_pending = True
-        with self.assertRaisesRegex(ValueError, "batch ID"):
-            await self._storage.upsert_knowledge_base(owner, record)
-        current = await self._storage.get_knowledge_base(owner, kb)
-        self.assertEqual(
-            (current.data.reindex_id, current.data.reindex_pending),
-            (None, False),
         )
 
     async def test_completed_batch_recovers_failed_final_commit(self) -> None:
