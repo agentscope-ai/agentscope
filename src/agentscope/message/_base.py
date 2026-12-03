@@ -109,8 +109,8 @@ class Msg(BaseModel):
     finished_at: str | None = Field(default=None)
     """The finished time of the message"""
     finished_reason: ReplyFinishedReason | None = Field(default=None)
-    """Terminal reason of this reply (error / interrupted /
-    exceed_max_iters). ``None`` until a ``REPLY_END`` event is applied."""
+    """Terminal reason of this reply, including output-length truncation.
+    ``None`` until the reply ends."""
     structured_output: dict | None = Field(default=None)
     """The structured output of the reply. Populated only when a structured
     output is requested via ``reply(..., structured_schema=...)`` and
@@ -163,8 +163,13 @@ class Msg(BaseModel):
         Use ``has_content_blocks("text")`` to distinguish missing text
         blocks from text blocks containing empty strings.
         """
-        gathered = [b.text for b in self.content if b.type == "text"]
-        return separator.join(gathered)
+        parts = []
+        for block in self.content:
+            if isinstance(block, TextBlock):
+                if parts and not block.continues_text:
+                    parts.append(separator)
+                parts.append(block.text)
+        return "".join(parts)
 
     @overload
     def get_content_blocks(
@@ -295,6 +300,14 @@ class Msg(BaseModel):
                 self.error = event.error
 
             case EventType.MODEL_CALL_END:
+                if event.finished_reason == "content_filter":
+                    # A streamed call remains pending until tool dispatch.
+                    self.content = [
+                        b
+                        for b in self.content
+                        if not isinstance(b, ToolCallBlock)
+                        or b.state != ToolCallState.PENDING
+                    ]
                 self.append_usage(
                     Usage(
                         input_tokens=event.input_tokens,
@@ -307,7 +320,13 @@ class Msg(BaseModel):
                 )
 
             case EventType.TEXT_BLOCK_START:
-                self.content.append(TextBlock(id=event.block_id, text=""))
+                self.content.append(
+                    TextBlock(
+                        id=event.block_id,
+                        text="",
+                        continues_text=event.continues_text,
+                    ),
+                )
 
             case EventType.TEXT_BLOCK_DELTA | EventType.TEXT_BLOCK_END:
                 block = self._find_block("text", event.block_id)
@@ -497,6 +516,20 @@ class Msg(BaseModel):
                         )
                 else:
                     assert isinstance(block, ToolResultBlock)
+                    if (
+                        event.state == ToolResultState.INTERRUPTED
+                        and event.metadata.get("content_filter") is True
+                    ):
+                        # This result withdraws a streamed, unexecuted call.
+                        self.content = [
+                            b
+                            for b in self.content
+                            if not (
+                                isinstance(b, (ToolCallBlock, ToolResultBlock))
+                                and b.id == event.tool_call_id
+                            )
+                        ]
+                        return self
                     block.state = event.state
                     block.metadata = event.metadata
                     block.finished_at = event.created_at

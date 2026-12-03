@@ -54,6 +54,8 @@ class MiniMaxChatModel(AnthropicChatModel):
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
         raise_on_refusal: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the MiniMax chat model.
 
@@ -65,6 +67,8 @@ class MiniMaxChatModel(AnthropicChatModel):
             parameters (`MiniMaxChatModel.Parameters | None`, defaults to \
             `None`):
                 The MiniMax API parameters.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -87,6 +91,7 @@ class MiniMaxChatModel(AnthropicChatModel):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             formatter=formatter or MiniMaxChatFormatter(),

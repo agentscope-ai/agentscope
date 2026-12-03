@@ -6,6 +6,7 @@ import base64
 import struct
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -19,6 +20,7 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.model import (
+    ChatModelBase,
     ChatResponse,
     ChatUsage,
     FinishedReason,
@@ -1233,6 +1235,59 @@ class StructuredOutputStrategyTest(IsolatedAsyncioTestCase):
         """Prepare a common structured-output request."""
         self.messages = [UserMsg(name="user", content="hi")]
         self.schema = {"type": "object"}
+
+    async def test_length_is_rejected_before_json_repair(self) -> None:
+        """Reject truncated values before schema validation."""
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        for stream in (False, True):
+
+            def response(
+                raw: str,
+                reason: FinishedReason,
+                stream: bool = stream,
+            ) -> ChatResponse | list[ChatResponse]:
+                part = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="t",
+                            name="generate_structured_output",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=not stream,
+                    finished_reason=reason,
+                )
+                return [part] if stream else part
+
+            model = MockModel()
+            partial = response('{"value":"Par', FinishedReason.LENGTH)
+            complete = response('{"value":"OK"}', FinishedReason.COMPLETED)
+            with self.subTest(stream=stream), patch.object(
+                MockModel,
+                "_call_api_with_structured_output",
+                # pylint: disable-next=protected-access
+                ChatModelBase._call_api_with_structured_output,
+            ):
+                model.set_responses([partial])
+                with self.assertRaises(StructuredOutputError):
+                    await model.generate_structured_output(
+                        self.messages,
+                        schema,
+                        tool_choice=ToolChoice(mode="auto"),
+                    )
+                model.set_responses([partial, complete])
+                result = await model.generate_structured_output(
+                    self.messages,
+                    schema,
+                )
+                self.assertEqual(
+                    (result.content, model.cnt),
+                    ({"value": "OK"}, 2),
+                )
 
     async def test_strategy_order(self) -> None:
         """Preserve thinking before falling back to disabling it."""

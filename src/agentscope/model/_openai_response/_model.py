@@ -12,7 +12,7 @@ from .._content_block import (
     _enum_name,
     _normalize_openai_compatible_content_error,
 )
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ...credential import OpenAICredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
@@ -70,6 +70,19 @@ def _openai_response_error(
         partial_output=partial_output,
         requires_review=code in _RESPONSE_REVIEW_ERROR_CODES,
     )
+
+
+def _response_finish_reason(response: Any) -> FinishedReason:
+    """Distinguish an output limit from other incomplete responses."""
+    details = getattr(response, "incomplete_details", None)
+    if (
+        getattr(response, "status", None) == "incomplete"
+        and getattr(details, "reason", None) == "max_output_tokens"
+    ):
+        return FinishedReason.LENGTH
+    if getattr(details, "reason", None) == "content_filter":
+        return FinishedReason.CONTENT_FILTER
+    return FinishedReason.COMPLETED
 
 
 def _openai_response_block_error(
@@ -226,6 +239,8 @@ class OpenAIResponseModel(ChatModelBase):
         client_kwargs: dict[str, Any] | None = None,
         raise_on_refusal: bool = False,
         raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the OpenAI Responses API chat model.
 
@@ -238,6 +253,8 @@ class OpenAIResponseModel(ChatModelBase):
             to `None`):
                 The OpenAI Responses API parameters. When ``None``, the
                 default parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -267,6 +284,7 @@ class OpenAIResponseModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             raise_on_content_filter=raise_on_content_filter,
@@ -283,6 +301,14 @@ class OpenAIResponseModel(ChatModelBase):
             base_url=self.credential.base_url,
             **self.client_kwargs,
         )
+
+    def _should_skip_continuation(self, kwargs: dict) -> bool:
+        """Avoid replaying history into a server-managed conversation."""
+        body = kwargs.get("extra_body") or {}
+        return any(
+            body.get(key, kwargs.get(key)) is not None
+            for key in ("conversation", "previous_response_id")
+        ) or super()._should_skip_continuation(kwargs)
 
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[Type[Exception], ...]:
@@ -431,16 +457,25 @@ class OpenAIResponseModel(ChatModelBase):
         response_id: str = _generate_id()
         text_block_ids: dict[tuple[str, int], str] = {}
         reasoning_block_ids: dict[str, dict[tuple[str, int], str]] = {}
-        # Mapping from Responses API item id (fc_xxx) to (call_id, name)
-        # so subsequent argument deltas can be routed to the right tool
-        # call block.
+        # Track the call identity and latest snapshot by Responses item id.
         tool_call_mapping: dict = OrderedDict()
-        # The item ids of the function calls that received argument text
-        tool_calls_with_input: set[str] = set()
+        emitted_tool_calls: set[str] = set()
         has_output = False
+        finished = False
+
+        def append_pending_calls(chunk: ChatResponse) -> None:
+            for item_id, (call_id, name, args) in tool_call_mapping.items():
+                if item_id not in emitted_tool_calls:
+                    chunk.append_tool_call(
+                        block_id=call_id,
+                        name=name,
+                        input=args,
+                    )
 
         async with response as stream:
             async for event in stream:
+                if finished:
+                    continue
                 event_type = event.type
                 if event_type in {
                     "response.failed",
@@ -547,13 +582,14 @@ class OpenAIResponseModel(ChatModelBase):
                         tool_call_mapping[item.id] = (
                             item.call_id,
                             getattr(item, "name", "") or "unknown",
+                            getattr(item, "arguments", "") or "",
                         )
 
                 elif event_type == "response.function_call_arguments.delta":
                     item_id = event.item_id
                     if item_id in tool_call_mapping and event.delta:
-                        call_id, name = tool_call_mapping[item_id]
-                        tool_calls_with_input.add(item_id)
+                        call_id, name, _ = tool_call_mapping[item_id]
+                        emitted_tool_calls.add(item_id)
                         delta_res.append_tool_call(
                             block_id=call_id,
                             name=name,
@@ -567,18 +603,41 @@ class OpenAIResponseModel(ChatModelBase):
                     item_id = event.item_id
                     if (
                         item_id in tool_call_mapping
-                        and item_id not in tool_calls_with_input
+                        and item_id not in emitted_tool_calls
                     ):
-                        call_id, name = tool_call_mapping[item_id]
+                        call_id, name, _ = tool_call_mapping[item_id]
+                        emitted_tool_calls.add(item_id)
                         delta_res.append_tool_call(
                             block_id=call_id,
                             name=name,
                             input=event.arguments or "{}",
                         )
 
-                elif event_type == "response.completed":
+                elif event_type in {
+                    "response.completed",
+                    "response.incomplete",
+                }:
+                    finished = True
                     resp = event.response
-                    if resp.usage:
+                    delta_res.finished_reason = _response_finish_reason(resp)
+                    if (
+                        event_type == "response.incomplete"
+                        and delta_res.finished_reason
+                        == FinishedReason.COMPLETED
+                    ):
+                        raise RuntimeError("OpenAI response ended incomplete.")
+                    if delta_res.finished_reason == FinishedReason.LENGTH:
+                        # A call may end before its first argument delta, or
+                        # appear only in the terminal output snapshot.
+                        for item in resp.output or []:
+                            if item.type == "function_call":
+                                tool_call_mapping[item.id] = (
+                                    item.call_id,
+                                    item.name,
+                                    item.arguments or "",
+                                )
+                        append_pending_calls(delta_res)
+                    if getattr(resp, "usage", None):
                         u = resp.usage
                         details = getattr(u, "input_tokens_details", None)
                         usage = ChatUsage(
@@ -628,10 +687,23 @@ class OpenAIResponseModel(ChatModelBase):
                                         reasoning_item_raw=reasoning_item_raw,
                                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
+
+        if not finished:
+            pending = ChatResponse(content=[], is_last=False, id=response_id)
+            append_pending_calls(pending)
+            if pending.content:
+                yield pending
+            raise EOFError(
+                "OpenAI Responses stream ended without a terminal event.",
+            )
 
     def _parse_completion_response(
         self,
@@ -675,6 +747,7 @@ class OpenAIResponseModel(ChatModelBase):
                 f"OpenAI response '{response.id}' failed: {details}",
             )
 
+        finish_reason = _response_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         for item in response.output:
@@ -724,11 +797,14 @@ class OpenAIResponseModel(ChatModelBase):
                         )
 
             elif item_type == "function_call":
+                arguments = getattr(item, "arguments", "") or ""
+                if not arguments and finish_reason != FinishedReason.LENGTH:
+                    arguments = "{}"
                 content_blocks.append(
                     ToolCallBlock(
                         id=item.call_id,
                         name=item.name,
-                        input=getattr(item, "arguments", "") or "{}",
+                        input=arguments,
                     ),
                 )
 
@@ -751,6 +827,7 @@ class OpenAIResponseModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "finished_reason": finish_reason,
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

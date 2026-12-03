@@ -16,9 +16,15 @@ from unittest.mock import AsyncMock, patch
 import anyio
 from utils import MockModel, AnyString
 
-from agentscope.model import ChatResponse, ChatUsage, StructuredResponse
+from agentscope.model import (
+    ChatModelBase,
+    ChatResponse,
+    ChatUsage,
+    FinishedReason,
+    StructuredResponse,
+)
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
-from agentscope.exception import ContentBlockedError
+from agentscope.exception import ContentBlockedError, StructuredOutputError
 from agentscope.state import AgentState
 from agentscope.message import (
     UserMsg,
@@ -2819,6 +2825,43 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_length_limited_summary_preserves_original_context(
+        self,
+    ) -> None:
+        """Keep the original messages when the summary is truncated."""
+        agent, model = _make_failing_compression_agent()
+        agent.context_config.compression_fallback_to_truncation = False
+        before = agent.state.model_copy(deep=True)
+        summary = {
+            key: "partial"
+            for key in agent.context_config.summary_schema["properties"]
+        }
+        truncated = ChatResponse(
+            is_last=True,
+            finished_reason=FinishedReason.LENGTH,
+            content=[
+                ToolCallBlock(
+                    id="t",
+                    name="generate_structured_output",
+                    input=json.dumps(summary)[:-2],
+                ),
+            ],
+        )
+        model.stream = False
+        with patch.object(
+            type(model),
+            "_call_api_with_structured_output",
+            ChatModelBase._call_api_with_structured_output,
+        ), patch.object(
+            model,
+            "_call_api",
+            new=AsyncMock(return_value=truncated),
+        ), self.assertRaises(
+            StructuredOutputError,
+        ):
+            await agent.compress_context()
+        self.assertEqual(agent.state, before)
 
     async def test_summary_failure_truncates_context(self) -> None:
         """Summary failures fall back to lossy context truncation."""
