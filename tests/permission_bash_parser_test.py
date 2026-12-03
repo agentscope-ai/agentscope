@@ -1061,6 +1061,75 @@ class BashParserSedConstraintsTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(result, expected)
 
+    async def test_substitution_escaped_and_extra_delimiters(self) -> None:
+        """Escaped delimiters stay inside pattern/replacement, not flags."""
+        rejected_cases = [
+            (
+                "sed 's|a\\|b|g|e' notes.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed 's|a\\|b|g|w /tmp/out' notes.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's/a\\/b/g/ge' notes.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed 's/a\\/b/g/gw /tmp/out' notes.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's#a\\#b##w /tmp/out' notes.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's/a\\/b/g/;e id' notes.txt",
+                "sed expression 's/a\\/b/g/;e id' not in allowlist",
+            ),
+            (
+                "sed 's|a|b|g|e' notes.txt",
+                "sed expression 's|a|b|g|e' not in allowlist",
+            ),
+            (
+                "sed 's/a/b' notes.txt",
+                "sed expression 's/a/b' not in allowlist",
+            ),
+            (
+                "sed 's/a/b\\/' notes.txt",
+                "sed expression 's/a/b\\/' not in allowlist",
+            ),
+            (
+                "sed 's/a\\\\/g/e' notes.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+        ]
+        for cmd, expected in rejected_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+        allowed_cases = [
+            "sed 's/a\\/b/c\\/d/g' notes.txt",
+            "sed 's|a\\|b|c\\|d|g' notes.txt",
+            "sed 's#a\\#b#c\\#d#' notes.txt",
+            "sed 's/a\\\\/b/g' notes.txt",
+        ]
+        for cmd in allowed_cases:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                )
+
     async def test_denylist_write_operations(self) -> None:
         """Test denylist: write operations (w/W)."""
         test_cases = [

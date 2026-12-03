@@ -953,17 +953,16 @@ class BashCommandParser:
                 or expr.startswith("s#")
             ):
                 delimiter = expr[1]
-                parts = expr[2:].split(delimiter)
-                if len(parts) >= 2:
-                    # Valid substitution
-                    # Check substitution flags (g, p, number, etc.)
-                    if len(parts) > 2:
-                        sub_flags = parts[2]
-                        # Allow common substitution flags
-                        if all(c in "gp0123456789" for c in sub_flags):
-                            continue
-                    else:
+                parsed = self._split_sed_substitution(expr, delimiter)
+                if parsed is not None:
+                    _, _, sub_flags = parsed
+                    # Allow common substitution flags
+                    if all(c in "gp0123456789" for c in sub_flags):
                         continue
+                    if re.match(r"^[a-zA-Z0-9]*[wW]", sub_flags):
+                        return "sed write operation (w/W) not allowed"
+                    if re.match(r"^[a-zA-Z0-9]*[eE]", sub_flags):
+                        return "sed execute operation (e/E) not allowed"
 
             # If we reach here, expression doesn't match allowlist
             return f"sed expression '{expr}' not in allowlist"
@@ -977,6 +976,43 @@ class BashCommandParser:
                     ):
                         return f"sed -i modifying dangerous file: {file_path}"
 
+        return None
+
+    @staticmethod
+    def _split_sed_substitution(
+        expr: str,
+        delimiter: str,
+    ) -> Optional[Tuple[str, str, str]]:
+        """Split ``s<d>pattern<d>replacement<d>flags`` on unescaped delimiters.
+
+        Backslash-escaped characters (including ``\\`` and ``\\<d>``) stay
+        inside the pattern or replacement field so they cannot shift a later
+        field into ``flags`` or hide trailing write/execute flags. Returns
+        ``None`` when the substitution lacks its closing delimiter or ends in
+        a dangling escape.
+        """
+        fields: List[str] = []
+        current: List[str] = []
+        idx = 2
+        length = len(expr)
+        while idx < length:
+            ch = expr[idx]
+            if ch == "\\":
+                if idx + 1 >= length:
+                    return None
+                current.append(ch)
+                current.append(expr[idx + 1])
+                idx += 2
+                continue
+            if ch == delimiter:
+                fields.append("".join(current))
+                current = []
+                idx += 1
+                if len(fields) == 2:
+                    return fields[0], fields[1], expr[idx:]
+                continue
+            current.append(ch)
+            idx += 1
         return None
 
     def check_injection_risk(self, command: str) -> Optional[str]:
