@@ -338,22 +338,20 @@ easier to review tool calls and give permission.
         # against the effective directory the command will run in, not the
         # launcher's process cwd.
         effective_cwd = await self._get_effective_cwd()
-        operands = self._bash_parser.extract_file_paths(command)
-        # These operations can remove or replace the directory entry itself.
-        entry_paths = {
-            path
-            for operation, path in operands
-            if operation in {"rm", "rmdir", "mv", "cp", "ln", "sed"}
-        }
-        safety, within = await self._check_paths(
-            self._backend,
-            [path for _, path in operands],
-            context,
+        dangerous_paths = self._extract_dangerous_paths_from_bash(
+            command,
             base_dir=effective_cwd,
-            entry_paths=entry_paths,
         )
-        if safety is not None:
-            return safety
+        if dangerous_paths:
+            paths_str = ", ".join(dangerous_paths)
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Permission required: Bash command operates on "
+                f"sensitive paths: {paths_str}",
+                decision_reason="Safety check: dangerous file or "
+                "directory in bash command",
+                bypass_immune=True,
+            )
 
         # 5. Check for dangerous removal paths: rm/rmdir targeting system
         # critical directories like /, /usr, /etc, ~ (bypass-immune).
@@ -409,24 +407,42 @@ easier to review tool calls and give permission.
                 sub.strip().split()[0] for sub in subcommands if sub.strip()
             }
 
-            if (
-                within
-                and base_commands
-                and base_commands <= filesystem_commands
-            ):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message=f"Permission granted for "
-                    f"{' '.join(sorted(base_commands))} "
-                    f"command (filesystem command, all targets in "
-                    f"working directory)",
-                    decision_reason=(
-                        f"Filesystem command(s) "
+            if base_commands and base_commands <= filesystem_commands:
+                # Collect every target path: file arguments AND output
+                # redirections. ``extract_file_paths`` includes both.
+                target_paths = [
+                    path
+                    for _cmd, path in self._bash_parser.extract_file_paths(
+                        command,
+                    )
+                ]
+                # Conservative: only auto-allow when we extracted at least
+                # one target AND every target resolves inside a working
+                # directory. An empty list means the parser found nothing
+                # actionable (or the command has no args) — in that case
+                # we fall through to PASSTHROUGH rather than blindly
+                # allowing.
+                if target_paths and all(
+                    self._path_in_allowed_working_path(
+                        path,
+                        context,
+                        base_dir=effective_cwd,
+                    )
+                    for path in target_paths
+                ):
+                    return PermissionDecision(
+                        behavior=PermissionBehavior.ALLOW,
+                        message=f"Permission granted for "
                         f"{' '.join(sorted(base_commands))} "
-                        f"auto-allowed because all target paths are "
-                        f"within a working directory"
-                    ),
-                )
+                        f"command (filesystem command, all targets in "
+                        f"working directory)",
+                        decision_reason=(
+                            f"Filesystem command(s) "
+                            f"{' '.join(sorted(base_commands))} "
+                            f"auto-allowed because all target paths are "
+                            f"within a working directory"
+                        ),
+                    )
 
         # 7. Passthrough to let Engine continue with rule matching
         return PermissionDecision(
@@ -592,6 +608,39 @@ easier to review tool calls and give permission.
 
         return rules
 
+    def _extract_dangerous_paths_from_bash(
+        self,
+        command: str,
+        base_dir: str | None = None,
+    ) -> list[str]:
+        """Extract dangerous paths from a bash command using tree-sitter.
+
+        Checks for dangerous paths in:
+        - File-manipulating commands (rm, mv, cp, chmod, chown, sed, touch)
+        - Output redirections (>, >>)
+
+        Args:
+            command (`str`):
+                The bash command string
+            base_dir (`str | None`, optional):
+                Directory a relative target is resolved against when
+                checking whether it names a sensitive file or directory.
+
+        Returns:
+            `list[str]`:
+                List of dangerous paths found in the command
+        """
+        dangerous_paths = []
+
+        # Use tree-sitter to extract file paths
+        file_paths = self._bash_parser.extract_file_paths(command)
+
+        for _cmd_name, path in file_paths:
+            if self._is_dangerous_path(path, base_dir=base_dir):
+                dangerous_paths.append(path)
+
+        return dangerous_paths
+
     async def _check_dangerous_removal_path(
         self,
         command: str,
@@ -600,7 +649,7 @@ easier to review tool calls and give permission.
         """Check if a rm/rmdir command targets a critical system path.
 
         Detects commands like `rm -rf /`, `rm -rf /usr`, `rmdir ~` that
-        would destroy critical system directories. Unlike name matching
+        would destroy critical system directories. Unlike _is_dangerous_path
         (which checks against a configurable list of sensitive config files),
         this checks against a fixed set of system-level paths that must
         never be removed regardless of user configuration.

@@ -9,14 +9,13 @@ and bypass-immune safety checks.
 import functools
 import ntpath
 import os
-import posixpath
 import sys
 import tempfile
 import unittest
 from pathlib import PureWindowsPath
 from typing import Any, Callable, List
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from agentscope.permission import (
     PermissionEngine,
@@ -27,7 +26,6 @@ from agentscope.permission import (
     PermissionDecision,
     AdditionalWorkingDirectory,
 )
-from agentscope.tool._builtin._backend import LocalBackend
 from agentscope.tool import (
     Bash,
     Write,
@@ -672,216 +670,38 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = None
 
 
-class BackendDangerousPathTest(IsolatedAsyncioTestCase):
-    """Check backend name rules without running commands or writing files."""
+class WindowsNameMatchingTest(unittest.TestCase):
+    """Exercise Windows comparisons independently of the host filesystem."""
 
-    @staticmethod
-    def _backend(os_name: str) -> LocalBackend:
-        """Emulate an isolated filesystem with the requested path syntax."""
-        backend = LocalBackend()
-        backend.os_name = os_name
-        backend._path_module = ntpath if os_name == "nt" else posixpath
-        backend.getcwd = AsyncMock(
-            return_value=r"C:\work" if os_name == "nt" else "/work",
+    def test_unresolved_names(self) -> None:
+        """Preserve literal names and skip Windows aliases for POSIX."""
+        tool = Write(
+            dangerous_files=["report.txt"],
+            dangerous_directories=["private"],
         )
-        backend.realpaths = AsyncMock(
-            side_effect=lambda paths: [backend.normpath(p) for p in paths],
-        )
-        return backend
-
-    async def test_backend_name_rules(self) -> None:
-        """Only Windows treats a stream as part of the protected file."""
-        engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
-        )
-        for os_name in ("posix", "nt"):
-            backend = self._backend(os_name)
-            for cls in (Write, Edit, Bash):
-                tool = cls(backend=backend, dangerous_files=["report.txt"])
-                for name, command in (
-                    ("report.txt", "touch report.txt"),
-                    ("report.txt:metadata", "touch report.txt:metadata"),
-                ):
-                    with self.subTest(os=os_name, tool=tool.name, name=name):
-                        args = (
-                            {"command": command}
-                            if cls is Bash
-                            else {"file_path": name}
-                        )
-                        decision = await engine.check_permission(tool, args)
-                        protected = os_name == "nt" or name == "report.txt"
-                        expected = (
-                            (PermissionBehavior.ASK, True)
-                            if protected
-                            else (PermissionBehavior.ALLOW, False)
-                        )
+        with (
+            patch("agentscope.tool._base.os") as host,
+            patch("agentscope.tool._base.Path", PureWindowsPath),
+        ):
+            host.name = "nt"
+            host.path.expanduser.side_effect = lambda path: path
+            host.path.realpath.side_effect = lambda path: path
+            host.path.basename.side_effect = ntpath.basename
+            for backend, path, expected in (
+                ("nt", r"C:\work\report.txt.", True),
+                ("nt", r"C:\work\private.\notes.txt", True),
+                ("nt", r"C:\work\private \notes.txt", False),
+                ("nt", r"\\?\C:\work\report.txt.", False),
+                ("nt", r"\\?\C:\work\report.txt:metadata", True),
+                ("posix", r"C:\work\report.txt:metadata", False),
+                ("posix", r"C:\work\report.txt", True),
+            ):
+                with self.subTest(backend=backend, path=path):
+                    with patch.object(tool._backend, "os_name", backend):
                         self.assertEqual(
-                            (decision.behavior, decision.bypass_immune),
+                            tool._is_dangerous_path(path),
                             expected,
                         )
-
-    async def test_backend_targets(self) -> None:
-        """Use backend targets for both sensitivity and containment."""
-        backend = self._backend("posix")
-        engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DONT_ASK),
-        )
-        for cls in (Write, Edit, Bash):
-            tool = cls(backend=backend, dangerous_directories=["protected"])
-            for target, expected in (
-                ("/work/notes.txt", PermissionBehavior.ALLOW),
-                ("/work/protected/notes.txt", PermissionBehavior.DENY),
-                ("/elsewhere/notes.txt", PermissionBehavior.DENY),
-            ):
-                with self.subTest(tool=tool.name, target=target):
-                    path = "/work/protected/../notes.txt"
-                    args = (
-                        {"command": "touch protected/../notes.txt"}
-                        if cls is Bash
-                        else {"file_path": path}
-                    )
-                    backend.realpaths = AsyncMock(
-                        return_value=[target, "/work"],
-                    )
-                    decision = await engine.check_permission(tool, args)
-                    backend.realpaths.assert_awaited_once_with([path, "/work"])
-                    self.assertEqual(decision.behavior, expected)
-
-    async def test_bash_checks_remote_link_and_target(self) -> None:
-        """Check both sides of a remote link without running any command."""
-        backend = self._backend("posix")
-        links = {
-            "/work/report.txt": "/work/plain.txt",
-            "/work/alias": "/work/sub/report.txt",
-            "/work/protected/link": "/work/plain.txt",
-            "/outside/link": "/work/plain.txt",
-        }
-        backend.realpaths.side_effect = lambda paths: [
-            links.get(path, posixpath.normpath(path)) for path in paths
-        ]
-        bash = Bash(
-            backend=backend,
-            dangerous_files=["report.txt"],
-            dangerous_directories=["protected"],
-        )
-        engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
-        )
-        for command in (
-            "rm report.txt",
-            "mv report.txt notes.txt",
-            "mv notes.txt report.txt",
-            "rm alias",
-            "rm protected/link",
-        ):
-            with self.subTest(command=command):
-                decision = await engine.check_permission(
-                    bash,
-                    {"command": command},
-                )
-                self.assertEqual(
-                    (decision.behavior, decision.bypass_immune),
-                    (PermissionBehavior.ASK, True),
-                )
-
-        engine.context.mode = PermissionMode.DONT_ASK
-        for command, expected in (
-            ("rm report.txt", PermissionBehavior.DENY),
-            ("mv /outside/link notes.txt", PermissionBehavior.DENY),
-            ("mv protected/../plain.txt notes.txt", PermissionBehavior.ALLOW),
-        ):
-            with self.subTest(command=command):
-                decision = await engine.check_permission(
-                    bash,
-                    {"command": command},
-                )
-                self.assertEqual(decision.behavior, expected)
-
-    async def test_resolution_failure_requires_confirmation(self) -> None:
-        """An unresolved target cannot receive automatic approval."""
-        backend = self._backend("posix")
-        backend.realpaths.side_effect = RuntimeError("Unavailable")
-        tool = Write(backend=backend)
-        for mode, expected in (
-            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ASK),
-            (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
-        ):
-            engine = PermissionEngine(PermissionContext(mode=mode))
-            decision = await engine.check_permission(
-                tool,
-                {"file_path": "/work/notes.txt"},
-            )
-            self.assertEqual(decision.behavior, expected)
-            self.assertIn("python3", decision.decision_reason)
-
-    async def test_windows_intermediate_names(self) -> None:
-        """A space before a separator belongs to the directory name."""
-        backend = self._backend("nt")
-        tool = Write(backend=backend, dangerous_directories=["private"])
-        engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DONT_ASK),
-        )
-        for name, behavior in (
-            ("private ", PermissionBehavior.ALLOW),
-            ("private.", PermissionBehavior.DENY),
-            ("private", PermissionBehavior.DENY),
-        ):
-            with self.subTest(name=name):
-                decision = await engine.check_permission(
-                    tool,
-                    {"file_path": ntpath.join(r"C:\work", name, "notes.txt")},
-                )
-                self.assertEqual(decision.behavior, behavior)
-
-    async def test_verbatim_windows_names(self) -> None:
-        """Verbatim names keep trailing characters and protect streams."""
-        backend = self._backend("nt")
-        tool = Write(backend=backend, dangerous_files=["report.txt"])
-        root = PureWindowsPath(r"\\?\C:\work")
-        context = PermissionContext(
-            mode=PermissionMode.ACCEPT_EDITS,
-            working_directories={
-                str(root): AdditionalWorkingDirectory(
-                    path=str(root),
-                    source="test",
-                ),
-            },
-        )
-        engine = PermissionEngine(context)
-        for name, behavior in (
-            ("report.txt.", PermissionBehavior.ALLOW),
-            ("report.txt ", PermissionBehavior.ALLOW),
-            ("report.txt", PermissionBehavior.ASK),
-            ("report.txt:metadata", PermissionBehavior.ASK),
-        ):
-            with self.subTest(name=name):
-                decision = await engine.check_permission(
-                    tool,
-                    {"file_path": str(root / name)},
-                )
-                self.assertEqual(decision.behavior, behavior)
-
-        tool = Write(dangerous_files=["report.txt."])
-        for name in ("report.txt", "report.txt."):
-            with self.subTest(configured_alias=name):
-                self.assertTrue(
-                    tool._matches_dangerous_path(str(root / name), "nt"),
-                )
-
-    async def test_unattended_file_alias_denied(self) -> None:
-        """Unattended edits must refuse a protected Windows alias."""
-        tool = Write(
-            backend=self._backend("nt"),
-            dangerous_files=["report.txt"],
-        )
-        engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DONT_ASK),
-        )
-        decision = await engine.check_permission(
-            tool,
-            {"file_path": "report.txt."},
-        )
-        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
 
 @unittest.skipUnless(
@@ -894,7 +714,9 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up a working directory without the dangerous files."""
-        self.tmp = tempfile.mkdtemp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = directory.name
         self.context = PermissionContext(
             mode=PermissionMode.ACCEPT_EDITS,
             working_directories={
@@ -905,12 +727,6 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
             },
         )
         self.engine = PermissionEngine(self.context)
-
-    async def asyncTearDown(self) -> None:
-        """Remove the working directory."""
-        import shutil
-
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     async def _check(self, tool: ToolBase, *names: str) -> PermissionDecision:
         """Check a write to ``names`` joined under the working directory."""
@@ -960,16 +776,16 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
                 self.assertTrue(decision.bypass_immune)
 
-    async def test_intermediate_directory_space(self) -> None:
-        """Ordinary Windows paths preserve an intermediate trailing space."""
-        tool = Write(dangerous_directories=["private"])
-        decision = await self._check(tool, "private ", "notes.txt")
-        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
-
     async def test_safe_name_with_trailing_dot_is_allowed(self) -> None:
         """Only names that resolve to a dangerous one are affected."""
         decision = await self._check(Write(), "notes.txt.")
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_unattended_alias_is_denied(self) -> None:
+        """A sensitive alias requires approval in an unattended session."""
+        self.context.mode = PermissionMode.DONT_ASK
+        decision = await self._check(Write(), ".env.")
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
 
 class PermissionEngineSuggestionTest(IsolatedAsyncioTestCase):

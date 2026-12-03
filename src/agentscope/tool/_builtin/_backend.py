@@ -377,26 +377,6 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
         """Resolve one path in the backend, never on the API host."""
         return (await self.realpaths([path]))[0]
 
-    async def _resolve_permission_paths(self, paths: list[str]) -> list[str]:
-        """Resolve permission targets in input order, including missing names.
-
-        Custom backends can provide native realpaths() or realpath() without
-        installing python3. Prefer a native batch resolver when available.
-        """
-        if (
-            type(self).realpaths is BackendBase.realpaths
-            and type(self).realpath is not BackendBase.realpath
-        ):
-            resolved = [await self.realpath(path) for path in paths]
-        else:
-            resolved = await self.realpaths(paths)
-        if len(resolved) != len(paths) or any(
-            not isinstance(path, str) or not self.isabs(path) or "\0" in path
-            for path in resolved
-        ):
-            raise ValueError("Invalid backend permission paths.")
-        return resolved
-
     async def realpaths(
         self,
         paths: list[str],
