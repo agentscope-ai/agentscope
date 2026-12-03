@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """The DeepSeek chat model implementation."""
-
 from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
@@ -25,13 +24,6 @@ if TYPE_CHECKING:
 else:
     ChatCompletion = Any
     AsyncStream = Any
-
-
-_REASONING_EFFORT_ALIASES: dict[str, Literal["high", "max"]] = {
-    "low": "high",
-    "medium": "high",
-    "xhigh": "max",
-}
 
 
 class DeepSeekChatModel(ChatModelBase):
@@ -56,14 +48,24 @@ class DeepSeekChatModel(ChatModelBase):
             ),
         )
 
-        reasoning_effort: Literal["high", "max"] | None = Field(
+        reasoning_effort: (
+            Literal[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ]
+            | None
+        ) = Field(
             default=None,
             title="Reasoning Effort",
             description=(
                 "Controls the depth of reasoning in thinking mode. "
-                "Supported values: high (default), max. "
-                "For compatibility, low/medium map to high, "
-                "xhigh maps to max."
+                "Supported values: none, low, high, max (with compatibility "
+                "aliases minimal, medium, xhigh passed through to the API)."
             ),
         )
 
@@ -82,14 +84,6 @@ class DeepSeekChatModel(ChatModelBase):
             gt=0,
             le=1,
         )
-
-        @field_validator("reasoning_effort", mode="before")
-        @classmethod
-        def _normalize_reasoning_effort(cls, value: Any) -> Any:
-            """Map documented compatibility aliases to DeepSeek levels."""
-            if isinstance(value, str):
-                return _REASONING_EFFORT_ALIASES.get(value, value)
-            return value
 
     type: Literal["deepseek_chat"] = "deepseek_chat"
     """The type of the chat model."""
