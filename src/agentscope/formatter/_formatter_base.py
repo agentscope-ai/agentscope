@@ -212,9 +212,7 @@ class FormatterBase(BaseModel):
         # same payload carried as two different types never shares a
         # file (and its extension always matches the media type).
         digest = hashlib.sha256(
-            block.source.media_type.encode("utf-8")
-            + b"\0"
-            + decoded_data,
+            block.source.media_type.encode("utf-8") + b"\0" + decoded_data,
         ).hexdigest()
         _UNSUPPORTED_MEDIA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         target = _UNSUPPORTED_MEDIA_CACHE_DIR / f"{digest}{extension}"

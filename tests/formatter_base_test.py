@@ -34,6 +34,7 @@ class UnsupportedDataBlockTest(TestCase):
     """The unsupported-media fallback reuses one file per content."""
 
     def setUp(self) -> None:
+        # pylint: disable=consider-using-with
         self._tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp_dir.cleanup)
         self._cache_dir = Path(self._tmp_dir.name)
