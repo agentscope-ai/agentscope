@@ -578,7 +578,14 @@ class TestConstructorValidation(IsolatedAsyncioTestCase):
         parameters = model_cls.Parameters(**llm_config["parameters"])
         stream = mock.MagicMock()
         stream.__aenter__.return_value = stream
-        stream.__aiter__.return_value = []
+        choice = types.SimpleNamespace(
+            index=0,
+            delta=types.SimpleNamespace(),
+            finish_reason="stop",
+        )
+        stream.__aiter__.return_value = [
+            types.SimpleNamespace(choices=[choice], usage=None),
+        ]
         mock_create = mock.AsyncMock(return_value=stream)
 
         with mock.patch("openai.AsyncClient") as mock_client_cls:
