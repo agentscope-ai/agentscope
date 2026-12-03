@@ -14,7 +14,6 @@ from ...permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
-    PermissionMode,
     PermissionRule,
 )
 from .._response import ToolChunk
@@ -152,34 +151,23 @@ Usage:
                 message="No file path provided",
             )
 
-        # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path, os_name=self._backend.os_name):
+        safety, within = await self._check_paths(
+            self._backend,
+            [file_path],
+            context,
+        )
+        if safety is not None:
+            return safety
+        if within:
             return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Edit operation on "
-                f"sensitive file {file_path}",
-                decision_reason="Safety check: dangerous file or directory",
-                bypass_immune=True,
+                behavior=PermissionBehavior.ALLOW,
+                message=f"Permission granted for editing {file_path} "
+                f"(in working directory)",
+                decision_reason="File is in working directory and not "
+                "a dangerous path",
             )
 
-        # 2. Auto-allow edits within a working directory. This applies to
-        # ACCEPT_EDITS (interactive) and DONT_ASK (its unattended
-        # counterpart), which trusts in-working-directory edits without a
-        # prompt because no user is available to grant one.
-        if context.mode in (
-            PermissionMode.ACCEPT_EDITS,
-            PermissionMode.DONT_ASK,
-        ):
-            if self._path_in_allowed_working_path(file_path, context):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message=f"Permission granted for editing {file_path} "
-                    f"(in working directory)",
-                    decision_reason="File is in working directory and not "
-                    "a dangerous path",
-                )
-
-        # 3. Return PASSTHROUGH to let PermissionEngine check allow rules
+        # Return PASSTHROUGH to let PermissionEngine check allow rules
         # This ensures allow rules can grant Edit permissions
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,

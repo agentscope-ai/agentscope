@@ -2,7 +2,6 @@
 # pylint: disable=unused-argument
 """The tool protocol in agentscope."""
 import inspect
-import os
 from abc import abstractmethod, ABC
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
@@ -15,6 +14,7 @@ from ..message import ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
 from ..permission import (
     PermissionContext,
+    PermissionMode,
     PermissionDecision,
     PermissionRule,
     PermissionBehavior,
@@ -23,13 +23,24 @@ from ._response import ToolChunk
 from ._utils import _remove_title_field
 
 if TYPE_CHECKING:
+    from ._builtin._backend import BackendBase
     from ..message import ToolResultBlock
 
 
-def _windows_name(name: str, *, literal: bool = False) -> str:
+def _windows_name(
+    name: str,
+    *,
+    literal: bool = False,
+    intermediate: bool = False,
+) -> str:
     """Match streams by their owning file and preserve verbatim names."""
     owner = name.partition(":")[0]
-    return owner if literal else owner.rstrip(". ")
+    if literal:
+        return owner
+    if intermediate:
+        # Only a single trailing period is removed before a separator.
+        return owner if owner.endswith("..") else owner.removesuffix(".")
+    return owner.rstrip(". ")
 
 
 class ParamsBase(BaseModel):
@@ -408,160 +419,95 @@ class ToolBase(ABC):
             ),
         ]
 
-    def _path_in_allowed_working_path(
+    async def _check_paths(
         self,
-        file_path: str,
+        backend: "BackendBase",
+        paths: list[str],
         context: PermissionContext,
         base_dir: str | None = None,
-    ) -> bool:
-        """Check if a file path is within any allowed working directory.
+    ) -> tuple[PermissionDecision | None, bool]:
+        """Return a safety decision and eligibility for workspace edits.
 
-        A "working directory" is the process's current directory plus any
-        entries in :attr:`PermissionContext.working_directories`. Paths
-        are compared via :func:`os.path.realpath` so that aliases like
-        macOS's ``/tmp`` → ``/private/tmp`` and symlinked working
-        directories compare equal on both sides.
-
-        Used by tools that conditionally auto-allow file operations in
-        :attr:`PermissionMode.ACCEPT_EDITS` (e.g. Write, Edit, and the
-        filesystem-command branch of Bash).
-
-        Args:
-            file_path (`str`):
-                The file path to check.
-            context (`PermissionContext`):
-                The permission context containing the working directories.
-            base_dir (`str | None`, optional):
-                Directory a relative ``file_path`` is resolved against.
-                Defaults to the process's current directory, which is
-                what in-process tools such as Write and Edit use.
-
-        Returns:
-            `bool`:
-                True if ``file_path`` is within any allowed working
-                directory.
+        Resolve targets and working directories in the same backend call.
+        Keep ".." intact until the backend has followed any symlinks.
         """
-        # A tool that runs in its own directory (e.g. Bash on a backend)
-        # works there, so that directory replaces the process cwd.
-        current_dir = base_dir if base_dir is not None else os.getcwd()
-        additional_dirs = list(context.working_directories.keys())
-        all_working_dirs = [current_dir] + additional_dirs
+        if not paths:
+            return None, False
 
-        expanded_path = os.path.expanduser(file_path)
-        if base_dir is not None and not os.path.isabs(expanded_path):
-            expanded_path = os.path.join(base_dir, expanded_path)
-        abs_file_path = os.path.realpath(expanded_path)
-
-        for working_dir in all_working_dirs:
-            abs_working_dir = os.path.realpath(
-                os.path.expanduser(working_dir),
-            )
-            try:
-                relative = os.path.relpath(abs_file_path, abs_working_dir)
-            except ValueError:
-                # On Windows, relpath raises ValueError if paths are on
-                # different drives.
-                continue
-            # A plain prefix test misses every filesystem root: for
-            # ``/`` it builds ``"//"`` and for ``D:\`` it builds
-            # ``"D:\\"``, neither of which a real path starts with. The
-            # relative path is ``"."`` for the directory itself and
-            # otherwise only escapes upwards when it begins with
-            # ``".."``.
-            if relative != os.pardir and not relative.startswith(
-                os.pardir + os.sep,
+        try:
+            cwd = base_dir if base_dir is not None else await backend.getcwd()
+            roots = []
+            if context.mode in (
+                PermissionMode.ACCEPT_EDITS,
+                PermissionMode.DONT_ASK,
             ):
-                return True
+                roots = [cwd, *context.working_directories]
 
-        return False
-
-    def _is_dangerous_path(
-        self,
-        file_path: str,
-        base_dir: str | None = None,
-        *,
-        os_name: str = os.name,
-    ) -> bool:
-        """Check if a file path is dangerous (sensitive file or directory).
-
-        A path is considered dangerous if:
-        1. The filename matches a dangerous file (e.g., .bashrc, .gitconfig)
-        2. Any path segment matches a dangerous directory (e.g., .git, .ssh)
-
-        Case-insensitive matching is used to prevent bypasses on
-        case-insensitive filesystems (macOS, Windows).
-
-        Args:
-            file_path (`str`):
-                The file path to check
-            base_dir (`str | None`, optional):
-                Directory a relative ``file_path`` is resolved against.
-                Defaults to the process's current directory.
-            os_name (`str`, optional):
-                OS family of the backend that handles the path.
-
-        Returns:
-            `bool`:
-                True if the path is dangerous and should require explicit
-                permission
-
-        Example:
-            >>> self._is_dangerous_path("/home/user/.bashrc")
-            True
-            >>> self._is_dangerous_path("/home/user/.git/config")
-            True
-            >>> self._is_dangerous_path("/home/user/project/main.py")
-            False
-        """
-
-        path_type = PureWindowsPath if os_name == "nt" else PurePosixPath
-        if os_name == os.name:
-            # Resolve symlinks before checking the target name.
-            expanded_path = os.path.expanduser(file_path)
-            if base_dir is not None and not os.path.isabs(expanded_path):
-                expanded_path = os.path.join(base_dir, expanded_path)
-            path = path_type(os.path.realpath(expanded_path))
-        else:
-            # The host cannot resolve a foreign backend's filesystem.
-            path = path_type(base_dir or "", file_path)
-
-        path_parts = path.parts
-        filename = path.name
-        dangerous_files = self.dangerous_files
-        dangerous_directories = self.dangerous_directories
-        if os_name == "nt":
-            literal = file_path.startswith("\\\\?\\")
-            # Keep the drive or UNC anchor out of stream-name parsing.
-            names = path_parts[1:] if path.anchor else path_parts
-            path_parts = (path.anchor,) + tuple(
-                _windows_name(part, literal=literal) for part in names
+            absolute = []
+            for path in paths + roots:
+                expanded = await backend.expanduser(path)
+                absolute.append(backend.join_path(cwd, expanded))
+            resolved = await backend.realpaths(absolute)
+        except (OSError, RuntimeError, ValueError):
+            decision = PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message="Permission required: backend path resolution failed",
+                decision_reason="Safety check: unresolved workspace paths",
+                bypass_immune=True,
             )
+            return decision, False
+
+        targets = resolved[: len(paths)]
+        sensitive = [
+            original
+            for original, target in zip(paths, targets, strict=True)
+            if self._matches_dangerous_path(target, backend.os_name)
+        ]
+        if sensitive:
+            decision = PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Permission required: {self.name} operation on "
+                f"sensitive paths: {', '.join(sensitive)}",
+                decision_reason="Safety check: dangerous file or directory",
+                bypass_immune=True,
+            )
+            return decision, False
+
+        working_dirs = resolved[len(paths) :]
+        within = all(
+            any(backend.is_within(target, root) for root in working_dirs)
+            for target in targets
+        )
+        return None, within
+
+    def _matches_dangerous_path(self, target: str, os_name: str) -> bool:
+        """Match a backend-resolved target against the configured names."""
+        path_type = PureWindowsPath if os_name == "nt" else PurePosixPath
+        path = path_type(target)
+        parts = path.parts[1:] if path.anchor else path.parts
+        filename = path.name
+        files = self.dangerous_files
+        directories = self.dangerous_directories
+        if os_name == "nt":
+            literal = target.startswith("\\\\?\\")
             filename = _windows_name(filename, literal=literal)
+            parts = tuple(
+                _windows_name(part, literal=literal, intermediate=True)
+                for part in parts[:-1]
+            ) + (filename,)
 
             def protected_names(names: list[str]) -> list[str]:
-                """Protect configured aliases in both path namespaces."""
-                aliases = [_windows_name(name) for name in names]
-                if literal:
-                    aliases.extend(
-                        _windows_name(name, literal=True) for name in names
-                    )
-                return aliases
+                """Protect both configured literal names and their aliases."""
+                return [
+                    _windows_name(name, literal=verbatim)
+                    for name in names
+                    for verbatim in (False, True)
+                ]
 
-            dangerous_files = protected_names(dangerous_files)
-            dangerous_directories = protected_names(dangerous_directories)
-        path_parts_lower = [p.lower() for p in path_parts]
+            files = protected_names(files)
+            directories = protected_names(directories)
 
-        # Check if filename matches dangerous files (case-insensitive)
-        filename_lower = filename.lower()
-        for dangerous_file in dangerous_files:
-            if filename_lower == dangerous_file.lower():
-                return True
-
-        # Check if any path segment matches dangerous directories
-        # (case-insensitive)
-        for dangerous_dir in dangerous_directories:
-            dangerous_dir_lower = dangerous_dir.lower()
-            if dangerous_dir_lower in path_parts_lower:
-                return True
-
-        return False
+        if filename.lower() in {name.lower() for name in files}:
+            return True
+        protected = {name.lower() for name in directories}
+        return any(part.lower() in protected for part in parts)

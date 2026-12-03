@@ -267,6 +267,9 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
         backend = _PosixSandboxBackend()
         backend.getcwd = AsyncMock(return_value="/srv/backend/deep")
         backend.expanduser = AsyncMock(side_effect=lambda path: path)
+        backend.realpaths = AsyncMock(
+            side_effect=lambda paths: [backend.normpath(p) for p in paths],
+        )
         for cwd, dangerous in (("/srv/project", True), ("/srv/a/b", False)):
             with self.subTest(cwd=cwd):
                 bash = Bash(cwd=cwd, backend=backend)
