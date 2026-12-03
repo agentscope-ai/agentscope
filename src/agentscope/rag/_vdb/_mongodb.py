@@ -253,7 +253,8 @@ class MongoDBStore(VectorStoreBase):
     def record_id(self, document_id: str, chunk: Chunk) -> Any:
         """Return the BSON upsert key for a chunk without performing I/O.
 
-        Use this method in custom inserts that choose their own keys.
+        Override this method to opt custom keys into chunk renumbering.
+        Without it, sparse rows with opaque IDs keep their stored positions.
         Given the original chunk, it must reproduce the stored key. Given
         the renumbered chunk, it must return the key for future SDK writes.
         If the original key cannot be reproduced, compaction fails before
@@ -331,17 +332,17 @@ class MongoDBStore(VectorStoreBase):
             for index, (old, _, key) in enumerate(positions)
             if old != index
         ]
-        custom_id = type(self).record_id is not MongoDBStore.record_id
-        if custom_id:
-            rekey = bool(moved) or any(
+        if type(self).record_id is not MongoDBStore.record_id:
+            if moved or any(
                 old_total != total for _, old_total, _ in positions
-            )
-        else:
-            rekey = bool(moved) and any(
-                key != f"{document_id}_{old}" for old, _, key in positions
-            )
-        if rekey:
-            await self._rewrite_custom_keys(collection, query, total)
+            ):
+                await self._rewrite_custom_keys(collection, query, total)
+            return total
+        if moved and any(
+            key != f"{document_id}_{old}" for old, _, key in positions
+        ):
+            # A legacy insert may derive its key from the original position.
+            # Pagination uses skip/limit, so sparse positions remain readable.
             return total
 
         # Move in ascending order so each target position is already vacant.
@@ -391,11 +392,7 @@ class MongoDBStore(VectorStoreBase):
         for index, row in enumerate(rows):
             chunk = row["chunk"]
             key = row["_id"]
-            moved = chunk["chunk_index"] != index
-            changed = moved or chunk["total_chunks"] != total
-            if moved or (
-                changed and type(self).record_id is not MongoDBStore.record_id
-            ):
+            if (chunk["chunk_index"], chunk["total_chunks"]) != (index, total):
                 old = Chunk.model_validate(chunk)
                 original_key = self.record_id(row["document_id"], old)
                 if encoded(original_key) != encoded(key):
@@ -407,7 +404,6 @@ class MongoDBStore(VectorStoreBase):
                     update={"chunk_index": index, "total_chunks": total},
                 )
                 key = self.record_id(row["document_id"], new)
-            if changed:
                 row["_id"] = key
                 chunk.update(chunk_index=index, total_chunks=total)
                 updates.append(

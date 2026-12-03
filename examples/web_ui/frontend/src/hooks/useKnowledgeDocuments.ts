@@ -7,21 +7,16 @@ import { useDocumentStatusPolling } from '@/hooks/useDocumentStatusPolling';
 
 const emptyDocuments: KnowledgeDocumentView[] = [];
 
-function mergeDocuments(list: KnowledgeDocumentView[], updates: KnowledgeDocumentView[]) {
-	const rows = new Map(list.map((row) => [row.id, row]));
-	for (const row of updates) {
-		const previous = rows.get(row.id);
-		if (!previous || row.updated_at >= previous.updated_at) rows.set(row.id, row);
-	}
-	return Array.from(rows.values());
-}
-
 /** Use the same server records for rendering and scheduling status requests. */
 export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 	const { dismissDocument } = useUploadContext();
 	const [documents, setDocuments] = useState<KnowledgeDocumentView[] | null>(null);
 	// Async list and status responses both merge into the latest snapshot.
 	const latest = useRef(emptyDocuments);
+	// SQL timestamps may tie. Break ties by when each read began, with a
+	// successful retry establishing a new baseline for that document.
+	const nextOrder = useRef(0);
+	const appliedOrder = useRef(new Map<string, number>());
 	// An in-flight list or status response can predate a successful DELETE.
 	const deletedIds = useRef(new Set<string>());
 	const publish = useCallback((rows: KnowledgeDocumentView[]) => {
@@ -30,14 +25,37 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 			: rows;
 		setDocuments(latest.current);
 	}, []);
+	const merge = useCallback((items: KnowledgeDocumentView[], order: number) => {
+		const rows = new Map(latest.current.map((row) => [row.id, row]));
+		for (const item of items) {
+			if (deletedIds.current.has(item.id)) continue;
+			const previous = rows.get(item.id);
+			if (previous) {
+				const previousOrder = appliedOrder.current.get(item.id) ?? 0;
+				if (item.updated_at < previous.updated_at) continue;
+				if (item.updated_at === previous.updated_at && order < previousOrder) continue;
+			}
+			rows.set(item.id, item);
+			appliedOrder.current.set(item.id, order);
+		}
+		return rows;
+	}, []);
 	const applyStatuses = useCallback(
-		(items: KnowledgeDocumentView[]) => publish(mergeDocuments(latest.current, items)),
-		[publish],
+		(items: KnowledgeDocumentView[], order = ++nextOrder.current) => {
+			const rows = merge(items, order);
+			publish(Array.from(rows.values()));
+			return items.filter((item) => rows.get(item.id) === item);
+		},
+		[merge, publish],
 	);
+	const beginPoll = useCallback(() => {
+		const order = ++nextOrder.current;
+		return (items: KnowledgeDocumentView[]) => applyStatuses(items, order);
+	}, [applyStatuses]);
 	useDocumentStatusPolling({
 		knowledgeBaseId,
 		documents: documents ?? emptyDocuments,
-		onStatuses: applyStatuses,
+		beginPoll,
 	});
 	// Starts true when there is something to fetch, so the first render
 	// already says "loading" instead of "no documents".
@@ -53,6 +71,7 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 			return;
 		}
 		const knownAtStart = new Set(latest.current.map((doc) => doc.id));
+		const order = ++nextOrder.current;
 		setLoading(true);
 		setError(null);
 		try {
@@ -63,17 +82,18 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 			if (seq !== requestSeq.current) return;
 			const listed = new Set(list.map((doc) => doc.id));
 			// Drop deleted rows and keep uploads discovered while fetching pages.
+			const rows = merge(list, order);
 			const retained = latest.current.filter(
-				(doc) => listed.has(doc.id) || !knownAtStart.has(doc.id),
+				(doc) => !listed.has(doc.id) && !knownAtStart.has(doc.id),
 			);
-			publish(mergeDocuments(list, retained));
+			publish([...list.map((doc) => rows.get(doc.id) ?? doc), ...retained]);
 		} catch (e) {
 			if (seq !== requestSeq.current) return;
 			setError(e as Error);
 		} finally {
 			if (seq === requestSeq.current) setLoading(false);
 		}
-	}, [knowledgeBaseId, publish]);
+	}, [knowledgeBaseId, merge, publish]);
 
 	useEffect(() => {
 		void refetch();

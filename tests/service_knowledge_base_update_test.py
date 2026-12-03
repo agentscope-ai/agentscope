@@ -1269,11 +1269,12 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "queue_push",
             side_effect=RuntimeError("queue unavailable"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "queue unavailable"):
-                await self._service.update_knowledge_base(
-                    *self._kb_key,
-                    chunker_config=requested,
-                )
+            accepted = await self._service.update_knowledge_base(
+                *self._kb_key,
+                chunker_config=requested,
+            )
+        self.assertTrue(accepted.data.reindex_pending)
+        self.assertIsNotNone(accepted.data.reindex_id)
 
         stored = await self._storage.get_knowledge_base(*self._kb_key)
         self.assertEqual(
@@ -1320,13 +1321,14 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "upsert_knowledge_document",
             new=fail_second_write,
         ):
-            with self.assertRaisesRegex(RuntimeError, "storage unavailable"):
-                await self._service.update_knowledge_base(
-                    *self._kb_key,
-                    chunker_config=ChunkerConfig(
-                        type="alternate_approx_token",
-                    ),
-                )
+            accepted = await self._service.update_knowledge_base(
+                *self._kb_key,
+                chunker_config=ChunkerConfig(
+                    type="alternate_approx_token",
+                ),
+            )
+        self.assertTrue(accepted.data.reindex_pending)
+        self.assertIsNotNone(accepted.data.reindex_id)
 
         self.assertEqual(
             await self._bus.queue_read(MessageBusKeys.reindex_tasks_queue()),
@@ -1347,14 +1349,15 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         for doc_id in ("doc-a", "doc-b"):
             await self._store_document(doc_id, "ready")
         with patch.object(self._bus, "publish", side_effect=OSError("wake")):
-            with self.assertRaisesRegex(OSError, "wake"):
-                await self._service.update_knowledge_base(
-                    owner,
-                    kb,
-                    chunker_config=ChunkerConfig(
-                        type="alternate_approx_token",
-                    ),
-                )
+            accepted = await self._service.update_knowledge_base(
+                owner,
+                kb,
+                chunker_config=ChunkerConfig(
+                    type="alternate_approx_token",
+                ),
+            )
+        self.assertTrue(accepted.data.reindex_pending)
+        self.assertIsNotNone(accepted.data.reindex_id)
         [intent] = await self._storage.list_pending_knowledge_base_reindexes()
         queue = MessageBusKeys.reindex_tasks_queue()
         entries = await self._bus.queue_read(queue)
@@ -1465,13 +1468,13 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "upsert_knowledge_base",
             new=fail_completion,
         ):
-            with self.assertRaisesRegex(RuntimeError, "completion write"):
-                await self._service.update_knowledge_base(
-                    *self._kb_key,
-                    chunker_config=ChunkerConfig(
-                        type="alternate_approx_token",
-                    ),
-                )
+            accepted = await self._service.update_knowledge_base(
+                *self._kb_key,
+                chunker_config=ChunkerConfig(
+                    type="alternate_approx_token",
+                ),
+            )
+        self.assertTrue(accepted.data.reindex_pending)
         await self._bus.queue_drain(MessageBusKeys.reindex_tasks_queue())
         await self._storage.update_knowledge_document_status(
             *self._kb_key,
@@ -1501,13 +1504,13 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             "queue_push",
             side_effect=RuntimeError("queue unavailable"),
         ):
-            with self.assertRaises(RuntimeError):
-                await self._service.update_knowledge_base(
-                    *self._kb_key,
-                    chunker_config=ChunkerConfig(
-                        type="alternate_approx_token",
-                    ),
-                )
+            accepted = await self._service.update_knowledge_base(
+                *self._kb_key,
+                chunker_config=ChunkerConfig(
+                    type="alternate_approx_token",
+                ),
+            )
+        self.assertTrue(accepted.data.reindex_pending)
         scanned = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual(len(scanned), 1)
         await self._service.delete_knowledge_base(*self._kb_key)

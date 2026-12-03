@@ -24,7 +24,7 @@ interface PollingInput {
 	knowledgeBaseId: string | null;
 	/** Currently-listed server documents. */
 	documents: KnowledgeDocumentView[];
-	onStatuses: (items: KnowledgeDocumentView[]) => void;
+	beginPoll: () => (items: KnowledgeDocumentView[]) => KnowledgeDocumentView[];
 }
 
 /**
@@ -38,7 +38,7 @@ interface PollingInput {
  * `applyServerStatuses`, so the in-flight upload cards reflect the
  * worker's progress without any extra wiring at the call site.
  */
-export function useDocumentStatusPolling({ knowledgeBaseId, documents, onStatuses }: PollingInput) {
+export function useDocumentStatusPolling({ knowledgeBaseId, documents, beginPoll }: PollingInput) {
 	const { pollableDocumentIds, applyServerStatuses } = useUploadContext();
 
 	// Server-side non-terminal docs from the list (catches reload state).
@@ -77,16 +77,17 @@ export function useDocumentStatusPolling({ knowledgeBaseId, documents, onStatuse
 
 		const tick = async () => {
 			try {
+				const accept = beginPoll();
 				const { items } = await knowledgeBaseApi.getDocumentStatus(
 					knowledgeBaseId,
 					ids,
 					controller.signal,
 				);
 				if (controller.signal.aborted) return;
-				onStatuses(items);
+				const accepted = accept(items);
 				applyServerStatuses(
 					knowledgeBaseId,
-					items.map((i) => ({
+					accepted.map((i) => ({
 						id: i.id,
 						status: i.status,
 						error: i.error,
@@ -108,5 +109,5 @@ export function useDocumentStatusPolling({ knowledgeBaseId, documents, onStatuse
 			controller.abort();
 			window.clearTimeout(handle);
 		};
-	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses, onStatuses]);
+	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses, beginPoll]);
 }

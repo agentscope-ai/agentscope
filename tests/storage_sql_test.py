@@ -1203,6 +1203,34 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             [],
         )
 
+    async def test_document_write_returns_database_timestamp(self) -> None:
+        """Simulate a seconds-precision column on the retry update."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        doc = _kd_record(owner, kb.id, "one.txt")
+        await self.storage.upsert_knowledge_document(owner, doc)
+        async with self.storage._session() as sess:
+            await sess.execute(
+                sa.text(
+                    "CREATE TRIGGER document_seconds AFTER UPDATE "
+                    "ON knowledge_documents BEGIN UPDATE knowledge_documents "
+                    "SET updated_at = strftime('%Y-%m-%d %H:%M:%S', "
+                    "NEW.updated_at) WHERE id = NEW.id; END",
+                ),
+            )
+            await sess.commit()
+        saved = await self.storage.upsert_knowledge_document(owner, doc)
+        loaded = await self.storage.get_knowledge_document(
+            owner,
+            kb.id,
+            doc.id,
+        )
+        self.assertEqual(
+            (saved.updated_at, saved.updated_at.microsecond),
+            (loaded.updated_at, 0),
+        )
+
     async def test_scoped_batch_document_reads(self) -> None:
         """Fetch documents from one owner's KB in a single session."""
         owner = "user-1"

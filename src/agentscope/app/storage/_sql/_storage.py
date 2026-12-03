@@ -414,15 +414,14 @@ class AsyncSQLAlchemyStorage(StorageBase):
             if isinstance(record, KnowledgeBaseRecord):
                 await self._save_reindex_batch(sess, record)
             if preserve_created_at:
-                # Reflect the creation time the DB kept on conflict
-                # back into the returned record.
-                record.created_at = (
+                # Return both timestamps with the database's stored precision.
+                record.created_at, record.updated_at = (
                     await sess.execute(
-                        select(row_cls.created_at).where(
+                        select(row_cls.created_at, row_cls.updated_at).where(
                             row_cls.id == record.id,
                         ),
                     )
-                ).scalar_one()
+                ).one()
             await sess.commit()
         return record
 

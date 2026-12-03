@@ -122,5 +122,6 @@ async def resume_knowledge_base_reindex(
             tasks,
             queue=MessageBusKeys.reindex_tasks_queue(),
         )
+    record = record.model_copy(deep=True)
     record.data.reindex_pending = False
     return await storage.upsert_knowledge_base(record.user_id, record)

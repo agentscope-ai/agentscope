@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 """Index task delivery, wakeup retries and queue membership."""
 import asyncio
+import json
 from contextlib import AsyncExitStack
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -153,10 +154,26 @@ class TestEnqueueIndexTask(IsolatedAsyncioTestCase):
         ]
         await self.bus.queue_replace(queue, payloads)
         initial = await self.bus.queue_read(queue, max_count=500)
-        await enqueue_index_task(self.bus, "u", "kb", "299")
+        with patch.object(self.fr, "eval", wraps=self.fr.eval) as run:
+            await enqueue_index_task(self.bus, "u", "kb", "299")
+        self.assertGreater(run.call_count, 1)
         self.assertEqual(
             await self.bus.queue_read(queue, max_count=500),
             initial,
+        )
+
+        # Older producers and consumers can change membership without
+        # updating the new index. Reconcile the tail and check exact IDs.
+        payload = {**payloads[-1], "document_id": "later"}
+        entry = await self.fr.xadd(queue, {"payload": json.dumps(payload)})
+        with patch.object(self.fr, "eval", wraps=self.fr.eval) as run:
+            await enqueue_index_task(self.bus, "u", "kb", "later")
+        self.assertEqual((run.call_count, await self.fr.xlen(queue)), (1, 301))
+        await self.fr.xdel(queue, entry)
+        await enqueue_index_task(self.bus, "u", "kb", "later")
+        self.assertEqual(
+            [row for _, row in await self.bus.queue_read(queue, 500)],
+            [*payloads, payload],
         )
 
     async def test_index_batches_and_scopes_are_independent(self) -> None:

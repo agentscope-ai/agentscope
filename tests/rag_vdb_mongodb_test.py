@@ -823,14 +823,14 @@ class MongoDBStoreTest(IsolatedAsyncioTestCase):
         )
 
     async def test_unrecognized_key_leaves_sparse_rows_intact(self) -> None:
-        """Fail before moving an opaque ID with an unknown positional rule."""
+        """Keep the original position for an opaque legacy key."""
         store = _FixedKeyMongoStore("mongodb://mock", "test-db")
         await store.create_collection("kb", 1)
         record = _make_record("retained", [1], "doc", 1, 2)
         await store.insert("kb", [record])
         with patch.object(type(store), "record_id", MongoDBStore.record_id):
-            with self.assertRaisesRegex(ValueError, "record_id"):
-                await store.finalize_document_upload("kb", "doc", None, 2)
+            count = await store.finalize_document_upload("kb", "doc", None, 2)
+        self.assertEqual(count, 1)
         self.assertEqual(
             (
                 store.writes,

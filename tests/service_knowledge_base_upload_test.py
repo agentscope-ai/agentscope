@@ -681,12 +681,21 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.05)
 
             await wait_for_chunks(1)
+            with patch.object(
+                client.app.state.message_bus,
+                "queue_push_missing",
+                side_effect=OSError("queue unavailable"),
+            ):
+                accepted = client.patch(path, json={"chunker_config": config})
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            self.assertEqual(accepted.json()["chunker_config"], config)
             updated = client.patch(path, json={"chunker_config": config})
             self.assertEqual(updated.status_code, 200, updated.text)
             self.assertEqual(updated.json()["chunker_config"], config)
             await wait_for_chunks(16)
             batch = updated.json()["reindex_id"]
             self.assertTrue(batch)
+            self.assertEqual(accepted.json()["reindex_id"], batch)
             renamed = client.patch(
                 path,
                 json={"name": "renamed"},

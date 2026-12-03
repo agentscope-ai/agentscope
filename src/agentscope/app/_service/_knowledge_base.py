@@ -503,12 +503,22 @@ class KnowledgeBaseService:
                 detail="Manager did not save the requested reindex batch.",
             )
 
-        return await resume_knowledge_base_reindex(
-            self._storage,
-            self._bus,
-            record,
-            documents=documents,
-        )
+        if record.data.pending_batch_id() is None:
+            return record
+        try:
+            return await resume_knowledge_base_reindex(
+                self._storage,
+                self._bus,
+                record,
+                documents=documents,
+            )
+        except Exception:
+            logger.exception(
+                "Reindex batch %s saved for KB %s; dispatch will be retried.",
+                record.data.reindex_id,
+                knowledge_base_id,
+            )
+            return record
 
     def _require_rebuild_worker(self) -> None:
         """Reject a rebuild before any configuration or document changes."""
@@ -1164,7 +1174,7 @@ class KnowledgeBaseService:
             doc.data.pending_since = datetime.now(timezone.utc)
             doc.processing_node = None
             doc.lease_expires_at = None
-            await self._storage.upsert_knowledge_document(owner, doc)
+            doc = await self._storage.upsert_knowledge_document(owner, doc)
             await enqueue_index_task(
                 self._bus,
                 user_id=owner,

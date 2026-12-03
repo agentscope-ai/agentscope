@@ -19,6 +19,7 @@ from fastapi import (
     Path,
     Query,
     Request,
+    Response,
     UploadFile,
     status,
 )
@@ -392,10 +393,14 @@ async def list_knowledge_bases(
 @knowledge_base_router.patch(
     "/{knowledge_base_id}",
     response_model=KnowledgeBaseView,
+    responses={
+        202: {"model": KnowledgeBaseView, "description": "Batch accepted"},
+    },
     summary="Update mutable fields on a knowledge base",
 )
 async def update_knowledge_base(
     body: UpdateKnowledgeBaseRequest,
+    response: Response,
     knowledge_base_id: str = Path(description="The knowledge base id."),
     user_id: str = Depends(get_current_user_id),
     service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
@@ -409,6 +414,8 @@ async def update_knowledge_base(
     Args:
         body (`UpdateKnowledgeBaseRequest`):
             The fields to update; omitted fields stay unchanged.
+        response (`Response`):
+            Carries the acceptance status when dispatch is pending.
         knowledge_base_id (`str`):
             The knowledge base to update.
         user_id (`str`):
@@ -427,6 +434,8 @@ async def update_knowledge_base(
         description=body.description,
         chunker_config=body.chunker_config,
     )
+    if record.data.reindex_pending:
+        response.status_code = status.HTTP_202_ACCEPTED
     # Only reachable via ``_require_edit`` inside the service, so the
     # caller definitionally has edit permission.
     return KnowledgeBaseView.model_validate(

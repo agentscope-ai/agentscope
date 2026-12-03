@@ -593,14 +593,14 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             "queue_push_missing",
             side_effect=OSError("offline"),
         ):
-            with self.assertRaisesRegex(OSError, "offline"):
-                await self._service.update_knowledge_base(
-                    owner,
-                    kb,
-                    chunker_config=ChunkerConfig(
-                        type="alternate_approx_token",
-                    ),
-                )
+            accepted = await self._service.update_knowledge_base(
+                owner,
+                kb,
+                chunker_config=ChunkerConfig(
+                    type="alternate_approx_token",
+                ),
+            )
+        self.assertTrue(accepted.data.reindex_pending)
         pending = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual([row.id for row in pending], [kb])
         queue = MessageBusKeys.reindex_tasks_queue()
@@ -1002,7 +1002,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             self._storage,
             "upsert_knowledge_document",
             side_effect=OSError("interrupted dispatch"),
-        ), self.assertRaisesRegex(OSError, "interrupted dispatch"):
+        ):
             await self._configure_chunk_size(1)
         [batch] = await self._storage.list_pending_knowledge_base_reindexes()
         retry = await self._service.retry_document(*key)
@@ -1076,12 +1076,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             "list_knowledge_documents",
             wraps=self._storage.list_knowledge_documents,
         ) as documents:
-            with self.assertRaisesRegex(OSError, "queue offline"):
-                await self._service.update_knowledge_base(
-                    owner,
-                    kb,
-                    chunker_config=target,
-                )
+            accepted = await self._service.update_knowledge_base(
+                owner,
+                kb,
+                chunker_config=target,
+            )
+        self.assertTrue(accepted.data.reindex_pending)
         documents.assert_awaited_once_with(owner, kb)
         await self._redis.set(key, json.dumps(legacy))
         pending = await self._storage.list_pending_knowledge_base_reindexes()
@@ -1460,65 +1460,69 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         )
 
     async def test_first_upload_with_legacy_mongo_key(self) -> None:
-        """A count-only change preserves an insert hook's fixed BSON key."""
+        """Legacy hooks preserve the SDK key for either surviving chunk."""
 
-        class FirstChunk(MongoDBStore):
-            """Keep the first chunk under a stable application key."""
+        class LegacyStore(MongoDBStore):
+            """Keep one chunk under a stable application key."""
+
+            position = 0
 
             async def insert(
                 self,
                 collection: str,
                 records: list[VectorRecord],
             ) -> None:
-                first = records[0]
+                survivor = records[self.position]
                 await self._col(collection).bulk_write(
                     [
                         ReplaceOne(
                             {"_id": "fixed"},
-                            {"_id": "fixed", **first.model_dump()},
+                            {"_id": "fixed", **survivor.model_dump()},
                             upsert=True,
                         ),
                     ],
                 )
 
         self._service._enable_chunker_updates = False
-        store = self._mongo_store(FirstChunk)
+        store = self._mongo_store(LegacyStore)
         owner, kb = self._kb_key
         template = await self._storage.get_knowledge_base(owner, kb)
-        created = await self._manager.create_knowledge_base(
-            owner,
-            "legacy",
-            "",
-            template.data.embedding_model_config,
-            _token_config(1),
-        )
-        doc = await self._upload_text(created.id, "note.txt", b"abcdefgh")
-        key = (owner, created.id, doc.id)
-        await self.make_worker().process(*key)
-        row = await self._storage.get_knowledge_document(*key)
-        page, total = await self._service.list_document_chunks(*key)
-        self.assertEqual(
-            (
-                row.status,
-                row.data.chunk_count,
-                total,
-                [
-                    (c.chunk_index, c.total_chunks, c.content.text)
-                    for c in page
-                ],
-            ),
-            ("ready", 1, 1, [(0, 1, "abcd")]),
-        )
-        page[0].content = TextBlock(text="updated")
-        handle = await self._manager.get_knowledge(owner, created.id)
-        await handle.insert_document(page, doc.id)
-        self.assertEqual(
-            (
-                list(store._col(handle.collection)._docs),
-                await store.list_chunks(handle.collection, doc.id),
-            ),
-            (["fixed"], page),
-        )
+        for position, expected in ((0, (0, 1, "abcd")), (-1, (1, 2, "efgh"))):
+            store.position = position
+            created = await self._manager.create_knowledge_base(
+                owner,
+                "legacy",
+                "",
+                template.data.embedding_model_config,
+                _token_config(1),
+            )
+            doc = await self._upload_text(created.id, "note.txt", b"abcdefgh")
+            key = (owner, created.id, doc.id)
+            await self.make_worker().process(*key)
+            row = await self._storage.get_knowledge_document(*key)
+            page, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (
+                    row.status,
+                    row.data.chunk_count,
+                    total,
+                    [
+                        (c.chunk_index, c.total_chunks, c.content.text)
+                        for c in page
+                    ],
+                ),
+                ("ready", 1, 1, [expected]),
+            )
+            page[0].content = TextBlock(text="updated")
+            handle = await self._manager.get_knowledge(owner, created.id)
+            await handle.insert_document(page, doc.id)
+            self.assertEqual(
+                (
+                    list(store._col(handle.collection)._docs),
+                    await store.list_chunks(handle.collection, doc.id),
+                ),
+                (["fixed"], page),
+            )
 
     async def test_first_upload_preserves_custom_mongo_key(self) -> None:
         """The SDK can update a compacted first upload by its published key."""
