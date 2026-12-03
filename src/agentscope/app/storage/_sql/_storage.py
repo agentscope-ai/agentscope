@@ -2362,6 +2362,66 @@ class AsyncSQLAlchemyStorage(StorageBase):
             ),
         )
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        *,
+        reindex_id: str | None = None,
+        requires_configured_chunker: bool = False,
+    ) -> bool:
+        """Reset an unchanged, unleased error row with a conditional write."""
+        from sqlalchemy import update
+
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return False
+            record = _to_record(row, KnowledgeDocumentRecord)
+            if (
+                record.status != "error"
+                or record.processing_node is not None
+                or record.lease_expires_at is not None
+            ):
+                return False
+            previous_updated_at = row.updated_at
+            record.start_retry(
+                _utcnow(),
+                reindex_id,
+                requires_configured_chunker,
+            )
+            new_row = _from_record(KnowledgeDocumentRow, record)
+            result = await sess.execute(
+                update(KnowledgeDocumentRow)
+                .where(
+                    KnowledgeDocumentRow.id == document_id,
+                    KnowledgeDocumentRow.user_id == user_id,
+                    KnowledgeDocumentRow.knowledge_base_id
+                    == knowledge_base_id,
+                    KnowledgeDocumentRow.status == "error",
+                    KnowledgeDocumentRow.processing_node
+                    == row.processing_node,
+                    KnowledgeDocumentRow.lease_expires_at
+                    == row.lease_expires_at,
+                    KnowledgeDocumentRow.updated_at == previous_updated_at,
+                )
+                .values(
+                    status=new_row.status,
+                    processing_node=new_row.processing_node,
+                    lease_expires_at=new_row.lease_expires_at,
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                )
+                .execution_options(synchronize_session=False),
+            )
+            await sess.commit()
+            return result.rowcount > 0
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
@@ -2546,7 +2606,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             if (
                 _to_naive_utc(record.data.pending_since)
                 if record.data.pending_since is not None
-                else record.created_at
+                else record.retry_started_at or record.created_at
             )
             < threshold
         ]

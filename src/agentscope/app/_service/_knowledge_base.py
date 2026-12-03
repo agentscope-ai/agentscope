@@ -827,6 +827,124 @@ class KnowledgeBaseService:
             raise
         return stored
 
+    async def retry_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> KnowledgeDocumentRecord:
+        """Retry an unleased failed document without replacing its source.
+
+        EDIT is required even for idempotent calls. Pending, processing and
+        ready records are returned without dispatch. A held or partial lease
+        and a missing blob produce 409. Persist pending before dispatch;
+        dispatch failures leave recoverable work for the existing sweeper.
+        """
+        owner_id = await self._require_edit(user_id, knowledge_base_id)
+        async with self._bus.acquire_lock(
+            MessageBusKeys.knowledge_base_mutation_lock(
+                owner_id,
+                knowledge_base_id,
+            ),
+        ):
+            record = await self._storage.get_knowledge_document(
+                owner_id,
+                knowledge_base_id,
+                document_id,
+            )
+            if record is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Document not found.",
+                )
+            if record.status != "error":
+                return record
+            if (
+                record.processing_node is not None
+                or record.lease_expires_at is not None
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document lease is held.",
+                )
+            if not await self._blob_store.exists(record.data.blob_uri):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document source is missing.",
+                )
+            kb = await self._get_mutable_knowledge_base(
+                owner_id,
+                knowledge_base_id,
+            )
+            batch = kb.data.pending_batch_id() or record.data.reindex_id
+            configured = kb.data.reindex_id is not None
+            if configured or record.data.requires_new_worker:
+                self._require_protected_upload()
+            if batch is not None:
+                self._require_rebuild_worker()
+            args = (owner_id, knowledge_base_id, document_id)
+            try:
+                retry = self._storage.retry_knowledge_document
+                if batch != record.data.reindex_id or (
+                    configured and not record.data.requires_new_worker
+                ):
+                    try:
+                        inspect.signature(retry).bind(
+                            *args,
+                            reindex_id=batch,
+                            requires_configured_chunker=configured,
+                        )
+                    except TypeError as exc:
+                        raise NotImplementedError(
+                            "Storage cannot reserve this retry.",
+                        ) from exc
+                    changed = await retry(
+                        *args,
+                        reindex_id=batch,
+                        requires_configured_chunker=configured,
+                    )
+                else:
+                    changed = await retry(*args)
+            except NotImplementedError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Storage does not support atomic retry.",
+                ) from exc
+            if changed:
+                try:
+                    await enqueue_index_task(
+                        self._bus,
+                        user_id=owner_id,
+                        knowledge_base_id=knowledge_base_id,
+                        document_id=document_id,
+                        requires_new_worker=(
+                            configured or record.data.requires_new_worker
+                        ),
+                        reindex_id=batch,
+                    )
+                except Exception:
+                    # The sweeper can redispatch the persisted retry.
+                    logger.exception(
+                        "Retry dispatch failed for document %s",
+                        document_id,
+                    )
+            current = await self._storage.get_knowledge_document(
+                owner_id,
+                knowledge_base_id,
+                document_id,
+            )
+            if current is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Document not found.",
+                )
+            if not changed and current.status == "error":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document changed; retry again.",
+                )
+            return current
+
     async def list_documents(
         self,
         user_id: str,
@@ -1126,64 +1244,6 @@ class KnowledgeBaseService:
                     yield data
 
         return document, size, _iter_content()
-
-    async def retry_document(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-    ) -> KnowledgeDocumentRecord:
-        """Queue one failed document using the current chunker."""
-        owner = await self._require_edit(user_id, knowledge_base_id)
-        async with self._bus.acquire_lock(
-            MessageBusKeys.knowledge_base_mutation_lock(
-                owner,
-                knowledge_base_id,
-            ),
-        ):
-            doc = await self._storage.get_knowledge_document(
-                owner,
-                knowledge_base_id,
-                document_id,
-            )
-            if doc is None:
-                raise HTTPException(404, detail="Document not found.")
-            if doc.status != "error":
-                raise HTTPException(
-                    409,
-                    detail="Only failed documents can be retried.",
-                )
-            kb = await self._get_mutable_knowledge_base(
-                owner,
-                knowledge_base_id,
-            )
-            doc.data.requires_configured_chunker = (
-                kb.data.reindex_id is not None
-            )
-            # A retry racing interrupted dispatch already belongs to its
-            # pending batch, even if dispatch has not reset this row yet.
-            batch = kb.data.pending_batch_id()
-            if batch is not None:
-                doc.data.reindex_id = batch
-            if doc.data.requires_new_worker:
-                self._require_protected_upload()
-            if doc.data.reindex_id is not None:
-                self._require_rebuild_worker()
-            doc.status = "pending"
-            doc.data.error = None
-            doc.data.pending_since = datetime.now(timezone.utc)
-            doc.processing_node = None
-            doc.lease_expires_at = None
-            doc = await self._storage.upsert_knowledge_document(owner, doc)
-            await enqueue_index_task(
-                self._bus,
-                user_id=owner,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                requires_new_worker=doc.data.requires_new_worker,
-                reindex_id=doc.data.reindex_id,
-            )
-            return doc
 
     async def delete_document(
         self,

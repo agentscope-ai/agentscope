@@ -408,7 +408,7 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 client.post(retry, headers=headers).status_code,
-                409,
+                202,
             )
             client.portal.call(
                 self._app.state.storage.update_knowledge_document_status,

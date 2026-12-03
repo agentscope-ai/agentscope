@@ -449,6 +449,35 @@ async def update_knowledge_base(
     )
 
 
+@knowledge_base_router.post(
+    "/{knowledge_base_id}/documents/{document_id}/retry",
+    response_model=KnowledgeDocumentView,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Retry a failed document using its existing source",
+)
+async def retry_knowledge_document(
+    knowledge_base_id: str = Path(description="The knowledge base id."),
+    document_id: str = Path(description="The document id."),
+    user_id: str = Depends(get_current_user_id),
+    service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
+) -> KnowledgeDocumentView:
+    """Request manual retry; non-error documents are returned unchanged.
+
+    Requires EDIT permission on the knowledge base. Returns 404 for hidden or
+    missing resources, 409 for a missing source or any remaining lease
+    (including expired or incomplete leases on failed documents), and 503 when
+    a custom storage backend does not implement atomic retry. A 202 response
+    describes current state, not indexing completion.
+    """
+    return KnowledgeDocumentView.from_record(
+        await service.retry_document(
+            user_id,
+            knowledge_base_id,
+            document_id,
+        ),
+    )
+
+
 @knowledge_base_router.delete(
     "/{knowledge_base_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -674,26 +703,6 @@ async def upload_knowledge_document(
         filename=record.data.filename,
         status=record.status,
     )
-
-
-@knowledge_base_router.post(
-    "/{knowledge_base_id}/documents/{document_id}/retry",
-    status_code=status.HTTP_202_ACCEPTED,
-    response_model=KnowledgeDocumentView,
-)
-async def retry_knowledge_document(
-    knowledge_base_id: str = Path(description="The knowledge base id."),
-    document_id: str = Path(description="The failed document id."),
-    user_id: str = Depends(get_current_user_id),
-    service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
-) -> KnowledgeDocumentView:
-    """Retry one failed document with its knowledge base's current chunker."""
-    record = await service.retry_document(
-        user_id,
-        knowledge_base_id,
-        document_id,
-    )
-    return KnowledgeDocumentView.from_record(record)
 
 
 @knowledge_base_router.delete(

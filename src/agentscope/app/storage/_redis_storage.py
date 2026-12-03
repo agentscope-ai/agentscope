@@ -7,7 +7,7 @@ import json
 import warnings
 from datetime import datetime, timedelta
 from itertools import islice
-from typing import Any, TYPE_CHECKING, Self
+from typing import Any, Iterator, TYPE_CHECKING, Self
 
 from pydantic import BaseModel
 
@@ -2652,6 +2652,50 @@ class RedisStorage(StorageBase):
                     if attempt == 2:
                         raise
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        *,
+        reindex_id: str | None = None,
+        requires_configured_chunker: bool = False,
+    ) -> bool:
+        """WATCH the exact error record so only one retry can reset it."""
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.user_id != user_id
+                        or record.knowledge_base_id != knowledge_base_id
+                        or record.status != "error"
+                        or record.processing_node is not None
+                        or record.lease_expires_at is not None
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    record.start_retry(
+                        datetime.now(),
+                        reindex_id,
+                        requires_configured_chunker,
+                    )
+                    pipe.multi()
+                    pipe.set(key, record.for_storage().model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return True
+                except _watch_error():
+                    continue
+        return False
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
@@ -2859,10 +2903,18 @@ class RedisStorage(StorageBase):
         tokens = await self._client.smembers(
             self.key_config.knowledge_document_global_index,
         )
-        members = (_index_member(token).split(":", 2) for token in tokens)
-        keys = (
-            self._document_key(*parts) for parts in members if len(parts) == 3
-        )
+
+        def document_keys() -> Iterator[str]:
+            for token in tokens:
+                member = _index_member(token)
+                parts = member.rsplit(":", 2)
+                if len(parts) == 3:
+                    yield self._document_key(*parts)
+                    if ":" in parts[0]:
+                        # Older SDK callers could supply a colon in the ID.
+                        yield self._document_key(*member.split(":", 2))
+
+        keys = document_keys()
         expired = []
         pending = []
         while batch := list(islice(keys, 256)):
@@ -2879,7 +2931,11 @@ class RedisStorage(StorageBase):
                 ):
                     expired.append(record)
                 if threshold is not None and record.status == "pending":
-                    since = record.data.pending_since or record.created_at
+                    since = (
+                        record.data.pending_since
+                        or record.retry_started_at
+                        or record.created_at
+                    )
                     if since.astimezone() < threshold.astimezone():
                         pending.append(record)
         return expired, pending

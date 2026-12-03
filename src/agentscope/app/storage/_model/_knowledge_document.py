@@ -177,9 +177,29 @@ class KnowledgeDocumentRecord(_RecordBase):
     Promoted to the top level so it can be indexed alongside
     ``status`` / ``processing_node``."""
 
+    retry_started_at: datetime | None = None
+    """Latest explicit retry start; retained to reject terminal redelivery."""
+
     data: KnowledgeDocumentData
     """The mutable document payload (filename, size, blob_uri, error,
     chunk_count)."""
+
+    def start_retry(
+        self,
+        now: datetime,
+        reindex_id: str | None,
+        requires_configured_chunker: bool,
+    ) -> None:
+        """Start a pending pass and retain the last count during a rebuild."""
+        self.status = "pending"
+        self.data.error = None
+        self.data.reindex_id = reindex_id or self.data.reindex_id
+        if requires_configured_chunker:
+            self.data.requires_configured_chunker = True
+        if self.data.reindex_id is None:
+            self.data.chunk_count = 0
+        self.data.pending_since = None
+        self.retry_started_at = self.updated_at = now
 
     def for_storage(self) -> "KnowledgeDocumentRecord":
         """Reserve the public lease while preserving the real lease token."""

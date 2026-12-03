@@ -1470,6 +1470,33 @@ class StorageBase(ABC):
                 no-op. ``None`` omits the ownership condition.
         """
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        *,
+        reindex_id: str | None = None,
+        requires_configured_chunker: bool = False,
+    ) -> bool:
+        """Atomically move an unleased error document back to pending.
+
+        Match owner, KB, id, status='error', processing_node=None and
+        lease_expires_at=None. Clear the error and reset the chunk count for
+        ordinary retries. Rebuilds retain the last published count. Keep
+        the document identity, upload metadata and blob_uri. Return True only
+        for the caller that performs the transition; return False for missing,
+        held or non-error records. Never implement this as an unguarded upsert.
+
+        When supplied, join reindex_id and reserve the protected lease.
+        Set retry_started_at in the same write and retain it through
+        subsequent status changes to guard against late redeliveries.
+
+        The default raises NotImplementedError so third-party backends remain
+        instantiable without silently providing a non-atomic implementation.
+        """
+        raise NotImplementedError("Atomic document retry is not supported")
+
     @abstractmethod
     async def acquire_knowledge_document_lease(
         self,
@@ -1638,8 +1665,8 @@ class StorageBase(ABC):
         Args:
             threshold (`datetime`):
                 Cut-off for the current pending pass. Compare against
-                ``data.pending_since``, falling back to ``created_at``
-                for legacy records without a pending timestamp.
+                ``data.pending_since``, falling back to ``retry_started_at``
+                or the upload creation time.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:

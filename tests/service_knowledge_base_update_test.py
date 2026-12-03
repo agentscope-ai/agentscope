@@ -571,7 +571,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         raw = await self._manager.get_knowledge(owner, kb)
         entered, resume = asyncio.Event(), asyncio.Event()
         blocked = 0
-        ensure = raw.ensure_collection
+        ensure = raw._ensure_document_collection
 
         async def paused() -> None:
             nonlocal blocked
@@ -583,7 +583,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
 
         with self._route_knowledge(raw), patch.object(
             raw,
-            "ensure_collection",
+            "_ensure_document_collection",
             paused,
         ):
             reads = asyncio.gather(

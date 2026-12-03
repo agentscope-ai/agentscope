@@ -1688,6 +1688,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 "processing_node": "worker-A",
                 "status": "pending",
                 "lease_expires_at": "2026-01-01T12:05:00",
+                "retry_started_at": None,
                 "data": {
                     "filename": "f.txt",
                     "size": 42,

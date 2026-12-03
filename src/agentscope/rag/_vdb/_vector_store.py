@@ -17,12 +17,39 @@ Lifecycle is managed via the async context manager protocol
 (``__aenter__`` / ``__aexit__``), which the app lifespan calls
 automatically.
 """
+import asyncio
 from abc import ABC, abstractmethod
-from typing import Any, Self
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
+from typing import Any, Awaitable, Callable, Self
 
 from pydantic import BaseModel, Field
 
 from .._document import Chunk
+from ..._logging import logger
+
+
+async def _rollback_collection(
+    name: str,
+    rollback: Callable[[], Awaitable[None]],
+) -> None:
+    """Finish cleanup before propagating any further cancellation."""
+
+    async def cleanup() -> None:
+        try:
+            await rollback()
+        except Exception:
+            logger.exception("Failed to roll back collection %r", name)
+
+    task = asyncio.create_task(cleanup())
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    if cancellation is not None:
+        raise cancellation
 
 
 class VectorRecord(BaseModel):
@@ -141,6 +168,45 @@ class VectorStoreBase(ABC):
     # ------------------------------------------------------------------
     # Collection management
     # ------------------------------------------------------------------
+
+    async def ensure_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare the collection for document operations and vector search."""
+        await self.ensure_document_collection(name, dimensions)
+        await self.ensure_search_index(name, dimensions)
+
+    async def ensure_document_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare a collection, resolving dimensions only for creation."""
+        if not await self.has_collection(name):
+            size = dimensions() if callable(dimensions) else dimensions
+            await self.create_collection(name, dimensions=size)
+
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> Callable[[], Awaitable[None]]:
+        """Allocate a fresh KB collection and return its rollback operation."""
+        if await self.has_collection(name):
+            raise ValueError(f"Collection {name!r} already exists.")
+        await self.create_collection(name, dimensions=dimensions)
+        return partial(self.delete_collection, name)
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
+    ) -> None:
+        """Submit a missing search index and optionally wait for readiness."""
 
     @abstractmethod
     async def create_collection(
@@ -266,6 +332,14 @@ class VectorStoreBase(ABC):
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    def prepared_search_batch(
+        self,
+        collection: str,
+    ) -> AbstractContextManager[None]:
+        """Use the index readiness check already made for this query batch."""
+        del collection
+        return nullcontext()
 
     @abstractmethod
     async def search(
