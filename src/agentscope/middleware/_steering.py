@@ -5,6 +5,7 @@ from contextlib import aclosing
 from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
 import anyio
+from anyio.lowlevel import checkpoint_if_cancelled
 
 from ._base import MiddlewareBase
 from ._steering_queue import (
@@ -179,6 +180,11 @@ class SteeringMiddleware(MiddlewareBase):
             rollback()
             if cancellation is not None:
                 raise cancellation from exc
+            # AnyIO may defer cancellation when wait() is already ready.
+            try:
+                await checkpoint_if_cancelled()
+            except asyncio.CancelledError as caller_cancelled:
+                raise caller_cancelled from exc
             raise
         # Project committed or uncertain hints before propagating errors.
         # The service persists replies from events, not the agent context.

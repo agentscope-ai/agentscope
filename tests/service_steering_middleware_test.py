@@ -2,7 +2,7 @@
 """Tests for queued-message steering state and reasoning boundaries."""
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
@@ -366,16 +366,33 @@ class TestSteeringCancellation(IsolatedAsyncioTestCase):
         )
 
     async def test_scope_cancellation_survives_cancelled_ack(self) -> None:
-        """Concurrent ack cancellation must not escape the caller's scope."""
+        """Preserve caller cancellation regardless of ack completion order."""
+        for order in ("scope_first", "ack_first", "ack_only"):
+            with self.subTest(order=order):
+                await self._check_cancelled_ack(order)
+
+    async def _check_cancelled_ack(self, order: str) -> None:
+        """Cancel the ack with or without a concurrent scope cancellation."""
         agent = _make_agent()
         initial = _message_structures(agent.state.context)
         model_call = AsyncMock()
         scope = anyio.CancelScope()
 
-        async def cancel_both(*_args: Any) -> None:
-            scope.cancel()
+        async def cancel_ack(*_args: Any) -> None:
+            if order == "scope_first":
+                scope.cancel()
+            elif order == "ack_first":
+                # Run after wait() marks its waiter ready, before it resumes.
+                task = asyncio.current_task()
+                assert task is not None
+                task.add_done_callback(lambda _: scope.cancel())
             raise asyncio.CancelledError("transport closed")
 
+        expected = (
+            self.assertRaisesRegex(asyncio.CancelledError, "transport closed")
+            if order == "ack_only"
+            else nullcontext()
+        )
         async with InMemoryMessageBus() as bus:
             with (
                 patch.object(
@@ -388,8 +405,9 @@ class TestSteeringCancellation(IsolatedAsyncioTestCase):
                 patch.object(
                     _steering_adapter,
                     "acknowledge_steering_chat_inputs",
-                    cancel_both,
+                    cancel_ack,
                 ),
+                expected,
                 scope,
             ):
                 async for _ in SteeringMiddleware(bus).on_reasoning(
@@ -399,7 +417,7 @@ class TestSteeringCancellation(IsolatedAsyncioTestCase):
                 ):
                     self.fail("A cancelled ack must not emit hint events.")
 
-        self.assertTrue(scope.cancelled_caught)
+        self.assertEqual(scope.cancelled_caught, order != "ack_only")
         self.assertEqual(_message_structures(agent.state.context), initial)
         model_call.assert_not_called()
 
