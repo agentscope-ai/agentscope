@@ -550,7 +550,7 @@ class ToolBase(ABC):
                 for verbatim in (False, True)
             ]
             dangerous_directories = [
-                _windows_name(name, literal=verbatim)
+                _windows_name(name, literal=verbatim, intermediate=True)
                 for name in dangerous_directories
                 for verbatim in (False, True)
             ]

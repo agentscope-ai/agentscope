@@ -677,7 +677,7 @@ class WindowsNameMatchingTest(unittest.TestCase):
         """Preserve literal names and skip Windows aliases for POSIX."""
         tool = Write(
             dangerous_files=["report.txt"],
-            dangerous_directories=["private"],
+            dangerous_directories=["private", "archive "],
         )
         with (
             patch("agentscope.tool._base.os") as host,
@@ -691,6 +691,8 @@ class WindowsNameMatchingTest(unittest.TestCase):
                 ("nt", r"C:\work\report.txt.", True),
                 ("nt", r"C:\work\private.\notes.txt", True),
                 ("nt", r"C:\work\private \notes.txt", False),
+                ("nt", r"C:\work\archive \notes.txt", True),
+                ("nt", r"C:\work\archive\notes.txt", False),
                 ("nt", r"\\?\C:\work\report.txt.", False),
                 ("nt", r"\\?\C:\work\report.txt:metadata", True),
                 ("posix", r"C:\work\report.txt:metadata", False),
@@ -761,7 +763,7 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
                 self.assertTrue(decision.bypass_immune)
 
     async def test_configured_names_are_read_the_same_way(self) -> None:
-        """Custom dangerous names with a trailing dot still match."""
+        """File aliases match while directory spaces remain significant."""
         tool = Write(
             dangerous_files=["secrets.txt."],
             dangerous_directories=["private "],
@@ -769,12 +771,22 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
         for names in [
             ("secrets.txt",),
             ("secrets.txt.",),
-            ("private", "a.txt"),
+            ("private ", "a.txt"),
         ]:
             with self.subTest(names=names):
                 decision = await self._check(tool, *names)
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
                 self.assertTrue(decision.bypass_immune)
+
+        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+            with self.subTest(mode=mode):
+                self.context.mode = mode
+                decision = await self._check(tool, "private", "a.txt")
+                self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+        self.context.mode = PermissionMode.DONT_ASK
+        decision = await self._check(tool, "private ", "a.txt")
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
     async def test_safe_name_with_trailing_dot_is_allowed(self) -> None:
         """Only names that resolve to a dangerous one are affected."""
