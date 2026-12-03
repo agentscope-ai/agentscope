@@ -698,8 +698,9 @@ class PermissionEngine:
     ) -> list[PermissionRule]:
         """Include restrictions saved before a tool was renamed."""
         current = rules.get(tool.name, [])
-        if tool.legacy_restriction_name:
-            return current + rules.get(tool.legacy_restriction_name, [])
+        legacy = getattr(tool, "_legacy_restriction_name", None)
+        if legacy:
+            return current + rules.get(legacy, [])
         return current
 
     async def _check_deny_rules(

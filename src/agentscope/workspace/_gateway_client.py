@@ -125,7 +125,7 @@ class GatewayMCPTool(ToolBase):
         self.name = _gateway_tool_name(mcp_name, tool.name)
         original = f"mcp__{mcp_name}__{tool.name}"
         if self.name != original:
-            self.legacy_restriction_name = original
+            self._legacy_restriction_name = original
         self.description = tool.description or ""
 
         schema = dict(tool.input_schema) if tool.input_schema else {}
