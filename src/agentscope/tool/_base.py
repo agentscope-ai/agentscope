@@ -128,6 +128,9 @@ class ToolBase(ABC):
     ``output`` stays whatever reads well to the model — this is the half
     a caller may depend on. ``None`` means nothing is promised."""
 
+    legacy_restriction_name: str | None = None
+    """Previous name for matching DENY and ASK rules only."""
+
     is_mcp: bool = False
     """If this tool is an MCP tool, which will be used in the permission"""
     mcp_name: str | None = None

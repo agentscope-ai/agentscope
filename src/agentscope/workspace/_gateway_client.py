@@ -123,6 +123,9 @@ class GatewayMCPTool(ToolBase):
         self._agent_id = agent_id
         self._session_id = session_id
         self.name = _gateway_tool_name(mcp_name, tool.name)
+        original = f"mcp__{mcp_name}__{tool.name}"
+        if self.name != original:
+            self.legacy_restriction_name = original
         self.description = tool.description or ""
 
         schema = dict(tool.input_schema) if tool.input_schema else {}

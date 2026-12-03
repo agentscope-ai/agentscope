@@ -62,6 +62,36 @@ class GatewayMCPToolNameTest(IsolatedAsyncioTestCase):
         for name in names:
             self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
 
+    async def test_gateway_legacy_permission_rules(self) -> None:
+        """Old restrictions outrank new grants, even in BYPASS."""
+        raw = mcp.types.Tool(name="read.file", inputSchema={})
+        tool = GatewayMCPTool("files", raw, gateway=Mock())
+        old = "mcp__files__read.file"
+        allow = PermissionBehavior.ALLOW
+        ask = PermissionBehavior.ASK
+        deny = PermissionBehavior.DENY
+        context = PermissionContext()
+        engine = PermissionEngine(context)
+        for name, behavior, expected in (
+            (old, allow, ask),
+            (tool.name, allow, allow),
+            (old, ask, ask),
+            (old, deny, deny),
+        ):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name=name,
+                    rule_content=None,
+                    source="userSettings",
+                    behavior=behavior,
+                ),
+            )
+            if behavior != allow:
+                context.mode = PermissionMode.BYPASS
+            with self.subTest(name=name, behavior=behavior):
+                decision = await engine.check_permission(tool, {})
+                self.assertEqual(decision.behavior, expected)
+
     async def test_local_deny_survives_gateway_naming_change(self) -> None:
         """An existing local denial must still take precedence in BYPASS."""
         raw = mcp.types.Tool(name="read.file", inputSchema={})
