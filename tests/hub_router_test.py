@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 import fakeredis.aioredis
 from fastapi.testclient import TestClient
@@ -26,6 +27,8 @@ from agentscope.app.hub import (
 from agentscope.app.message_bus import RedisMessageBus
 from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
+from agentscope.mcp import MCPClient
+from agentscope.workspace import LocalWorkspace
 
 HEADERS = {"X-User-ID": "alice"}
 
@@ -128,6 +131,19 @@ class FakeMCPHub(MCPHubBase):
                 },
             ),
         }
+        # A card whose id is opaque and contains a slash, the shape
+        # registries such as ``io.github.owner/name`` use. Its ``name``
+        # stays a valid client name, so it can be installed.
+        self.owner_scoped_card = MCPCard(
+            hub_id="fake",
+            id="io.github.upstash/context7",
+            name="context7",
+            auth="none",
+            config_template={
+                "type": "http_mcp",
+                "url": "https://context7.invalid/sse",
+            },
+        )
 
     async def list_mcps(
         self,
@@ -144,6 +160,10 @@ class FakeMCPHub(MCPHubBase):
 
     async def get_mcp(self, user_id: str, card_id: str) -> MCPCard:
         """Return one fixture card."""
+        if card_id == self.owner_scoped_card.id:
+            return self.owner_scoped_card
+        if card_id == "tagged/install":
+            return self.owner_scoped_card.model_copy(update={"id": card_id})
         return self.cards[card_id]
 
 
@@ -239,24 +259,25 @@ def _fake_backends() -> tuple:
     return _Storage(), _Bus()
 
 
-class HubRouterTest(IsolatedAsyncioTestCase):
-    """Browse and install through the hub endpoints."""
+class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
+    """Provide a local workspace and an agent/session for route tests."""
 
-    def setUp(self) -> None:
-        """Start an app wired to the fake hubs and a local workspace."""
+    _client: TestClient
+    _scope: dict[str, str]
+
+    def _start_app(self, **options: Any) -> None:
+        """Start a fresh app configured with the given create_app options."""
         # enterContext is the unittest-native way to bind a context
         # manager to the test's lifetime; pylint does not recognise it.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
         storage, bus = _fake_backends()
-        self._skill_hub = FakeSkillHub()
         app = create_app(
             storage=storage,
             message_bus=bus,
             workspace_manager=LocalWorkspaceManager(workdir),
-            mcp_hubs=[FakeMCPHub()],
-            skill_hubs=[self._skill_hub],
             enable_index_worker=False,
+            **options,
         )
         self._client = self.enterContext(TestClient(app))
 
@@ -271,6 +292,71 @@ class HubRouterTest(IsolatedAsyncioTestCase):
             headers=HEADERS,
         ).json()["session_id"]
         self._scope = {"agent_id": agent_id, "session_id": session_id}
+
+
+class WorkspaceStdioAllowlistTest(_WorkspaceRouterTestCase):
+    """Check the registration policy through the workspace endpoint."""
+
+    def _register(self, config: dict[str, str]) -> int:
+        """Register a client and return the HTTP status code."""
+        response = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            headers=HEADERS,
+            json={
+                "name": "probe",
+                "is_stateful": config["type"] == "stdio_mcp",
+                "mcp_config": config,
+            },
+        )
+        return response.status_code
+
+    def test_rejected_stdio_commands(self) -> None:
+        """Refuse unlisted commands before adding or storing a client."""
+        for allowed, commands in (
+            ([], ["npx"]),
+            (["npx"], ["cmd", "/tmp/bin/npx", "npx.exe", "NPX", "npx "]),
+        ):
+            self._start_app(allowed_stdio_commands=allowed)
+            for command in commands:
+                with self.subTest(allowed=allowed, command=command):
+                    with patch.object(LocalWorkspace, "add_mcp") as add_mcp:
+                        status = self._register(
+                            {"type": "stdio_mcp", "command": command},
+                        )
+                    self.assertEqual(status, 403)
+                    add_mcp.assert_not_called()
+            records = self._client.get("/mcp", headers=HEADERS).json()
+            self.assertEqual(records, [])
+
+    def test_permitted_mcp_registration(self) -> None:
+        """Register listed, unrestricted and HTTP clients in the library."""
+        stdio = {"type": "stdio_mcp", "command": "npx"}
+        http = {"type": "http_mcp", "url": "https://example.invalid/mcp"}
+        cases: list[tuple[dict[str, list[str]], dict[str, str]]] = [
+            ({"allowed_stdio_commands": ["npx"]}, stdio),
+            ({}, stdio),
+            ({"allowed_stdio_commands": []}, http),
+        ]
+        for options, config in cases:
+            with self.subTest(options=options, config=config):
+                self._start_app(**options)
+                with patch.object(MCPClient, "connect"):
+                    self.assertEqual(self._register(config), 201)
+                records = self._client.get("/mcp", headers=HEADERS).json()
+                self.assertEqual(
+                    [record["name"] for record in records],
+                    ["probe"],
+                )
+
+
+class HubRouterTest(_WorkspaceRouterTestCase):
+    """Browse and install through the hub endpoints."""
+
+    def setUp(self) -> None:
+        """Start an app wired to the fake hubs and a local workspace."""
+        self._skill_hub = FakeSkillHub()
+        self._start_app(mcp_hubs=[FakeMCPHub()], skill_hubs=[self._skill_hub])
 
     # ── browse ────────────────────────────────────────────────────
 
@@ -337,6 +423,118 @@ class HubRouterTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["id"], "runware/music")
+
+    def _assert_installed_card(
+        self,
+        body: dict[str, Any],
+        card: MCPCard,
+        name: str,
+    ) -> None:
+        """Check the generated record ID and the full installation view."""
+        self.assertRegex(body["id"], r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(
+            body,
+            {
+                "id": body["id"],
+                "name": name,
+                "is_stateful": card.is_stateful,
+                "enabled": True,
+                "display_name": card.display_name,
+                "description": card.description,
+                "tags": card.tags,
+                "author": card.author,
+                "icon_url": card.icon_url,
+                "url": card.url,
+                "hub_id": card.hub_id,
+                "card_id": card.id,
+                "version": card.version,
+            },
+        )
+
+    def test_gets_owner_scoped_mcp_card(self) -> None:
+        """A slash in an opaque MCP card id stays inside the parameter."""
+        card = FakeMCPHub().owner_scoped_card
+        card_id = quote(card.id, safe="")
+
+        fetched = self._client.get(
+            f"/hub/mcp/fake/cards/{card_id}",
+            headers=HEADERS,
+        )
+        installed = self._install_mcp(card_id)
+
+        self.assertEqual(fetched.status_code, 200)
+        self.assertEqual(fetched.json(), card.model_dump(mode="json"))
+        self.assertEqual(installed.status_code, 201)
+        self._assert_installed_card(installed.json(), card, card.name)
+
+    def test_gets_mcp_card_ending_in_install(self) -> None:
+        """GET treats the action suffix as part of the card ID."""
+        expected = FakeMCPHub().owner_scoped_card.model_dump(mode="json")
+        expected["id"] = "tagged/install"
+        response = self._client.get(
+            "/hub/mcp/fake/cards/tagged/install",
+            headers=HEADERS,
+        )
+        self.assertEqual(response.history, [])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+
+    def test_mcp_trailing_slash_redirects(self) -> None:
+        """Redirect literal trailing slashes without losing URL or body."""
+        base = "/hub/mcp/fake/cards"
+        hub = FakeMCPHub()
+        tagged = hub.cards["tagged"]
+        scoped = hub.owner_scoped_card
+        encoded = quote(scoped.id, safe="")
+        for method, suffix, card in (
+            ("GET", "", tagged),
+            ("GET", "/tagged", tagged),
+            ("GET", f"/{encoded}", scoped),
+            ("POST", "/tagged/install", tagged),
+            ("POST", f"/{encoded}/install", scoped),
+        ):
+            with self.subTest(method=method, suffix=suffix):
+                target = f"{base}{suffix}?q=tagged"
+                name = f"custom-{card.name}"
+                response = self._client.request(
+                    method,
+                    f"{base}{suffix}/?q=tagged",
+                    headers=HEADERS,
+                    json={"name": name} if method == "POST" else None,
+                )
+                self.assertEqual(
+                    [
+                        (item.status_code, item.headers["location"])
+                        for item in response.history
+                    ],
+                    [(307, target)],
+                )
+                self.assertEqual(
+                    response.request.url.raw_path.decode(),
+                    target,
+                )
+                if method == "POST":
+                    self.assertEqual(response.status_code, 201)
+                    self._assert_installed_card(response.json(), card, name)
+                else:
+                    self.assertEqual(response.status_code, 200)
+                    expected = card.model_dump(mode="json")
+                    if not suffix:
+                        expected = {"cards": [expected], "next_cursor": None}
+                    self.assertEqual(response.json(), expected)
+
+    def test_encoded_final_slash_belongs_to_mcp_id(self) -> None:
+        """Do not resolve the unknown ID 'tagged/' to 'tagged'."""
+        response = self._client.get(
+            "/hub/mcp/fake/cards/tagged%2F",
+            headers=HEADERS,
+        )
+        self.assertEqual(response.history, [])
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.json(),
+            {"detail": "Hub 'fake' has no MCP 'tagged/'."},
+        )
 
     # ── install: MCP ──────────────────────────────────────────────
 
@@ -654,6 +852,51 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         ).json()
         self.assertEqual([m["name"] for m in listed], ["echo"])
 
+    def test_library_add_checks_current_stdio_allowlist(self) -> None:
+        """Reject a stored stdio entry and continue with the HTTP entry."""
+        stdio = self._install_mcp("gitlab", values={"api_key": "test"})
+        http = self._install_mcp("echo")
+        self._client.app.state.allowed_stdio_commands = frozenset()
+
+        with patch.object(LocalWorkspace, "add_mcp") as add_mcp:
+            response = self._client.post(
+                "/workspace/mcp/from-library",
+                params=self._scope,
+                json={"mcp_ids": [stdio.json()["id"], http.json()["id"]]},
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            response.json(),
+            {
+                "added": ["echo"],
+                "failed": {
+                    "gitlab": "Stdio MCP command 'uvx' is not in "
+                    "this service's allowed stdio commands.",
+                },
+            },
+        )
+        add_mcp.assert_awaited_once()
+        self.assertEqual(add_mcp.await_args.args[0].name, "echo")
+
+    def test_library_add_permits_listed_stdio_command(self) -> None:
+        """Add a stored stdio client whose command is still permitted."""
+        stdio = self._install_mcp("gitlab", values={"api_key": "test"})
+        self._client.app.state.allowed_stdio_commands = frozenset({"uvx"})
+
+        with patch.object(MCPClient, "connect") as connect:
+            response = self._client.post(
+                "/workspace/mcp/from-library",
+                params=self._scope,
+                json={"mcp_ids": [stdio.json()["id"]]},
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), {"added": ["gitlab"], "failed": {}})
+        connect.assert_awaited_once()
+
     def test_add_from_library_skips_what_is_already_there(self) -> None:
         """Adding twice is a no-op, not a duplicate or an error."""
         mcp_id = self._install_mcp("echo").json()["id"]
@@ -941,9 +1184,6 @@ class HubRegistrationTest(IsolatedAsyncioTestCase):
         The sandboxed backends already enforced this; the local one used
         to append silently.
         """
-        from agentscope.mcp import MCPClient
-        from agentscope.workspace import LocalWorkspace
-
         with tempfile.TemporaryDirectory() as tmp:
             workspace = LocalWorkspace(workdir=tmp)
             await workspace.initialize()

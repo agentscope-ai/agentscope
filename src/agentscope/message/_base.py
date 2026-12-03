@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The message class in agentscope."""
 import base64
+import typing
 from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -51,6 +52,10 @@ def _to_blocks(content: str | list) -> list:
     """Convert a plain string to a single-element TextBlock list."""
     if isinstance(content, str):
         return [TextBlock(text=content)]
+    if isinstance(content, typing.get_args(ContentBlock)):
+        raise TypeError(
+            "Got a single content block. Use content=[block] to pass it.",
+        )
     return content
 
 
@@ -199,7 +204,7 @@ class Msg(BaseModel):
     @overload
     def get_content_blocks(
         self,
-        block_type: None = None,
+        block_type: list[ContentBlockTypes] | None = None,
     ) -> list[ContentBlock]:
         ...
 
@@ -479,9 +484,16 @@ class Msg(BaseModel):
                         merge_target.source.media_type = (
                             src.media_type or merge_target.source.media_type
                         )
+                        # Delta events carry the block name only when the
+                        # provider sends it, so keep the one already known.
+                        merge_target.name = event.name or merge_target.name
                     else:
                         block.output.append(
-                            DataBlock(id=event.block_id, source=src),
+                            DataBlock(
+                                id=event.block_id,
+                                source=src,
+                                name=event.name,
+                            ),
                         )
                 else:
                     assert isinstance(block, ToolResultBlock)

@@ -35,7 +35,15 @@ def _get_excel_column_name(col_index: int) -> str:
     Returns:
         `str`:
             The corresponding Excel column letter(s).
+
+    Raises:
+        `ValueError`:
+            If ``col_index`` is negative.
     """
+    if col_index < 0:
+        raise ValueError(
+            f"Column index must be non-negative, got {col_index}.",
+        )
     result = ""
     col_index += 1
     while col_index > 0:
@@ -69,27 +77,29 @@ def _extract_table_data(df: Any) -> list[list[str]]:
             if pd.isna(val):
                 cells.append("")
             else:
-                text = str(val).strip()
+                text = str(val)
                 text = text.replace("\r\n", "\n").replace("\r", "\n")
                 cells.append(text)
         rows.append(cells)
     return rows
 
 
-def _restore_native_excel_errors(
+def _restore_native_excel_values(
     df: Any,
     excel_file: Any,
     sheet_name: str,
 ) -> None:
-    """Restore native Excel error text that pandas converted to NaN.
+    """Restore native Excel errors and boolean/numeric cell identities.
 
     The openpyxl reader maps cells of Excel type ``e`` (``#DIV/0!``,
     ``#N/A``, and the other stored error values) to NaN before
     ``dtype=object`` and ``keep_default_na=False`` can preserve them.
-    Those values are copied back from the workbook pandas already
-    opened, and only into cells that are still missing.  Blanks, text,
-    and numbers are left as pandas read them.  Formulas are not
-    evaluated, and ``.xls`` workbooks are left unchanged.
+    Error values are copied back only into missing cells. Older pandas
+    versions also intern equal object values, conflating True/1 and
+    False/0 even with dtype=object. Restore boolean and numeric values
+    from the workbook pandas already opened, retaining its integer
+    normalization. Blanks, text and dates stay as pandas read them.
+    Formulas are not evaluated; ``.xls`` workbooks are left unchanged.
 
     Args:
         df (`pandas.DataFrame`):
@@ -101,7 +111,7 @@ def _restore_native_excel_errors(
     """
     import pandas as pd
 
-    if df.empty or not df.isna().any().any():
+    if df.empty:
         return
 
     # ``sheetnames`` is openpyxl-only.  xlrd books (``.xls``) are skipped
@@ -113,21 +123,27 @@ def _restore_native_excel_errors(
     if sheetnames is None or sheet_name not in sheetnames:
         return
 
+    # A boolean may already appear as 0 or 1 when a number came first.
+    if not df.isna().any(axis=None) and not df.isin([0, 1]).any(axis=None):
+        return
+
     worksheet = book[sheet_name]
     if not hasattr(worksheet, "iter_rows"):
         return
 
     # Local import: openpyxl is an optional RAG dependency.
-    from openpyxl.cell.cell import TYPE_ERROR
+    from openpyxl.cell.cell import TYPE_BOOL, TYPE_ERROR, TYPE_NUMERIC
 
-    n_rows, n_cols = df.shape
+    parsed_values = df.to_numpy(dtype=object, copy=False)
+    n_rows, n_cols = parsed_values.shape
     for row in worksheet.iter_rows():
         for cell in row:
-            # Empty padding cells use data type "n", not TYPE_ERROR.
-            if getattr(cell, "data_type", None) != TYPE_ERROR:
-                continue
+            data_type = getattr(cell, "data_type", None)
             value = getattr(cell, "value", None)
-            if not isinstance(value, str) or not value:
+            if data_type in (TYPE_BOOL, TYPE_NUMERIC):
+                if value not in (0, 1):
+                    continue
+            elif data_type != TYPE_ERROR or not isinstance(value, str):
                 continue
             row_idx = getattr(cell, "row", 0) - 1
             col_idx = getattr(cell, "column", 0) - 1
@@ -138,8 +154,14 @@ def _restore_native_excel_errors(
                 or col_idx >= n_cols
             ):
                 continue
-            if pd.isna(df.iat[row_idx, col_idx]):
-                df.iat[row_idx, col_idx] = value
+            parsed = parsed_values[row_idx, col_idx]
+            if data_type == TYPE_ERROR:
+                if pd.isna(parsed):
+                    df.iat[row_idx, col_idx] = value
+            elif pd.api.types.is_bool(parsed) != (data_type == TYPE_BOOL):
+                df.iat[row_idx, col_idx] = (
+                    value if data_type == TYPE_BOOL else int(value)
+                )
 
 
 def _extract_images_from_worksheet(
@@ -392,14 +414,13 @@ class ExcelParser(ParserBase):
         # Keep the first row as cell data: pandas column labels would rename
         # duplicate headers and replace blank headers with "Unnamed: ...".
         if not df.empty:
-            # Pandas turns native Excel error cells into NaN.  Copy the
-            # stored error text back before those NaNs are rendered as
-            # blanks.  Other missing cells stay empty.
+            # Restore errors and distinct boolean/numeric cell values
+            # before rendering. Other missing cells stay empty.
             try:
-                _restore_native_excel_errors(df, excel_file, sheet_name)
+                _restore_native_excel_values(df, excel_file, sheet_name)
             except Exception as e:
                 logger.warning(
-                    "Failed to restore native Excel errors in sheet '%s': "
+                    "Failed to restore native Excel values in sheet '%s': "
                     "%s",
                     sheet_name,
                     e,
@@ -507,7 +528,7 @@ class ExcelParser(ParserBase):
         num_cols = len(table_data[0])
 
         def _fmt(cell: str, row_idx: int, col_idx: int) -> str:
-            escaped = _format_markdown_table_cell(cell)
+            escaped = _format_markdown_table_cell(cell.strip())
             if self.include_cell_coordinates:
                 coord = f"{_get_excel_column_name(col_idx)}{row_idx + 1}"
                 return f"[{coord}] {escaped}"
