@@ -49,6 +49,9 @@ _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     """Repair incomplete tool arguments in a final model response."""
+    if response.finished_reason == FinishedReason.LENGTH:
+        # Truncated calls are kept verbatim for diagnostics, never dispatched.
+        return response
     for block in response.content:
         if not isinstance(block, ToolCallBlock):
             continue
