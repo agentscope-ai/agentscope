@@ -939,6 +939,46 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 await asyncio.wait_for(deletion, timeout=5)
                 await self._assert_race_document_deleted(document)
 
+    async def test_delete_after_worker_exits_with_ready_write_marker(
+        self,
+    ) -> None:
+        """A crash after ready leaves a marker but no outstanding writes."""
+        owner, kb = self._kb_key
+        namespace = MessageBusKeys.knowledge_vector_writes(owner, kb)
+        for delete_kb in (False, True):
+            with self.subTest(delete_kb=delete_kb):
+                doc = await self._upload_text(kb, "note.txt", b"content")
+                with (
+                    patch.object(self._bus, "registry_del"),
+                    patch.object(
+                        self._storage,
+                        "release_knowledge_document_lease",
+                    ),
+                ):
+                    await self.make_worker().process(owner, kb, doc.id)
+                row = await self._storage.get_knowledge_document(
+                    owner,
+                    kb,
+                    doc.id,
+                )
+                row.lease_expires_at = datetime.now() - timedelta(seconds=1)
+                await self._storage.upsert_knowledge_document(owner, row)
+                await IndexSweeper(self._storage, self._bus)._sweep_once()
+                marker = await self._bus.registry_get(
+                    namespace,
+                    row.processing_node,
+                )
+                self.assertEqual((row.status, marker), ("ready", doc.id))
+
+                if delete_kb:
+                    await self._service.delete_knowledge_base(owner, kb)
+                    self.assertIsNone(
+                        await self._storage.get_knowledge_base(owner, kb),
+                    )
+                else:
+                    await self._service.delete_document(owner, kb, doc.id)
+                await self._assert_race_document_deleted(doc)
+
     async def test_lost_kb_lock_cannot_delete_during_vector_write(
         self,
     ) -> None:
@@ -970,6 +1010,17 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 async with self._paused_reindex("insert") as document:
                     await self._redis.delete(key)
                     await asyncio.wait_for(lost.wait(), 2)
+                    row = await self._storage.get_knowledge_document(
+                        *self._kb_key,
+                        document.id,
+                    )
+                    row.lease_expires_at = datetime.now() - timedelta(
+                        seconds=1,
+                    )
+                    await self._storage.upsert_knowledge_document(
+                        row.user_id,
+                        row,
+                    )
                     with self.assertRaises(HTTPException) as doc_conflict:
                         await self._service.delete_document(
                             *self._kb_key,

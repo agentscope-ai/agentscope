@@ -1313,10 +1313,11 @@ class KnowledgeBaseService:
         documents: list[KnowledgeDocumentRecord],
     ) -> None:
         """Reject deletion while an indexing lease has an admitted write."""
+        # The worker persists ready after its last vector write completes.
         active = {
             doc.processing_node: doc.id
             for doc in documents
-            if doc.processing_node is not None
+            if doc.processing_node is not None and doc.status != "ready"
         }
         if active:
             writers = await self._bus.registry_get_many(
