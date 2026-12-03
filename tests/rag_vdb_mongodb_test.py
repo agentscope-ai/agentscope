@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
+from bson.binary import Binary
 from pymongo.errors import CollectionInvalid, OperationFailure
 from utils import AnyString
 
@@ -168,6 +170,8 @@ class _FakeMongoCollection:
         self._name = name
         self._docs: dict[str, dict[str, Any]] = {}
         self._index_queryable: bool | None = None
+        self.uuid = Binary.from_uuid(uuid4())
+        self.options: dict[str, Any] = {}
 
     def find(
         self,
@@ -345,17 +349,36 @@ class _FakeMongoDatabase:
     async def list_collection_names(self) -> list[str]:
         return list(self._collections.keys())
 
+    async def list_collections(self, **kwargs: Any) -> _FakeAsyncIterator:
+        col = self._collections.get(kwargs["filter"]["name"])
+        return _FakeAsyncIterator(
+            [{"options": col.options, "info": {"uuid": col.uuid}}]
+            if col is not None
+            else [],
+        )
+
+    async def command(self, command: dict) -> dict:
+        col = self._collections[command["drop"]]
+        if col.uuid != command["collectionUUID"]:
+            raise OperationFailure("collection UUID mismatch", code=361)
+        await col.drop()
+        return {"ok": 1}
+
     async def create_collection(
         self,
         name: str,
         *,
         check_exists: bool = True,
+        **options: Any,
     ) -> _FakeMongoCollection:
         if name in self._collections:
             if check_exists:
                 raise CollectionInvalid("collection already exists")
+            if self._collections[name].options == options:
+                return self._collections[name]
             raise OperationFailure("namespace exists", code=48)
         collection = _FakeMongoCollection(self, name)
+        collection.options = options
         self._collections[name] = collection
         return collection
 
@@ -446,10 +469,10 @@ class MongoDBKbCreationTest(_MongoDBStoreTestCase):
         create = db.create_collection
         doc = _make_record("Existing", [1.0, 0.0, 0.0], "doc")
 
-        async def competing_create(name: str, *, check_exists: bool) -> None:
+        async def competing_create(name: str, **kwargs: Any) -> None:
             await create(name)
             await self.store.insert(name, [doc])
-            await create(name, check_exists=check_exists)
+            await create(name, **kwargs)
 
         with patch.object(
             db,
@@ -477,6 +500,72 @@ class MongoDBKbCreationTest(_MongoDBStoreTestCase):
         self.assertEqual(
             await self._fake_client["test-db"].list_collection_names(),
             [],
+        )
+        self.storage.upsert_knowledge_base.assert_not_awaited()
+
+    async def test_create_success_for_unowned_collection(self) -> None:
+        db = self._fake_client["test-db"]
+        create = db.create_collection
+        doc = _make_record("Existing", [1.0, 0.0, 0.0], "doc")
+
+        async def return_existing(name: str, **_kwargs: Any) -> Any:
+            validator = {"$jsonSchema": {"description": uuid4().hex}}
+            await create(name, validator=validator)
+            await self.store.insert(name, [doc])
+            return await create(name, check_exists=False, validator=validator)
+
+        db.fail_next_index_creation = True
+        with patch.object(
+            db,
+            "create_collection",
+            side_effect=return_existing,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "ownership"):
+                await self._create_kb()
+        [name] = await db.list_collection_names()
+        self.assertEqual(
+            await self.store.list_chunks(name, "doc"),
+            [doc.chunk],
+        )
+        self.assertTrue(db.fail_next_index_creation)
+        self.storage.upsert_knowledge_base.assert_not_awaited()
+
+    async def test_replacement_survives_registration_failure(self) -> None:
+        db = self._fake_client["test-db"]
+        doc = _make_record("Replacement", [1.0, 0.0, 0.0], "doc")
+
+        async def replace(_user: str, record: KnowledgeBaseRecord) -> None:
+            name = record.data.collection_name
+            await db[name].drop()
+            await db.create_collection(name)
+            await self.store.insert(name, [doc])
+            raise RuntimeError("registration failed")
+
+        self.storage.upsert_knowledge_base.side_effect = replace
+        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+            await self._create_kb()
+        [name] = await db.list_collection_names()
+        self.assertEqual(
+            await self.store.list_chunks(name, "doc"),
+            [doc.chunk],
+        )
+
+    async def test_unsupported_uuid_drop_preserves_collection(self) -> None:
+        db = self._fake_client["test-db"]
+        db.fail_next_index_creation = True
+        with (
+            patch.object(
+                db,
+                "command",
+                side_effect=OperationFailure("unknown field", code=40415),
+            ) as drop,
+            self.assertLogs("as", level="ERROR"),
+            self.assertRaisesRegex(RuntimeError, "createSearchIndexes"),
+        ):
+            await self._create_kb()
+        [name] = await db.list_collection_names()
+        drop.assert_awaited_once_with(
+            {"drop": name, "collectionUUID": db[name].uuid},
         )
         self.storage.upsert_knowledge_base.assert_not_awaited()
 

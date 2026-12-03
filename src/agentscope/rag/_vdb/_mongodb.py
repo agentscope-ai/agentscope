@@ -16,7 +16,8 @@ import asyncio
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Literal
+from uuid import uuid4
 
 from ._vector_store import (
     DocumentSummary,
@@ -183,9 +184,28 @@ class MongoDBStore(VectorStoreBase):
         self,
         name: str,
         dimensions: int,
-    ) -> None:
-        """Claim a new namespace, propagating a concurrent creator's error."""
-        await self._db().create_collection(name, check_exists=False)
+    ) -> Callable[[], Awaitable[None]]:
+        """Verify ownership and bind rollback to the collection UUID."""
+        db = self._db()
+        validator = {"$jsonSchema": {"description": uuid4().hex}}
+        await db.create_collection(
+            name,
+            check_exists=False,
+            validator=validator,
+        )
+        cursor = await db.list_collections(filter={"name": name})
+        metadata = await anext(cursor, {})
+        collection_uuid = metadata.get("info", {}).get("uuid")
+        if (
+            metadata.get("options", {}).get("validator") != validator
+            or collection_uuid is None
+        ):
+            raise RuntimeError(f"Could not verify ownership of {name!r}.")
+
+        async def rollback() -> None:
+            await db.command({"drop": name, "collectionUUID": collection_uuid})
+
+        return rollback
 
     async def ensure_search_index(
         self,

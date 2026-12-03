@@ -15,7 +15,7 @@ The collection name is generated as ``kb_<uuid_hex>`` (no user id is
 encoded, since storage does the user-scoped authorisation).
 """
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
@@ -90,7 +90,7 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         collection = f"kb_{record.id}"
         record.data.collection_name = collection
         dimensions = embedding_model_config.dimensions
-        await self._vector_store.allocate_document_collection(
+        rollback = await self._vector_store.allocate_document_collection(
             collection,
             dimensions,
         )
@@ -100,19 +100,23 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 dimensions,
             )
         except (Exception, asyncio.CancelledError):
-            await self._drop_orphan_collection(collection)
+            await self._drop_orphan_collection(collection, rollback)
             raise
 
         try:
             return await self._storage.upsert_knowledge_base(user_id, record)
         except Exception:
-            await self._drop_orphan_collection(collection)
+            await self._drop_orphan_collection(collection, rollback)
             raise
 
-    async def _drop_orphan_collection(self, collection: str) -> None:
+    async def _drop_orphan_collection(
+        self,
+        collection: str,
+        rollback: Callable[[], Awaitable[None]],
+    ) -> None:
         """Release the unregistered collection and preserve the error."""
         try:
-            await self._vector_store.delete_collection(collection)
+            await rollback()
         except Exception:
             logger.exception("Failed to drop orphan collection %r", collection)
 

@@ -19,7 +19,8 @@ automatically.
 """
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any, Callable, Self
+from functools import partial
+from typing import Any, Awaitable, Callable, Self
 
 from pydantic import BaseModel, Field
 
@@ -166,11 +167,12 @@ class VectorStoreBase(ABC):
         self,
         name: str,
         dimensions: int,
-    ) -> None:
-        """Allocate a fresh KB name before initializing its search index."""
+    ) -> Callable[[], Awaitable[None]]:
+        """Allocate a fresh KB collection and return its rollback operation."""
         if await self.has_collection(name):
             raise ValueError(f"Collection {name!r} already exists.")
         await self.create_collection(name, dimensions=dimensions)
+        return partial(self.delete_collection, name)
 
     async def ensure_search_index(
         self,
