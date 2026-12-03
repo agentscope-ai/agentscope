@@ -1881,6 +1881,38 @@ class TestNonStreamingFailure(IsolatedAsyncioTestCase):
         ):
             await self.model([])
 
+    async def test_prefix_preserves_independent_headings(self) -> None:
+        """Send the same heading boundaries that the reader sees."""
+        self.model.max_continuations = 1
+        self.payload.update(
+            status="incomplete",
+            error=None,
+            incomplete_details={"reason": "max_output_tokens"},
+            output=[
+                _mock_message(
+                    f"msg_{i}",
+                    [("output_text", heading)],
+                ).model_dump()
+                for i, heading in enumerate(
+                    ("# First heading", "# Second heading"),
+                )
+            ],
+        )
+        await self.model([UserMsg("user", "Write two headings.")])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(
+            self.requests[1]["input"][-2],
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "# First heading\n# Second heading",
+                    },
+                ],
+            },
+        )
+
     async def test_explicit_input_or_server_history_is_sent_once(self) -> None:
         """Avoid replaying explicit input or a server-side conversation."""
         self.model.max_continuations = 2

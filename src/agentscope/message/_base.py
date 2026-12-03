@@ -48,6 +48,20 @@ def _assert_system_content_blocks(
             raise ValueError("System message can only contain text blocks.")
 
 
+def _join_text_blocks(
+    content: Sequence[ContentBlock],
+    separator: str = "\n",
+) -> str:
+    """Separate independent text blocks and join continuations verbatim."""
+    parts = []
+    for block in content:
+        if isinstance(block, TextBlock):
+            if parts and not block.continues_text:
+                parts.append(separator)
+            parts.append(block.text)
+    return "".join(parts)
+
+
 def _to_blocks(content: str | list) -> list:
     """Convert a plain string to a single-element TextBlock list."""
     if isinstance(content, str):
@@ -163,13 +177,7 @@ class Msg(BaseModel):
         Use ``has_content_blocks("text")`` to distinguish missing text
         blocks from text blocks containing empty strings.
         """
-        parts = []
-        for block in self.content:
-            if isinstance(block, TextBlock):
-                if parts and not block.continues_text:
-                    parts.append(separator)
-                parts.append(block.text)
-        return "".join(parts)
+        return _join_text_blocks(self.content, separator)
 
     @overload
     def get_content_blocks(

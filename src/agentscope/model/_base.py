@@ -40,6 +40,7 @@ from ..message import (
     DataBlock,
     HintBlock,
 )
+from ..message._base import _join_text_blocks
 from ..tool import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
@@ -388,10 +389,7 @@ class ChatModelBase:
                 tail = combined.content[-1]
                 last_text = tail if isinstance(tail, TextBlock) else None
 
-                texts = [
-                    b for b in combined.content if isinstance(b, TextBlock)
-                ]
-                prefix = "".join(b.text for b in texts)
+                prefix = _join_text_blocks(combined.content)
                 # Adapters override the default with provider fields.
                 # pylint: disable-next=assignment-from-none
                 native = self._native_prefix(kwargs)

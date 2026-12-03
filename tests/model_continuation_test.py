@@ -677,7 +677,14 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                     ],
                 )
                 messages = model._call_api.await_args.kwargs["messages"]
-                self.assertEqual(messages[-2].get_text_content(), "ABCD")
+                self.assertEqual(messages[-2].get_text_content(), "A\nBC\nD")
+                self.assertEqual(
+                    AssistantMsg(
+                        "assistant",
+                        result.content,
+                    ).get_text_content(),
+                    "A\nBC\nDE",
+                )
                 await model.client.close()
 
     async def test_deepseek_preserves_explicit_gateway(self) -> None:
