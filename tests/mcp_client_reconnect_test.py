@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import tempfile
+from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, AsyncIterator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import anyio
 import httpx2
 from mcp.client import stdio
+from mcp.shared.exceptions import MCPError
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
 from agentscope.workspace import LocalWorkspace
@@ -919,3 +921,105 @@ time.sleep(30)
                 await client.close(ignore_errors=False)
 
         new.__aexit__.assert_awaited_once()
+
+
+class MCPClientLifecycleErrorTest(IsolatedAsyncioTestCase):
+    """Report handshake, teardown, and background failures to their callers."""
+
+    async def test_rejected_handshake_survives_delete_timeout(self) -> None:
+        """Connect reports rejection while strict close reports its timeout."""
+        for strict_close in (False, True):
+            with self.subTest(strict_close=strict_close):
+                await self._assert_rejected_handshake(strict_close)
+
+    async def _assert_rejected_handshake(self, strict_close: bool) -> None:
+        deleting = asyncio.Event()
+
+        async def respond(request: httpx2.Request) -> httpx2.Response:
+            if request.method == "DELETE":
+                deleting.set()
+                await asyncio.Event().wait()
+            message = json.loads(request.content)
+            if message["method"] != "initialize":
+                return httpx2.Response(404)
+            return httpx2.Response(
+                200,
+                headers={"Mcp-Session-Id": "rejected-session"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {"code": -32602, "message": "rejected"},
+                },
+            )
+
+        client = MCPClient(
+            name="rejected",
+            is_stateful=True,
+            mcp_config=HttpMCPConfig(url="https://test.invalid", timeout=0.2),
+        )
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        with patch(
+            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            return_value=http,
+        ):
+            async with asyncio.timeout(5):
+                connecting = asyncio.create_task(client.connect())
+                await deleting.wait()
+                diagnostic = (
+                    "MCP 'rejected' HTTP session cleanup "
+                    "timed out after 0.2 seconds."
+                )
+                if strict_close:
+                    with self.assertRaises(TimeoutError) as timeout:
+                        await client.close(ignore_errors=False)
+                    self.assertEqual(str(timeout.exception), diagnostic)
+                with self.assertRaises(ExceptionGroup) as raised:
+                    await connecting
+        unmatched = raised.exception.split(
+            lambda exc: isinstance(exc, MCPError) and exc.code == -32602,
+        )[1]
+        self.assertIsNone(unmatched)
+        self.assertEqual(raised.exception.__notes__, [diagnostic])
+        self.assertEqual((http.is_closed, client.is_connected), (True, False))
+
+    async def test_background_transport_failure_is_logged(self) -> None:
+        """A connected SDK failure is logged before the client is released."""
+        fail = asyncio.Event()
+        failure = OSError("connection lost")
+
+        async def fail_transport() -> None:
+            await fail.wait()
+            raise failure
+
+        @asynccontextmanager
+        async def session() -> AsyncIterator[Any]:
+            async with anyio.create_task_group() as group:
+                group.start_soon(fail_transport)
+                yield AsyncMock()
+
+        client = MCPClient(
+            name="lost_transport",
+            is_stateful=True,
+            mcp_config=StdioMCPConfig(command="unused"),
+        )
+        with patch.object(
+            MCPClient,
+            "_create_sdk_client",
+            side_effect=[session(), AsyncMock()],
+        ):
+            async with asyncio.timeout(5):
+                await client.connect()
+                with self.assertLogs("as", level="ERROR") as captured:
+                    fail.set()
+                    while client.is_connected:
+                        await asyncio.sleep(0)
+                await client.connect()
+                await client.close(ignore_errors=False)
+
+        self.assertEqual(len(captured.records), 1)
+        record = captured.records[0]
+        self.assertIn(client.name, record.getMessage())
+        assert record.exc_info is not None
+        logged = record.exc_info[1]
+        assert isinstance(logged, ExceptionGroup)
+        self.assertEqual(logged.exceptions, (failure,))

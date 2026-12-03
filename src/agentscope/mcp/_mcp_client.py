@@ -32,6 +32,10 @@ else:
     ToolBase = Any
 
 
+class _HTTPSessionCleanupTimeout(TimeoutError):
+    """A DELETE timeout, chained from any operation that triggered teardown."""
+
+
 class MCPClient(BaseModel):
     """The unified MCP client in AgentScope.
 
@@ -311,6 +315,7 @@ class MCPClient(BaseModel):
         self._http_client = client
 
         session_scope = anyio.CancelScope()
+        operation_error: Exception | None = None
         try:
             async with AsyncExitStack() as stack:
                 # Keep local pool closure shielded after the DELETE deadline.
@@ -322,6 +327,9 @@ class MCPClient(BaseModel):
                 )
                 try:
                     yield transport
+                except Exception as error:
+                    operation_error = error
+                    raise
                 finally:
                     if self.is_stateful:
                         client_scope.shield = True
@@ -337,10 +345,13 @@ class MCPClient(BaseModel):
             if self._http_client is client:
                 self._http_client = None
         if session_scope.cancel_called:
-            raise TimeoutError(
+            timeout_error = _HTTPSessionCleanupTimeout(
                 f"MCP '{self.name}' HTTP session cleanup "
                 f"timed out after {cleanup_timeout} seconds.",
             )
+            if operation_error is not None:
+                operation_error.add_note(str(timeout_error))
+            raise timeout_error from operation_error
 
     async def set_runtime_headers(
         self,
@@ -483,6 +494,13 @@ class MCPClient(BaseModel):
             raise
 
         if lifecycle_task.done() and not lifecycle_task.cancelled():
+            error = lifecycle_task.exception()
+            if (
+                isinstance(error, _HTTPSessionCleanupTimeout)
+                and error.__cause__ is not None
+            ):
+                # Report the handshake failure to the caller starting it.
+                raise error.__cause__
             lifecycle_task.result()  # Propagate the original handshake error.
         if close_requested.is_set():
             raise RuntimeError(
@@ -514,10 +532,19 @@ class MCPClient(BaseModel):
 
     def _on_lifecycle_done(self, task: asyncio.Task[None]) -> None:
         """Release ownership only after SDK teardown has finished."""
-        if not task.cancelled():
-            # Also observe failures when all callers have been cancelled.
-            task.exception()
+        error = None if task.cancelled() else task.exception()
         if self._lifecycle_task is task:
+            if (
+                error is not None
+                and self._is_connected
+                and self._close_requested is not None
+                and not self._close_requested.is_set()
+            ):
+                logger.error(
+                    "MCP '%s' transport failed after connecting.",
+                    self.name,
+                    exc_info=error,
+                )
             self._client = None
             self._lifecycle_task = None
             self._close_requested = None
