@@ -395,7 +395,7 @@ class ASRRouterTest(TestCase):
         realtime socket with 1008, not 1011 internal error."""
         calls = {"count": 0}
 
-        async def _factory(*args: object, **kwargs: object) -> object:
+        async def _factory(*_args: object, **_kwargs: object) -> object:
             calls["count"] += 1
             if calls["count"] == 1:
                 # Token minting succeeds; model resolution on the
