@@ -2,7 +2,7 @@
 """The toolkit class for tool calls in AgentScope."""
 import asyncio
 import inspect
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from typing import (
     AsyncGenerator,
     Type,
@@ -496,6 +496,15 @@ class Toolkit:
 
         # The tools in the activated groups and the "basic" group are included
         groups_filter = ["basic"] + (groups or [])
+        # Legacy rules omit the group, including currently inactive groups.
+        servers = Counter(
+            server
+            for group in self.tool_groups
+            for server in (
+                {client.name for client in group.mcps}
+                | {tool.mcp_name for tool in group.tools if tool.mcp_name}
+            )
+        )
         for group in self.tool_groups:
             if group.name not in groups_filter:
                 continue
@@ -541,6 +550,7 @@ class Toolkit:
                 available_tools[tool.name] = RegisteredTool(
                     tool=tool,
                     group=group.name,
+                    shared_server=servers[tool.mcp_name or ""] > 1,
                 )
 
         return available_tools
@@ -558,6 +568,15 @@ class Toolkit:
             (tool for tool in tools.values() if tool.mcp_target == target),
             None,
         )
+
+    async def recover_mcp_target(
+        self,
+        name: str,
+        groups: list[str],
+    ) -> MCPToolTarget | None:
+        """Recover the binding of a paused, pre-upgrade confirmation."""
+        registered = (await self._get_available_tools(groups)).get(name)
+        return registered.tool.legacy_mcp_target if registered else None
 
     async def check_tool_available(
         self,

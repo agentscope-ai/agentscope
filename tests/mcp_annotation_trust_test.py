@@ -92,7 +92,6 @@ class MCPAnnotationTrustTest(IsolatedAsyncioTestCase):
         engine.add_rule(
             PermissionRule(
                 tool_name=tool.name,
-                mcp_target=tool.mcp_target,
                 rule_content=None,
                 behavior=PermissionBehavior.ALLOW,
                 source="test",

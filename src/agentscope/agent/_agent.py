@@ -2001,23 +2001,42 @@ class Agent:
                 if tool_call.id in confirmed_tool_calls:
                     confirmation = confirmed_tool_calls[tool_call.id]
                     if confirmation.confirmed:
-                        # Update state and wait for execution in the next step
-                        self._update_tool_call_state(
-                            tool_call.id,
-                            ToolCallState.ALLOWED,
-                        )
-
-                        # Update name and  input in case user modification is
-                        # allowed
+                        groups = self.state.tool_context.activated_groups
                         if tool_call.name != confirmation.tool_call.name:
                             targets: dict[str, MCPToolTarget] = {}
                             await self.toolkit.get_tool_schemas(
-                                self.state.tool_context.activated_groups,
+                                groups,
                                 mcp_targets=targets,
                             )
                             tool_call.mcp_target = targets.get(
                                 confirmation.tool_call.name,
                             )
+                        elif (
+                            tool_call.mcp_target is None
+                            and tool_call.name.startswith("mcp__")
+                        ):
+                            target = await self.toolkit.recover_mcp_target(
+                                tool_call.name,
+                                groups,
+                            )
+                            if target is None:
+                                async for evt in self._handle_error_tool_call(
+                                    tool_call,
+                                    message=(
+                                        "Cannot verify the original MCP "
+                                        "tool. Request it again with the "
+                                        "current catalog."
+                                    ),
+                                    state=ToolResultState.ERROR,
+                                ):
+                                    yield evt
+                                confirmed_tool_calls.pop(tool_call.id)
+                                continue
+                            tool_call.mcp_target = target
+                        self._update_tool_call_state(
+                            tool_call.id,
+                            ToolCallState.ALLOWED,
+                        )
                         tool_call.name = confirmation.tool_call.name
                         tool_call.input = confirmation.tool_call.input
 

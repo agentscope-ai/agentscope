@@ -11,10 +11,15 @@ from utils import MockModel
 
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.agent import Agent, InjectionConfig
-from agentscope.event import ToolResultEndEvent
+from agentscope.event import (
+    ConfirmResult,
+    ToolResultEndEvent,
+    UserConfirmResultEvent,
+)
 from agentscope.message import (
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultState,
     UserMsg,
 )
@@ -60,6 +65,20 @@ class GatewayMCPToolNameTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(tool.name, "mcp__files__readxfilexv2")
         self.assertRegex(tool.name, r"^[a-zA-Z0-9_-]+$")
+
+    def test_oversized_server_prefix(self) -> None:
+        """Keep standalone names distinct when the prefix alone overflows."""
+        tools = [
+            GatewayMCPTool(
+                mcp_name="s" * 64 + suffix,
+                tool=mcp.types.Tool(name="list", inputSchema={}),
+                gateway=Mock(),
+            )
+            for suffix in ("a", "b")
+        ]
+        self.assertNotEqual(tools[0].name, tools[1].name)
+        for tool in tools:
+            self.assertRegex(tool.name, r"^[a-zA-Z0-9_-]{1,64}$")
 
     async def test_call_targets_the_upstream_tool_name(self) -> None:
         """The gateway still receives the name the MCP server declared."""
@@ -234,6 +253,128 @@ class MCPCatalogAliasTest(IsolatedAsyncioTestCase):
                     "readxfile": PermissionBehavior.ASK,
                 },
             )
+
+    async def test_provider_name_length(self) -> None:
+        """Bound complete names and keep upstream dispatch deterministic."""
+        names = ["a" * 52, "a" * 53, "a" * 54 + ".", "a" * 54 + "x"]
+        self._set_catalog(names)
+        aliases = {
+            tool.upstream_name: tool.name
+            for tool in await self.local.list_tools()
+        }
+        self.assertEqual(aliases[names[0]], "mcp__files__" + names[0])
+        self.assertEqual(len(set(aliases.values())), len(names))
+        for alias in aliases.values():
+            self.assertRegex(alias, r"^[a-zA-Z0-9_-]{1,64}$")
+        self._set_catalog(names[::-1])
+        await self._assert_dispatch(aliases)
+        reserved = aliases[names[1]].removeprefix("mcp__files__")
+        self._set_catalog([names[1], reserved])
+        changed = {
+            tool.upstream_name: tool.name
+            for tool in await self.local.list_tools()
+        }
+        self.assertEqual(changed[reserved], aliases[names[1]])
+        self.assertNotEqual(changed[names[1]], changed[reserved])
+        await self._assert_dispatch(changed)
+
+    async def test_legacy_literal_grant(self) -> None:
+        """Migrate only when the literal identifies a unique registration."""
+        self._set_catalog(["list"])
+        alias = "mcp__files__list"
+        for client in (self.local, self.remote):
+            group = ToolGroup("other", "other", mcps=[client])
+            toolkit = Toolkit(mcps=[client], tool_groups=[group])
+            context = PermissionContext(mode=PermissionMode.DONT_ASK)
+            engine = PermissionEngine(context)
+            engine.add_rule(
+                PermissionRule(
+                    tool_name=alias,
+                    rule_content=None,
+                    behavior=PermissionBehavior.ALLOW,
+                    source="userSettings",
+                ),
+            )
+            tool = await toolkit.check_tool_available(alias, [])
+            decision = await engine.check_permission(tool, {})
+            self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+            tool = await Toolkit(mcps=[client]).get_tool(alias)
+            decision = await engine.check_permission(tool, {})
+            restored = PermissionContext.model_validate_json(
+                context.model_dump_json(),
+            )
+            self.assertEqual(
+                (decision.behavior, restored.allow_rules[alias][0].mcp_target),
+                (PermissionBehavior.ALLOW, ("basic", "files", "list")),
+            )
+
+    async def test_legacy_pending_confirmation(self) -> None:
+        """Restore an old approval only if its target can be recovered."""
+        for client in (self.local, self.remote):
+            for name in ("list", "readxfile"):
+                self._set_catalog([name])
+                self.sdk.call_tool.reset_mock()
+                call = ToolCallBlock(
+                    id="pending",
+                    name=f"mcp__files__{name}",
+                    input="{}",
+                    state=ToolCallState.ASKING,
+                )
+                state = AgentState()
+                state.append_context("agent", [call])
+                model = MockModel()
+                model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text="done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="agent",
+                    system_prompt="Use tools.",
+                    model=model,
+                    toolkit=Toolkit(mcps=[client]),
+                    state=AgentState.model_validate_json(
+                        state.model_dump_json(exclude_none=True),
+                    ),
+                )
+                rule = PermissionRule(
+                    tool_name=call.name,
+                    rule_content=None,
+                    behavior=PermissionBehavior.ALLOW,
+                    source="userSettings",
+                )
+                event = UserConfirmResultEvent(
+                    reply_id=state.reply_id,
+                    confirm_results=[
+                        ConfirmResult(
+                            confirmed=True,
+                            tool_call=call,
+                            rules=[rule],
+                        ),
+                    ],
+                )
+                states = [
+                    evt.state
+                    async for evt in agent.reply_stream(event)
+                    if isinstance(evt, ToolResultEndEvent)
+                ]
+                grants = agent.state.permission_context.allow_rules
+                if name == "list":
+                    self.assertEqual(states, [ToolResultState.SUCCESS])
+                    self.assertEqual(
+                        self.sdk.call_tool.await_args.args, (name,)
+                    )
+                    self.assertEqual(
+                        grants[call.name][0].mcp_target,
+                        ("basic", "files", name),
+                    )
+                else:
+                    self.assertEqual(states, [ToolResultState.ERROR])
+                    self.sdk.call_tool.assert_not_awaited()
+                    self.assertNotIn(call.name, grants)
 
     async def test_legacy_rules_after_collision(self) -> None:
         """Legacy restrictions survive and ambiguous grants require review."""

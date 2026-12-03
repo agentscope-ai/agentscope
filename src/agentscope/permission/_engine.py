@@ -707,7 +707,15 @@ class PermissionEngine:
         bound = []
         legacy = []
         for name, bucket in rules.items():
-            for rule in bucket:
+            for index, rule in enumerate(bucket):
+                if (
+                    rule.mcp_target is None
+                    and rule.behavior == PermissionBehavior.ALLOW
+                    and rule.tool_name == name == tool.name
+                    and tool.legacy_mcp_target == target
+                ):
+                    rule = rule.bind_to_tool(name, target)
+                    bucket[index] = rule
                 if rule.mcp_target == target:
                     bound.append(rule)
                 elif rule.mcp_target is None and (

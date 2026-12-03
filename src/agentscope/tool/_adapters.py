@@ -25,7 +25,7 @@ from ._utils import (
     _get_callable_name,
     _remove_title_field,
 )
-from .._utils._mcp_tool_names import _sanitize_mcp_tool_name
+from .._utils._mcp_tool_names import _provider_tool_name
 from .._logging import logger
 from ..message import (
     Base64Source,
@@ -301,9 +301,8 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = provider_name or _sanitize_mcp_tool_name(tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
-        if sanitized_tool != tool.name:
+        self.name = _provider_tool_name(mcp_name, tool.name, provider_name)
+        if self.name != f"mcp__{mcp_name}__{tool.name}":
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,

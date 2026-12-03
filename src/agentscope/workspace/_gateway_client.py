@@ -41,7 +41,7 @@ from ..permission import (
     PermissionDecision,
 )
 from ..tool import ToolBase, ToolChunk
-from .._utils._mcp_tool_names import _sanitize_mcp_tool_name
+from .._utils._mcp_tool_names import _provider_tool_name
 from ._gateway_shim import (
     BODY_INLINE_LIMIT,
     SANDBOX_TMP_DIR,
@@ -125,8 +125,7 @@ class GatewayMCPTool(ToolBase):
         # upstream name comes from the MCP server, so it may contain
         # dots or colons. Sanitize it the way MCPTool does — ``_tool``
         # keeps the original for the gateway URL.
-        sanitized_tool = provider_name or _sanitize_mcp_tool_name(tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
+        self.name = _provider_tool_name(mcp_name, tool.name, provider_name)
         self.description = tool.description or ""
 
         schema = dict(tool.input_schema) if tool.input_schema else {}

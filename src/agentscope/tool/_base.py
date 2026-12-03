@@ -136,6 +136,16 @@ class ToolBase(ABC):
     upstream_name: str | None = None
     """The raw MCP tool name used for upstream calls."""
     mcp_group: str = "basic"
+    mcp_shared_server: bool = False
+
+    @property
+    def legacy_mcp_target(self) -> MCPToolTarget | None:
+        """Recover a name-only identity only for an unambiguous literal."""
+        target = self.mcp_target
+        if target and not self.mcp_shared_server:
+            if target.is_literal_alias(self.name):
+                return target
+        return None
 
     @property
     def mcp_target(self) -> MCPToolTarget | None:
