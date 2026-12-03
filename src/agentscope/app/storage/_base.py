@@ -1337,6 +1337,9 @@ class StorageBase(ABC):
         for the caller that performs the transition; return False for missing,
         held or non-error records. Never implement this as an unguarded upsert.
 
+        Set retry_started_at in the same write and retain it through
+        subsequent status changes to guard against late redeliveries.
+
         The default raises NotImplementedError so third-party backends remain
         instantiable without silently providing a non-atomic implementation.
         """
@@ -1353,6 +1356,9 @@ class StorageBase(ABC):
         now: datetime | None = None,
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
+
+        Reject terminal records with a retry_started_at timestamp in
+        the same atomic operation. Untagged uploads retain their behavior.
 
         Succeeds only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
@@ -1490,8 +1496,7 @@ class StorageBase(ABC):
 
         Args:
             threshold (`datetime`):
-                Cut-off creation time; only ``pending`` records
-                ``created_at < threshold`` are returned.
+                Cut-off for retry_started_at, or created_at for uploads.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:

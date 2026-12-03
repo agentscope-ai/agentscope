@@ -2202,6 +2202,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             record.data.error = None
             record.data.chunk_count = 0
             record.updated_at = _utcnow()
+            record.retry_started_at = record.updated_at
             new_row = _from_record(KnowledgeDocumentRow, record)
             result = await sess.execute(
                 update(KnowledgeDocumentRow)
@@ -2239,6 +2240,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
         now = _to_naive_utc(now) if now is not None else _utcnow()
         deadline = now + lease_ttl
+        retry_start = KnowledgeDocumentRow.payload[
+            "retry_started_at"
+        ].as_string()
 
         async with self._session() as sess:
             result = await sess.execute(
@@ -2248,6 +2252,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
+                    or_(
+                        retry_start.is_(None),
+                        KnowledgeDocumentRow.status.notin_(("ready", "error")),
+                    ),
                     or_(
                         KnowledgeDocumentRow.processing_node.is_(None),
                         KnowledgeDocumentRow.lease_expires_at.is_(None),
@@ -2369,7 +2377,15 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 .scalars()
                 .all()
             )
-        return [_to_record(r, KnowledgeDocumentRecord) for r in rows]
+        # Keep the indexed creation-time prefilter for uploads. A retry
+        # starts later and gets its own grace period.
+        records = (_to_record(r, KnowledgeDocumentRecord) for r in rows)
+        return [
+            record
+            for record in records
+            if record.retry_started_at is None
+            or record.retry_started_at < threshold
+        ]
 
     # ---- Voice Profile ----
 

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, create_autospec, patch
 
 import fakeredis.aioredis
 import httpx
@@ -20,6 +20,8 @@ from storage_redis_knowledge_base_test import make_record, make_storage
 from agentscope.app._router._knowledge_base import knowledge_base_router
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
 from agentscope.app._service._index_sweeper import IndexSweeper
+from agentscope.app._service._index_task_consumer import IndexTaskConsumer
+from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.access import (
     ResourceAccessPolicyBase,
     ResourceKind,
@@ -36,6 +38,9 @@ from agentscope.app.storage import (
     KnowledgeDocumentRecord,
     StorageBase,
 )
+from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
+from agentscope.rag import KnowledgeBase, TextParser
+from agentscope.rag._vdb._vector_store import VectorStoreBase
 
 
 class _KBPolicy(ResourceAccessPolicyBase):
@@ -103,7 +108,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         )
 
     async def _setup_service(self, owner: str) -> None:
-        """Create an old failed document eligible for the default sweep."""
+        """Create a failed document older than the default grace period."""
         self.service = KnowledgeBaseService(
             self.storage,
             cast(KnowledgeBaseManagerBase, object()),
@@ -140,6 +145,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         )
         self.assertGreaterEqual(stored.updated_at, self.doc.updated_at)
         expected = self.doc.model_copy(deep=True)
+        expected.retry_started_at = stored.updated_at
         expected.updated_at = stored.updated_at
         expected.status = "pending"
         expected.data.error = None
@@ -290,9 +296,91 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             [item[1] for item in queued],
             expected if method == "publish" else [],
         )
-        await IndexSweeper(self.storage, self.bus)._sweep_once()
+        sweeper = IndexSweeper(self.storage, self.bus)
+        await sweeper._sweep_once()
+        self.assertEqual(await self.bus.queue_drain(queue, max_count=10), [])
+        with patch("agentscope.app._service._index_sweeper.datetime") as clock:
+            clock.now.return_value = datetime.now() + timedelta(minutes=6)
+            await sweeper._sweep_once()
         queued = await self.bus.queue_drain(queue, max_count=10)
         self.assertEqual([item[1] for item in queued], expected)
+
+    async def test_late_delivery_cannot_repeat_a_failed_retry(self) -> None:
+        """Only a new manual retry can reopen a failed retry."""
+        redis = make_storage()
+        self.addAsyncCleanup(redis._client.aclose)
+        for store in (self.storage, redis):
+            with self.subTest(storage=type(store).__name__):
+                self.storage = store
+                await self._setup_service("owner")
+                await self._check_late_delivery()
+
+    async def _check_late_delivery(self) -> None:
+        """Exercise the consumer and worker with a failing embedding model."""
+        embedding = AsyncMock(spec=EmbeddingModelBase)
+        embedding.dimensions = 3
+        embedding.supports_multimodal = False
+        embedding.return_value = EmbeddingResponse(
+            embeddings=[[1.0, 0.0, 0.0]],
+        )
+        vectors = create_autospec(VectorStoreBase, instance=True)
+        vectors.has_collection.return_value = True
+        manager = create_autospec(KnowledgeBaseManagerBase, instance=True)
+        manager.get_knowledge_base.side_effect = (
+            self.storage.get_knowledge_base
+        )
+        manager.get_knowledge.return_value = KnowledgeBase(
+            name="kb",
+            description="Retry fixture",
+            embedding_model=embedding,
+            vector_store=vectors,
+            collection="kb",
+        )
+        worker = IndexWorker(
+            self.storage,
+            self.blobs,
+            manager,
+            [TextParser()],
+            "worker",
+        )
+        consumer = IndexTaskConsumer(message_bus=self.bus, worker=worker)
+        args = ("owner", "kb", "doc")
+        queue = MessageBusKeys.index_tasks_queue()
+        url = "/knowledge_bases/kb/documents/doc/retry"
+
+        async def retry() -> dict:
+            response = await self.client.post(url)
+            self.assertEqual(response.status_code, 202, response.text)
+            await self._assert_pending()
+            jobs = await self.bus.queue_drain(queue, max_count=10)
+            job = {
+                "user_id": "owner",
+                "knowledge_base_id": "kb",
+                "document_id": "doc",
+            }
+            self.assertEqual([item[1] for item in jobs], [job])
+            return job
+
+        async def deliver(job: dict) -> KnowledgeDocumentRecord:
+            await self.bus.queue_push(queue, job)
+            await consumer._drain_and_dispatch()
+            await asyncio.gather(*consumer._inflight)
+            return await self.storage.get_knowledge_document(*args)
+
+        first = await retry()
+        embedding.side_effect = RuntimeError("unavailable")
+        failed = await deliver(first)
+        self.assertEqual(failed.status, "error")
+        self.assertEqual(await deliver(first), failed)
+        self.assertEqual(embedding.await_count, 1)
+
+        second = await retry()
+        self.assertEqual(second, first)
+        embedding.side_effect = None
+        ready = await deliver(first)
+        self.assertEqual(ready.status, "ready")
+        self.assertEqual(await deliver(second), ready)
+        self.assertEqual(embedding.await_count, 2)
 
     async def test_cancel_after_transition_does_not_rollback(self) -> None:
         """Cancellation after persistence must leave pending work."""

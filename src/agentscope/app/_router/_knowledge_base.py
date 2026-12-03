@@ -442,7 +442,8 @@ async def retry_knowledge_document(
     """Request manual retry; non-error documents are returned unchanged.
 
     Requires EDIT permission on the knowledge base. Returns 404 for hidden or
-    missing resources, 409 for a missing source or held lease, and 503 when
+    missing resources, 409 for a missing source or any remaining lease
+    (including expired or incomplete leases on failed documents), and 503 when
     a custom storage backend does not implement atomic retry. A 202 response
     describes current state, not indexing completion.
     """

@@ -80,6 +80,7 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
                 )
                 self.assertGreaterEqual(doc.updated_at, before.updated_at)
                 expected = before.model_copy(deep=True)
+                expected.retry_started_at = doc.updated_at
                 expected.updated_at = doc.updated_at
                 expected.status = "pending"
                 expected.data.error = None
@@ -89,6 +90,36 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
                     datetime.now() + timedelta(minutes=10),
                 )
                 self.assertEqual(pending, [expected])
+
+    async def test_retry_can_resume_after_lease_expiry(self) -> None:
+        """An unfinished retry can be reclaimed after lease expiry."""
+        for store in self.stores:
+            with self.subTest(storage=type(store).__name__):
+                args = ("owner", "kb", "doc")
+                await store.retry_knowledge_document(*args)
+                ttl = timedelta(minutes=1)
+                old = datetime.now() - 2 * ttl
+                self.assertTrue(
+                    await store.acquire_knowledge_document_lease(
+                        *args,
+                        "old",
+                        ttl,
+                        now=old,
+                    ),
+                )
+                await store.update_knowledge_document_status(*args, "parsing")
+                doc = await store.get_knowledge_document(*args)
+                self.assertEqual(
+                    await store.list_knowledge_documents_with_expired_lease(),
+                    [doc],
+                )
+                self.assertTrue(
+                    await store.acquire_knowledge_document_lease(
+                        *args,
+                        "new",
+                        ttl,
+                    ),
+                )
 
     async def test_wrong_owner_kb_and_deleted_are_unchanged(self) -> None:
         """A conditional write cannot expose or resurrect another record."""

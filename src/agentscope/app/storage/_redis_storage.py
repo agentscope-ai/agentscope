@@ -2419,6 +2419,7 @@ class RedisStorage(StorageBase):
                     record.data.error = None
                     record.data.chunk_count = 0
                     record.updated_at = datetime.now()
+                    record.retry_started_at = record.updated_at
                     pipe.multi()
                     pipe.set(key, record.model_dump_json())
                     if self.key_ttl is not None:
@@ -2464,6 +2465,12 @@ class RedisStorage(StorageBase):
                         await pipe.unwatch()
                         return False
                     record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.retry_started_at is not None
+                        and record.status in ("ready", "error")
+                    ):
+                        await pipe.unwatch()
+                        return False
                     holder = record.processing_node
                     deadline = record.lease_expires_at
                     if (
@@ -2632,7 +2639,7 @@ class RedisStorage(StorageBase):
                 continue
             if record.status != "pending":
                 continue
-            if record.created_at < threshold:
+            if (record.retry_started_at or record.created_at) < threshold:
                 records.append(record)
         return records
 
