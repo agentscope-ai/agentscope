@@ -47,6 +47,7 @@ class _KBPolicy(ResourceAccessPolicyBase):
         kind: ResourceKind,
         storage: StorageBase,
     ) -> list[ResourceRef]:
+        """Expose the fixture knowledge base to its reader and editor."""
         del storage
         if kind != ResourceKind.KNOWLEDGE_BASE or viewer_id not in (
             "reader",
@@ -71,16 +72,18 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
     """Test externally visible state instead of asserting mock calls."""
 
     async def asyncSetUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        # unittest owns cleanup across the full asynchronous test lifetime.
+        # pylint: disable-next=consider-using-with
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.actor = "owner"
         self.storage: StorageBase = await self.enterAsyncContext(
             AsyncSQLAlchemyStorage(
                 "sqlite+aiosqlite:///"
-                + (Path(self.tmp.name) / "api.db").as_posix(),
+                + (Path(self.tmp) / "api.db").as_posix(),
             ),
         )
         self.blobs = await self.enterAsyncContext(
-            LocalBlobStore(Path(self.tmp.name) / "blobs"),
+            LocalBlobStore(Path(self.tmp) / "blobs"),
         )
         fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(fr.aclose)
@@ -89,9 +92,9 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         app = FastAPI()
         app.include_router(knowledge_base_router)
         app.dependency_overrides[get_current_user_id] = lambda: self.actor
-        app.dependency_overrides[get_knowledge_base_service] = (
-            lambda: self.service
-        )
+        app.dependency_overrides[
+            get_knowledge_base_service
+        ] = lambda: self.service
         self.client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -279,7 +282,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
                 "user_id": self.doc.user_id,
                 "knowledge_base_id": "kb",
                 "document_id": "doc",
-            }
+            },
         ]
         queue = MessageBusKeys.index_tasks_queue()
         queued = await self.bus.queue_drain(queue, max_count=10)

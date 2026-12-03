@@ -49,7 +49,8 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
         )
         for storage in self.stores:
             await storage.upsert_knowledge_base(
-                "owner", kb.model_copy(deep=True)
+                "owner",
+                kb.model_copy(deep=True),
             )
             await storage.upsert_knowledge_document(
                 "owner",
