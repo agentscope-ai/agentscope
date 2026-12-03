@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import json
+import re
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Callable, Any, AsyncGenerator, Generator
@@ -23,7 +24,6 @@ from ._utils import (
     _extract_input_schema,
     _get_callable_docstring,
     _get_callable_name,
-    _mcp_tool_name,
     _remove_title_field,
 )
 from .._logging import logger
@@ -290,8 +290,15 @@ class MCPTool(ToolBase):
         self.mcp_name = mcp_name
         self.stream_progress = stream_progress
 
-        self.name = _mcp_tool_name(mcp_name, tool.name)
-        if self.name != f"mcp__{mcp_name}__{tool.name}":
+        # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
+        # mcp_name is validated in MCPClient.model_post_init;
+        # tool.name comes from the MCP server and may contain dots,
+        # colons, etc. — replace illegal chars with "x" (not "_")
+        # to avoid collisions with the "__" separator.
+        # self._tool.name retains the original for server-side calls.
+        sanitized_tool = re.sub(r"[^a-zA-Z0-9_-]", "x", tool.name)
+        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
+        if sanitized_tool != tool.name:
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,
