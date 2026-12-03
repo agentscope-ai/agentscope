@@ -2,6 +2,7 @@
 """Extract attributes from AgentScope components for OpenTelemetry tracing."""
 import inspect
 from typing import Any, Dict, TYPE_CHECKING
+from urllib.parse import urlparse
 
 from ...message import Msg, ToolCallBlock
 
@@ -33,6 +34,7 @@ _CLASS_NAME_MAP = {
     "moonshot": ProviderNameValues.MOONSHOT,
     "minimax": ProviderNameValues.MINIMAX,
     "volcengine": ProviderNameValues.VOLCENGINE,
+    "zhipu": ProviderNameValues.ZHIPU,
 }
 
 # Map base URL fragments to provider names for OpenAI-compatible APIs
@@ -42,6 +44,7 @@ _BASE_URL_PROVIDER_MAP = [
     ("deepseek", ProviderNameValues.DEEPSEEK),
     ("moonshot", ProviderNameValues.MOONSHOT),
     ("volces.com", ProviderNameValues.VOLCENGINE),
+    ("bigmodel.cn", ProviderNameValues.ZHIPU),
     ("generativelanguage.googleapis.com", ProviderNameValues.GCP_GEMINI),
     ("openai.azure.com", ProviderNameValues.AZURE_AI_OPENAI),
     ("amazonaws.com", ProviderNameValues.AWS_BEDROCK),
@@ -65,6 +68,26 @@ def _get_common_attributes(session_id: str = "") -> Dict[str, str]:
             session_id if session_id else "[no_session_id]"
         ),
     }
+
+
+def _extract_hostname(base_url: str) -> str:
+    """Extract a normalized lowercase hostname from a base URL."""
+    try:
+        hostname = urlparse(base_url).hostname
+        if hostname is None and "://" not in base_url:
+            hostname = urlparse(f"//{base_url}").hostname
+    except ValueError:
+        return ""
+    return (hostname or "").rstrip(".").lower()
+
+
+def _matches_provider_host(hostname: str, pattern: str) -> bool:
+    """Match a provider host pattern against a normalized hostname."""
+    if not hostname:
+        return False
+    if "." in pattern:
+        return hostname == pattern or hostname.endswith(f".{pattern}")
+    return pattern in hostname
 
 
 def _get_provider_name(instance: "ChatModelBase") -> str:
@@ -97,9 +120,9 @@ def _get_provider_name(instance: "ChatModelBase") -> str:
     if prefix_key == "openai":
         base_url = getattr(instance.credential, "base_url", None)
         if base_url:
-            base_url = str(base_url)
+            hostname = _extract_hostname(str(base_url))
             for url_fragment, provider_name in _BASE_URL_PROVIDER_MAP:
-                if url_fragment in base_url:
+                if _matches_provider_host(hostname, url_fragment):
                     return provider_name
         return ProviderNameValues.OPENAI
 
