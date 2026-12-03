@@ -186,6 +186,19 @@ class BubblewrapBackend(BackendBase):
 
         Used by :class:`BubblewrapWorkspace` to keep the MCP gateway as a
         tracked subprocess instead of daemonizing it inside the sandbox.
+
+        Args:
+            command (`list[str]`): Executable and arguments in launch order.
+            cwd (`str | None`): Working directory in the backend environment.
+            stdin (`Any`): Standard input source. Defaults to DEVNULL.
+            stdout (`Any`): Standard output destination. Defaults to DEVNULL.
+            stderr (`Any`): Standard error destination. Defaults to DEVNULL.
+            limit (`int`): Stream reader buffer limit in bytes for piped
+                output.
+
+        Returns:
+            `asyncio.subprocess.Process`: The running process with the
+                requested streams attached.
         """
         argv = self._bwrap_argv(command, cwd=cwd)
         kwargs: dict[str, Any] = {}

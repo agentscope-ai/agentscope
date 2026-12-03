@@ -379,6 +379,22 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
         The caller owns termination and pipe draining. Implementations must
         create a new process group on POSIX. Unsupported remote backends
         raise instead of executing code on the host.
+
+        Args:
+            command (`list[str]`): Executable and arguments in launch order.
+            cwd (`str | None`): Working directory in the backend environment.
+            stdin (`Any`): Standard input source. Defaults to DEVNULL.
+            stdout (`Any`): Standard output destination. Defaults to DEVNULL.
+            stderr (`Any`): Standard error destination. Defaults to DEVNULL.
+            limit (`int`): Stream reader buffer limit in bytes for piped
+                output.
+
+        Returns:
+            `asyncio.subprocess.Process`: The running process with the
+                requested streams attached.
+
+        Raises:
+            `NotImplementedError`: The backend cannot launch duplex processes.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support duplex processes.",
@@ -996,7 +1012,21 @@ class LocalBackend(BackendBase):
         stderr: Any = asyncio.subprocess.DEVNULL,
         limit: int = 65536,
     ) -> asyncio.subprocess.Process:
-        """Start an argv process with caller-owned pipes and lifetime."""
+        """Start an argv process with caller-owned pipes and lifetime.
+
+        Args:
+            command (`list[str]`): Executable and arguments in launch order.
+            cwd (`str | None`): Working directory in the backend environment.
+            stdin (`Any`): Standard input source. Defaults to DEVNULL.
+            stdout (`Any`): Standard output destination. Defaults to DEVNULL.
+            stderr (`Any`): Standard error destination. Defaults to DEVNULL.
+            limit (`int`): Stream reader buffer limit in bytes for piped
+                output.
+
+        Returns:
+            `asyncio.subprocess.Process`: The running process with the
+                requested streams attached.
+        """
         kwargs = _subprocess_creation_kwargs()
         if os.name != "nt":
             kwargs["start_new_session"] = True
@@ -1133,7 +1163,12 @@ class LocalBackend(BackendBase):
     async def _stop_shell(
         startup: asyncio.Task[asyncio.subprocess.Process],
     ) -> None:
-        """Own late startup and drain the command pipes after termination."""
+        """Own late startup and drain the command pipes after termination.
+
+        Args:
+            startup (`asyncio.Task[asyncio.subprocess.Process]`): Task starting
+                the command, which may still be pending.
+        """
         try:
             process = await startup
         except (OSError, NotImplementedError):

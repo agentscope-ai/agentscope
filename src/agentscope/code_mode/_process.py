@@ -33,6 +33,18 @@ class WorkerProcess:
         *,
         on_output: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
+        """Configure the process and pipes for one script invocation.
+
+        Args:
+            backend (`BackendBase`): Workspace backend that launches the
+                subprocess.
+            cwd (`str`): Working directory in the backend environment.
+            python (`str`): Python executable in that environment.
+            config (`CodeModeConfig`): Resource and protocol limits for this
+                invocation.
+            on_output (`Callable[[str], Awaitable[None]] | None`): Optional
+                async callback for decoded process output.
+        """
         if psutil is None:
             raise ImportError("Code Mode requires agentscope[code-mode].")
         self.backend = backend
@@ -51,6 +63,11 @@ class WorkerProcess:
         self._output_error: Exception | None = None
 
     async def __aenter__(self) -> Self:
+        """Launch the isolated interpreter and start draining its output.
+
+        Returns:
+            `Self`: The running worker with its communication pipes open.
+        """
         source = await asyncio.to_thread(
             Path(__file__).with_name("_worker.py").read_text,
             encoding="utf-8",
@@ -88,7 +105,12 @@ class WorkerProcess:
 
     @staticmethod
     async def _discard(stream: asyncio.StreamReader | None) -> None:
-        """Drain a pipe without retaining its contents in host memory."""
+        """Drain a pipe without retaining its contents in host memory.
+
+        Args:
+            stream (`asyncio.StreamReader | None`): Pipe to drain, or None if
+                no pipe was opened.
+        """
         if stream is not None:
             while await stream.read(4096):
                 pass
@@ -111,13 +133,28 @@ class WorkerProcess:
             await self._discard(stream)
 
     def _encode(self, packet: dict) -> bytes:
+        """Encode a packet and enforce the message size limit.
+
+        Args:
+            packet (`dict`): JSON-serializable protocol message.
+
+        Returns:
+            `bytes`: UTF-8 JSON followed by a newline.
+
+        Raises:
+            `ValueError`: The encoded packet exceeds the byte limit.
+        """
         data = json.dumps(packet, ensure_ascii=False).encode("utf-8") + b"\n"
         if len(data) > self.config.max_message_bytes:
             raise ValueError("Code Mode message limit exceeded")
         return data
 
     async def send(self, packet: dict) -> None:
-        """Serialize large payloads off the event loop."""
+        """Serialize large payloads off the event loop.
+
+        Args:
+            packet (`dict`): Host message to write to the worker.
+        """
         data = await asyncio.to_thread(self._encode, packet)
         assert self.process is not None and self.process.stdin is not None
         async with self.lock:
@@ -125,7 +162,11 @@ class WorkerProcess:
             await self.process.stdin.drain()
 
     async def receive(self) -> dict:
-        """Read one bounded packet; raw process crashes are script errors."""
+        """Read one bounded packet; raw process crashes are script errors.
+
+        Returns:
+            `dict`: The next decoded worker message.
+        """
         assert self.process is not None and self.process.stdout is not None
         line = await self.process.stdout.readline()
         if not line:
@@ -138,7 +179,11 @@ class WorkerProcess:
         return packet
 
     def _process_tree(self) -> list:
-        """Retain process identities even after descendants are reparented."""
+        """Retain process identities even after descendants are reparented.
+
+        Returns:
+            `list`: Tracked descendant process handles, excluding the root.
+        """
         assert self.process is not None
         with self._tree_lock:
             try:
@@ -151,6 +196,7 @@ class WorkerProcess:
             return list(self._children.values())
 
     def _sample(self) -> None:
+        """Check memory and CPU usage across the worker process tree."""
         children = self._process_tree()
         processes = ([self._root] if self._root is not None else []) + children
         memory = 0
@@ -192,6 +238,7 @@ class WorkerProcess:
             await asyncio.sleep(0.1)
 
     def _kill_tree(self) -> None:
+        """Terminate the worker and its tracked descendants."""
         assert self.process is not None
         children = []
         try:
@@ -260,4 +307,10 @@ class WorkerProcess:
                 raise self._output_error
 
     async def __aexit__(self, *_args: Any) -> None:
+        """Close the worker on normal exit, cancellation or error.
+
+        Args:
+            _args (`Any`): Exception details supplied by the async context
+                manager.
+        """
         await self.close()

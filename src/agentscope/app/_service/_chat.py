@@ -1270,7 +1270,29 @@ class ChatService:
         The whole body runs under the distributed session lock: the mutable
         session record must be loaded only after this run owns the lock,
         otherwise a waiter can assemble an agent from a snapshot that the
-        preceding holder replaces before releasing the lock."""
+        preceding holder replaces before releasing the lock.
+
+        Args:
+            user_id (`str`): Owner of the session.
+            session_id (`str`): Session to lock for this turn.
+            agent_id (`str`): Agent whose configuration applies to the turn.
+            input_msg (`Msg | list[Msg] | AgentEvent | None`): Incoming
+                messages or a control event, or None to continue.
+            client_external_tools (`list | None`): Tool definitions supplied by
+                the client for this turn.
+            sop_dispatch (`str | None`): SOP run ID and step index joined by a
+                colon.
+            client_builtin_tools (`list[ClientBuiltinToolName] | None`):
+                Built-in tools requested by the client.
+            input_persisted (`bool`): Whether the incoming message is already
+                in storage.
+            pipeline_tts_config (`TTSModelConfig | None`): Speech synthesis
+                configuration for a voice turn.
+            pipeline_chat_config (`ChatModelSnapshot | None`): Chat model
+                snapshot for a voice turn.
+            submission_id (`str | None`): Client submission identifier to
+                associate with the turn.
+        """
 
         # The run to carry on after the lock, if this turn resumed a step.
         resumed_sop_run_id: str | None = None

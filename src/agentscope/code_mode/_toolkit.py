@@ -61,7 +61,14 @@ access is not checked against native Write/Bash permission rules.
 
 
 def python_name(name: str) -> str:
-    """Use stable aliases independent of catalog order or active groups."""
+    """Use stable aliases independent of catalog order or active groups.
+
+    Args:
+        name (`str`): Original name in the native tool catalog.
+
+    Returns:
+        `str`: Stable Python attribute name exposed to scripts.
+    """
     if name.isascii() and name.isidentifier() and not keyword.iskeyword(name):
         if not name.startswith(("_", "tool_")):
             return name
@@ -93,6 +100,28 @@ class CodeModeToolkit(Toolkit):
         auto_approve: bool = False,
         execution_guard: CodeModeExecutionGuard | None = None,
     ) -> None:
+        """Expose a native toolkit through a single Python execution tool.
+
+        Args:
+            catalog (`Toolkit`): Native toolkit providing tools, groups, skills
+                and MCPs.
+            backend (`BackendBase`): Workspace backend that starts the Python
+                worker.
+            cwd (`str`): Script working directory in the backend environment.
+            python_executable (`str | None`): Interpreter path. Defaults to the
+                host interpreter locally and python3 on other backends.
+            config (`CodeModeConfig | None`): Worker limits. Defaults to a new
+                CodeModeConfig.
+            auto_approve (`bool`): Allow scripts without prompting. Nested
+                tools still undergo permission checks.
+            execution_guard (`CodeModeExecutionGuard | None`): Optional shared
+                guard against overlapping executions in a session.
+
+        Raises:
+            `ValueError`: The catalog is already wrapped or uses the reserved
+                name run_code.
+            `NotImplementedError`: The backend cannot launch a worker.
+        """
         if isinstance(catalog, CodeModeToolkit):
             raise ValueError("Code Mode toolkits cannot be nested.")
         if any(
@@ -132,7 +161,17 @@ class CodeModeToolkit(Toolkit):
         executor: Callable[..., Awaitable[ToolResponse]],
         state: AgentState,
     ) -> None:
-        """Bind to one agent's permission-aware execution entry point."""
+        """Bind to one agent's permission-aware execution entry point.
+
+        Args:
+            executor (`Callable[..., Awaitable[ToolResponse]]`): Agent callback
+                for validated native tool calls.
+            state (`AgentState`): Agent state used to restore reply-specific
+                tool constraints.
+
+        Raises:
+            `ValueError`: The toolkit is already bound to another agent.
+        """
         if self.executor is not None and self.executor != executor:
             raise ValueError("Create a separate CodeModeToolkit per Agent.")
         self.executor = executor
@@ -148,7 +187,16 @@ class CodeModeToolkit(Toolkit):
         self,
         groups: list[str] | None = None,
     ) -> dict[str, dict]:
-        """Read current schemas from the original catalog."""
+        """Read current schemas from the original catalog.
+
+        Args:
+            groups (`list[str] | None`): Active group names passed to the
+                native catalog.
+
+        Returns:
+            `dict[str, dict]`: Definitions keyed by native name, including
+                Python aliases.
+        """
         schemas = await self.catalog.get_tool_schemas(groups)
         definitions = {}
         for schema in schemas:
@@ -166,7 +214,16 @@ class CodeModeToolkit(Toolkit):
         self,
         groups: list[str] | None = None,
     ) -> list[dict]:
-        """Expose one entry with bounded native tool discovery hints."""
+        """Expose one entry with bounded native tool discovery hints.
+
+        Args:
+            groups (`list[str] | None`): Active groups used to select discovery
+                hints.
+
+        Returns:
+            `list[dict]`: A single run_code schema with hints for permitted
+                tools.
+        """
         definitions = await self.definitions(groups)
         sections = []
         remaining = 12000
@@ -202,7 +259,15 @@ class CodeModeToolkit(Toolkit):
         self,
         activated_groups: list[str] | None = None,
     ) -> str:
-        """Keep native skill guidance and route its viewer through Python."""
+        """Keep native skill guidance and route its viewer through Python.
+
+        Args:
+            activated_groups (`list[str] | None`): Groups whose skill
+                instructions should be included.
+
+        Returns:
+            `str`: Skill guidance adapted for discovery and use from Python.
+        """
         instructions = await self.catalog.get_skill_instructions(
             activated_groups,
         )
@@ -212,7 +277,15 @@ class CodeModeToolkit(Toolkit):
         )
 
     async def get_tool(self, name: str) -> ToolBase | None:
-        """Allow middleware to inspect nested native tool metadata."""
+        """Allow middleware to inspect nested native tool metadata.
+
+        Args:
+            name (`str`): Registered tool name to look up.
+
+        Returns:
+            `ToolBase | None`: The script entry or a native tool, or None if
+                absent.
+        """
         if name == self.code.name:
             return self.code
         return await self.catalog.get_tool(name)
@@ -222,7 +295,16 @@ class CodeModeToolkit(Toolkit):
         tool_name: str,
         activated_groups: list[str],
     ) -> ToolBase:
-        """Only host-controlled nested calls may reach native tools."""
+        """Only host-controlled nested calls may reach native tools.
+
+        Args:
+            tool_name (`str`): Registered name requested by the caller.
+            activated_groups (`list[str]`): Tool groups active in the current
+                session.
+
+        Returns:
+            `ToolBase`: The tool available to this caller.
+        """
         if nested_tool_call.get() and tool_name != self.code.name:
             if (
                 self.allowed_tools is not None
@@ -240,7 +322,17 @@ class CodeModeToolkit(Toolkit):
         tool_call: ToolCallBlock,
         state: AgentState,
     ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
-        """Route nested execution without copying or mutating registrations."""
+        """Route nested execution without copying or mutating registrations.
+
+        Args:
+            tool_call (`ToolCallBlock`): Tool call to route to the script entry
+                or native catalog.
+            state (`AgentState`): Agent state used for tool execution.
+
+        Yields:
+            `ToolChunk | ToolResponse`: Intermediate chunks and the final
+                response from the selected tool.
+        """
         if nested_tool_call.get() and tool_call.name != self.code.name:
             stream = self.catalog.call_tool(tool_call, state)
         else:
@@ -253,14 +345,25 @@ class CodeModeToolkit(Toolkit):
         tool: ToolBase | list[ToolBase],
         group_name: str = "basic",
     ) -> None:
-        """Keep dynamic registrations in the original toolkit."""
+        """Keep dynamic registrations in the original toolkit.
+
+        Args:
+            tool (`ToolBase | list[ToolBase]`): One or more native tools to
+                register.
+            group_name (`str`): Catalog group receiving the tools.
+        """
         items = tool if isinstance(tool, list) else [tool]
         if any(item.name == self.code.name for item in items):
             raise ValueError("The name 'run_code' is reserved.")
         await self.catalog.add_tool(tool, group_name)
 
     async def remove_tool(self, tool_name: str | list[str]) -> None:
-        """Remove dynamic tools from their actual registration source."""
+        """Remove dynamic tools from their actual registration source.
+
+        Args:
+            tool_name (`str | list[str]`): Registered name or names to remove
+                from the catalog.
+        """
         await self.catalog.remove_tool(tool_name)
 
     def clear(self) -> None:
@@ -272,7 +375,17 @@ class CodeModeToolkit(Toolkit):
         messages: list[Msg],
         choice: ToolChoice | None,
     ) -> tuple[list[Msg], ToolChoice | None]:
-        """Map forced native calls, including structured output, to code."""
+        """Map forced native calls, including structured output, to code.
+
+        Args:
+            messages (`list[Msg]`): Messages prepared for the model request.
+            choice (`ToolChoice | None`): Original tool selection constraint,
+                if any.
+
+        Returns:
+            `tuple[list[Msg], ToolChoice | None]`: Messages and tool choice
+                adapted for the run_code entry.
+        """
         if choice and choice.mode == "required" and choice.tools == []:
             raise ValueError("A required tool choice has no allowed tools.")
         self.allowed_tools = None
@@ -349,7 +462,15 @@ class CodeModeToolkit(Toolkit):
         self,
         tool: ToolBase,
     ) -> AsyncGenerator[None, None]:
-        """Keep unsafe or state-injected native calls exclusive."""
+        """Keep unsafe or state-injected native calls exclusive.
+
+        Args:
+            tool (`ToolBase`): Native tool whose concurrency and state
+                requirements determine access.
+
+        Yields:
+            `None`: Control while the shared or exclusive slot is held.
+        """
         safe = tool.is_concurrency_safe and not tool.is_state_injected
         async with self.condition:
             if not safe:
@@ -398,6 +519,12 @@ class CodeModeTool(ToolBase):
     }
 
     def __init__(self, toolkit: CodeModeToolkit) -> None:
+        """Attach the script entry point to its owning toolkit.
+
+        Args:
+            toolkit (`CodeModeToolkit`): Wrapper that owns the native catalog
+                and worker settings.
+        """
         super().__init__()
         self.toolkit = toolkit
 
@@ -406,7 +533,16 @@ class CodeModeTool(ToolBase):
         *_args: Any,
         **_kwargs: Any,
     ) -> PermissionDecision:
-        """Authorize the entire script through the normal permission policy."""
+        """Authorize the entire script through the normal permission policy.
+
+        Args:
+            _args (`Any`): Positional permission-check inputs, unused here.
+            _kwargs (`Any`): Keyword permission-check inputs, unused here.
+
+        Returns:
+            `PermissionDecision`: Allow for explicit auto-approval, otherwise
+                defer to policy.
+        """
         return PermissionDecision(
             behavior=(
                 PermissionBehavior.ALLOW
@@ -420,7 +556,18 @@ class CodeModeTool(ToolBase):
         )
 
     async def call(self, code: str, _agent_state: AgentState) -> ToolChunk:
-        """Run a script with invocation-local output and RPC state."""
+        """Run a script with invocation-local output and RPC state.
+
+        Args:
+            code (`str`): Python source supplied by the model.
+            _agent_state (`AgentState`): Session state injected by the agent.
+
+        Returns:
+            `ToolChunk`: Script output and Code Mode execution metadata.
+
+        Raises:
+            `RuntimeError`: No agent executor is bound to the toolkit.
+        """
         if self.toolkit.executor is None:
             raise RuntimeError("Pass CodeModeToolkit to an Agent first.")
         return await Script(self.toolkit, _agent_state).run(code)

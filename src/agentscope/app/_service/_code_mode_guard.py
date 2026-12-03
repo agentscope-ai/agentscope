@@ -15,10 +15,26 @@ class CodeModeRegistryGuard:
     """
 
     def __init__(self, bus: MessageBus) -> None:
+        """Use the shared registry to coordinate script execution.
+
+        Args:
+            bus (`MessageBus`): Message bus holding shared session ownership
+                records.
+        """
         self._bus = bus
 
     async def acquire(self, session_id: str) -> str:
-        """Atomically claim a session before any script code can run."""
+        """Atomically claim a session before any script code can run.
+
+        Args:
+            session_id (`str`): Session to claim.
+
+        Returns:
+            `str`: Ownership token required to release the claim.
+
+        Raises:
+            `RuntimeError`: Another execution still owns the session.
+        """
         token = uuid.uuid4().hex
         acquired = await self._bus.registry_set_if(
             MessageBusKeys.code_mode_execution(session_id),
@@ -34,7 +50,12 @@ class CodeModeRegistryGuard:
         return token
 
     async def release(self, session_id: str, token: str) -> None:
-        """Remove only the marker belonging to this execution."""
+        """Remove only the marker belonging to this execution.
+
+        Args:
+            session_id (`str`): Session claimed by this execution.
+            token (`str`): Token returned when the session was claimed.
+        """
         await self._bus.registry_del_if(
             MessageBusKeys.code_mode_execution(session_id),
             "owner",

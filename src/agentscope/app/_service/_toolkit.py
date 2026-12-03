@@ -55,7 +55,16 @@ def validate_code_mode_configuration(
     *,
     in_team: bool,
 ) -> None:
-    """Reject combinations whose tool execution cannot be supported."""
+    """Reject combinations whose tool execution cannot be supported.
+
+    Args:
+        permission_mode (`PermissionMode`): Effective permission mode of the
+            session.
+        in_team (`bool`): Whether the session belongs to an agent team.
+
+    Raises:
+        `HTTPException`: Explore mode or team membership precludes Code Mode.
+    """
     if permission_mode == PermissionMode.EXPLORE:
         raise HTTPException(
             status_code=422,
@@ -69,7 +78,16 @@ def validate_code_mode_configuration(
 
 
 def validate_code_mode_backend(backend: type[BackendBase]) -> None:
-    """Reject unsupported execution backends before enabling Code Mode."""
+    """Reject unsupported execution backends before enabling Code Mode.
+
+    Args:
+        backend (`type[BackendBase]`): Workspace backend class that would
+            launch the worker.
+
+    Raises:
+        `HTTPException`: The backend lacks process support (422) or psutil is
+            missing (503).
+    """
     if backend.start_process is BackendBase.start_process:
         raise HTTPException(
             status_code=422,
@@ -201,7 +219,8 @@ optional):
             Unattended callers leave this empty.
 
     Returns:
-        `Toolkit`: Fully populated toolkit (tools + skills + MCPs).
+        `Toolkit`: Native catalog, wrapped in `CodeModeToolkit` when
+            Code Mode is enabled.
     """
 
     if code_mode:

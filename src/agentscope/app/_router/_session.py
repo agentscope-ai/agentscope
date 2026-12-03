@@ -402,7 +402,8 @@ async def create_session(
 
     Raises:
         `HTTPException`: 404 if the agent / credential / knowledge base
-            is not visible to the caller.
+            is not visible to the caller. Code Mode validation may
+            also return 422 or 503.
     """
     # Agent must be visible to the caller (own or shared).
     await access.resolve_agent(user_id, body.agent_id)
@@ -594,6 +595,7 @@ async def update_session(
     Args:
         session_id (`str`): The session to update.
         body (`UpdateSessionRequest`): Fields to update.
+        agent_id (`str`): Agent that owns the session.
         user_id (`str`): Injected authenticated user ID.
         storage (`StorageBase`): Injected storage backend.
         access (`ResourceAccessService`): Injected access service.
@@ -608,7 +610,8 @@ async def update_session(
     Raises:
         `HTTPException`: 404 if the session does not exist, or if the
             referenced credential / KB is not visible to the caller;
-            409 if a chat run is currently active on the session.
+            409 if a run is active or a pending reply blocks the switch.
+            Code Mode validation may also return 422 or 503.
     """
     async with message_bus.acquire_lock(
         MessageBusKeys.session_config_lock(session_id),
@@ -635,7 +638,25 @@ async def _patch_session_config(
     message_bus: MessageBus,
     workspace_manager: WorkspaceManagerBase,
 ) -> SessionRecord:
-    """Merge a PATCH into the latest record under the config lock."""
+    """Merge a PATCH into the latest record under the config lock.
+
+    Args:
+        session_id (`str`): Session to update.
+        body (`UpdateSessionRequest`): Configuration fields supplied by the
+            caller.
+        agent_id (`str`): Agent that owns the session.
+        user_id (`str`): Authenticated owner of the agent.
+        storage (`StorageBase`): Storage for the session and referenced
+            resources.
+        access (`ResourceAccessService`): Access checks for the requested
+            configuration.
+        message_bus (`MessageBus`): Bus used to detect an active chat run.
+        workspace_manager (`WorkspaceManagerBase`): Provider of the backend
+            checked when enabling Code Mode.
+
+    Returns:
+        `SessionRecord`: The updated session record.
+    """
     existing = await storage.get_session(user_id, agent_id, session_id)
     if existing is None:
         raise HTTPException(

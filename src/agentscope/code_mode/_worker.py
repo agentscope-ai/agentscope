@@ -22,6 +22,10 @@ def deny_process_creation(event: str, _arguments: tuple) -> None:
     """Guard standard APIs, not an OS security boundary.
 
     Native calls via ctypes or direct _posixsubprocess calls can bypass this.
+
+    Args:
+        event (`str`): Python audit event name.
+        _arguments (`tuple`): Audit event arguments, unused by this hook.
     """
     if event in {
         "subprocess.Popen",
@@ -45,10 +49,34 @@ class Tools:
     """Resolve aliases dynamically so newly activated groups are usable."""
 
     def __init__(self, worker: Worker) -> None:
+        """Bind the script tool namespace to a worker.
+
+        Args:
+            worker (`Worker`): Worker that forwards native calls to the host.
+        """
         self._worker = worker
 
     def __getattr__(self, name: str) -> Callable[..., Awaitable[Any]]:
+        """Build a callable for a named host tool.
+
+        Args:
+            name (`str`): Tool name or Python alias requested by the script.
+
+        Returns:
+            `Callable[..., Awaitable[Any]]`: Async callable accepting the
+                tool's keyword arguments.
+        """
+
         async def invoke(**arguments: Any) -> Any:
+            """Forward keyword arguments to the host.
+
+            Args:
+                arguments (`Any`): Keyword arguments forwarded to the named
+                    tool.
+
+            Returns:
+                `Any`: Decoded native tool result from the host.
+            """
             return await self._worker.call("tool", name, arguments)
 
         return invoke
@@ -58,6 +86,7 @@ class Worker:
     """Multiplex asynchronous tool calls over a bounded JSON line channel."""
 
     def __init__(self) -> None:
+        """Reserve the protocol pipes and initialize pending requests."""
         self.limit = int(sys.argv[1])
         self.input = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
         self.output = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
@@ -84,7 +113,11 @@ class Worker:
         self.shutdown = asyncio.Event()
 
     def emit(self, packet: dict) -> None:
-        """Write a single complete packet under the protocol lock."""
+        """Write a single complete packet under the protocol lock.
+
+        Args:
+            packet (`dict`): Outbound request, output block or control message.
+        """
         data = json.dumps(packet, ensure_ascii=False).encode("utf-8") + b"\n"
         if len(data) > self.limit:
             raise ValueError("Code Mode message limit exceeded")
@@ -93,7 +126,11 @@ class Worker:
             self.output.flush()
 
     def resolve(self, packet: dict) -> None:
-        """Resolve an RPC future on the asyncio loop thread."""
+        """Resolve an RPC future on the asyncio loop thread.
+
+        Args:
+            packet (`dict`): Host reply identifying the pending request.
+        """
         if packet.get("cancel_ack"):
             future = self.cancellations.get(packet["id"])
             if future is not None and not future.done():
@@ -130,7 +167,11 @@ class Worker:
                 self.loop.call_soon_threadsafe(self.disconnect)
 
     async def cancel(self, call_id: int) -> None:
-        """Wait for host cleanup even if the caller is cancelled again."""
+        """Wait for host cleanup even if the caller is cancelled again.
+
+        Args:
+            call_id (`int`): Identifier of the host request to cancel.
+        """
         acknowledgement = self.loop.create_future()
         self.cancellations[call_id] = acknowledgement
         try:
@@ -150,7 +191,18 @@ class Worker:
         name: str = "",
         arguments: dict | None = None,
     ) -> Any:
-        """Await one host operation without blocking other RPCs."""
+        """Await one host operation without blocking other RPCs.
+
+        Args:
+            kind (`str`): Operation to dispatch, such as tool, search or
+                describe.
+            name (`str`): Tool name, Python alias or search query.
+            arguments (`dict | None`): Optional keyword arguments for a native
+                tool call.
+
+        Returns:
+            `Any`: Decoded result of the requested host operation.
+        """
         self.sequence += 1
         call_id = self.sequence
         future = self.loop.create_future()
@@ -174,13 +226,24 @@ class Worker:
             self.pending.pop(call_id, None)
 
     def text(self, value: Any) -> None:
-        """Select text or JSON for model output."""
+        """Select text or JSON for model output.
+
+        Args:
+            value (`Any`): Text or JSON-serializable value to emit.
+        """
         if isinstance(value, str) and not value:
             return
         self.emit({"kind": "text", "value": value})
 
     def write(self, value: str) -> int:
-        """Route print and stderr through selected output."""
+        """Route print and stderr through selected output.
+
+        Args:
+            value (`str`): Text written to a redirected output stream.
+
+        Returns:
+            `int`: Number of characters written.
+        """
         if value:
             self.text(value)
         return len(value)
@@ -198,12 +261,38 @@ class Worker:
         sys.stdout = sys.stderr = self  # type: ignore[assignment]
 
         async def search_tools(query: str = "") -> list[dict]:
+            """Search the tools available to this script.
+
+            Args:
+                query (`str`): Case-insensitive search terms. An empty query
+                    lists all permitted tools.
+
+            Returns:
+                `list[dict]`: Matching tool names, aliases and descriptions.
+            """
             return await self.call("search", query)
 
         async def describe_tool(name: str) -> dict:
+            """Look up a tool schema before calling it.
+
+            Args:
+                name (`str`): Native tool name or Python alias.
+
+            Returns:
+                `dict`: Tool definition including its parameter schema.
+            """
             return await self.call("describe", name)
 
         def media(kind: str) -> Callable[[dict], None]:
+            """Create an output function for one media type.
+
+            Args:
+                kind (`str`): Media type to associate with emitted blocks.
+
+            Returns:
+                `Callable[[dict], None]`: Function that sends a serialized
+                    media block to the host.
+            """
             return lambda block: self.emit({"kind": kind, "value": block})
 
         namespace: dict[str, Any] = {

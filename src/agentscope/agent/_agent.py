@@ -1751,7 +1751,16 @@ class Agent:
         | Msg,
         None,
     ]:
-        """Core reasoning logic. Yields chunks with is_last flag."""
+        """Stream one model call and assemble its assistant message.
+
+        Args:
+            tool_choice (`ToolChoice | None`): Tool selection constraint for
+                this model call.
+
+        Yields:
+            `AgentEvent | ToolCallBlock | Msg`: Model and content events
+                followed by the assistant message.
+        """
 
         yield ModelCallStartEvent(
             reply_id=self.state.reply_id,
@@ -2401,6 +2410,15 @@ class Agent:
         cannot suspend this call: they return a denied response. Callers own
         concurrency scheduling and must not replay completed side effects.
         This entry does not append model messages or emit reply events.
+
+        Args:
+            name (`str`): Registered native tool name.
+            arguments (`dict[str, Any]`): JSON arguments to validate against
+                the tool schema.
+
+        Returns:
+            `ToolResponse`: The tool result, including its execution or denial
+                state.
         """
         call = ToolCallBlock(
             id=_generate_id(),

@@ -31,6 +31,15 @@ _GUARD_TASKS: set[asyncio.Task] = set()
 
 
 def _source_key(source: Base64Source | URLSource) -> str:
+    """Fingerprint a media source for provenance checks.
+
+    Args:
+        source (`Base64Source | URLSource`): Inline or URL source of a media
+            block.
+
+    Returns:
+        `str`: Hex digest of the source serialized with sorted keys.
+    """
     return hashlib.sha256(
         json.dumps(source.model_dump(mode="json"), sort_keys=True).encode(
             "utf-8",
@@ -46,6 +55,13 @@ class Script:
         toolkit: "CodeModeToolkit",
         state: AgentState,
     ) -> None:
+        """Initialize output, call tracking and limits for one script.
+
+        Args:
+            toolkit (`CodeModeToolkit`): Bound toolkit providing native
+                execution and limits.
+            state (`AgentState`): Agent state for this invocation.
+        """
         self.toolkit = toolkit
         self.state = state
         self.session_id = state.session_id
@@ -66,7 +82,11 @@ class Script:
         self._output_lock = asyncio.Lock()
 
     def _truncate_blocks(self) -> bool:
-        """Reserve the final block for one marker; called under the lock."""
+        """Reserve the final block for one marker; called under the lock.
+
+        Returns:
+            `bool`: True if the block limit triggered the truncation marker.
+        """
         if len(self.output) < self.toolkit.config.max_output_blocks - 1:
             return False
         self.output.append(TextBlock(text=_TRUNCATED))
@@ -75,7 +95,11 @@ class Script:
         return True
 
     async def definitions(self) -> dict[str, dict]:
-        """Refresh activated groups, registrations and live MCP schemas."""
+        """Refresh activated groups, registrations and live MCP schemas.
+
+        Returns:
+            `dict[str, dict]`: Permitted tool definitions keyed by native name.
+        """
         definitions = await self.toolkit.definitions(
             self.state.tool_context.activated_groups,
         )
@@ -87,7 +111,16 @@ class Script:
 
     @staticmethod
     def summaries(definitions: dict[str, dict]) -> list[dict]:
-        """Return discovery metadata without large parameter schemas."""
+        """Return discovery metadata without large parameter schemas.
+
+        Args:
+            definitions (`dict[str, dict]`): Tool definitions keyed by native
+                name.
+
+        Returns:
+            `list[dict]`: Native name, Python alias and description for each
+                tool.
+        """
         return [
             {
                 key: definition[key]
@@ -101,7 +134,11 @@ class Script:
         ]
 
     async def text(self, value: Any) -> None:
-        """Append ordered text, truncating once at the output byte budget."""
+        """Append ordered text, truncating once at the output byte budget.
+
+        Args:
+            value (`Any`): Script output to render as text.
+        """
         if self.truncated or (isinstance(value, str) and not value):
             return
         rendered = (
@@ -130,7 +167,13 @@ class Script:
             self.output.append(TextBlock(text=rendered))
 
     async def media(self, kind: str, value: dict) -> None:
-        """Only forward inline media or a source observed in a tool result."""
+        """Only forward inline media or a source observed in a tool result.
+
+        Args:
+            kind (`str`): Media type requested by the script.
+            value (`dict`): Serialized media block to validate before
+                forwarding.
+        """
         if self.truncated:
             return
         block = await asyncio.to_thread(DataBlock.model_validate, value)
@@ -154,7 +197,16 @@ class Script:
             self.output.append(block)
 
     async def invoke(self, name: str, arguments: dict) -> dict:
-        """Invoke the agent's permission-aware native execution entry."""
+        """Invoke the agent's permission-aware native execution entry.
+
+        Args:
+            name (`str`): Native tool name resolved from the worker request.
+            arguments (`dict`): Keyword arguments supplied by the script.
+
+        Returns:
+            `dict`: JSON-compatible content, metadata and state of a successful
+                call.
+        """
         record = {"name": name, "state": "calling"}
         self.calls.append(record)
         try:
@@ -196,7 +248,13 @@ class Script:
             raise
 
     async def respond(self, worker: WorkerProcess, packet: dict) -> None:
-        """Dispatch a worker request and always unblock its RPC future."""
+        """Dispatch a worker request and always unblock its RPC future.
+
+        Args:
+            worker (`WorkerProcess`): Worker awaiting the response.
+            packet (`dict`): Tool call or discovery request with its
+                correlation ID.
+        """
         try:
             definitions = await self.toolkit.definitions(
                 self.state.tool_context.activated_groups,
@@ -263,14 +321,26 @@ class Script:
         call_id: int,
         task: asyncio.Task,
     ) -> None:
-        """Confirm cancellation only after execution and cleanup finish."""
+        """Confirm cancellation only after execution and cleanup finish.
+
+        Args:
+            worker (`WorkerProcess`): Worker awaiting cancellation
+                confirmation.
+            call_id (`int`): Identifier of the cancelled request.
+            task (`asyncio.Task`): Host task whose cleanup must finish first.
+        """
         # Cancelling the acknowledgement must not cancel the tool again
         # while it is already unwinding its own cleanup.
         await asyncio.wait({task})
         await worker.send({"id": call_id, "cancel_ack": True})
 
     def task_done(self, task: asyncio.Task) -> None:
-        """Release completed tasks and consume errors as final gather did."""
+        """Release completed tasks and consume errors as final gather did.
+
+        Args:
+            task (`asyncio.Task`): Completed host task to remove from the
+                pending set.
+        """
         self.pending.discard(task)
         tracked = _CLEANING_TASKS.get(self.session_id)
         if tracked is not None:
@@ -312,14 +382,25 @@ class Script:
                 )
 
     def request_done(self, call_id: int, task: asyncio.Task) -> None:
-        """Release task results while retaining bounded late-cancel IDs."""
+        """Release task results while retaining bounded late-cancel IDs.
+
+        Args:
+            call_id (`int`): Identifier to retain for late cancellation
+                requests.
+            task (`asyncio.Task`): Completed request task to retire.
+        """
         self.task_done(task)
         if self.requests.get(call_id) is task:
             del self.requests[call_id]
             self.completed_requests.add(call_id)
 
     async def receive(self, worker: WorkerProcess) -> None:
-        """Receive outputs in order while allowing independent RPCs."""
+        """Receive outputs in order while allowing independent RPCs.
+
+        Args:
+            worker (`WorkerProcess`): Running worker whose packets drive this
+                invocation.
+        """
         count = 0
         while True:
             packet = await worker.receive()
@@ -369,7 +450,16 @@ class Script:
                 raise ValueError("Invalid Code Mode message kind")
 
     async def run(self, code: str) -> ToolChunk:
-        """Run once, preserve selected partial output, and cancel leftovers."""
+        """Run once, preserve selected partial output, and cancel leftovers.
+
+        Args:
+            code (`str`): Python source to execute with top-level await
+                support.
+
+        Returns:
+            `ToolChunk`: Selected output and execution metadata, including
+                script errors.
+        """
         status = ToolResultState.SUCCESS
         error = None
         token = None
@@ -485,7 +575,13 @@ class Script:
         token: str,
         pending: set[asyncio.Task],
     ) -> None:
-        """Keep shared ownership until actual host completion, not timeout."""
+        """Keep shared ownership until actual host completion, not timeout.
+
+        Args:
+            token (`str`): Ownership token acquired for the session.
+            pending (`set[asyncio.Task]`): Host tasks that must finish before
+                ownership is released.
+        """
         try:
             if pending:
                 # Never propagate cancellation to calls already unwinding.
