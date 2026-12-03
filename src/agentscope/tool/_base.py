@@ -4,7 +4,7 @@
 import inspect
 import os
 from abc import abstractmethod, ABC
-from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
 
 import jsonschema
@@ -26,21 +26,10 @@ if TYPE_CHECKING:
     from ..message import ToolResultBlock
 
 
-def _windows_name(name: str) -> str:
-    """Return the name Windows uses for a path segment.
-
-    Windows drops trailing dots and spaces from a name, and ``name:stream``
-    (e.g. ``.env::$DATA``) addresses ``name`` itself.
-
-    Args:
-        name (`str`):
-            A single path segment.
-
-    Returns:
-        `str`:
-            The segment without a stream suffix or trailing dots and spaces.
-    """
-    return name.split(":", 1)[0].rstrip(". ")
+def _windows_name(name: str, *, literal: bool = False) -> str:
+    """Match streams by their owning file and preserve verbatim names."""
+    owner = name.partition(":")[0]
+    return owner if literal else owner.rstrip(". ")
 
 
 class ParamsBase(BaseModel):
@@ -490,6 +479,8 @@ class ToolBase(ABC):
         self,
         file_path: str,
         base_dir: str | None = None,
+        *,
+        os_name: str = os.name,
     ) -> bool:
         """Check if a file path is dangerous (sensitive file or directory).
 
@@ -506,6 +497,8 @@ class ToolBase(ABC):
             base_dir (`str | None`, optional):
                 Directory a relative ``file_path`` is resolved against.
                 Defaults to the process's current directory.
+            os_name (`str`, optional):
+                OS family of the backend that handles the path.
 
         Returns:
             `bool`:
@@ -521,29 +514,41 @@ class ToolBase(ABC):
             False
         """
 
-        # Resolve symlinks so an alias is judged by its target
-        expanded_path = os.path.expanduser(file_path)
-        if base_dir is not None and not os.path.isabs(expanded_path):
-            expanded_path = os.path.join(base_dir, expanded_path)
-        abs_path = os.path.realpath(expanded_path)
+        path_type = PureWindowsPath if os_name == "nt" else PurePosixPath
+        if os_name == os.name:
+            # Resolve symlinks before checking the target name.
+            expanded_path = os.path.expanduser(file_path)
+            if base_dir is not None and not os.path.isabs(expanded_path):
+                expanded_path = os.path.join(base_dir, expanded_path)
+            path = path_type(os.path.realpath(expanded_path))
+        else:
+            # The host cannot resolve a foreign backend's filesystem.
+            path = path_type(base_dir or "", file_path)
 
-        # Split path into segments
-        path_parts = Path(abs_path).parts
-        filename = os.path.basename(abs_path)
+        path_parts = path.parts
+        filename = path.name
         dangerous_files = self.dangerous_files
         dangerous_directories = self.dangerous_directories
-        if os.name == "nt":
-            # ``realpath`` only resolves names that already exist, and
-            # Windows creates ``.env.``, ``.env `` or ``.env::$DATA`` as
-            # ``.env``. Judge the name Windows will actually use, and
-            # read the configured names the same way.
-            anchor, *names = path_parts
-            path_parts = (anchor, *(_windows_name(n) for n in names))
-            filename = _windows_name(filename)
-            dangerous_files = [_windows_name(f) for f in dangerous_files]
-            dangerous_directories = [
-                _windows_name(d) for d in dangerous_directories
-            ]
+        if os_name == "nt":
+            literal = file_path.startswith("\\\\?\\")
+            # Keep the drive or UNC anchor out of stream-name parsing.
+            names = path_parts[1:] if path.anchor else path_parts
+            path_parts = (path.anchor,) + tuple(
+                _windows_name(part, literal=literal) for part in names
+            )
+            filename = _windows_name(filename, literal=literal)
+
+            def protected_names(names: list[str]) -> list[str]:
+                """Protect configured aliases in both path namespaces."""
+                aliases = [_windows_name(name) for name in names]
+                if literal:
+                    aliases.extend(
+                        _windows_name(name, literal=True) for name in names
+                    )
+                return aliases
+
+            dangerous_files = protected_names(dangerous_files)
+            dangerous_directories = protected_names(dangerous_directories)
         path_parts_lower = [p.lower() for p in path_parts]
 
         # Check if filename matches dangerous files (case-insensitive)

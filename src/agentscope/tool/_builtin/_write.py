@@ -130,7 +130,7 @@ Usage:
             )
 
         # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path):
+        if self._is_dangerous_path(file_path, os_name=self._backend.os_name):
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
                 message=f"Permission required: Write operation on "

@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import PureWindowsPath
 from typing import Any, Callable, List
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -666,6 +667,104 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         """Clean up test fixtures."""
         self.engine = None
         self.context = None
+
+
+class BackendDangerousPathTest(IsolatedAsyncioTestCase):
+    """Check backend name rules without running commands or writing files."""
+
+    async def test_backend_name_rules(self) -> None:
+        """Only Windows treats a stream as part of the protected file."""
+        context = PermissionContext(
+            mode=PermissionMode.ACCEPT_EDITS,
+            working_directories={
+                "/work": AdditionalWorkingDirectory(
+                    path="/work",
+                    source="test",
+                ),
+            },
+        )
+        engine = PermissionEngine(context)
+        filename = "report.txt:metadata"
+        for os_name, expected in (
+            ("posix", (PermissionBehavior.ALLOW, False)),
+            ("nt", (PermissionBehavior.ASK, True)),
+        ):
+            for cls in (Write, Edit):
+                tool = cls(dangerous_files=["report.txt"])
+                with patch.object(tool._backend, "os_name", os_name):
+                    plain = await engine.check_permission(
+                        tool,
+                        {"file_path": "/work/report.txt"},
+                    )
+                    self.assertEqual(
+                        (plain.behavior, plain.bypass_immune),
+                        (PermissionBehavior.ASK, True),
+                    )
+                    decision = await engine.check_permission(
+                        tool,
+                        {"file_path": "/work/report.txt:metadata"},
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        expected,
+                    )
+            bash = Bash(dangerous_files=["report.txt"])
+            with patch.object(bash._backend, "os_name", os_name):
+                self.assertEqual(
+                    bash._extract_dangerous_paths_from_bash(
+                        "touch report.txt:metadata",
+                        base_dir="/work",
+                    ),
+                    [filename] if os_name == "nt" else [],
+                )
+
+    async def test_verbatim_windows_names(self) -> None:
+        """Verbatim names keep trailing characters and protect streams."""
+        tool = Write(dangerous_files=["report.txt"])
+        root = PureWindowsPath(r"\\?\C:\work")
+        context = PermissionContext(
+            mode=PermissionMode.ACCEPT_EDITS,
+            working_directories={
+                str(root): AdditionalWorkingDirectory(
+                    path=str(root),
+                    source="test",
+                ),
+            },
+        )
+        engine = PermissionEngine(context)
+        for name, behavior in (
+            ("report.txt.", PermissionBehavior.ALLOW),
+            ("report.txt ", PermissionBehavior.ALLOW),
+            ("report.txt", PermissionBehavior.ASK),
+            ("report.txt:metadata", PermissionBehavior.ASK),
+        ):
+            with self.subTest(name=name):
+                with patch.object(tool._backend, "os_name", "nt"):
+                    decision = await engine.check_permission(
+                        tool,
+                        {"file_path": str(root / name)},
+                    )
+                self.assertEqual(decision.behavior, behavior)
+
+        tool = Write(dangerous_files=["report.txt."])
+        for name in ("report.txt", "report.txt."):
+            with self.subTest(configured_alias=name):
+                self.assertTrue(
+                    tool._is_dangerous_path(str(root / name), os_name="nt"),
+                )
+
+    async def test_unattended_file_alias_denied(self) -> None:
+        """Unattended edits must refuse a protected Windows alias."""
+        tool = Write(dangerous_files=["report.txt"])
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.DONT_ASK),
+        )
+        with patch.object(tool._backend, "os_name", "nt"):
+            decision = await engine.check_permission(
+                tool,
+                {"file_path": os.path.join(os.getcwd(), "report.txt.")},
+            )
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
 
 @unittest.skipUnless(

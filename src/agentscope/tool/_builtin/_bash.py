@@ -636,7 +636,11 @@ easier to review tool calls and give permission.
         file_paths = self._bash_parser.extract_file_paths(command)
 
         for _cmd_name, path in file_paths:
-            if self._is_dangerous_path(path, base_dir=base_dir):
+            if self._is_dangerous_path(
+                path,
+                base_dir=base_dir,
+                os_name=self._backend.os_name,
+            ):
                 dangerous_paths.append(path)
 
         return dangerous_paths
