@@ -107,6 +107,7 @@ class OpenAILiveModel(RealtimeModelBase):
         super().__init__(model, credential, parameters, model_card)
         self.parameters: OpenAILiveModel.Parameters
         self._ws: Any = None
+        self._opening: asyncio.Future[Any] | None = None
         self._reader: asyncio.Task | None = None
         self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
         self._send_lock = asyncio.Lock()
@@ -185,10 +186,18 @@ class OpenAILiveModel(RealtimeModelBase):
             headers["OpenAI-Safety-Identifier"] = safety_identifier
 
         try:
-            self._ws = await websockets.connect(
-                f"{url}/live/sessions",
-                additional_headers=headers,
+            opening = asyncio.ensure_future(
+                websockets.connect(
+                    f"{url}/live/sessions",
+                    additional_headers=headers,
+                ),
             )
+            self._opening = opening
+            await asyncio.wait([opening])
+            if self._opening is not opening:
+                raise ModelDisconnectedError("Closed during handshake.")
+            self._opening = None
+            self._ws = opening.result()
             self._reader = asyncio.create_task(
                 self._read(),
                 name="openai-live",
@@ -208,7 +217,7 @@ class OpenAILiveModel(RealtimeModelBase):
         """Gracefully finalize usage, then release the WebSocket."""
         # A detached reader can still update the queue and startup future.
         async with self._close_lock:
-            if self._ws is None and self._reader is None:
+            if self._started is None and self._ws is None:
                 return
             self._closing = True
             preserve_error = False
@@ -537,24 +546,52 @@ class OpenAILiveModel(RealtimeModelBase):
                 started.exception()
         ws = self._ws
         self._ws = None
+        opening = self._opening
+        self._opening = None
+        if opening is not None:
+            opening.cancel()
         reader = self._reader
         self._reader = None
+        if reader is asyncio.current_task():
+            reader = None
+        if reader is not None:
+            reader.cancel()
         self._session_id = ""
+
+        async def release() -> None:
+            """Close even a socket returned as the handshake was cancelled."""
+            socket = ws
+            if opening is not None:
+                await asyncio.wait([opening])
+                if not opening.cancelled() and opening.exception() is None:
+                    socket = opening.result()
+            try:
+                if socket is not None:
+                    await socket.close()
+            finally:
+                if reader is not None:
+                    await asyncio.gather(reader, return_exceptions=True)
+
+        # wait() leaves cleanup running on cancellation. Keep the close
+        # lock until it finishes, even if the caller cancels repeatedly.
+        cleanup = asyncio.create_task(release())
+        cancelled = None
+        while not cleanup.done():
+            try:
+                await asyncio.wait([cleanup])
+            except asyncio.CancelledError as exc:
+                cancelled = exc
         try:
-            if ws is not None:
-                await ws.close()
+            cleanup.result()
         except Exception as exc:
-            if not preserve_error:
+            if not preserve_error and cancelled is None:
                 raise
             logger.warning(
                 "OpenAILiveModel: WebSocket close failed: %s",
                 exc,
             )
-        finally:
-            if reader is not None and reader is not asyncio.current_task():
-                if not reader.done():
-                    reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
+        if cancelled is not None:
+            raise cancelled
 
     def _drain_queue(self) -> None:
         """Discard terminal events left by a previous connection."""

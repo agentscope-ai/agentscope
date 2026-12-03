@@ -75,6 +75,7 @@ class _FakeWebSocket:
 
     def __init__(self) -> None:
         self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self.reading = asyncio.Event()
         self.sent: list[dict] = []
         self.closed = False
 
@@ -82,6 +83,7 @@ class _FakeWebSocket:
         return self
 
     async def __anext__(self) -> str:
+        self.reading.set()
         value = await self.incoming.get()
         if value is None:
             raise StopAsyncIteration
@@ -125,7 +127,6 @@ class _PendingStartupWebSocket(_FakeWebSocket):
         super().__init__()
         self.block_send = block_send
         self.startup_sent = asyncio.Event()
-        self.reading = asyncio.Event()
 
     async def send(self, raw: str) -> None:
         """Record startup without automatically acknowledging it."""
@@ -133,10 +134,6 @@ class _PendingStartupWebSocket(_FakeWebSocket):
         self.startup_sent.set()
         if self.block_send:
             await asyncio.Event().wait()
-
-    async def __anext__(self) -> str:
-        self.reading.set()
-        return await super().__anext__()
 
 
 class _FakeTransport(TransportBase):
@@ -843,6 +840,90 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_cancel_during_socket_close_finishes_cleanup(self) -> None:
+        """Cancellation must wait for the detached socket to close."""
+        ws = _FakeWebSocket()
+        model = _model()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_close() -> None:
+            entered.set()
+            await release.wait()
+            await _FakeWebSocket.close(ws)
+
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", slow_close),
+        ):
+            await model.connect("Brief.")
+            reader = model._reader
+            assert reader is not None
+            closing = asyncio.create_task(model.close())
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            closing.cancel()
+            await asyncio.sleep(0)
+            closing.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+        self.assertEqual(
+            (ws.closed, reader.done(), model._ws, model._session_id),
+            (True, True, None, ""),
+        )
+
+    async def test_close_aborts_pending_handshake(self) -> None:
+        """Even a handshake completing during cancellation cannot start."""
+        ws = _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def handshake(*args: object, **kwargs: object) -> _FakeWebSocket:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                return ws
+            return ws
+
+        with patch("websockets.connect", handshake):
+            connecting = asyncio.create_task(model.connect("Brief."))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await model.close()
+            release.set()
+            with self.assertRaises(ModelDisconnectedError):
+                await connecting
+        self.assertEqual(
+            (ws.closed, ws.sent, model._ws, model._reader, model._started),
+            (True, [], None, None, None),
+        )
+
+    async def test_late_startup_during_close_is_discarded(self) -> None:
+        """A retired reader must not publish a late startup event."""
+        ws = _PendingStartupWebSocket(False)
+        model = _model()
+
+        async def late_start() -> None:
+            ws.incoming.put_nowait(
+                '{"type":"session.started","session":{"id":"late"}}',
+            )
+            await asyncio.sleep(0)
+            await _FakeWebSocket.close(ws)
+
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", late_start),
+        ):
+            connecting = asyncio.create_task(model.connect("Brief."))
+            await asyncio.wait_for(ws.reading.wait(), timeout=1)
+            await model.close()
+            with self.assertRaises(asyncio.CancelledError):
+                await connecting
+        self.assertEqual(
+            (model._session_id, [event async for event in model.events()]),
+            ("", []),
+        )
+
     async def test_close_propagates_transport_error_after_cleanup(
         self,
     ) -> None:
@@ -1011,7 +1092,7 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
                 disconnected = late.done()
                 reconnect = asyncio.create_task(model.connect("Second."))
-                await asyncio.sleep(0)
+                await asyncio.wait_for(new.reading.wait(), timeout=1)
 
             results = await asyncio.wait_for(
                 asyncio.gather(
@@ -1057,7 +1138,7 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(sent.wait(), timeout=1)
                 await model._abort()
                 reconnect = asyncio.create_task(model.connect("Second."))
-                await asyncio.sleep(0)
+                await asyncio.wait_for(new.reading.wait(), timeout=1)
                 release.set()
                 await asyncio.wait_for(reconnect, timeout=1)
                 with self.assertRaises(ModelDisconnectedError):
