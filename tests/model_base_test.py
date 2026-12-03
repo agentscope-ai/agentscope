@@ -543,6 +543,28 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_stream_late_tool_named_unknown(self) -> None:
+        """An empty name can be filled by a tool literally named unknown."""
+        deltas = [
+            ChatResponse(
+                content=[ToolCallBlock(id="call-1", name=name, input=part)],
+                is_last=False,
+            )
+            for name, part in [("", "{"), ("unknown", "}")]
+        ]
+        self.model.set_responses([deltas])
+
+        stream = await self.model(messages=self.messages)
+        responses = [chunk async for chunk in stream]
+        expected = (
+            deltas[0]
+            .content[0]
+            .model_copy(
+                update={"name": "unknown", "input": "{}"},
+            )
+        )
+        self.assertEqual(responses[-1].content, [expected])
+
     # ------------------------------------------------------------------
     # 7) stream with large tool call arguments — O(n) accumulation
     # ------------------------------------------------------------------
