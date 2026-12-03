@@ -420,6 +420,29 @@ class MessagesUITest(unittest.IsolatedAsyncioTestCase):
         diff = "--- a\n+++ b\n@@ -1 +1 @@\n----\n+++counter;\n"
         self.assertEqual(_diff_stats(diff), (1, 1))
 
+    def test_diff_stats_skips_git_file_headers(self) -> None:
+        diff = (
+            "diff --git a/x b/x\n"
+            "index 1234567..89abcde 100644\n"
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(_diff_stats(diff), (1, 1))
+
+    def test_diff_stats_without_file_headers(self) -> None:
+        diff = "@@ -1,2 +1,2 @@\n-old\n--- item\n+++ item\n+new\n"
+        self.assertEqual(_diff_stats(diff), (2, 2))
+        self.assertEqual(_diff_stats("-old\n+new\n"), (1, 1))
+        self.assertEqual(_diff_stats(""), (0, 0))
+
+    def test_diff_stats_counts_changes_across_git_files(self) -> None:
+        diff = (
+            "diff --git a/x b/x\n"
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- item\n+++ item\n"
+            "diff --git a/y b/y\n"
+            "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(_diff_stats(diff), (2, 2))
+
 
 class ChatUITest(unittest.IsolatedAsyncioTestCase):
     async def test_submission_does_not_append_history(self) -> None:
@@ -1097,6 +1120,81 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
                     "selected": [],
                     "other": "custom plan",
                 },
+            )
+            await AskUser().check_external_result(result)
+
+    async def test_multiselect_continue_accepts_existing_other_text(
+        self,
+    ) -> None:
+        """A typed answer still counts when revisiting a multiselect."""
+        observed: list[ChatUI.ExternalExecutionSubmitted] = []
+
+        def hook(message: TextualMessage) -> None:
+            if isinstance(message, ChatUI.ExternalExecutionSubmitted):
+                observed.append(message)
+
+        questions = [
+            {
+                "header": "Approach",
+                "question": "Which approach should we use?",
+                "options": [
+                    {"label": "A", "description": "First."},
+                    {"label": "B", "description": "Second."},
+                ],
+                "multi_select": True,
+            },
+            {
+                "header": "Version",
+                "question": "Which version should we install?",
+                "options": [
+                    {"label": "Latest", "description": "Upgrade."},
+                    {"label": "Current", "description": "Keep."},
+                ],
+            },
+        ]
+        tool_call = ToolCallBlock(
+            id="ask",
+            name="AskUser",
+            input=json.dumps({"questions": questions}),
+            state="submitted",
+        )
+        app = _ChatApp(
+            [AssistantMsg(name="agent", id="reply", content=[tool_call])],
+        )
+        async with app.run_test(message_hook=hook) as pilot:
+            ask_user = app.query_one(AskUserUI)
+            await pilot.press("down", "down", "enter")
+            await pilot.pause()
+            await pilot.press(*"hybrid migration", "enter")
+            await pilot.pause()
+            self.assertEqual(ask_user._question_index, 1)
+
+            await pilot.press("left")
+            await pilot.pause()
+            self.assertEqual(ask_user._question_index, 0)
+            await pilot.press("down", "down", "down", "enter")
+            await pilot.pause()
+            self.assertEqual(ask_user._question_index, 1)
+            self.assertListEqual(observed, [])
+
+            await pilot.press("enter")
+            await pilot.pause()
+
+            result = observed[0].value.execution_results[0]
+            self.assertEqual(
+                result.metadata["answers"],
+                [
+                    {
+                        "question": "Which approach should we use?",
+                        "selected": [],
+                        "other": "hybrid migration",
+                    },
+                    {
+                        "question": "Which version should we install?",
+                        "selected": ["Latest"],
+                        "other": None,
+                    },
+                ],
             )
             await AskUser().check_external_result(result)
 
