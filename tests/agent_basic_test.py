@@ -206,6 +206,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
         self.assertFalse(
             agent.toolkit.builtin_meta_tool.tool.is_concurrency_safe,
         )
+        # pylint: disable-next=protected-access
         batches = await agent._batch_tool_calls(
             [
                 ToolCallBlock(
