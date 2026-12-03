@@ -201,7 +201,7 @@ class OpenAILiveModel(RealtimeModelBase):
         except (Exception, asyncio.CancelledError):
             async with self._close_lock:
                 if self._started is started:
-                    await self._abort()
+                    await self._abort(preserve_error=True)
             raise
 
     async def close(self) -> None:
@@ -211,6 +211,7 @@ class OpenAILiveModel(RealtimeModelBase):
             if self._ws is None and self._reader is None:
                 return
             self._closing = True
+            preserve_error = False
             try:
                 if (
                     self._ws is not None
@@ -226,8 +227,11 @@ class OpenAILiveModel(RealtimeModelBase):
                 logger.warning(
                     "OpenAILiveModel: session close was not finalized",
                 )
+            except (Exception, asyncio.CancelledError):
+                preserve_error = True
+                raise
             finally:
-                await self._abort()
+                await self._abort(preserve_error=preserve_error)
 
     async def events(self) -> AsyncIterator[me.ModelEvent]:
         """Yield normalized Live events until the connection ends."""
@@ -521,8 +525,8 @@ class OpenAILiveModel(RealtimeModelBase):
         logger.debug("OpenAILiveModel: ignoring %s", kind)
         return None
 
-    async def _abort(self) -> None:
-        """Release transport resources without waiting for finalization."""
+    async def _abort(self, *, preserve_error: bool = False) -> None:
+        """Release the transport, preserving an earlier error if requested."""
         started = self._started
         self._started = None
         if started is not None:
@@ -538,13 +542,14 @@ class OpenAILiveModel(RealtimeModelBase):
         self._session_id = ""
         try:
             if ws is not None:
-                try:
-                    await ws.close()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "OpenAILiveModel: WebSocket close failed: %s",
-                        exc,
-                    )
+                await ws.close()
+        except Exception as exc:
+            if not preserve_error:
+                raise
+            logger.warning(
+                "OpenAILiveModel: WebSocket close failed: %s",
+                exc,
+            )
         finally:
             if reader is not None and reader is not asyncio.current_task():
                 if not reader.done():

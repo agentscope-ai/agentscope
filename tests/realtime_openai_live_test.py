@@ -843,6 +843,49 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_close_propagates_transport_error_after_cleanup(
+        self,
+    ) -> None:
+        """An explicit close reports the original transport failure."""
+        ws = _FakeWebSocket()
+        model = _model()
+        failure = OSError("socket close failed")
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", AsyncMock(side_effect=failure)),
+        ):
+            await model.connect("Brief.")
+            reader = model._reader
+            assert reader is not None
+            with self.assertRaises(OSError) as caught:
+                await model.close()
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(
+                (reader.done(), model._reader, model._ws, model._session_id),
+                (True, None, None, ""),
+            )
+            await model.close()
+
+    async def test_close_failure_preserves_cancellation(self) -> None:
+        """A transport error during cleanup must not mask cancellation."""
+        ws = _FakeWebSocket()
+        model = _model()
+        with patch("websockets.connect", AsyncMock(return_value=ws)):
+            await model.connect("Brief.")
+        reader = model._reader
+        assert reader is not None
+        with patch.object(ws, "close", AsyncMock(side_effect=OSError)):
+            async with model._send_lock:
+                closing = asyncio.create_task(model.close())
+                await asyncio.sleep(0)
+                closing.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
+        self.assertEqual(
+            (reader.done(), model._reader, model._ws, model._session_id),
+            (True, None, None, ""),
+        )
+
     async def test_abort_preserves_startup_error_when_ws_close_fails(
         self,
     ) -> None:
