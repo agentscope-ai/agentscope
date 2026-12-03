@@ -23,9 +23,9 @@ from ._utils import (
     _extract_input_schema,
     _get_callable_docstring,
     _get_callable_name,
+    _mcp_tool_name,
     _remove_title_field,
 )
-from .._utils._mcp_tool_names import _provider_tool_name
 from .._logging import logger
 from ..message import (
     Base64Source,
@@ -257,8 +257,6 @@ class MCPTool(ToolBase):
         middlewares: list[ToolMiddlewareBase] | None = None,
         stream_progress: bool = False,
         trust_annotations: bool = True,
-        *,
-        provider_name: str | None = None,
     ) -> None:
         """Initialize the MCPTool.
 
@@ -287,21 +285,12 @@ class MCPTool(ToolBase):
                 Whether to trust the tool annotations reported by the MCP
                 server. If `False`, the ``readOnlyHint`` annotation is
                 ignored and the tool is never treated as read-only.
-            provider_name (`str | None`):
-                Alias assigned when upstream names collide after sanitizing.
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
-        self.upstream_name = tool.name
         self.stream_progress = stream_progress
 
-        # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
-        # mcp_name is validated in MCPClient.model_post_init;
-        # tool.name comes from the MCP server and may contain dots,
-        # colons, etc. — replace illegal chars with "x" (not "_")
-        # to avoid collisions with the "__" separator.
-        # self._tool.name retains the original for server-side calls.
-        self.name = _provider_tool_name(mcp_name, tool.name, provider_name)
+        self.name = _mcp_tool_name(mcp_name, tool.name)
         if self.name != f"mcp__{mcp_name}__{tool.name}":
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",

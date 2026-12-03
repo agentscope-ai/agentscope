@@ -5,7 +5,6 @@ from typing import Literal, List, TypeAlias, Any
 from pydantic import BaseModel, Field, AnyUrl, field_serializer, ConfigDict
 
 from .._utils._common import _generate_id, _generate_timestamp
-from .._utils._mcp_tool_names import MCPToolTarget
 from ..permission import PermissionRule
 
 
@@ -156,11 +155,6 @@ class ToolCallBlock(BaseModel):
     """The unique identifier of the tool call block."""
     name: str
     """The name of the tool to be called."""
-    mcp_target: MCPToolTarget | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-    )
-    """The request's MCP binding, retained across permission pauses."""
     input: str
     """The raw JSON string input of the tool, accumulated during streaming."""
     state: ToolCallState = ToolCallState.PENDING

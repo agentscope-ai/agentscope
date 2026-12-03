@@ -1,12 +1,29 @@
 # -*- coding: utf-8 -*-
 """The tool module utils."""
+import hashlib
 import inspect
+import re
 import typing
 from functools import partial
 from typing import Any, Dict, Callable
 
 from docstring_parser import parse
 from pydantic import Field, create_model, ConfigDict
+
+
+def _mcp_tool_name(server: str, name: str) -> str:
+    """Build a provider-safe name independently of the tool catalog."""
+    literal = f"mcp__{server}__{name}"
+    if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", literal):
+        return literal
+
+    # A single separator keeps generated aliases distinct from literals.
+    # Hash both original components, including their boundary.
+    identity = f"{len(server)}:{server}{name}".encode()
+    digest = hashlib.sha256(identity).hexdigest()[:32]
+    label = re.sub(r"[^a-zA-Z0-9-]", "-", f"{server}-{name}")
+    budget = 64 - len("mcp__-") - len(digest)
+    return f"mcp__{label[:budget]}-{digest}"
 
 
 def _get_callable_name(tool_func: Callable) -> str:

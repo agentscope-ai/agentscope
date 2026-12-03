@@ -28,7 +28,7 @@ import json
 import secrets
 import uuid
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import mcp.types
 from pydantic import PrivateAttr
@@ -41,7 +41,7 @@ from ..permission import (
     PermissionDecision,
 )
 from ..tool import ToolBase, ToolChunk
-from .._utils._mcp_tool_names import _provider_tool_name
+from ..tool._utils import _mcp_tool_name
 from ._gateway_shim import (
     BODY_INLINE_LIMIT,
     SANDBOX_TMP_DIR,
@@ -53,12 +53,6 @@ if TYPE_CHECKING:
 
 
 # ── tool ───────────────────────────────────────────────────────────
-
-
-def _is_tool_path_segment(name: str) -> bool:
-    """Whether the legacy route can carry the original name unchanged."""
-    encoded = quote(name, safe="!$&'()*+,;=:@")
-    return name not in ("", ".", "..") and encoded == name
 
 
 class GatewayMCPTool(ToolBase):
@@ -81,9 +75,6 @@ class GatewayMCPTool(ToolBase):
         agent_id: str = "",
         session_id: str = "",
         trust_annotations: bool = True,
-        *,
-        provider_name: str | None = None,
-        name_in_body: bool = False,
     ) -> None:
         """Build a gateway-backed MCP tool.
 
@@ -111,21 +102,11 @@ class GatewayMCPTool(ToolBase):
                 upstream MCP server. If `False`, the ``readOnlyHint``
                 annotation is ignored and the tool is never treated as
                 read-only.
-            provider_name (`str | None`):
-                Alias assigned when upstream names collide after sanitizing.
-            name_in_body (`bool`):
-                Whether the gateway advertised structured tool calls.
         """
         self.mcp_name = mcp_name
-        self.upstream_name = tool.name
         self._agent_id = agent_id
         self._session_id = session_id
-        self._name_in_body = name_in_body
-        # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names, and the
-        # upstream name comes from the MCP server, so it may contain
-        # dots or colons. Sanitize it the way MCPTool does — ``_tool``
-        # keeps the original for the gateway URL.
-        self.name = _provider_tool_name(mcp_name, tool.name, provider_name)
+        self.name = _mcp_tool_name(mcp_name, tool.name)
         self.description = tool.description or ""
 
         schema = dict(tool.input_schema) if tool.input_schema else {}
@@ -173,29 +154,21 @@ class GatewayMCPTool(ToolBase):
         )
 
     async def __call__(self, **kwargs: Any) -> ToolChunk:
-        """Relay the upstream name and arguments to the gateway.
+        """Relay ``POST /mcps/{mcp}/tools/{tool}`` to the gateway.
 
         4xx / 5xx responses come back as ``ToolChunk(state=ERROR)`` so
         the agent loop can reason about failure. Raises
         :class:`RuntimeError` only if the gateway returns 2xx with no
         ``chunk`` payload (protocol violation).
         """
-        name = self._tool.name
-        path = f"/mcps/{self.mcp_name}/tools"
-        payload: dict[str, Any] = {"arguments": kwargs}
-        # Keep ordinary calls compatible with older workspace images.
-        if not self._name_in_body and _is_tool_path_segment(name):
-            path = f"{path}/{name}"
-        else:
-            payload["tool"] = name
         status, body = await self._gateway.exec_request(
             "POST",
-            path,
+            f"/mcps/{self.mcp_name}/tools/{self._tool.name}",
             params={
                 "agent_id": self._agent_id,
                 "session_id": self._session_id,
             },
-            body=payload,
+            body={"arguments": kwargs},
         )
         if status >= 400:
             return ToolChunk(
@@ -231,7 +204,6 @@ class GatewayMCPClient(MCPClient):
     """
 
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
-    _name_in_body: bool = PrivateAttr(default=False)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
 
@@ -449,8 +421,11 @@ class GatewayMCPClient(MCPClient):
     async def list_raw_tools(self) -> list[mcp.types.Tool]:
         """Fetch upstream tools via ``GET /mcps/{name}/tools``.
 
-        Cache the descriptors the gateway returns under their upstream names.
-        Apply this client's tool filters before returning the list.
+        Returns raw :class:`mcp.types.Tool` descriptors (upstream names,
+        no ``mcp__`` prefix) so the inherited :meth:`get_tool` can
+        re-wrap them like a local :class:`MCPClient`. The unfiltered
+        list is cached; the returned list has ``enable_tools`` /
+        ``disable_tools`` applied.
 
         Raises:
             `RuntimeError`:
@@ -466,7 +441,6 @@ class GatewayMCPClient(MCPClient):
                 params={
                     "agent_id": self._agent_id,
                     "session_id": self._session_id,
-                    "include_aliases": "true",
                 },
             )
             if status >= 400:
@@ -476,28 +450,20 @@ class GatewayMCPClient(MCPClient):
                 )
             # The gateway may have produced this response before a PUT
             # completed, even though its delivery finished afterwards.
-            if generation == self._runtime_headers_generation:
-                break
+            if generation != self._runtime_headers_generation:
+                continue
+            data = json.loads(body)
+            raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
+            self._cached_tools = raw_tools
+            break
         else:
             raise RuntimeError(
                 f"MCP {self.name!r} runtime headers changed during gateway "
                 "tool discovery; retry the lookup.",
             )
-        data = json.loads(body)
 
-        # Older gateways return a plain list even when aliases are requested.
-        descriptors = data["tools"] if isinstance(data, dict) else data
-        self._name_in_body = (
-            isinstance(data, dict) and data.get("name_in_body") is True
-        )
-        raw_tools = [mcp.types.Tool.model_validate(d) for d in descriptors]
-        if not self._name_in_body:
-            raw_tools = [t for t in raw_tools if _is_tool_path_segment(t.name)]
-        self._cache_tools(raw_tools)
-        if isinstance(data, dict):
-            self._tool_aliases.update(data["aliases"])
-
-        # The host client can also have its own tool filters.
+        # Gateway returns the unfiltered upstream view; honour the same
+        # enable/disable filtering ``MCPClient`` applies locally.
         if self.enable_tools is not None:
             raw_tools = [t for t in raw_tools if t.name in self.enable_tools]
         if self.disable_tools is not None:
@@ -540,8 +506,6 @@ class GatewayMCPClient(MCPClient):
         return GatewayMCPTool(
             mcp_name=self.name,
             tool=tool,
-            provider_name=self._tool_aliases.get(tool.name),
-            name_in_body=self._name_in_body,
             gateway=self._gateway,
             agent_id=self._agent_id,
             session_id=self._session_id,

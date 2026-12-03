@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 """Permission rule model for tool usage."""
-from collections.abc import Iterable
-
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from ._types import PermissionBehavior
-from .._utils._mcp_tool_names import MCPToolTarget
 
 
 class PermissionRule(BaseModel):
@@ -28,12 +25,6 @@ class PermissionRule(BaseModel):
     """The name of the tool this rule applies to (e.g., "Bash",
     "Write", "Read")."""
 
-    mcp_target: MCPToolTarget | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-    )
-    """The MCP identity this rule was granted for, when known."""
-
     rule_content: str | None
     """Optional filter pattern - semantics depend on tool_name."""
 
@@ -43,19 +34,3 @@ class PermissionRule(BaseModel):
     source: str
     """Where this rule originated from (e.g., "userSettings",
     "projectSettings")."""
-
-    def bind_to_tool(
-        self,
-        name: str,
-        target: MCPToolTarget | None,
-        suggestions: Iterable["PermissionRule"] = (),
-    ) -> "PermissionRule":
-        """Bind a name-only rule when its originating call is known."""
-        if target is None or self.mcp_target is not None:
-            return self
-        if self.tool_name == name or any(
-            r.tool_name == self.tool_name and r.mcp_target == target
-            for r in suggestions
-        ):
-            return self.model_copy(update={"mcp_target": target})
-        return self

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The types for the tool module in AgentScope."""
-from copy import copy, deepcopy
-from dataclasses import InitVar, dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import (
     Literal,
     Type,
@@ -18,7 +18,6 @@ from pydantic import BaseModel
 
 from ._response import ToolChunk
 from ._base import ToolBase
-from ..message import MCPToolTarget
 from ._utils import _remove_title_field
 
 
@@ -41,18 +40,8 @@ class RegisteredTool:
     original_name: str | None = field(default=None)
     """The original name of the tool function when it has been renamed."""
 
-    shared_server: InitVar[bool] = False
-
-    def __post_init__(self, shared_server: bool) -> None:
+    def __post_init__(self) -> None:
         """Validate the registered tool function after initialization."""
-        if self.tool.mcp_target is not None and (
-            self.tool.mcp_group != self.group
-            or self.tool.mcp_shared_server != shared_server
-        ):
-            # A tool may also be registered in another group or toolkit.
-            self.tool = copy(self.tool)
-            self.tool.mcp_group = self.group
-            self.tool.mcp_shared_server = shared_server
         # validate schema
         if self.tool.input_schema is not None:
             if not (
@@ -63,11 +52,6 @@ class RegisteredTool:
                 raise ValueError(
                     f"Invalid input_schema: {self.tool.input_schema}. ",
                 )
-
-    @property
-    def mcp_target(self) -> MCPToolTarget | None:
-        """Return the identity independent of the provider-facing alias."""
-        return self.tool.mcp_target
 
     def get_tool_schema(
         self,

@@ -56,7 +56,6 @@ from ...event import (
     UserInterruptEvent,
 )
 from ...message import (
-    MCPToolTarget,
     Msg,
     SystemMsg,
     TextBlock,
@@ -264,7 +263,6 @@ class RealtimeAgent:
         self._pending_user_turns: dict[str, _UserTurn] = {}
         self._metrics = TurnMetrics()
         self._pending_tools: dict[str, ToolCallBlock] = {}
-        self._mcp_targets: dict[str, MCPToolTarget] = {}
         self._confirmations: dict[str, asyncio.Future[ConfirmResult]] = {}
         self._confirmation_replies: dict[str, str] = {}
         self._background_tools: dict[str, _BackgroundTools] = {}
@@ -326,17 +324,13 @@ class RealtimeAgent:
 
         instructions = self.system_prompt
         tools = None
-        self._mcp_targets = {}
         if self.toolkit is not None:
             groups = self.state.tool_context.activated_groups
             skills = await self.toolkit.get_skill_instructions(groups)
             if skills:
                 instructions = f"{instructions}\n\n{skills}"
             if self.model.card.supports_tools:
-                tools = await self.toolkit.get_tool_schemas(
-                    groups,
-                    mcp_targets=self._mcp_targets,
-                )
+                tools = await self.toolkit.get_tool_schemas(groups)
 
         # TODO(realtime): tools and instructions are sent once, here.
         #  Activating a tool group or installing a skill mid-session —
@@ -981,9 +975,6 @@ class RealtimeAgent:
 
             case me.ToolCallEvent():
                 if self._start_reply(event.item_id) is not None:
-                    event.tool_call.mcp_target = self._mcp_targets.get(
-                        event.tool_call.name,
-                    )
                     self._pending_tools[event.tool_call.id] = event.tool_call
                     self._append_reply_block(
                         self._reply_id,
@@ -995,14 +986,9 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case me.ResponseDoneEvent() | me.ModelErrorEvent(
-                response=me.ResponseDoneEvent(),
+            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent() as done,
             ):
-                done = (
-                    event.response
-                    if isinstance(event, me.ModelErrorEvent)
-                    else event
-                )
                 async with self._barge_lock:
                     reply = self._reply
                     if reply is None or reply.item_id != done.item_id:
@@ -2524,8 +2510,6 @@ class RealtimeAgent:
             tool = await self.toolkit.check_tool_available(
                 call.name,
                 self.state.tool_context.activated_groups,
-                mcp_target=call.mcp_target,
-                require_mcp_target=True,
             )
             tool_input = _json_loads_with_repair(call.input, tool.input_schema)
         except Exception as exc:  # noqa: BLE001
@@ -2576,11 +2560,7 @@ class RealtimeAgent:
         streamed = False
         result_state = ToolResultState.SUCCESS
         try:
-            async for chunk in self.toolkit.call_tool(
-                call,
-                self.state,
-                require_mcp_target=True,
-            ):
+            async for chunk in self.toolkit.call_tool(call, self.state):
                 texts = [
                     b.text for b in chunk.content if isinstance(b, TextBlock)
                 ]
@@ -2649,13 +2629,7 @@ class RealtimeAgent:
         if self._reply_id != reply_id:
             return False
         for rule in result.rules or []:
-            self._engine.add_rule(
-                rule.bind_to_tool(
-                    call.name,
-                    call.mcp_target,
-                    call.suggested_rules,
-                ),
-            )
+            self._engine.add_rule(rule)
         call.state = (
             ToolCallState.ALLOWED
             if result.confirmed

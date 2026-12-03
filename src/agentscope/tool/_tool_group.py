@@ -82,7 +82,6 @@ class ToolGroup:
         # keeping the reference would mutate the caller's data.
         self.tools = list(tools or [])
         self.mcps = list(mcps or [])
-        self.get_mcp_clients()
 
         # Skill
         self.skills_or_loaders = []
@@ -98,19 +97,6 @@ class ToolGroup:
                     f"Invalid skill or loader: {_}. Must be a skill, "
                     f"skill loader, or directory path.",
                 )
-
-    def get_mcp_clients(self) -> tuple[MCPClient, ...]:
-        """Snapshot the registrations and reject ambiguous server names."""
-        clients = tuple(self.mcps)
-        seen = set()
-        for client in clients:
-            if client.name in seen:
-                raise ValueError(
-                    f"Duplicate MCP client {client.name!r} in group "
-                    f"{self.name!r}.",
-                )
-            seen.add(client.name)
-        return clients
 
     async def list_skills(self) -> list[Skill]:
         """List all the skills in this tool group."""

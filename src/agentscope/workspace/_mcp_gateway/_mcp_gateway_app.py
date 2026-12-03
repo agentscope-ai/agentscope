@@ -18,7 +18,6 @@ Endpoints::
     DELETE /mcps/{name}
     PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
-    POST   /mcps/{name}/tools          # body: {tool: name, arguments: {...}}
     POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
 Every endpoint except ``/health`` takes ``?agent_id=&session_id=``.
@@ -37,7 +36,7 @@ import secrets
 from typing import Any
 
 import anyio
-from fastapi import Body, FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from agentscope.mcp import MCPClient
@@ -206,64 +205,22 @@ def _build_app(
         name: str,
         agent_id: str = "",
         session_id: str = "",
-        include_aliases: bool = False,
-    ) -> list[dict[str, Any]] | dict[str, Any]:
+    ) -> list[dict[str, Any]]:
         client = _lookup(agent_id, session_id, name)
         raw = await client.list_raw_tools()
-        tools = [t.model_dump(mode="json") for t in raw]
-        if include_aliases:
-            # Filtering can hide the other tool that caused a collision.
-            aliases = client._tool_aliases  # pylint: disable=protected-access
-            return {
-                "tools": tools,
-                "name_in_body": True,
-                "aliases": {
-                    t.name: aliases[t.name] for t in raw if t.name in aliases
-                },
-            }
-        return tools
+        return [t.model_dump(mode="json") for t in raw]
 
     @app.post("/mcps/{name}/tools/{tool}")
-    async def _call_tool_by_path(
+    async def _call_tool(
         name: str,
         tool: str,
         request: Request,
         agent_id: str = "",
         session_id: str = "",
     ) -> dict[str, Any]:
-        body = await request.json()
-        return await _dispatch_tool(
-            name,
-            tool,
-            body.get("arguments") or {},
-            agent_id,
-            session_id,
-        )
-
-    @app.post("/mcps/{name}/tools")
-    async def _call_tool_by_name(
-        name: str,
-        tool: str = Body(...),
-        arguments: dict[str, Any] = Body(default_factory=dict),
-        agent_id: str = "",
-        session_id: str = "",
-    ) -> dict[str, Any]:
-        return await _dispatch_tool(
-            name,
-            tool,
-            arguments,
-            agent_id,
-            session_id,
-        )
-
-    async def _dispatch_tool(
-        name: str,
-        tool: str,
-        arguments: dict[str, Any],
-        agent_id: str,
-        session_id: str,
-    ) -> dict[str, Any]:
         client = _lookup(agent_id, session_id, name)
+        body = await request.json()
+        arguments = body.get("arguments") or {}
         try:
             tool_obj = await client.get_tool(tool)
             # Sandbox calls return only the final result in this gateway.
