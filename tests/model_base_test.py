@@ -170,51 +170,36 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_non_stream_repairs_partial_tool_input(self) -> None:
-        """Repair incomplete tool arguments in a non-stream response."""
-        response = ChatResponse(
-            content=[
-                ToolCallBlock(
-                    id="tool-1",
-                    name="get_weather",
-                    input='{"city":"Beijing"',
-                ),
-            ],
-            is_last=True,
-        )
-        self.model.set_responses([response])
+    async def test_non_stream_tool_input_repair(self) -> None:
+        """Repair partial objects and preserve unrecoverable input."""
+        for raw, expected in (
+            ('{"city":"Beijing"', {"city": "Beijing"}),
+            ("not json", "not json"),
+        ):
+            with self.subTest(raw=raw):
+                response = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="tool-1",
+                            name="get_weather",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=True,
+                )
+                self.model.set_responses([response])
 
-        result = await self.model(messages=self.messages)
+                result = await self.model(messages=self.messages)
 
-        self.assertIsInstance(result, ChatResponse)
-        assert isinstance(result, ChatResponse)
-        tool_call = result.content[0]
-        self.assertIsInstance(tool_call, ToolCallBlock)
-        assert isinstance(tool_call, ToolCallBlock)
-        self.assertDictEqual(json.loads(tool_call.input), {"city": "Beijing"})
-
-    async def test_non_stream_preserves_unrepairable_tool_input(self) -> None:
-        """Keep invalid input when it cannot be repaired into an object."""
-        response = ChatResponse(
-            content=[
-                ToolCallBlock(
-                    id="tool-1",
-                    name="get_weather",
-                    input="not json",
-                ),
-            ],
-            is_last=True,
-        )
-        self.model.set_responses([response])
-
-        result = await self.model(messages=self.messages)
-
-        self.assertIsInstance(result, ChatResponse)
-        assert isinstance(result, ChatResponse)
-        tool_call = result.content[0]
-        self.assertIsInstance(tool_call, ToolCallBlock)
-        assert isinstance(tool_call, ToolCallBlock)
-        self.assertEqual(tool_call.input, "not json")
+                self.assertIsInstance(result, ChatResponse)
+                assert isinstance(result, ChatResponse)
+                tool_call = result.content[0]
+                self.assertIsInstance(tool_call, ToolCallBlock)
+                assert isinstance(tool_call, ToolCallBlock)
+                if isinstance(expected, dict):
+                    self.assertDictEqual(json.loads(tool_call.input), expected)
+                else:
+                    self.assertEqual(tool_call.input, expected)
 
     # ------------------------------------------------------------------
     # 2) non-stream CancelledError raised from inside _call_api
