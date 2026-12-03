@@ -135,13 +135,15 @@ class ResourceAccessPolicyBase(ABC):
         List endpoints continue to use :meth:`list_accessible`.
 
         Args:
-            viewer_id: The current viewer.
-            kind: The requested resource kind.
-            resource_id: The requested id, with an as-yet unknown owner.
-            storage: Owner-scoped storage for read-only policy lookups.
+            viewer_id (`str`): The current viewer's user id.
+            kind (`ResourceKind`): The resource kind to resolve.
+            resource_id (`str`): The resource id to look up across owners.
+            storage (`StorageBase`): The owner-scoped storage backend for
+                read-only policy lookups.
 
         Returns:
-            Authorized candidates for this exact kind and id.
+            `list[ResourceRef]`: All authorized cross-owner references
+            matching the requested kind and id.
         """
         refs = await self.list_accessible(viewer_id, kind, storage)
         return [
