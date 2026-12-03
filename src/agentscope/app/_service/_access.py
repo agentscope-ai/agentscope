@@ -618,20 +618,26 @@ class ResourceAccessService:
         kind: ResourceKind,
         resource_id: str,
     ) -> list[ResourceRef]:
-        """Resolve authorized candidates, rejecting mismatched kind/id."""
+        """Use list priority when a direct lookup has multiple matches."""
         resolver = getattr(self._policy, "resolve_accessible", None)
-        if resolver is None:
-            # Structural policies predating this hook may only implement
-            # list_accessible without inheriting ResourceAccessPolicyBase.
-            refs = await self._list_refs(viewer_id, kind)
-            return [ref for ref in refs if ref.resource_id == resource_id]
+        if resolver is not None:
+            refs = await resolver(viewer_id, kind, resource_id, self._storage)
+            matches = [
+                ref
+                for ref in refs
+                if ref.kind == kind and ref.resource_id == resource_id
+            ]
+            # The inherited resolver already enumerated in list order.
+            if len(matches) <= 1 or (
+                getattr(resolver, "__func__", None)
+                is ResourceAccessPolicyBase.resolve_accessible
+            ):
+                return matches
 
-        refs = await resolver(viewer_id, kind, resource_id, self._storage)
-        return [
-            ref
-            for ref in refs
-            if ref.kind == kind and ref.resource_id == resource_id
-        ]
+        # Legacy policies and ambiguous index results use the same ordered
+        # grants as the list endpoint, including each grant's permission.
+        refs = await self._list_refs(viewer_id, kind)
+        return [ref for ref in refs if ref.resource_id == resource_id]
 
     async def _list_refs(
         self,

@@ -121,10 +121,14 @@ class ResourceAccessPolicyBase(ABC):
         """Resolve authorized cross-owner references for one resource id.
 
         Override this hook for indexed IAM or a known preset owner without
-        enumerating every share. Return no refs when hidden. Multiple owners
-        may use the same id; order candidates by preference so a missing
-        record can fall through to the next candidate. Returned references
-        must already be authorized for this viewer, including READ for EDIT.
+        enumerating every share. Return all grants that :meth:`list_accessible`
+        would return for this viewer, kind and id, with the same permissions.
+        Return no refs when hidden. Never truncate matches to one owner.
+
+        When an override returns multiple matches, the service consults
+        :meth:`list_accessible` for authoritative order and permissions.
+        Reads and edits select the first available, shareable record in that
+        order, even when a later grant would allow editing.
 
         The compatibility default filters :meth:`list_accessible`. Owner
         records are resolved by the service before consulting the policy.

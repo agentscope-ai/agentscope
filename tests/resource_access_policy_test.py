@@ -3,6 +3,7 @@
 
 from typing import cast
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from pydantic import SecretStr
@@ -501,6 +502,46 @@ class ResourceAccessServiceTest(IsolatedAsyncioTestCase):
             (404, "Credential 'missing' not found."),
         )
 
+    async def test_duplicate_ids_follow_list_priority(self) -> None:
+        """Reversing index results must not change the mutation target."""
+        storage = cast(_FakeStorage, self.storage)
+        kind = ResourceKind.CREDENTIAL
+        key = "credential-1"
+        first = ResourceRef(kind=kind, owner_id="owner", resource_id=key)
+        second = first.model_copy(
+            update={
+                "owner_id": "other",
+                "permission": ResourcePermission.EDIT,
+            },
+        )
+        storage.credentials["other", key] = CredentialRecord(
+            id=key,
+            user_id="other",
+            data={"type": "test"},
+        )
+        policy = _IndexedPolicy([second, first])
+        access = ResourceAccessService(self.storage, policy)
+        with patch.object(
+            policy,
+            "list_accessible",
+            return_value=[first, second],
+        ):
+            view = await access.get_resource("viewer", kind, key)
+            self.assertEqual((view.user_id, view.editable), ("owner", False))
+            self.assertEqual(
+                await access.resolve_credential("viewer", key),
+                storage.credentials["owner", key],
+            )
+            with self.assertRaises(HTTPException) as error:
+                await access.resolve_for_edit("viewer", kind, key)
+            self.assertEqual(error.exception.status_code, 403)
+
+            first.permission = ResourcePermission.EDIT
+            self.assertEqual(
+                await access.resolve_for_edit("viewer", kind, key),
+                ("owner", storage.credentials["owner", key]),
+            )
+
 
 class _IndexedPolicy(ResourceAccessPolicyBase):
     """Return direct lookup candidates only for the authorized viewer."""
@@ -636,19 +677,21 @@ class ResourceResolutionTest(IsolatedAsyncioTestCase):
 
     async def test_stale_candidate_falls_through(self) -> None:
         """A stale owner must not hide a later authorized candidate."""
-        access = ResourceAccessService(
-            self.storage,
-            _IndexedPolicy(
-                [
-                    self.ref.model_copy(update={"owner_id": "deleted"}),
-                    self.ref,
-                ],
-            ),
-        )
-        self.assertEqual(
-            (await access.resolve_credential("viewer", "key")).user_id,
-            "owner",
-        )
+        stale = self.ref.model_copy(update={"owner_id": "deleted"})
+        for policy in (_SharingPolicy(), _IndexedPolicy([self.ref, stale])):
+            with patch.object(
+                policy,
+                "list_accessible",
+                return_value=[stale, self.ref],
+            ) as listing:
+                access = ResourceAccessService(self.storage, policy)
+                record = await access.resolve_credential("viewer", "key")
+                self.assertEqual((record.user_id, record.id), ("owner", "key"))
+                listing.assert_awaited_once_with(
+                    "viewer",
+                    ResourceKind.CREDENTIAL,
+                    self.storage,
+                )
 
     async def test_direct_resolution_preserves_edit_permission(self) -> None:
         """READ remains insufficient for mutations through the new hook."""
