@@ -24,7 +24,9 @@ reachability is required — the gateway only binds sandbox loopback.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
 import secrets
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -52,6 +54,21 @@ if TYPE_CHECKING:
 
 
 # ── tool ───────────────────────────────────────────────────────────
+
+
+def _gateway_tool_name(server: str, name: str) -> str:
+    """Build a provider-safe name independently of the tool catalog."""
+    literal = f"mcp__{server}__{name}"
+    if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", literal):
+        return literal
+
+    # A single separator keeps generated aliases distinct from literals.
+    # Hash both original components, including their boundary.
+    identity = f"{len(server)}:{server}{name}".encode()
+    digest = hashlib.sha256(identity).hexdigest()[:32]
+    label = re.sub(r"[^a-zA-Z0-9-]", "-", f"{server}-{name}")
+    budget = 64 - len("mcp__-") - len(digest)
+    return f"mcp__{label[:budget]}-{digest}"
 
 
 class GatewayMCPTool(ToolBase):
@@ -105,7 +122,10 @@ class GatewayMCPTool(ToolBase):
         self.mcp_name = mcp_name
         self._agent_id = agent_id
         self._session_id = session_id
-        self.name = f"mcp__{mcp_name}__{tool.name}"
+        self.name = _gateway_tool_name(mcp_name, tool.name)
+        original = f"mcp__{mcp_name}__{tool.name}"
+        if self.name != original:
+            self._legacy_restriction_name = original
         self.description = tool.description or ""
 
         schema = dict(tool.input_schema) if tool.input_schema else {}
