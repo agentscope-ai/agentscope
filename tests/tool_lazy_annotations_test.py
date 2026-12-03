@@ -194,6 +194,27 @@ def state_injected_tool(
 class UnderscoreParametersTest(IsolatedAsyncioTestCase):
     """Keep underscore-prefixed tool parameters in generated schemas."""
 
+    async def test_agent_state_parameter_is_preserved_when_not_injected(
+        self,
+    ) -> None:
+        """Only remove ``_agent_state`` when the toolkit injects it."""
+
+        def inspect_state(_agent_state: str) -> str:
+            return _agent_state
+
+        tool = FunctionTool(inspect_state)
+
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"_agent_state": {"type": "string"}},
+                "required": ["_agent_state"],
+            },
+        )
+        result = await tool.call(_agent_state="visible")
+        self.assertEqual(result.content[0].text, "visible")
+
     async def test_underscore_parameter(self) -> None:
         """Preserve parameter metadata and call with the original name."""
 

@@ -108,7 +108,10 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        self.input_schema = input_schema or _extract_input_schema(func)
+        self.input_schema = input_schema or _extract_input_schema(
+            func,
+            skip_state_injected=is_state_injected,
+        )
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
