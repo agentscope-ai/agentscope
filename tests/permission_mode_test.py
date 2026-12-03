@@ -619,6 +619,12 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "mv /tmp/project/a /Users/someone/other/b",
             # sed in-place modifying a file outside
             "sed -i 's/x/y/g' /Users/someone/other/foo.txt",
+            # Quoting must not hide an outside target from the check.
+            "cp '/Users/someone/other/a' /tmp/project/b",
+            'cp "/Users/someone/other/a" /tmp/project/b',
+            "cp /Users/someone/other/a'/x' /tmp/project/b",
+            "rm '/Users/someone/other/foo'",
+            "echo hi > '/Users/someone/other/foo'",
         ]
         for command in cases:
             decision = await self.engine.check_permission(

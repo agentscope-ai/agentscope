@@ -344,6 +344,53 @@ class BashCommandParser:
 
         return paths
 
+    @staticmethod
+    def _decode_path_node(node: Node) -> Optional[str]:
+        """Return the literal value of a shell word node, if it is known.
+
+        ``extract_file_paths`` and ``extract_redirections`` feed the
+        working-directory containment check and the dangerous-path check,
+        so a target that is not reported is a target that is not inspected.
+        Quoting changes the tree-sitter node type without changing the
+        value: ``'a'`` is a ``raw_string``, ``"a"`` is a ``string`` and
+        ``a'b'`` is a ``concatenation``. Only ``word`` nodes used to be
+        read, so quoting an outside path hid it from both checks.
+
+        A value that cannot be resolved at parse time is reported as
+        unknown (``None``) instead of being guessed: parameter expansion,
+        command substitution and backslash escapes inside double quotes,
+        and ANSI-C quoting (``$'...'``), whose escapes would need decoding.
+
+        Args:
+            node (`Node`):
+                The AST node to read
+
+        Returns:
+            `Optional[str]`:
+                The literal value, or ``None`` when it is not known
+        """
+        if node.type == "word":
+            return node.text.decode("utf8")
+
+        if node.type in ("raw_string", "string"):
+            text = node.text.decode("utf8")
+            if node.type == "string" and any(
+                marker in text for marker in ("$", "`", "\\")
+            ):
+                return None
+            return text[1:-1]
+
+        if node.type == "concatenation":
+            parts = []
+            for child in node.children:
+                part = BashCommandParser._decode_path_node(child)
+                if part is None:
+                    return None
+                parts.append(part)
+            return "".join(parts)
+
+        return None
+
     def _extract_paths_from_node(
         self,
         node: Node,
@@ -359,11 +406,16 @@ class BashCommandParser:
         """
         # Check for redirections
         if node.type == "file_redirect":
-            # Extract the target file
+            # Extract the target file. The target follows the operator, so
+            # the last decodable child wins; the operator and any file
+            # descriptor decode to ``None``.
+            target = None
             for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    paths.append(("redirect", path.strip("'\"")))
+                decoded = self._decode_path_node(child)
+                if decoded:
+                    target = decoded
+            if target:
+                paths.append(("redirect", target))
         # Check for commands
         if node.type == "command":
             # Extract command name and arguments
@@ -373,9 +425,10 @@ class BashCommandParser:
             for child in node.children:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
-                elif child.type == "word" and cmd_name:
-                    arg = child.text.decode("utf8")
-                    args.append(arg.strip("'\""))
+                elif cmd_name:
+                    arg = self._decode_path_node(child)
+                    if arg:
+                        args.append(arg)
 
             # Check if this is a file-manipulating command
             if cmd_name in [
@@ -504,11 +557,16 @@ class BashCommandParser:
                 List to append redirection targets to
         """
         if node.type == "file_redirect":
-            # Extract the target file
+            # Extract the target file. As in ``_extract_paths_from_node``,
+            # quoting changes the node type; the target follows the
+            # operator and file descriptor, which decode to ``None``.
+            target = None
             for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    redirections.append(path.strip("'\""))
+                decoded = self._decode_path_node(child)
+                if decoded:
+                    target = decoded
+            if target:
+                redirections.append(target)
 
         # Recursively process children
         for child in node.children:
