@@ -292,7 +292,11 @@ class KnowledgeBaseManagerBase(ABC):
                 if receipt and not receipt.manager_completed:
                     raise KnowledgeDeletionUnconfirmedError
                 return receipt or False
-        if not blob_uris or not self._storage.supports_knowledge_cleanup:
+        # An empty KB can still own a collection that needs a delete retry.
+        needs_receipt = (
+            bool(blob_uris) or self._metadata_delete_completes_manager
+        )
+        if not needs_receipt or not self._storage.supports_knowledge_cleanup:
             return await self.delete_knowledge_base(user_id, knowledge_base_id)
 
         receipt = KnowledgeBaseCleanup(

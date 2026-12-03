@@ -1917,6 +1917,55 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (False, None),
         )
 
+    async def test_empty_kb_retries_vector_delete_after_expiry(self) -> None:
+        """Retry collection cleanup even when there are no files to delete."""
+        owner, template_id = self._kb_key
+        template = await self._storage.get_knowledge_base(owner, template_id)
+        store = self._manager._vector_store
+        manager = CollectionPerKbManager(self._storage, store)
+        kb = await manager.create_knowledge_base(
+            owner,
+            "empty",
+            "",
+            template.data.embedding_model_config,
+        )
+        parent = self._storage._key(
+            self._storage.key_config.knowledge_base,
+            user_id=owner,
+            knowledge_base_id=kb.id,
+        )
+
+        async def fail_delete(collection: str) -> None:
+            self.assertEqual(collection, kb.data.collection_name)
+            self.assertTrue(await self._redis.pexpire(parent, 0))
+            raise OSError("vector store unavailable")
+
+        with patch.object(self, "_manager", manager):
+            service = self._fresh_deletion_service()
+            with patch.object(store, "delete_collection", fail_delete):
+                with self.assertRaisesRegex(
+                    OSError,
+                    "vector store unavailable",
+                ):
+                    await service.delete_knowledge_base(owner, kb.id)
+            receipt = await self._storage.get_knowledge_cleanup(owner, kb.id)
+            self.assertTrue(
+                await store.has_collection(kb.data.collection_name),
+            )
+            await self._fresh_deletion_service().delete_knowledge_base(
+                owner,
+                kb.id,
+            )
+        self.assertEqual(
+            (
+                receipt.vector_cleanup_pending,
+                receipt.blob_uris,
+                await store.has_collection(kb.data.collection_name),
+                await self._storage.get_knowledge_cleanup(owner, kb.id),
+            ),
+            (True, [], False, None),
+        )
+
     async def test_expired_kb_retries_interrupted_vector_delete(self) -> None:
         """Retry a lost vector delete reply after Redis expires the parent."""
         owner, kb = self._kb_key
