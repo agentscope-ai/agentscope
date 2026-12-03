@@ -97,9 +97,8 @@ class _AccToolCallBlock(ToolCallBlock):
         # send an empty one first and fill the name in afterwards. The
         # adapters record ``"unknown"`` for a delta without a name, so that
         # placeholder must not win over a name that arrives later.
-        if block.name and block.name != _UNKNOWN_TOOL_NAME:
-            if not self.name or self.name == _UNKNOWN_TOOL_NAME:
-                self.name = block.name
+        if block.name and self.name in ("", _UNKNOWN_TOOL_NAME):
+            self.name = block.name
 
     def build(self) -> ToolCallBlock:
         """Join the fragments into a plain ``ToolCallBlock``."""
