@@ -489,6 +489,44 @@ class MongoDBKbCreationTest(_MongoDBStoreTestCase):
         )
         self.storage.upsert_knowledge_base.assert_not_awaited()
 
+    async def test_cancel_during_uuid_lookup_then_retry(self) -> None:
+        db = self._fake_client["test-db"]
+        lookup = db.list_collections
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def paused_lookup(**kwargs: Any) -> _FakeAsyncIterator:
+            entered.set()
+            await resume.wait()
+            return await lookup(**kwargs)
+
+        with (
+            patch.object(db, "list_collections", side_effect=paused_lookup),
+            patch.object(db, "command", wraps=db.command) as drop,
+        ):
+            task = asyncio.create_task(self._create_kb())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                [name] = await db.list_collection_names()
+                collection_uuid = db[name].uuid
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+            finally:
+                resume.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            drop.assert_awaited_once_with(
+                {"drop": name, "collectionUUID": collection_uuid},
+            )
+        self.assertEqual(await db.list_collection_names(), [])
+        self.storage.upsert_knowledge_base.assert_not_awaited()
+        record = await self._create_kb()
+        self.assertEqual(
+            await db.list_collection_names(),
+            [record.data.collection_name],
+        )
+
     async def test_cancelled_index_wait_releases_collection(self) -> None:
         with patch.object(
             self.store,

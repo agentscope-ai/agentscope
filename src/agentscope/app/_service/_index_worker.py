@@ -539,6 +539,9 @@ class IndexWorker:
             },
         )
 
+        # Insertion can succeed while the vector index is unavailable.
+        await knowledge.ensure_collection()
+
         # ---- ready ----
         await self._storage.update_knowledge_document_status(
             user_id,

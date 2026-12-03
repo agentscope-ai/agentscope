@@ -27,6 +27,7 @@ from ._vector_store import (
     _reject_none_metadata_values,
 )
 from .._document import Chunk
+from ..._logging import logger
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
@@ -184,6 +185,34 @@ class MongoDBStore(VectorStoreBase):
         self,
         name: str,
         dimensions: int,
+    ) -> Callable[[], Awaitable[None]]:
+        """Finish a cancelled allocation and roll back the verified UUID."""
+        allocation = asyncio.create_task(self._allocate_collection(name))
+        try:
+            return await asyncio.shield(allocation)
+        except asyncio.CancelledError:
+
+            async def undo() -> None:
+                try:
+                    rollback = await allocation
+                    await rollback()
+                except Exception:
+                    logger.exception(
+                        "Could not roll back cancelled allocation of %r",
+                        name,
+                    )
+
+            cleanup = asyncio.create_task(undo())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            raise
+
+    async def _allocate_collection(
+        self,
+        name: str,
     ) -> Callable[[], Awaitable[None]]:
         """Verify ownership and bind rollback to the collection UUID."""
         db = self._db()
