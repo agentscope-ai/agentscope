@@ -15,7 +15,7 @@ import type {
  * and refetches after every mutation, so the UI stays consistent with
  * the server-side state.
  */
-export function useKnowledgeBases() {
+export function useKnowledgeBases(selectedId?: string) {
 	const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseView[]>([]);
 	const [loading, setLoading] = useState(false);
 	const [creating, setCreating] = useState(false);
@@ -41,6 +41,41 @@ export function useKnowledgeBases() {
 	useEffect(() => {
 		refetch();
 	}, [refetch]);
+
+	const selected = knowledgeBases.find((kb) => kb.id === selectedId);
+	const pendingBatch = selected?.reindex_pending ? selected.reindex_id : null;
+	useEffect(() => {
+		if (!selectedId || !pendingBatch) return;
+		const controller = new AbortController();
+		const { signal } = controller;
+		const poll = async () => {
+			try {
+				const result = await knowledgeBaseApi.list({ id: selectedId }, signal);
+				const [view] = result.knowledge_bases;
+				if (signal.aborted) return;
+				if (!view || view.reindex_id !== pendingBatch || !view.reindex_pending) {
+					setKnowledgeBases((current) =>
+						current.flatMap((kb) => {
+							if (kb.id !== selectedId || kb.reindex_id !== pendingBatch || !kb.reindex_pending) {
+								return [kb];
+							}
+							if (!view) return [];
+							return [view.reindex_id === pendingBatch ? { ...kb, reindex_pending: false } : view];
+						}),
+					);
+					return;
+				}
+			} catch {
+				// Dispatch recovery can outlast a transient request failure.
+			}
+			if (!signal.aborted) timer = window.setTimeout(poll, 3000);
+		};
+		let timer = window.setTimeout(poll, 3000);
+		return () => {
+			controller.abort();
+			window.clearTimeout(timer);
+		};
+	}, [selectedId, pendingBatch]);
 
 	/** Create a new knowledge base and refresh the list. */
 	const create = useCallback(

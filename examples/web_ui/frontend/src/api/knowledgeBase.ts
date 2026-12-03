@@ -157,8 +157,11 @@ function uploadDocumentXhr(
  * Client for the `/knowledge_bases` router.
  */
 export const knowledgeBaseApi = {
-	list: (params: ListKnowledgeBasesParams = {}) =>
-		client.get<ListKnowledgeBasesResponse>('/knowledge_bases/', toQuery({ ...params })),
+	list: (params: ListKnowledgeBasesParams = {}, signal?: AbortSignal) =>
+		client.get<ListKnowledgeBasesResponse>('/knowledge_bases/', toQuery({ ...params }), {
+			signal,
+			silent: !!signal,
+		}),
 
 	/**
 	 * Fetch every visible knowledge base across all pages — for views

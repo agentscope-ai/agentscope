@@ -1021,6 +1021,7 @@ export interface KnowledgeBaseView {
 	chunker_config?: ChunkerConfig;
 	editable_chunker_parameters?: Record<string, unknown> | null;
 	reindex_id?: string | null;
+	reindex_pending?: boolean;
 	created_at: string;
 	updated_at: string;
 	/**

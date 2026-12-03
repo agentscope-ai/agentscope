@@ -123,6 +123,10 @@ class KnowledgeBaseView(BaseModel):
         default=None,
         description="Latest chunker-change batch for this knowledge base.",
     )
+    reindex_pending: bool = Field(
+        default=False,
+        description="Whether dispatch of this rebuild batch is unfinished.",
+    )
     created_at: datetime = Field(description="Creation timestamp.")
     updated_at: datetime = Field(description="Last-update timestamp.")
     editable: bool = Field(

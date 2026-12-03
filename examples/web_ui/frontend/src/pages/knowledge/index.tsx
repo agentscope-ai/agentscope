@@ -221,8 +221,8 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, remove, refetch, update } = useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
+	const { knowledgeBases, remove, refetch, update } = useKnowledgeBases(selectedKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
 	const [credentialRefetchTrigger, setCredentialRefetchTrigger] = useState(0);
@@ -373,7 +373,7 @@ export const KnowledgePage = () => {
 			</Sidebar>
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
 				<DetailPanel
-					key={JSON.stringify([selectedKb?.id, selectedKb?.reindex_id])}
+					key={JSON.stringify([selectedKb?.id, selectedKb?.reindex_id, selectedKb?.reindex_pending])}
 					knowledgeBase={selectedKb}
 					onTest={() => setTestOpen(true)}
 					onEdit={selectedKb ? () => setEditTarget(selectedKb) : undefined}

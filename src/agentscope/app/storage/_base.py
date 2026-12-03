@@ -1512,8 +1512,9 @@ class StorageBase(ABC):
         """Compare-and-swap acquisition of the document processing lease.
 
         Only workers supporting fenced rebuilds opt into these leases.
-        Terminal documents (``ready`` / ``error``) cannot be acquired.
-        A retry must first reset them to ``pending``. Otherwise succeeds
+        A redelivery can claim an ordinary failed upload until its first
+        manual retry. Other terminal documents must first be reset to
+        ``pending`` to start another pass. Acquisition succeeds
         only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
         the past relative to ``now``.  On success the record's

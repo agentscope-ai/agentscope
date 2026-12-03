@@ -2740,9 +2740,14 @@ class RedisStorage(StorageBase):
                         and deadline is not None
                         and deadline > now
                     )
+                    needs_manual_retry = record.status == "error" and (
+                        record.data.requires_new_worker
+                        or record.retry_started_at is not None
+                    )
                     if (
                         (record.data.requires_new_worker and not allow_reindex)
-                        or record.status in {"ready", "error"}
+                        or record.status == "ready"
+                        or needs_manual_retry
                         or lease_active
                     ):
                         await pipe.unwatch()

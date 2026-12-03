@@ -308,8 +308,8 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         queued = await self.bus.queue_drain(queue, max_count=10)
         self.assertEqual([item[1] for item in queued], expected)
 
-    async def test_late_delivery_cannot_repeat_a_failed_retry(self) -> None:
-        """Only a new manual retry can reopen a failed retry."""
+    async def test_redelivery_before_and_after_manual_retry(self) -> None:
+        """Redelivery recovers a failed upload until its first manual retry."""
         redis = make_storage()
         self.addAsyncCleanup(redis._client.aclose)
         for store in (self.storage, redis):
@@ -349,7 +349,6 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             message_bus=self.bus,
         )
         consumer = IndexTaskConsumer(message_bus=self.bus, worker=worker)
-        args = ("owner", "kb", "doc")
         queue = MessageBusKeys.index_tasks_queue()
         url = "/knowledge_bases/kb/documents/doc/retry"
 
@@ -370,7 +369,33 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             await self.bus.queue_push(queue, job)
             await consumer._drain_and_dispatch()
             await asyncio.gather(*consumer._inflight)
-            return await self.storage.get_knowledge_document(*args)
+            return await self.storage.get_knowledge_document(
+                job["user_id"],
+                job["knowledge_base_id"],
+                job["document_id"],
+            )
+
+        # Drive an ordinary upload through a failed attempt and redelivery.
+        upload = await self.service.register_document(
+            "owner",
+            "kb",
+            "upload.txt",
+            io.BytesIO(b"upload"),
+            6,
+            "text/plain",
+        )
+        [(_, job)] = await self.bus.queue_drain(queue, max_count=1)
+        embedding.side_effect = RuntimeError("unavailable")
+        failed = await deliver(job)
+        embedding.side_effect = None
+        ready = await deliver(job)
+        self.assertEqual(
+            (failed.id, failed.status, ready.status, ready.data.chunk_count),
+            (upload.id, "error", "ready", 1),
+        )
+        self.assertEqual(await deliver(job), ready)
+        self.assertEqual(embedding.await_count, 2)
+        embedding.reset_mock()
 
         first = await retry()
         embedding.side_effect = RuntimeError("unavailable")

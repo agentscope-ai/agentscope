@@ -2439,6 +2439,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
         now = _to_naive_utc(now) if now is not None else _utcnow()
         deadline = now + lease_ttl
         row = KnowledgeDocumentRow
+        ordinary = row.lease_expires_at.is_distinct_from(RESERVED_DEADLINE)
+        retry_start = row.payload["retry_started_at"].as_string()
 
         async with self._session() as sess:
             result = await sess.execute(
@@ -2448,13 +2450,15 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
-                    KnowledgeDocumentRow.status.notin_(("ready", "error")),
-                    sa.or_(
-                        allow_reindex,
-                        row.lease_expires_at.is_distinct_from(
-                            RESERVED_DEADLINE,
+                    or_(
+                        row.status.notin_(("ready", "error")),
+                        sa.and_(
+                            row.status == "error",
+                            retry_start.is_(None),
+                            ordinary,
                         ),
                     ),
+                    or_(allow_reindex, ordinary),
                     or_(
                         KnowledgeDocumentRow.processing_node.is_(None),
                         KnowledgeDocumentRow.lease_expires_at.is_(None),

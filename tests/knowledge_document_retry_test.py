@@ -197,6 +197,28 @@ class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
                     ),
                 )
 
+    async def test_redelivery_cannot_claim_a_failed_protected_task(
+        self,
+    ) -> None:
+        """Both configured uploads and rebuilds require an explicit retry."""
+        for store in self.stores:
+            for batch in (None, "batch"):
+                with self.subTest(storage=type(store).__name__, batch=batch):
+                    doc = self.doc.model_copy(deep=True)
+                    doc.data.requires_configured_chunker = batch is None
+                    doc.data.reindex_id = batch
+                    await store.upsert_knowledge_document("owner", doc)
+                    self.assertFalse(
+                        await store.acquire_knowledge_document_lease(
+                            "owner",
+                            "kb",
+                            "doc",
+                            "worker",
+                            timedelta(minutes=1),
+                            allow_reindex=True,
+                        ),
+                    )
+
     async def test_only_unleased_error_is_eligible(self) -> None:
         """Retry never steals even an expired or partial lease."""
         for storage in self.stores:
