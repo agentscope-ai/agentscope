@@ -7,9 +7,12 @@ from typing import Any
 import requests
 from pydantic import Field
 
-from ._formatter_base import FormatterBase, file_url_to_path
+from ._formatter_base import (
+    FormatterBase,
+    _parse_tool_call_dict,
+    file_url_to_path,
+)
 from .._logging import logger
-from .._utils._common import _json_loads_with_repair
 from ..message import (
     Msg,
     TextBlock,
@@ -251,9 +254,7 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                             # (from interrupted streaming or context
                             # compression) degrades to {} instead of raising
                             # JSONDecodeError.
-                            "args": _json_loads_with_repair(
-                                block.input or "{}",
-                            ),
+                            "args": _parse_tool_call_dict(block.input),
                         },
                     }
                     # Ordinary IDs may also be valid Base64. Only decode
