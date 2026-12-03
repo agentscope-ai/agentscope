@@ -5,14 +5,21 @@ import asyncio
 import hashlib
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from enum import StrEnum
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, TypeVar
+from weakref import WeakValueDictionary
 
+from ..._logging import logger
 from ..._utils._common import _generate_id
 from ...workspace import WorkspaceBase
 
 if TYPE_CHECKING:
     from ..storage import StorageBase
+
+
+_WorkspaceT = TypeVar("_WorkspaceT", bound=WorkspaceBase)
 
 
 class IsolationPolicy(StrEnum):
@@ -54,6 +61,11 @@ class WorkspaceManagerBase(ABC):
                 Isolation grain for the manager.
         """
         self._isolation: IsolationPolicy = isolation
+        self._held: dict[str, int] = {}
+        self._workspace_locks: WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = WeakValueDictionary()
         self._storage: "StorageBase | None" = None
         # Serialises read-binding-then-mint per (user, agent), so two
         # concurrent first sessions cannot each mint a workspace.
@@ -160,6 +172,74 @@ class WorkspaceManagerBase(ABC):
         """
         return _generate_id()
 
+    @asynccontextmanager
+    async def lease_workspace(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        workspace_id: str | None = None,
+    ) -> AsyncIterator[WorkspaceBase]:
+        """Resolve the binding once and hold it through lookup and use."""
+        key = workspace_id or await self.assign_workspace_id(
+            user_id=user_id,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        self._held[key] = self._held.get(key, 0) + 1
+        try:
+            yield await self.get_workspace(user_id, agent_id, session_id, key)
+        finally:
+            self._held[key] -= 1
+            if not self._held[key]:
+                del self._held[key]
+
+    def _is_held(self, workspace_id: str) -> bool:
+        """Whether a run currently holds this workspace."""
+        return workspace_id in self._held
+
+    def _workspace_lock(self, workspace_id: str) -> asyncio.Lock:
+        """Serialize reattachment with teardown for this ID."""
+        lock = self._workspace_locks.get(workspace_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._workspace_locks[workspace_id] = lock
+        return lock
+
+    async def _sweep_expired(
+        self,
+        cache: dict[str, tuple[_WorkspaceT, float]],
+        cache_lock: asyncio.Lock,
+        cutoff: float,
+        close: Callable[[_WorkspaceT], Awaitable[None]],
+    ) -> None:
+        """Recheck idle candidates and finish closing before reattachment."""
+
+        async def close_if_expired(workspace_id: str) -> None:
+            async with self._workspace_lock(workspace_id):
+                async with cache_lock:
+                    entry = cache.get(workspace_id)
+                    if (
+                        entry is None
+                        or entry[1] >= cutoff
+                        or self._is_held(workspace_id)
+                    ):
+                        return
+                    del cache[workspace_id]
+                await close(entry[0])
+
+        async with cache_lock:
+            expired = [
+                wid
+                for wid, (_, ts) in cache.items()
+                if ts < cutoff and not self._is_held(wid)
+            ]
+        if expired:
+            await asyncio.gather(
+                *(close_if_expired(wid) for wid in expired),
+                return_exceptions=True,
+            )
+
     @abstractmethod
     async def get_workspace(
         self,
@@ -195,6 +275,33 @@ class WorkspaceManagerBase(ABC):
         imply the manager itself is being torn down. Use ``async with`` (or
         :meth:`__aexit__` directly) for full manager shutdown.
         """
+
+    async def _dispose_uninitialized(
+        self,
+        workspace: WorkspaceBase,
+    ) -> None:
+        """Dispose of a workspace whose ``initialize`` never finished.
+
+        Such a workspace never entered the cache, so neither :meth:`close`
+        nor :meth:`close_all` nor a TTL sweeper will ever see it. Called
+        from ``except BaseException`` right before re-raising: cleanup
+        failures are logged and swallowed so the original initialization
+        error keeps propagating.
+
+        Providers whose ``close`` only pauses — OpenSandbox and Daytona —
+        override this to delete newly created remote instances outright.
+
+        Args:
+            workspace (`WorkspaceBase`):
+                The half-started workspace to dispose of.
+        """
+        try:
+            await workspace.close()
+        except Exception:
+            logger.exception(
+                "Failed to dispose uninitialized workspace %s",
+                workspace.workspace_id,
+            )
 
     async def __aenter__(self) -> Self:
         """Enter the manager's lifetime. Default is a no-op."""

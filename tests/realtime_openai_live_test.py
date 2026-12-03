@@ -48,9 +48,11 @@ from agentscope.realtime import (
     ControlFrameType,
     DelegatedResponseEvent,
     DelegationCreatedEvent,
+    ModelDisconnectedError,
     OpenAILiveModel,
     PlayoutPosition,
     SessionClosedEvent,
+    SessionEndedEvent,
     SessionStartedEvent,
     SessionUsageEvent,
     TimelineAudioDeltaEvent,
@@ -74,6 +76,7 @@ class _FakeWebSocket:
 
     def __init__(self) -> None:
         self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self.reading = asyncio.Event()
         self.sent: list[dict] = []
         self.closed = False
 
@@ -81,6 +84,7 @@ class _FakeWebSocket:
         return self
 
     async def __anext__(self) -> str:
+        self.reading.set()
         value = await self.incoming.get()
         if value is None:
             raise StopAsyncIteration
@@ -124,7 +128,6 @@ class _PendingStartupWebSocket(_FakeWebSocket):
         super().__init__()
         self.block_send = block_send
         self.startup_sent = asyncio.Event()
-        self.reading = asyncio.Event()
 
     async def send(self, raw: str) -> None:
         """Record startup without automatically acknowledging it."""
@@ -132,10 +135,6 @@ class _PendingStartupWebSocket(_FakeWebSocket):
         self.startup_sent.set()
         if self.block_send:
             await asyncio.Event().wait()
-
-    async def __anext__(self) -> str:
-        self.reading.set()
-        return await super().__anext__()
 
 
 class _FakeTransport(TransportBase):
@@ -794,6 +793,388 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(model.usage_seconds, 4.5)
         self.assertTrue(ws.closed)
+
+    async def test_cancel_close_releases_websocket_and_reader(self) -> None:
+        """Cancelling close during finalization still aborts the transport."""
+        ws = _FakeWebSocket()
+        close_sent = asyncio.Event()
+        original_send = ws.send
+
+        async def stall_session_close(raw: str) -> None:
+            payload = json.loads(raw)
+            if payload["type"] == "session.close":
+                ws.sent.append(payload)
+                close_sent.set()
+                return
+            await original_send(raw)
+
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "send", stall_session_close),
+        ):
+            await model.connect("Be brief.")
+            reader = model._reader
+            assert reader is not None
+            closing = asyncio.create_task(model.close())
+            await asyncio.wait_for(close_sent.wait(), timeout=1)
+            await asyncio.sleep(0)
+            closing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+
+        self.assertEqual(
+            {
+                "socket_closed": ws.closed,
+                "socket": model._ws,
+                "reader": model._reader,
+                "reader_done": reader.done(),
+                "session_id": model._session_id,
+            },
+            {
+                "socket_closed": True,
+                "socket": None,
+                "reader": None,
+                "reader_done": True,
+                "session_id": "",
+            },
+        )
+
+    async def test_startup_send_failure_ends_event_stream(self) -> None:
+        """Cancelling a reader before its first step still ends events."""
+        ws = _FakeWebSocket()
+        model = _model()
+        failure = OSError("startup send failed")
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "send", AsyncMock(side_effect=failure)),
+        ):
+            with self.assertRaises(OSError) as caught:
+                await model.connect("Brief.")
+        self.assertIs(caught.exception, failure)
+        async with asyncio.timeout(1):
+            events = [event async for event in model.events()]
+        self.assertEqual(
+            events,
+            [SessionEndedEvent(reason="connection_closed")],
+        )
+        self.assertEqual(
+            (ws.closed, model._closed.is_set(), model._queue.empty()),
+            (True, True, True),
+        )
+
+    async def test_cancel_during_socket_close_finishes_cleanup(self) -> None:
+        """Cancellation must wait for the detached socket to close."""
+        ws = _FakeWebSocket()
+        model = _model()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_close() -> None:
+            entered.set()
+            await release.wait()
+            await _FakeWebSocket.close(ws)
+
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", slow_close),
+        ):
+            await model.connect("Brief.")
+            reader = model._reader
+            assert reader is not None
+            closing = asyncio.create_task(model.close())
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            closing.cancel()
+            await asyncio.sleep(0)
+            closing.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+        self.assertEqual(
+            (ws.closed, reader.done(), model._ws, model._session_id),
+            (True, True, None, ""),
+        )
+
+    async def test_close_aborts_pending_handshake(self) -> None:
+        """Even a handshake completing during cancellation cannot start."""
+        ws = _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def handshake(
+            *_args: object,
+            **_kwargs: object,
+        ) -> _FakeWebSocket:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                return ws
+            return ws
+
+        with patch("websockets.connect", handshake):
+            connecting = asyncio.create_task(model.connect("Brief."))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await model.close()
+            release.set()
+            with self.assertRaises(ModelDisconnectedError):
+                await connecting
+        self.assertEqual(
+            (ws.closed, ws.sent, model._ws, model._reader, model._started),
+            (True, [], None, None, None),
+        )
+
+    async def test_late_startup_during_close_is_discarded(self) -> None:
+        """A retired reader must not publish a late startup event."""
+        ws = _PendingStartupWebSocket(False)
+        model = _model()
+
+        async def late_start() -> None:
+            ws.incoming.put_nowait(
+                '{"type":"session.started","session":{"id":"late"}}',
+            )
+            await asyncio.sleep(0)
+            await _FakeWebSocket.close(ws)
+
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", late_start),
+        ):
+            connecting = asyncio.create_task(model.connect("Brief."))
+            await asyncio.wait_for(ws.reading.wait(), timeout=1)
+            await model.close()
+            with self.assertRaises(asyncio.CancelledError):
+                await connecting
+        self.assertEqual(
+            (model._session_id, [event async for event in model.events()]),
+            ("", []),
+        )
+
+    async def test_close_propagates_transport_error_after_cleanup(
+        self,
+    ) -> None:
+        """An explicit close reports the original transport failure."""
+        ws = _FakeWebSocket()
+        model = _model()
+        failure = OSError("socket close failed")
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", AsyncMock(side_effect=failure)),
+        ):
+            await model.connect("Brief.")
+            reader = model._reader
+            assert reader is not None
+            with self.assertRaises(OSError) as caught:
+                await model.close()
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(
+                (reader.done(), model._reader, model._ws, model._session_id),
+                (True, None, None, ""),
+            )
+            await model.close()
+
+    async def test_close_failure_preserves_cancellation(self) -> None:
+        """A transport error during cleanup must not mask cancellation."""
+        ws = _FakeWebSocket()
+        model = _model()
+        with patch("websockets.connect", AsyncMock(return_value=ws)):
+            await model.connect("Brief.")
+        reader = model._reader
+        assert reader is not None
+        with patch.object(ws, "close", AsyncMock(side_effect=OSError)):
+            async with model._send_lock:
+                closing = asyncio.create_task(model.close())
+                await asyncio.sleep(0)
+                closing.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
+        self.assertEqual(
+            (reader.done(), model._reader, model._ws, model._session_id),
+            (True, None, None, ""),
+        )
+
+    async def test_abort_preserves_startup_error_when_ws_close_fails(
+        self,
+    ) -> None:
+        """A ws.close() error does not leak reader or mask startup errors."""
+        ws = _PendingStartupWebSocket(False)
+        model = _model()
+        self.addAsyncCleanup(model.close)
+
+        async def broken_close() -> None:
+            raise OSError("socket already broken")
+
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "close", broken_close),
+        ):
+            connection = asyncio.create_task(model.connect("Brief."))
+            await asyncio.wait_for(ws.reading.wait(), timeout=1)
+            reader = model._reader
+            assert reader is not None
+            ws.incoming.put_nowait(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {"message": "Startup rejected"},
+                    },
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "Startup rejected"):
+                await connection
+
+        self.assertEqual(
+            {
+                "socket": model._ws,
+                "reader": model._reader,
+                "reader_done": reader.done(),
+                "session_id": model._session_id,
+            },
+            {
+                "socket": None,
+                "reader": None,
+                "reader_done": True,
+                "session_id": "",
+            },
+        )
+
+    async def test_send_after_close_while_waiting_on_lock_raises_disconnected(
+        self,
+    ) -> None:
+        """Closing while a send waits on the lock raises disconnected error."""
+        ws = _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        with patch("websockets.connect", AsyncMock(return_value=ws)):
+            await model.connect("Be brief.")
+            await model._send_lock.acquire()
+            try:
+                pending = asyncio.create_task(
+                    model._send({"type": "session.input_audio.append"}),
+                )
+                await asyncio.sleep(0)
+                await model._abort()
+            finally:
+                model._send_lock.release()
+            with self.assertRaises(ModelDisconnectedError):
+                await pending
+
+    async def test_reconnect_waits_for_previous_reader(self) -> None:
+        """A slow transport close must finish before the next startup."""
+        old, new = _FakeWebSocket(), _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        closing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_close() -> None:
+            closing.set()
+            await release.wait()
+            await _FakeWebSocket.close(old)
+
+        with (
+            patch("websockets.connect", AsyncMock(side_effect=[old, new])),
+            patch.object(old, "close", slow_close),
+        ):
+            await model.connect("First.")
+            reader = model._reader
+            assert reader is not None
+            shutdown = asyncio.create_task(model.close())
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            reconnect = asyncio.create_task(model.connect("Second."))
+            try:
+                await asyncio.sleep(0)
+                sent_during_close = list(new.sent)
+            finally:
+                release.set()
+                await asyncio.wait_for(
+                    asyncio.gather(shutdown, reconnect),
+                    timeout=1,
+                )
+
+        self.assertEqual(
+            (sent_during_close, reader.done(), model._closed.is_set()),
+            ([], True, False),
+        )
+        self.assertEqual(
+            await asyncio.wait_for(anext(model.events()), timeout=1),
+            SessionStartedEvent(session_id="live_1"),
+        )
+
+    async def test_queued_commands_cannot_cross_sessions(self) -> None:
+        """Reject commands from the old session and the disconnected gap."""
+        old, new = _FakeWebSocket(), _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        with patch("websockets.connect", AsyncMock(side_effect=[old, new])):
+            await model.connect("First.")
+            async with model._send_lock:
+                queued = asyncio.create_task(model.push_audio(bytes(2)))
+                await asyncio.sleep(0)
+                await model._abort()
+                late = asyncio.create_task(
+                    model.send_delegation_result("old", "Old result."),
+                )
+                await asyncio.sleep(0)
+                disconnected = late.done()
+                reconnect = asyncio.create_task(model.connect("Second."))
+                await asyncio.wait_for(new.reading.wait(), timeout=1)
+
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    queued,
+                    late,
+                    reconnect,
+                    return_exceptions=True,
+                ),
+                timeout=1,
+            )
+        self.assertEqual(
+            (
+                disconnected,
+                [type(result) for result in results],
+                [frame["type"] for frame in new.sent],
+            ),
+            (
+                True,
+                [ModelDisconnectedError, ModelDisconnectedError, type(None)],
+                ["session.start"],
+            ),
+        )
+
+    async def test_split_result_stays_on_original_socket(self) -> None:
+        """A reconnect during the first chunk must not receive the rest."""
+        old, new = _FakeWebSocket(), _FakeWebSocket()
+        model = _model()
+        self.addAsyncCleanup(model.close)
+        sent = asyncio.Event()
+        release = asyncio.Event()
+
+        async def held_send(raw: str) -> None:
+            await _FakeWebSocket.send(old, raw)
+            sent.set()
+            await release.wait()
+
+        with patch("websockets.connect", AsyncMock(side_effect=[old, new])):
+            await model.connect("First.")
+            with patch.object(old, "send", held_send):
+                sending = asyncio.create_task(
+                    model.send_delegation_result("old", "x" * 500),
+                )
+                await asyncio.wait_for(sent.wait(), timeout=1)
+                await model._abort()
+                reconnect = asyncio.create_task(model.connect("Second."))
+                await asyncio.wait_for(new.reading.wait(), timeout=1)
+                release.set()
+                await asyncio.wait_for(reconnect, timeout=1)
+                with self.assertRaises(ModelDisconnectedError):
+                    await sending
+
+        self.assertEqual(
+            [frame["type"] for frame in new.sent],
+            ["session.start"],
+        )
 
 
 class RealtimeAgentLiveTest(unittest.IsolatedAsyncioTestCase):
