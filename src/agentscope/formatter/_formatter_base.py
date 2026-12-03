@@ -13,6 +13,8 @@ from urllib.request import url2pathname
 import requests
 from pydantic import BaseModel, Field
 
+from .._utils._common import _json_loads_with_repair
+from ..exception import ToolJSONDecodeError
 from ..message import (
     Msg,
     DataBlock,
@@ -42,6 +44,14 @@ def _normalize_media_type(media_type: str) -> str:
     """Lowercase the MIME type and subtype, preserving parameter values."""
     mime, separator, parameters = media_type.partition(";")
     return mime.lower() + separator + parameters
+
+
+def _parse_tool_call_dict(raw_input: str | None) -> dict[str, Any]:
+    """Parse tool-call JSON into a dict, degrading unrepairable input to {}."""
+    try:
+        return _json_loads_with_repair(raw_input or "{}")
+    except ToolJSONDecodeError:
+        return {}
 
 
 def _media_type_extension(media_type: str) -> str:

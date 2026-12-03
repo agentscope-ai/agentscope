@@ -1,0 +1,244 @@
+# -*- coding: utf-8 -*-
+"""Round-trip upstream tool names through the sandbox gateway routes."""
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+import mcp.types
+from fastapi.routing import APIRoute
+
+from agentscope.mcp import HttpMCPConfig, MCPClient
+from agentscope.message import ToolResultState
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionEngine,
+    PermissionMode,
+    PermissionRule,
+)
+from agentscope.tool import MCPTool, Toolkit
+from agentscope.workspace._gateway_client import GatewayMCPTool
+from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
+    _build_app,
+    _State,
+)
+
+
+class GatewayDispatchTest(IsolatedAsyncioTestCase):
+    """Check the name and arguments received by the upstream SDK."""
+
+    async def test_older_gateway_does_not_retry_unsafe_name(self) -> None:
+        """A gateway without JSON dispatch must never fall back to a URL."""
+        request = AsyncMock(return_value=(405, b"Method Not Allowed"))
+        tool = GatewayMCPTool(
+            "files",
+            mcp.types.Tool(name="read?file", inputSchema={}),
+            gateway=Mock(exec_request=request),
+        )
+        result = await tool()
+        self.assertEqual(result.state, ToolResultState.ERROR)
+        for step in ("_mcp_gateway_app.py", "restart", "image", "recreate"):
+            self.assertIn(step, result.content[0].text)
+        request.assert_awaited_once_with(
+            "POST",
+            "/mcps/files/tools",
+            params={"agent_id": "", "session_id": ""},
+            body={"tool": "read?file", "arguments": {}},
+        )
+
+    async def test_legacy_path_round_trip(self) -> None:
+        """Path-safe punctuation must work on a pre-JSON gateway."""
+        await self._assert_round_trip(
+            ["search+filters", "read.file", "v2:read@!$&'()*,;=~"],
+            legacy=True,
+        )
+
+    async def test_raw_names_round_trip(self) -> None:
+        """URL delimiters must never select a different registered tool."""
+        names = [
+            "read",
+            "read.file",
+            "read:file",
+            "readxfile",
+            "a" * 52,
+            "a" * 53,
+            "folder/read",
+            "read?file",
+            "read#file",
+            "folder%2Fread",
+            ".",
+            "..",
+        ]
+        await self._assert_round_trip(names)
+
+    async def _assert_round_trip(
+        self,
+        names: list[str],
+        legacy: bool = False,
+    ) -> None:
+        tools = [
+            mcp.types.Tool(name=n, description=n, inputSchema={})
+            for n in names
+        ]
+        sdk = AsyncMock()
+        sdk.list_tools.return_value = mcp.types.ListToolsResult(tools=tools)
+        sdk.call_tool.return_value = mcp.types.CallToolResult(
+            content=[mcp.types.TextContent(type="text", text="ok")],
+        )
+        transport = AsyncMock()
+        transport.__aenter__.return_value = sdk
+        self.enterContext(
+            patch.object(MCPClient, "_get_client_gen", return_value=transport),
+        )
+        state = _State()
+        state.clients[("agent", "session")] = {
+            "files": MCPClient(
+                name="files",
+                is_stateful=False,
+                mcp_config=HttpMCPConfig(url="https://example.com/mcp"),
+            ),
+        }
+        app = _build_app(state)
+        if legacy:
+            # Older gateways only expose GET on the tools collection.
+            route = next(
+                r
+                for r in app.routes
+                if isinstance(r, APIRoute)
+                and r.path == "/mcps/{name}/tools"
+                and "POST" in r.methods
+            )
+            app.router.routes.remove(route)
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://gateway",
+            ),
+        )
+
+        async def relay(
+            method: str,
+            path: str,
+            *,
+            params: dict[str, str],
+            body: dict[str, object],
+        ) -> tuple[int, bytes]:
+            response = await http.request(
+                method,
+                path,
+                params=params,
+                json=body,
+            )
+            return response.status_code, response.content
+
+        gateway = Mock(exec_request=relay)
+
+        def catalog(raw_tools: list[mcp.types.Tool]) -> Toolkit:
+            return Toolkit(
+                tools=[
+                    GatewayMCPTool(
+                        "files",
+                        raw,
+                        gateway=gateway,
+                        agent_id="agent",
+                        session_id="session",
+                    )
+                    for raw in raw_tools
+                ],
+            )
+
+        schemas = await catalog(tools).get_tool_schemas()
+        aliases = {
+            s["function"]["description"]: s["function"]["name"]
+            for s in schemas
+        }
+        self.assertEqual(set(aliases), set(names))
+        self.assertEqual(len(set(aliases.values())), len(names))
+        for literal in ("readxfile", "a" * 52):
+            if literal in aliases:
+                self.assertEqual(aliases[literal], f"mcp__files__{literal}")
+
+        # Resolve the advertised aliases after reversing registration order.
+        toolkit = catalog(tools[::-1])
+        arguments = {"tool": "read", "path": "a/b?c#d"}
+        for raw in tools:
+            with self.subTest(name=raw.name):
+                alias = aliases[raw.name]
+                self.assertRegex(alias, r"^[a-zA-Z0-9_-]{1,64}$")
+                single = await catalog([raw]).get_tool_schemas()
+                self.assertEqual(single[0]["function"]["name"], alias)
+                sdk.call_tool.reset_mock()
+                tool = await toolkit.check_tool_available(alias, [])
+                result = await tool(**arguments)
+                self.assertEqual(result.content[0].text, "ok")
+                calls = [
+                    (call.args, call.kwargs["arguments"])
+                    for call in sdk.call_tool.await_args_list
+                ]
+                self.assertEqual(calls, [((raw.name,), arguments)])
+
+    def test_oversized_server_names(self) -> None:
+        """Include the whole server identity even when its label is cut."""
+        raw = mcp.types.Tool(name="list", inputSchema={})
+        names = [
+            GatewayMCPTool("s" * 64 + tail, raw, gateway=Mock()).name
+            for tail in ("a", "b")
+        ]
+        self.assertNotEqual(*names)
+        for name in names:
+            self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+class GatewayPermissionTest(IsolatedAsyncioTestCase):
+    """Check permission rules after gateway tools receive aliases."""
+
+    async def test_gateway_legacy_permission_rules(self) -> None:
+        """Old restrictions outrank new grants, even in BYPASS."""
+        raw = mcp.types.Tool(name="read.file", inputSchema={})
+        tool = GatewayMCPTool("files", raw, gateway=Mock())
+        old = "mcp__files__read.file"
+        allow = PermissionBehavior.ALLOW
+        ask = PermissionBehavior.ASK
+        deny = PermissionBehavior.DENY
+        context = PermissionContext()
+        engine = PermissionEngine(context)
+        for name, behavior, expected in (
+            (old, allow, ask),
+            (tool.name, allow, allow),
+            (old, ask, ask),
+            (old, deny, deny),
+        ):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name=name,
+                    rule_content=None,
+                    source="userSettings",
+                    behavior=behavior,
+                ),
+            )
+            if behavior != allow:
+                context.mode = PermissionMode.BYPASS
+            with self.subTest(name=name, behavior=behavior):
+                decision = await engine.check_permission(tool, {})
+                self.assertEqual(decision.behavior, expected)
+
+    async def test_local_deny_survives_gateway_naming_change(self) -> None:
+        """An existing local denial must still take precedence in BYPASS."""
+        raw = mcp.types.Tool(name="read.file", inputSchema={})
+        tool = MCPTool("files", raw, session=Mock())
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.BYPASS),
+        )
+        engine.add_rule(
+            PermissionRule(
+                tool_name="mcp__files__readxfile",
+                rule_content=None,
+                source="userSettings",
+                behavior=PermissionBehavior.DENY,
+            ),
+        )
+        decision = await engine.check_permission(tool, {})
+        self.assertEqual(
+            (tool.name, decision.behavior),
+            ("mcp__files__readxfile", PermissionBehavior.DENY),
+        )

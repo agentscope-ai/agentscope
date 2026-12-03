@@ -4,6 +4,7 @@ import asyncio
 from asyncio import Queue
 from typing import Any, AsyncGenerator
 
+import anyio
 from pydantic import BaseModel, ConfigDict
 
 from .._logging import logger
@@ -359,6 +360,22 @@ class TeamPipeline:
                 await queue.put(sentinel)
 
         gather_task = asyncio.create_task(run_all())
+
+        async def stop_assignments() -> asyncio.CancelledError | None:
+            """Cancel the round once and drain it before returning."""
+            if not gather_task.done():
+                gather_task.cancel()
+            completion = asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = None
+            with anyio.CancelScope() as scope:
+                while not completion.done():
+                    try:
+                        await asyncio.shield(completion)
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                        scope.shield = True
+            return cancellation
+
         try:
             while (evt := await queue.get()) is not sentinel:
                 yield evt
@@ -366,8 +383,7 @@ class TeamPipeline:
         except asyncio.CancelledError:
             # The members close themselves as interrupted in their own tasks,
             # stream what they produced before passing the cancellation on
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            await stop_assignments()
             while not queue.empty():
                 if (evt := queue.get_nowait()) is not sentinel:
                     yield evt
@@ -391,8 +407,9 @@ class TeamPipeline:
                 )
             raise
         finally:
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = await stop_assignments()
+            if cancellation is not None:
+                raise cancellation
         # Results land in the leader's context in the order it called
         order = {_.id: i for i, _ in enumerate(tool_calls)}
         results.extend(sorted(round_results, key=lambda _: order[_.id]))

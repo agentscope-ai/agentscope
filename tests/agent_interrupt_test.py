@@ -12,6 +12,7 @@
   loop.
 """
 import asyncio
+import json
 from contextlib import suppress
 from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -329,6 +330,53 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             ),
         )
         return agent, model
+
+    async def test_interrupted_partial_tool_input_is_repaired(self) -> None:
+        """Partially streamed tool arguments remain valid in history."""
+        agent, model = self._make_agent([])
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="tc-partial",
+                                name="write",
+                                input=(
+                                    '{"file_path": "/tmp/test.py", '
+                                    '"content": "unfinished'
+                                ),
+                            ),
+                        ],
+                        is_last=False,
+                    ),
+                    asyncio.CancelledError(),
+                ],
+            ],
+        )
+
+        events = []
+        async for event in agent.reply_stream(
+            UserMsg(name="user", content="Write a file"),
+        ):
+            events.append(event)
+
+        _assert_interrupted_end(
+            self,
+            events,
+            reply_id=agent.state.reply_id,
+            session_id=agent.state.session_id,
+        )
+        tool_call = agent.state.context[-1].content[0]
+        self.assertIsInstance(tool_call, ToolCallBlock)
+        assert isinstance(tool_call, ToolCallBlock)
+        self.assertDictEqual(
+            json.loads(tool_call.input),
+            {
+                "file_path": "/tmp/test.py",
+                "content": "unfinished",
+            },
+        )
 
     async def test_cancel_before_toolkit_entry(self) -> None:
         """A concurrent call cancelled in acting middleware is not re-run."""

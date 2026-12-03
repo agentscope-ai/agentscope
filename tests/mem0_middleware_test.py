@@ -974,6 +974,25 @@ class TestAgentControlMode(IsolatedAsyncioTestCase):
         self.assertNotIn("infer", fake.add_calls[0])
         self.assertFalse(fake.add_calls[1]["infer"])
 
+    async def test_add_memory_returns_pending_platform_event(self) -> None:
+        """A pending extraction must not trigger a second, raw write."""
+        fake = _FakeAsyncMem0Client()
+        fake.add = AsyncMock(
+            return_value={"event_id": "evt-123", "status": "PENDING"},
+        )
+        mw = Mem0Middleware(client=fake, user_id="alice", mode="agent_control")
+        tools = await mw.list_tools()
+        add_tool = next(t for t in tools if t.name == "add_memory")
+        result = await add_tool(
+            thinking="a preference",
+            content=["Likes tea."],
+        )
+
+        fake.add.assert_awaited_once()
+        self.assertNotIn("infer", fake.add.await_args.kwargs)
+        self.assertIn("queued", _chunk_text(result).lower())
+        self.assertIn("evt-123", _chunk_text(result))
+
     async def test_add_memory_does_not_persist_thinking(self) -> None:
         """``thinking`` is the agent's rationale — it appears in the
         tool's return text (auditable in the transcript) but is NOT

@@ -9,11 +9,11 @@ from pydantic import Field
 from ._formatter_base import (
     FormatterBase,
     _download_as_base64,
+    _parse_tool_call_dict,
     _read_local_file_as_base64,
     file_url_to_path,
 )
 from .._logging import logger
-from .._utils._common import _json_loads_with_repair
 from ..message import (
     Msg,
     TextBlock,
@@ -179,9 +179,7 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                             # truncated input (from interrupted streaming or
                             # context compression) degrades to {} instead of
                             # raising JSONDecodeError.
-                            "input": _json_loads_with_repair(
-                                block.input or "{}",
-                            ),
+                            "input": _parse_tool_call_dict(block.input),
                         },
                     )
 
