@@ -58,13 +58,7 @@ def _filename_extension(filename: str) -> str:
     return f".{suffix}".lower() if dot and suffix else ""
 
 
-# Filename extensions whose media type the platform MIME table may not
-# know.  ``mimetypes.guess_type`` returns ``(None, None)`` for several of
-# these on Windows, so an upload labelled ``application/octet-stream``
-# would otherwise fall through to the single-parser extension fallback —
-# which cannot match ``TextParser``, because it declares many media types.
-# Keys are the extensions each parser advertises; values are the one type
-# the parser registers for that format.
+# Text formats that may be missing from the system MIME table.
 _EXTENSION_MEDIA_TYPES: dict[str, str] = {
     ".md": "text/markdown",
     ".markdown": "text/markdown",
@@ -442,31 +436,29 @@ class IndexWorker:
             if parser is not None:
                 media_type = guessed_type
             else:
-                # Platform MIME tables may lack Office formats and several
-                # text extensions. Only infer a type from declarations when
-                # it is unambiguous, or from a known single-type extension.
+                # Prefer a unique parser declaration. Leave ties unresolved.
                 extension = _filename_extension(data.filename)
-                declared_type = _EXTENSION_MEDIA_TYPES.get(extension)
                 registry = self._parsers_by_media_type
-                if declared_type in registry:
-                    media_type, parser = declared_type, registry[declared_type]
-                else:
-                    matches = []
-                    for known, candidate in registry.items():
-                        extensions = getattr(
-                            candidate,
-                            "supported_extensions",
-                            None,
-                        )
-                        if (
-                            extension
-                            and extensions
-                            and extension in extensions()
-                            and candidate.supported_media_types == [known]
-                        ):
-                            matches.append((known, candidate))
-                    if len(matches) == 1:
-                        media_type, parser = matches[0]
+                matches = []
+                for known, candidate in registry.items():
+                    extensions = getattr(
+                        candidate,
+                        "supported_extensions",
+                        None,
+                    )
+                    if (
+                        extension
+                        and extensions
+                        and extension in extensions()
+                        and candidate.supported_media_types == [known]
+                    ):
+                        matches.append((known, candidate))
+                if len(matches) == 1:
+                    media_type, parser = matches[0]
+                elif not matches:
+                    mapped_type = _EXTENSION_MEDIA_TYPES.get(extension)
+                    if mapped_type is not None and mapped_type in registry:
+                        media_type, parser = mapped_type, registry[mapped_type]
         if not media_type:
             raise ValueError(
                 f"Cannot determine media type for {data.filename!r}.",
