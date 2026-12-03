@@ -9,8 +9,10 @@ Installing is user-level for both kinds — nothing here touches a
 workspace. See ``_mcp.py`` / ``_skill.py`` for the libraries it writes.
 """
 from typing import TypeVar
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import RedirectResponse
 
 from ..deps import (
     get_current_user_id,
@@ -184,17 +186,38 @@ async def install_mcp(
     return MCPView.from_record(record)
 
 
+@hub_router.post(
+    "/mcp/{hub_id}/cards/{card_id:path}/install/",
+    include_in_schema=False,
+)
+async def _redirect_mcp_trailing_slash(request: Request) -> RedirectResponse:
+    """Restore the slash redirect masked by the catch-all detail route."""
+    raw_path = request.scope.get("raw_path")
+    path = raw_path.decode() if raw_path else quote(request.scope["path"])
+    if not path.endswith("/"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    query = request.scope["query_string"].decode()
+    target = path.rstrip("/")
+    return RedirectResponse(f"{target}?{query}" if query else target)
+
+
 # Keep this catch-all path route after the more specific ``/install``
 # route, so adding more card actions cannot shadow it.
-@hub_router.get("/mcp/{hub_id}/cards/{card_id:path}")
+@hub_router.get("/mcp/{hub_id}/cards/{card_id:path}", response_model=MCPCard)
 async def get_mcp_card(
     hub_id: str,
     card_id: str,
+    request: Request,
     *,
     user_id: str = Depends(get_current_user_id),
     hubs: dict[str, MCPHubBase] = Depends(get_mcp_hubs),
-) -> MCPCard:
+) -> MCPCard | RedirectResponse:
     """Return one MCP card, including the inputs the user must fill."""
+    raw_path = request.scope.get("raw_path")
+    if (not card_id or card_id.endswith("/")) and (
+        not raw_path or raw_path.endswith(b"/")
+    ):
+        return await _redirect_mcp_trailing_slash(request)
     hub = _pick_hub(hubs, hub_id)
     try:
         return await hub.get_mcp(user_id, card_id)

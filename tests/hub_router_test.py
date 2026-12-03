@@ -368,6 +368,47 @@ class HubRouterTest(IsolatedAsyncioTestCase):
         self.assertEqual(installed.status_code, 201)
         self.assertEqual(installed.json()["name"], "context7")
 
+    def test_mcp_trailing_slash_redirects(self) -> None:
+        """Redirect literal trailing slashes without losing URL or body."""
+        base = "/hub/mcp/fake/cards"
+        scoped = "io.github.upstash%2Fcontext7"
+        for method, suffix, expected in (
+            ("GET", "", 200),
+            ("GET", "/tagged", 200),
+            ("GET", f"/{scoped}", 200),
+            ("POST", "/tagged/install", 201),
+            ("POST", f"/{scoped}/install", 201),
+        ):
+            with self.subTest(method=method, suffix=suffix):
+                response = self._client.request(
+                    method,
+                    f"{base}{suffix}/?q=tagged",
+                    headers=HEADERS,
+                    json={} if method == "POST" else None,
+                )
+                self.assertEqual(
+                    [item.status_code for item in response.history],
+                    [307],
+                )
+                self.assertEqual(response.status_code, expected)
+                self.assertEqual(
+                    response.request.url.raw_path.decode(),
+                    f"{base}{suffix}?q=tagged",
+                )
+
+    def test_encoded_final_slash_belongs_to_mcp_id(self) -> None:
+        """Do not resolve the unknown ID 'tagged/' to 'tagged'."""
+        response = self._client.get(
+            "/hub/mcp/fake/cards/tagged%2F",
+            headers=HEADERS,
+        )
+        self.assertEqual(response.history, [])
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.json(),
+            {"detail": "Hub 'fake' has no MCP 'tagged/'."},
+        )
+
     # ── install: MCP ──────────────────────────────────────────────
 
     def _install_mcp(self, card_id: str, **body: Any) -> Any:
