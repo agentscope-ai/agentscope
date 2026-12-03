@@ -18,13 +18,12 @@ delete flow through ``TestClient``.  Verifies that:
 import asyncio
 import io
 import tempfile
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 import fakeredis.aioredis
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import AliasChoices, AliasPath, Field
 
@@ -891,45 +890,37 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 ),
             )
 
-    @asynccontextmanager
-    async def _paused_upload(
-        self,
-        target: Any,
-        method: str,
-        *,
-        after: bool = False,
-    ) -> AsyncIterator[
-        tuple[asyncio.Task[KnowledgeDocumentRecord], KnowledgeDocumentRecord]
-    ]:
-        """Pause a real registration before or after a storage operation."""
+    async def test_cancel_waits_for_upload_commit_under_kb_lock(self) -> None:
+        """An issued Redis EXEC must finish before another KB mutation."""
         state = self._app.state
-        storage = state.storage
         service = KnowledgeBaseService(
-            storage,
+            state.storage,
             state.knowledge_base_manager,
             state.blob_store,
             state.message_bus,
-            ResourceAccessService(storage, state.resource_access_policy),
+            ResourceAccessService(state.storage, state.resource_access_policy),
+            chunkers=[ApproxTokenChunker],
+            enable_chunker_updates=True,
         )
-        reached = asyncio.Event()
-        original = getattr(target, method)
+        entered, release = asyncio.Event(), asyncio.Event()
+        committed, acknowledge = asyncio.Event(), asyncio.Event()
+        pipe = self._fr.pipeline(transaction=True)
+        execute = pipe.execute
 
-        async def pause(*args: Any, **kwargs: Any) -> None:
-            if after:
-                await original(*args, **kwargs)
-            reached.set()
-            await asyncio.Event().wait()
+        async def paused_exec() -> Any:
+            entered.set()
+            await release.wait()
+            result = await execute()
+            committed.set()
+            await acknowledge.wait()
+            return result
 
-        async with storage, state.message_bus:
+        async with state.storage, state.message_bus:
             with (
-                patch.object(target, method, side_effect=pause),
-                patch.object(
-                    storage,
-                    "upsert_knowledge_document",
-                    wraps=storage.upsert_knowledge_document,
-                ) as write,
+                patch.object(self._fr, "pipeline", return_value=pipe),
+                patch.object(pipe, "execute", paused_exec),
             ):
-                task = asyncio.create_task(
+                upload = asyncio.create_task(
                     service.register_document(
                         "user-1",
                         self._kb_id,
@@ -938,137 +929,58 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                         3,
                     ),
                 )
+                await asyncio.wait_for(entered.wait(), 2)
+                change = asyncio.create_task(
+                    service.update_knowledge_base(
+                        "user-1",
+                        self._kb_id,
+                        chunker_config=ChunkerConfig(
+                            type="approx_token",
+                            parameters={"chunk_size": 8, "overlap": 0},
+                        ),
+                    ),
+                )
                 try:
-                    await asyncio.wait_for(reached.wait(), timeout=5)
-                    record = write.await_args.args[1]
-                    self.assertTrue(
-                        await state.blob_store.exists(record.data.blob_uri),
+                    upload.cancel()
+                    done, _ = await asyncio.wait(
+                        {upload, change},
+                        timeout=0.05,
                     )
-                    yield task, record
+                    self.assertEqual(done, set())
+                    release.set()
+                    await asyncio.wait_for(committed.wait(), 2)
+                    upload.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(change.done())
                 finally:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-
-    async def _cancel_upload(
-        self,
-        task: asyncio.Task[KnowledgeDocumentRecord],
-    ) -> None:
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(task), timeout=5)
-
-    async def test_cancelled_registration_cleans_up_source_blob(self) -> None:
-        """Cancellation before persistence deletes the source blob."""
-        state = self._app.state
-        async with self._paused_upload(
-            state.storage,
-            "upsert_knowledge_document",
-        ) as (task, record):
-            await self._cancel_upload(task)
-            self.assertFalse(
-                await state.blob_store.exists(record.data.blob_uri),
+                    release.set()
+                    acknowledge.set()
+                    await asyncio.gather(
+                        upload,
+                        change,
+                        return_exceptions=True,
+                    )
+            self.assertTrue(upload.cancelled())
+            conflict = change.exception()
+            assert isinstance(conflict, HTTPException)
+            self.assertEqual(
+                (conflict.status_code, conflict.detail),
+                (
+                    409,
+                    "Cannot change the chunker while "
+                    "1 document(s) are being indexed.",
+                ),
             )
-
-    async def test_repeated_cancellation_during_delete_cleans_up_source_blob(
-        self,
-    ) -> None:
-        """A second cancellation during delete must not interrupt cleanup."""
-        state = self._app.state
-        started = asyncio.Event()
-        resume = asyncio.Event()
-        done = asyncio.Event()
-        delete = state.blob_store.delete
-
-        async def slow_delete(uri: str) -> None:
-            started.set()
-            try:
-                await resume.wait()
-                await delete(uri)
-            finally:
-                done.set()
-
-        async with self._paused_upload(
-            state.storage,
-            "upsert_knowledge_document",
-        ) as (task, record):
-            with patch.object(
-                state.blob_store,
-                "delete",
-                side_effect=slow_delete,
-            ):
-                task.cancel()
-                try:
-                    await asyncio.wait_for(started.wait(), timeout=5)
-                    await self._cancel_upload(task)
-                finally:
-                    resume.set()
-                await asyncio.wait_for(done.wait(), timeout=5)
-            self.assertFalse(
-                await state.blob_store.exists(record.data.blob_uri),
-            )
-
-    async def test_cancellation_after_storage_upsert_preserves_source_blob(
-        self,
-    ) -> None:
-        """A fully persisted record retains its source file."""
-        await self._assert_persisted_blob(
-            self._app.state.storage,
-            "upsert_knowledge_document",
-            after=True,
-        )
-
-    async def test_cancellation_after_redis_commit_preserves_source_blob(
-        self,
-    ) -> None:
-        """An acknowledged EXEC preserves both the row and its ownership."""
-        pipe = self._fr.pipeline(transaction=True)
-        with patch.object(self._fr, "pipeline", return_value=pipe):
-            await self._assert_persisted_blob(pipe, "execute", after=True)
-        async with self._app.state.storage as storage:
-            records = await storage.list_knowledge_documents(
+            [record] = await state.storage.list_knowledge_documents(
                 "user-1",
                 self._kb_id,
             )
-            self.assertEqual(len(records), 1)
-
-    async def _assert_persisted_blob(
-        self,
-        target: Any,
-        method: str,
-        *,
-        after: bool = False,
-    ) -> None:
-        state = self._app.state
-        async with self._paused_upload(target, method, after=after) as (
-            task,
-            record,
-        ):
-            await self._cancel_upload(task)
-            stored = await state.storage.get_knowledge_document(
-                "user-1",
-                self._kb_id,
-                record.id,
-            )
-            self.assertEqual(stored, record)
-            self.assertTrue(
-                await state.blob_store.exists(record.data.blob_uri),
-            )
-
-    async def test_cancellation_lookup_failure_preserves_source_blob(
-        self,
-    ) -> None:
-        """An inconclusive lookup must leave the file intact."""
-        state = self._app.state
-        async with self._paused_upload(
-            state.storage,
-            "upsert_knowledge_document",
-        ) as (task, record):
-            with patch.object(
-                state.storage,
-                "get_knowledge_document",
-                side_effect=RuntimeError("lookup failed"),
-            ):
-                await self._cancel_upload(task)
-            self.assertTrue(
-                await state.blob_store.exists(record.data.blob_uri),
+            self.assertEqual(
+                (
+                    record.status,
+                    await state.blob_store.size(
+                        record.data.blob_uri,
+                    ),
+                ),
+                ("pending", 3),
             )

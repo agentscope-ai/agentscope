@@ -670,6 +670,7 @@ class KnowledgeBaseService:
             owner_id,
             knowledge_base_id,
         )
+        await self._check_vector_writes(owner_id, knowledge_base_id, documents)
         blob_uris = [doc.data.blob_uri for doc in documents]
         try:
             deleted = await self._manager.delete_hosted_knowledge_base(
@@ -708,6 +709,20 @@ class KnowledgeBaseService:
         else:
             for uri in blob_uris:
                 await self._delete_blob_quietly(uri)
+        # Retire markers left by processes that exited during vector writes.
+        try:
+            await self._bus.registry_drop(
+                MessageBusKeys.knowledge_vector_writes(
+                    owner_id,
+                    knowledge_base_id,
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to clear vector write markers for deleted KB %s",
+                knowledge_base_id,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # Document management
@@ -780,6 +795,7 @@ class KnowledgeBaseService:
                 pending_since=datetime.now(timezone.utc),
             ),
         )
+        write_started = False
         try:
             async with self._bus.acquire_lock(
                 MessageBusKeys.knowledge_base_mutation_lock(
@@ -802,9 +818,9 @@ class KnowledgeBaseService:
                 ):
                     # Recovery must not reset uploads made during dispatch.
                     record.data.reindex_id = batch
-                stored = await self._storage.upsert_knowledge_document(
-                    owner_id,
-                    record,
+                write_started = True
+                stored = await finish_write(
+                    self._storage.upsert_knowledge_document(owner_id, record),
                 )
                 await enqueue_index_task(
                     self._bus,
@@ -816,14 +832,9 @@ class KnowledgeBaseService:
                     first_upload=True,
                 )
         except (Exception, asyncio.CancelledError):
-            # Include cancellation while waiting for the KB lock. Keep
-            # the blob if persistence committed before an error occurred.
-            await self._cleanup_unpersisted_blob(
-                owner_id,
-                knowledge_base_id,
-                document_id,
-                blob_uri,
-            )
+            # Once dispatched, a lost reply can precede the remote commit.
+            if not write_started:
+                await self._delete_blob_quietly(blob_uri)
             raise
         return stored
 
@@ -1295,6 +1306,32 @@ class KnowledgeBaseService:
                 ),
             )
 
+    async def _check_vector_writes(
+        self,
+        owner_id: str,
+        kb_id: str,
+        documents: list[KnowledgeDocumentRecord],
+    ) -> None:
+        """Reject deletion while an indexing lease has an admitted write."""
+        active = {
+            doc.processing_node: doc.id
+            for doc in documents
+            if doc.processing_node is not None
+        }
+        if active:
+            writers = await self._bus.registry_get_many(
+                MessageBusKeys.knowledge_vector_writes(owner_id, kb_id),
+                list(active),
+            )
+            if any(
+                writer == document_id
+                for writer, document_id in zip(writers, active.values())
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    detail="Vector write in progress. Retry DELETE.",
+                )
+
     async def _delete_document_locked(
         self,
         owner_id: str,
@@ -1312,6 +1349,7 @@ class KnowledgeBaseService:
             # document is already gone.
             return
 
+        await self._check_vector_writes(owner_id, knowledge_base_id, [record])
         await self._get_mutable_knowledge_base(
             owner_id,
             knowledge_base_id,
@@ -1450,46 +1488,6 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
-
-    async def _cleanup_unpersisted_blob(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-        blob_uri: str,
-    ) -> None:
-        """Clean up the blob only if storage persistence did not commit.
-
-        Preserve the source file if a persisted record references it.
-        If the lookup fails, log the error and keep the file.
-        """
-
-        async def _check_and_delete() -> None:
-            try:
-                persisted = await self._storage.get_knowledge_document(
-                    user_id,
-                    knowledge_base_id,
-                    document_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to verify document %s persistence; keeping blob "
-                    "%s",
-                    document_id,
-                    blob_uri,
-                )
-                return
-
-            if persisted is None:
-                try:
-                    await self._blob_store.delete(blob_uri)
-                except Exception:
-                    logger.exception(
-                        "Failed to delete blob %s",
-                        blob_uri,
-                    )
-
-        await asyncio.shield(_check_and_delete())
 
     async def _delete_blob_quietly(self, blob_uri: str) -> None:
         """Best-effort blob delete — swallow backend errors.

@@ -6,6 +6,7 @@ import tempfile
 import uuid
 from contextlib import AbstractContextManager, asynccontextmanager
 from datetime import datetime, timedelta
+from functools import partial
 from importlib.util import find_spec
 from io import BytesIO
 from typing import Any, AsyncIterator
@@ -21,6 +22,7 @@ from rag_vdb_mongodb_test import _FakeMongoClient
 from service_knowledge_base_upload_test import (
     _FakeKbManager,
     _FakeVectorStore,
+    _make_bus,
     _make_storage,
 )
 
@@ -937,6 +939,61 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 await asyncio.wait_for(deletion, timeout=5)
                 await self._assert_race_document_deleted(document)
 
+    async def test_lost_kb_lock_cannot_delete_during_vector_write(
+        self,
+    ) -> None:
+        """Another API must retry DELETE until the issued insert settles."""
+        key = MessageBusKeys.knowledge_base_mutation_lock(*self._kb_key)
+        lost = asyncio.Event()
+        evaluate = self._redis.eval
+
+        async def observe(script: str, *args: Any) -> Any:
+            result = await evaluate(script, *args)
+            if "EXPIRE" in script and not result:
+                lost.set()
+            return result
+
+        async with (
+            _make_bus(self._redis) as worker_bus,
+            _make_bus(self._redis) as api_bus,
+        ):
+            with (
+                patch.object(self, "_bus", worker_bus),
+                patch.object(self._service, "_bus", api_bus),
+                patch.object(self._redis, "eval", observe),
+                patch.object(
+                    worker_bus,
+                    "acquire_lock",
+                    partial(worker_bus.acquire_lock, ttl_secs=1),
+                ),
+            ):
+                async with self._paused_reindex("insert") as document:
+                    await self._redis.delete(key)
+                    await asyncio.wait_for(lost.wait(), 2)
+                    with self.assertRaises(HTTPException) as doc_conflict:
+                        await self._service.delete_document(
+                            *self._kb_key,
+                            document.id,
+                        )
+                    with self.assertRaises(HTTPException) as kb_conflict:
+                        await self._service.delete_knowledge_base(
+                            *self._kb_key,
+                        )
+                    self.assertEqual(
+                        (
+                            doc_conflict.exception.status_code,
+                            kb_conflict.exception.status_code,
+                        ),
+                        (409, 409),
+                    )
+                row = await self._storage.get_knowledge_document(
+                    *self._kb_key,
+                    document.id,
+                )
+                self.assertEqual(row.status, "error")
+                await self._service.delete_document(*self._kb_key, document.id)
+                await self._assert_race_document_deleted(document)
+
     async def test_lost_lease_before_final_write_skips_vectors(self) -> None:
         """Do not wait for the periodic heartbeat to reject a stale worker."""
         vectors = self._manager._vector_store
@@ -1530,13 +1587,42 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             False,
         )
 
+    async def test_unknown_upload_commit_keeps_source(self) -> None:
+        """A negative read cannot disprove a delayed remote commit."""
+        with patch.object(
+            self._storage,
+            "upsert_knowledge_document",
+            side_effect=ConnectionError("commit outcome unknown"),
+        ) as write:
+            with self.assertRaises(ConnectionError):
+                await self._upload_text(self._knowledge_base_id, "x", b"abc")
+        _, record = write.await_args.args
+        self.assertEqual(
+            (
+                await self._storage.get_knowledge_document(
+                    *self._kb_key,
+                    record.id,
+                ),
+                await self._service._blob_store.size(record.data.blob_uri),
+            ),
+            (None, 3),
+        )
+
     async def test_cancelled_upload_waiting_for_kb_lock_cleans_blob(
         self,
     ) -> None:
         """Lock contention must preserve main's cancellation cleanup."""
         blob_written = asyncio.Event()
         blob_uris: list[str] = []
-        original_write = self._service._blob_store.write_stream
+        blobs = self._service._blob_store
+        original_write, original_delete = blobs.write_stream, blobs.delete
+        deleting, release, deleted = (asyncio.Event() for _ in range(3))
+
+        async def paused_delete(uri: str) -> None:
+            deleting.set()
+            await release.wait()
+            await original_delete(uri)
+            deleted.set()
 
         async def track_blob_write(**kwargs: Any) -> str:
             blob_uri = await original_write(**kwargs)
@@ -1547,10 +1633,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         async with self._bus.acquire_lock(
             MessageBusKeys.knowledge_base_mutation_lock(*self._kb_key),
         ):
-            with patch.object(
-                self._service._blob_store,
-                "write_stream",
-                new=track_blob_write,
+            with (
+                patch.object(blobs, "write_stream", track_blob_write),
+                patch.object(blobs, "delete", paused_delete),
             ):
                 upload = asyncio.create_task(
                     self._upload_text(
@@ -1564,11 +1649,15 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     await asyncio.wait_for(blob_written.wait(), 1)
                     self.assertFalse(upload.done())
                     upload.cancel()
+                    await asyncio.wait_for(deleting.wait(), 1)
+                    upload.cancel()
                     with self.assertRaises(asyncio.CancelledError):
                         await asyncio.wait_for(upload, 1)
                 finally:
+                    release.set()
                     upload.cancel()
                     await asyncio.gather(upload, return_exceptions=True)
+                await asyncio.wait_for(deleted.wait(), 1)
 
         self.assertEqual(
             (

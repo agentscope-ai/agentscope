@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import mimetypes
 import uuid
+from collections.abc import AsyncIterator
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
 from typing import Any, TYPE_CHECKING, TypedDict
@@ -669,11 +670,11 @@ class IndexWorker:
                 document_id=document_id,
                 document_metadata=metadata,
             )
-        async with self._bus.acquire_lock(
-            MessageBusKeys.knowledge_base_mutation_lock(
-                user_id,
-                knowledge_base_id,
-            ),
+        async with self._vector_write_lock(
+            user_id,
+            knowledge_base_id,
+            document_id,
+            lease_token,
         ):
             # Deletion may have completed while parsing or waiting for
             # the lock. Never recreate vectors for a removed document.
@@ -706,7 +707,9 @@ class IndexWorker:
                 else None
             )
             if store is not None:
-                await store.prepare_for_replacement(knowledge.collection)
+                await finish_write(
+                    store.prepare_for_replacement(knowledge.collection),
+                )
             # CAS renewal verifies ownership and refreshes the lease
             # immediately before writing; the heartbeat stays active.
             if not await self._storage.renew_knowledge_document_lease(
@@ -744,7 +747,7 @@ class IndexWorker:
                     ),
                 )
             if replacing and store is not None:
-                await store.refresh_search(knowledge.collection)
+                await finish_write(store.refresh_search(knowledge.collection))
             await finish_write(knowledge.ensure_collection())
             await self._storage.update_knowledge_document_status(
                 user_id,
@@ -754,6 +757,48 @@ class IndexWorker:
                 chunk_count=chunk_count,
                 **status_options,
             )
+
+    @contextlib.asynccontextmanager
+    async def _vector_write_lock(
+        self,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+        lease_token: str,
+    ) -> AsyncIterator[None]:
+        """Advertise the writer before taking the expiring mutation lock."""
+        namespace = MessageBusKeys.knowledge_vector_writes(user_id, kb_id)
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                await finish_write(
+                    self._bus.registry_set(
+                        namespace,
+                        lease_token,
+                        document_id,
+                    ),
+                )
+                await stack.enter_async_context(
+                    self._bus.acquire_lock(
+                        MessageBusKeys.knowledge_base_mutation_lock(
+                            user_id,
+                            kb_id,
+                        ),
+                    ),
+                )
+                yield
+            finally:
+                # Clear our own attempt before admitting a waiting DELETE.
+                try:
+                    await finish_write(
+                        self._bus.registry_del(namespace, lease_token),
+                    )
+                except Exception:
+                    # DELETE ignores a marker once its document lease ends.
+                    logger.warning(
+                        "Failed to clear vector write marker for %s",
+                        document_id,
+                        exc_info=True,
+                    )
 
     def _csv_media_type(
         self,

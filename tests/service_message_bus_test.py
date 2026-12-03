@@ -761,11 +761,54 @@ class TestLockPrimitive(IsolatedAsyncioTestCase):
 
     async def test_heartbeat_does_not_renew_another_owner(self) -> None:
         """A stale holder cannot extend or delete a replacement lease."""
-        async with self.bus.acquire_lock("ownership", ttl_secs=2):
-            await self.fr.set("ownership", "replacement", ex=20)
-            await asyncio.sleep(1.05)
-            self.assertGreater(await self.fr.ttl("ownership"), 10)
+        with self.assertRaisesRegex(RuntimeError, "Lost Redis lock"):
+            async with self.bus.acquire_lock("ownership", ttl_secs=1):
+                await self.fr.set("ownership", "replacement", ex=20)
+                await asyncio.wait_for(asyncio.Event().wait(), 2)
+        self.assertGreater(await self.fr.ttl("ownership"), 10)
         self.assertEqual(await self.fr.get("ownership"), "replacement")
+
+    async def test_stalled_renewal_interrupts_holder_at_expiry(self) -> None:
+        """A silent Redis connection cannot prolong the confirmed lease."""
+        evaluate = self.fr.eval
+
+        async def stall(script: str, *args: Any) -> Any:
+            if "EXPIRE" in script:
+                await asyncio.Event().wait()
+            return await evaluate(script, *args)
+
+        with patch.object(self.fr, "eval", stall):
+            async with asyncio.timeout(3):
+                with self.assertRaisesRegex(RuntimeError, "Lost Redis lock"):
+                    async with self.bus.acquire_lock("stalled", ttl_secs=1):
+                        await asyncio.Event().wait()
+
+    async def test_transient_renewal_failure_retries_before_expiry(
+        self,
+    ) -> None:
+        """Keep excluding a second client across the original deadline."""
+        evaluate = self.fr.eval
+        renewed = asyncio.Event()
+        attempts = 0
+
+        async def flaky(script: str, *args: Any) -> Any:
+            nonlocal attempts
+            if "EXPIRE" in script:
+                attempts += 1
+                if attempts == 1:
+                    raise ConnectionError("lost renewal reply")
+                result = await evaluate(script, *args)
+                renewed.set()
+                return result
+            return await evaluate(script, *args)
+
+        async with _make_bus(self.fr) as peer:
+            with patch.object(self.fr, "eval", flaky):
+                async with self.bus.acquire_lock("retry", ttl_secs=1):
+                    await asyncio.wait_for(renewed.wait(), 1)
+                    await asyncio.sleep(0.55)
+                    async with peer.acquire_lock_if_available("retry") as got:
+                        self.assertFalse(got)
 
 
 class TestSessionRunAutoTrimsLog(IsolatedAsyncioTestCase):

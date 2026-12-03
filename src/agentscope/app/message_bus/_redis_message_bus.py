@@ -1132,6 +1132,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
           seconds while the body runs, so a long-running holder
           does not lose the lease.
         - Renewal and release compare the ownership token atomically.
+          A failed renewal is retried within the last confirmed lease.
+          Losing ownership interrupts the holder and raises RuntimeError.
         - Acquisition cancellation resolves an outstanding SET and releases
           its token within the configured cleanup deadline. If Redis remains
           unavailable, cancelled client tasks are observed and TTL is the
@@ -1170,7 +1172,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     ) -> AsyncGenerator[bool, None]:
         """Acquire, renew and release the same ownership token."""
         token = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
         while True:
+            started = loop.time()
             attempt = asyncio.create_task(
                 self._client.set(key, token, nx=True, ex=ttl_secs),
             )
@@ -1186,25 +1190,55 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 return
             await asyncio.sleep(self._LOCK_RETRY_DELAY_SECS)
 
-        # Heartbeat: renew TTL every ttl/2 seconds.
+        deadline = started + ttl_secs
+        lease = asyncio.timeout_at(deadline)
+
         async def _heartbeat() -> None:
+            nonlocal deadline
+            retry = self._LOCK_RETRY_DELAY_SECS
+            wake_at = started + ttl_secs / 2
             while True:
-                await asyncio.sleep(max(1.0, ttl_secs / 2))
-                await self._client.eval(
-                    _LOCK_RENEW_LUA,
-                    1,
-                    key,
-                    token,
-                    ttl_secs,
-                )
+                await asyncio.sleep(max(0.0, wake_at - loop.time()))
+                sent = loop.time()
+                try:
+                    renewed = await self._client.eval(
+                        _LOCK_RENEW_LUA,
+                        1,
+                        key,
+                        token,
+                        ttl_secs,
+                    )
+                except Exception:
+                    # The holder's last confirmed deadline bounds retries,
+                    # including a renewal whose reply never arrives.
+                    wake_at = loop.time() + retry
+                    retry = min(2 * retry, ttl_secs / 4)
+                    continue
+                if lease.expired():
+                    return
+                if not renewed or loop.time() >= deadline:
+                    lease.reschedule(loop.time())
+                    return
+                deadline = sent + ttl_secs
+                lease.reschedule(deadline)
+                retry = self._LOCK_RETRY_DELAY_SECS
+                wake_at = sent + ttl_secs / 2
 
         hb_task = asyncio.create_task(
             _heartbeat(),
             name=f"lock-heartbeat:{key}",
         )
-
         try:
-            yield True
+            async with lease:
+                if loop.time() >= started + ttl_secs:
+                    raise RuntimeError(f"Lost Redis lock {key!r}.")
+                yield True
+            if lease.expired():
+                raise RuntimeError(f"Lost Redis lock {key!r}.")
+        except TimeoutError as exc:
+            if lease.expired():
+                raise RuntimeError(f"Lost Redis lock {key!r}.") from exc
+            raise
         finally:
             hb_task.cancel()
             try:

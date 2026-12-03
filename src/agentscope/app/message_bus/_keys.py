@@ -198,6 +198,11 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
             kbid=knowledge_base_id,
         )
 
+    @classmethod
+    def knowledge_vector_writes(cls, user_id: str, kb_id: str) -> str:
+        """Map active processing leases to documents entering vector writes."""
+        return f"{cls.knowledge_base_mutation_lock(user_id, kb_id)}:writes"
+
     # ------------------------------------------------------------------
     # SOP run lock
     # ------------------------------------------------------------------
