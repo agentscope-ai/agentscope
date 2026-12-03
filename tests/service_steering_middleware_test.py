@@ -365,6 +365,44 @@ class TestSteeringCancellation(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_scope_cancellation_survives_cancelled_ack(self) -> None:
+        """Concurrent ack cancellation must not escape the caller's scope."""
+        agent = _make_agent()
+        initial = _message_structures(agent.state.context)
+        model_call = AsyncMock()
+        scope = anyio.CancelScope()
+
+        async def cancel_both(*_args: Any) -> None:
+            scope.cancel()
+            raise asyncio.CancelledError("transport closed")
+
+        async with InMemoryMessageBus() as bus:
+            with (
+                patch.object(
+                    _steering_adapter,
+                    "list_steering_chat_inputs",
+                    return_value=[
+                        {"id": "input", "input": UserMsg("user", "guide")},
+                    ],
+                ),
+                patch.object(
+                    _steering_adapter,
+                    "acknowledge_steering_chat_inputs",
+                    cancel_both,
+                ),
+                scope,
+            ):
+                async for _ in SteeringMiddleware(bus).on_reasoning(
+                    agent,
+                    {},
+                    model_call,
+                ):
+                    self.fail("A cancelled ack must not emit hint events.")
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertEqual(_message_structures(agent.state.context), initial)
+        model_call.assert_not_called()
+
     async def test_cancel_scope_waits_for_acknowledgement_without_spinning(
         self,
     ) -> None:

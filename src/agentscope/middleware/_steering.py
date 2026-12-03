@@ -162,16 +162,14 @@ class SteeringMiddleware(MiddlewareBase):
         with anyio.CancelScope() as scope:
             while not acknowledgement.done():
                 try:
-                    await asyncio.shield(acknowledgement)
+                    # wait() isolates caller cancellation from the task's
+                    # own cancellation, which result() reports below.
+                    await asyncio.wait({acknowledgement})
                 except asyncio.CancelledError as exc:
-                    if acknowledgement.cancelled():
-                        break
                     if cancellation is None:
                         cancellation = exc
                     # An outer cancel scope would cancel every later await.
                     scope.shield = True
-                except Exception:
-                    break
         uncertainty: SteeringAcknowledgementUncertainError | None = None
         try:
             acknowledgement.result()
