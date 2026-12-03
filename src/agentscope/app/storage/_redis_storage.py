@@ -2419,6 +2419,47 @@ class RedisStorage(StorageBase):
         record.updated_at = datetime.now()
         await self._set_with_ttl(key, record.model_dump_json())
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """WATCH the exact error record so only one retry can reset it."""
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.user_id != user_id
+                        or record.knowledge_base_id != knowledge_base_id
+                        or record.status != "error"
+                        or record.processing_node is not None
+                        or record.lease_expires_at is not None
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    record.status = "pending"
+                    record.data.error = None
+                    record.data.chunk_count = 0
+                    record.updated_at = datetime.now()
+                    record.retry_started_at = record.updated_at
+                    pipe.multi()
+                    pipe.set(key, record.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return True
+                except _watch_error():
+                    continue
+        return False
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
@@ -2454,6 +2495,12 @@ class RedisStorage(StorageBase):
                         await pipe.unwatch()
                         return False
                     record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.retry_started_at is not None
+                        and record.status in ("ready", "error")
+                    ):
+                        await pipe.unwatch()
+                        return False
                     holder = record.processing_node
                     deadline = record.lease_expires_at
                     if (
@@ -2557,6 +2604,21 @@ class RedisStorage(StorageBase):
                 except _watch_error():
                     continue
 
+    async def _get_indexed_document(
+        self,
+        token: str,
+    ) -> KnowledgeDocumentRecord | None:
+        """Resolve a sweeper entry without splitting a namespaced owner."""
+        # Generated KB and document IDs contain no colons.
+        parts = token.rsplit(":", 2)
+        if len(parts) != 3:
+            return None
+        record = await self.get_knowledge_document(*parts)
+        if record is None and ":" in parts[0]:
+            # Older callers may have supplied a colon in the document ID.
+            return await self.get_knowledge_document(*token.split(":", 2))
+        return record
+
     async def list_knowledge_documents_with_expired_lease(
         self,
         now: datetime | None = None,
@@ -2578,16 +2640,9 @@ class RedisStorage(StorageBase):
         )
         records: list[KnowledgeDocumentRecord] = []
         for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
+            record = await self._get_indexed_document(token)
+            if record is None:
                 continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
             if record.status in terminal:
                 continue
             if record.processing_node is None:
@@ -2609,19 +2664,12 @@ class RedisStorage(StorageBase):
         )
         records: list[KnowledgeDocumentRecord] = []
         for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
+            record = await self._get_indexed_document(token)
+            if record is None:
                 continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
             if record.status != "pending":
                 continue
-            if record.created_at < threshold:
+            if (record.retry_started_at or record.created_at) < threshold:
                 records.append(record)
         return records
 
