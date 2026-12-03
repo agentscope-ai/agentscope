@@ -111,13 +111,15 @@ class AppleContainerBackend(BackendBase):
                     timeout=timeout,
                 )
             except asyncio.TimeoutError:
-                process.kill()
-                await process.communicate()
+                await self._kill_and_drain(process)
                 return ExecResult(
                     exit_code=-1,
                     stdout=b"",
                     stderr=b"timed out",
                 )
+            except asyncio.CancelledError:
+                await self._kill_and_drain(process)
+                raise
             return ExecResult(
                 exit_code=process.returncode or 0,
                 stdout=stdout,
@@ -136,6 +138,25 @@ class AppleContainerBackend(BackendBase):
                 stdout=b"",
                 stderr=str(exc).encode("utf-8"),
             )
+
+    @staticmethod
+    async def _kill_and_drain(process: asyncio.subprocess.Process) -> None:
+        """Reap the CLI even if cancellation is repeated during cleanup."""
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        cleanup = asyncio.create_task(process.communicate())
+        cancelled = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+        cleanup.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     # ── file I/O ───────────────────────────────────────────────────
 
@@ -202,7 +223,11 @@ class AppleContainerBackend(BackendBase):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _stdout, stderr = await process.communicate()
+            try:
+                _stdout, stderr = await process.communicate()
+            except asyncio.CancelledError:
+                await self._kill_and_drain(process)
+                raise
             if process.returncode != 0:
                 raise OSError(
                     f"container cp failed (exit {process.returncode}): "
