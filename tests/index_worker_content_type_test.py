@@ -284,6 +284,13 @@ class _JsonParser(_Parser):
     extensions = [".json"]
 
 
+class _YamlParser(_Parser):
+    """Handle YAML uploads under the legacy media type."""
+
+    supported_media_types = ["application/x-yaml"]
+    extensions = [".yaml", ".yml"]
+
+
 class _OtherJsonParser(_JsonParser):
     """Declare a competing media type for the same extension."""
 
@@ -555,17 +562,98 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                     },
                 )
 
+    async def test_known_text_extension_without_system_mime_mapping(
+        self,
+    ) -> None:
+        """Resolve text formats the platform MIME table cannot name."""
+        payload = b"name: AgentScope\nenabled: true\n"
+        cases = (
+            ("config.yaml", "application/yaml"),
+            ("config.yml", "application/yaml"),
+            ("notes.md", "text/markdown"),
+            ("notes.markdown", "text/markdown"),
+            ("notes.rst", "text/x-rst"),
+        )
+        for content_type in (None, "application/octet-stream"):
+            for filename, expected in cases:
+                with self.subTest(
+                    content_type=content_type,
+                    filename=filename,
+                ):
+                    storage = _Storage(
+                        content_type,
+                        filename=filename,
+                        size=len(payload),
+                    )
+                    worker, manager = _worker(storage, [TextParser()])
+                    worker.blob_content = payload
+
+                    with patch(
+                        "mimetypes.guess_type",
+                        return_value=(None, None),
+                    ):
+                        with patch.multiple(
+                            storage,
+                            acquire_knowledge_document_lease=AsyncMock(
+                                return_value=True,
+                            ),
+                            release_knowledge_document_lease=AsyncMock(),
+                            create=True,
+                        ):
+                            await worker.process(
+                                "user-1",
+                                "kb-1",
+                                "doc-1",
+                            )
+
+                    self.assertEqual(storage.statuses[-1], "ready")
+                    self.assertEqual(
+                        manager.knowledge.inserted_metadata["media_type"],
+                        expected,
+                    )
+                    self.assertEqual(
+                        [
+                            c.content.text
+                            for c in manager.knowledge.inserted_chunks
+                        ],
+                        [payload.decode()],
+                    )
+
+    async def test_yaml_extension_prefers_unique_custom_parser(self) -> None:
+        """Prefer the sole single-type match over the built-in MIME map."""
+        for header in (None, "application/octet-stream"):
+            with self.subTest(content_type=header):
+                parser = _YamlParser()
+                storage = _Storage(header, filename="config.yaml")
+                worker, manager = _worker(storage, [TextParser(), parser])
+                worker.blob_content = b"key: 42"
+                with patch("mimetypes.guess_type", return_value=(None, None)):
+                    await worker.run_pipeline()
+
+                self.assertEqual(parser.calls, [(b"key: 42", "config.yaml")])
+                self.assertEqual(
+                    manager.knowledge.inserted_metadata,
+                    {
+                        "filename": "config.yaml",
+                        "media_type": "application/x-yaml",
+                        "size_bytes": 7,
+                    },
+                )
+
     async def test_ambiguous_extension_does_not_invent_media_type(
         self,
     ) -> None:
         """Reject ambiguous declarations without a filename MIME mapping."""
-        for parsers in (
-            [TextParser()],
-            [_JsonParser(), _OtherJsonParser()],
+        canonical_yaml = _YamlParser()
+        canonical_yaml.supported_media_types = ["application/yaml"]
+        for filename, parsers in (
+            ("data.json", [TextParser()]),
+            ("data.json", [_JsonParser(), _OtherJsonParser()]),
+            ("config.yaml", [_YamlParser(), canonical_yaml]),
         ):
             storage = _Storage(
                 "application/octet-stream",
-                filename="data.json",
+                filename=filename,
             )
             worker, manager = _worker(storage, parsers)
 
