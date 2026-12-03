@@ -3,10 +3,15 @@
 """Unit tests for RedisStorage using fakeredis."""
 
 from datetime import datetime as DateTime
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import fakeredis.aioredis
+from redis.asyncio.client import Pipeline
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis.exceptions import WatchError
 
 from utils import AnyString, AnyValue
 
@@ -511,6 +516,22 @@ class TestMessage(IsolatedAsyncioTestCase):
             [m.model_dump() for m in messages],
             [updated.model_dump()],
             "Duplicate must not be created; existing entry must be replaced.",
+        )
+
+    async def test_upsert_with_single_connection(self) -> None:
+        """Insert and update with only one connection available."""
+        self.storage._client.connection_pool.max_connections = 1
+        msg = UserMsg(name="alice", content="first")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        for version in (msg, updated):
+            await self.storage.upsert_message(
+                self.user_id,
+                self.session_id,
+                version,
+            )
+        self.assertEqual(
+            await self.storage.list_messages(self.user_id, self.session_id),
+            ([updated], False),
         )
 
     async def test_replace_refreshes_message_list_ttl(self) -> None:
@@ -2268,3 +2289,112 @@ class TestRecordKeyTTL(IsolatedAsyncioTestCase):
         self.assertEqual(result, (record.model_dump_json(), AnyValue()))
         self.assertGreater(result[1], 0)
         self.assertLessEqual(result[1], 60)
+
+
+class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
+    """Concurrent writers persisting the same message id store it once."""
+
+    async def asyncSetUp(self) -> None:
+        """Set up test fixtures."""
+        self.storage = make_storage()
+        self.addAsyncCleanup(self.storage._client.aclose)
+
+    async def test_concurrent_same_id_upsert_persists_once(self) -> None:
+        """The writer that loses the WATCH race retries its full update."""
+        storage = self.storage
+        msg = UserMsg(name="alice", content="hello", id="m-1")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        execute = Pipeline.execute
+        first_exec = True
+
+        async def execute_with_conflict(pipe: Pipeline) -> list:
+            nonlocal first_exec
+            if first_exec and pipe.is_transaction:
+                first_exec = False
+                await storage.upsert_message("u1", "s1", msg)
+            return await execute(pipe)
+
+        with patch.object(Pipeline, "execute", execute_with_conflict):
+            await storage.upsert_message("u1", "s1", updated)
+
+        self.assertEqual(
+            await storage.list_messages("u1", "s1"),
+            ([updated], False),
+        )
+        index_key = storage._message_index_key("u1", "s1")
+        self.assertEqual(
+            await storage._client.smembers(index_key),
+            {"m-1"},
+        )
+
+    async def test_connection_failure_is_not_retried(self) -> None:
+        """Surface lost replies before MULTI and after EXEC without replay."""
+        for after_exec in (False, True):
+            for error_type in (RedisConnectionError, RedisTimeoutError):
+                with self.subTest(after_exec=after_exec, error=error_type):
+                    await self._check_lost_reply(
+                        after_exec,
+                        error_type("Lost Redis reply"),
+                    )
+
+    async def _check_lost_reply(
+        self,
+        after_exec: bool,
+        error: Exception,
+    ) -> None:
+        """Inject one lost reply and check the caller and stored state."""
+        msg = UserMsg(name="alice", content="hello")
+        session = msg.id
+        parse = Pipeline.parse_response
+        watches = 0
+
+        async def lose_reply(
+            pipe: Pipeline,
+            connection: Any,
+            command: str,
+            **options: Any,
+        ) -> Any:
+            nonlocal watches
+            reply = await parse(pipe, connection, command, **options)
+            if command == "WATCH":
+                watches += 1
+            # redis-py parses EXEC as the final array in the packed replies.
+            exec_reply = command == "_" and isinstance(reply, list)
+            target = exec_reply if after_exec else command == "EXISTS"
+            if watches == 1 and target:
+                raise error
+            return reply
+
+        with patch.object(Pipeline, "parse_response", lose_reply):
+            with self.assertRaises(WatchError) as caught:
+                await self.storage.upsert_message("u1", session, msg)
+        self.assertIs(
+            caught.exception.__cause__ or caught.exception.__context__,
+            error,
+        )
+        self.assertEqual(watches, 1)
+        self.assertEqual(
+            await self.storage.list_messages("u1", session),
+            ([msg] if after_exec else [], False),
+        )
+
+    async def test_repeated_conflicts_raise_last_error(self) -> None:
+        """Stop after four conflicting transactions."""
+        conflicts = [WatchError("Watched variable changed.") for _ in range(4)]
+        with patch.object(
+            Pipeline,
+            "_execute_transaction",
+            side_effect=[*conflicts, AssertionError("Unexpected fifth EXEC")],
+        ) as execute:
+            with self.assertRaises(WatchError) as caught:
+                await self.storage.upsert_message(
+                    "u1",
+                    "s1",
+                    UserMsg(name="alice", content="hello"),
+                )
+        self.assertIs(caught.exception, conflicts[-1])
+        self.assertEqual(execute.await_count, 4)
+        self.assertEqual(
+            await self.storage.list_messages("u1", "s1"),
+            ([], False),
+        )
