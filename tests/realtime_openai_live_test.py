@@ -52,6 +52,7 @@ from agentscope.realtime import (
     OpenAILiveModel,
     PlayoutPosition,
     SessionClosedEvent,
+    SessionEndedEvent,
     SessionStartedEvent,
     SessionUsageEvent,
     TimelineAudioDeltaEvent,
@@ -838,6 +839,29 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "reader_done": True,
                 "session_id": "",
             },
+        )
+
+    async def test_startup_send_failure_ends_event_stream(self) -> None:
+        """Cancelling a reader before its first step still ends events."""
+        ws = _FakeWebSocket()
+        model = _model()
+        failure = OSError("startup send failed")
+        with (
+            patch("websockets.connect", AsyncMock(return_value=ws)),
+            patch.object(ws, "send", AsyncMock(side_effect=failure)),
+        ):
+            with self.assertRaises(OSError) as caught:
+                await model.connect("Brief.")
+        self.assertIs(caught.exception, failure)
+        async with asyncio.timeout(1):
+            events = [event async for event in model.events()]
+        self.assertEqual(
+            events,
+            [SessionEndedEvent(reason="connection_closed")],
+        )
+        self.assertEqual(
+            (ws.closed, model._closed.is_set(), model._queue.empty()),
+            (True, True, True),
         )
 
     async def test_cancel_during_socket_close_finishes_cleanup(self) -> None:

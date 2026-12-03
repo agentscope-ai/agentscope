@@ -202,6 +202,7 @@ class OpenAILiveModel(RealtimeModelBase):
                 self._read(),
                 name="openai-live",
             )
+            self._reader.add_done_callback(self._on_reader_done)
             async with asyncio.timeout(self.parameters.startup_timeout_s):
                 await self._send(
                     self._session_start(instructions),
@@ -427,19 +428,21 @@ class OpenAILiveModel(RealtimeModelBase):
                     self._queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001
             logger.error("OpenAILiveModel: connection lost: %s", exc)
-        finally:
-            if not self._finalized and not self._closing:
-                self._queue.put_nowait(
-                    me.SessionEndedEvent(reason="connection_closed"),
-                )
-            if self._started is not None and not self._started.done():
-                self._started.set_exception(
-                    ModelDisconnectedError(
-                        "Connection closed before session.started.",
-                    ),
-                )
-            self._closed.set()
-            self._queue.put_nowait(None)
+
+    def _on_reader_done(self, _task: asyncio.Task) -> None:
+        """End the stream even if cancellation preceded the first read."""
+        if not self._finalized and not self._closing:
+            self._queue.put_nowait(
+                me.SessionEndedEvent(reason="connection_closed"),
+            )
+        if self._started is not None and not self._started.done():
+            self._started.set_exception(
+                ModelDisconnectedError(
+                    "Connection closed before session.started.",
+                ),
+            )
+        self._closed.set()
+        self._queue.put_nowait(None)
 
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict[str, Any]) -> me.ModelEvent | None:
