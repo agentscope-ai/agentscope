@@ -213,6 +213,13 @@ class GoalPipeline:
                             break_loop = True
                         elif (
                             isinstance(_, Msg)
+                            and _.finished_reason is None
+                        ):
+                            # Partial HITL confirmation/execution keeps the
+                            # reply parked without re-emitting requests.
+                            break_loop = True
+                        elif (
+                            isinstance(_, Msg)
                             and _.finished_reason
                             == ReplyFinishedReason.COMPLETED
                             and _.structured_output
@@ -292,6 +299,10 @@ class GoalPipeline:
                             RequireUserConfirmEvent,
                         ),
                     ):
+                        break_loop = True
+                        yield _
+                    elif isinstance(_, Msg) and _.finished_reason is None:
+                        # Partial HITL continuation leaves the verifier parked.
                         break_loop = True
                         yield _
                     else:
