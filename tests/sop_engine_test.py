@@ -13,6 +13,8 @@ from utils import AnyString
 from agentscope.event import (
     ConfirmResult,
     CustomEvent,
+    ExternalExecutionResultEvent,
+    RequireExternalExecutionEvent,
     UserInterruptEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
@@ -22,6 +24,7 @@ from agentscope.message import (
     Msg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     UserMsg,
 )
 from agentscope.sop import (
@@ -499,6 +502,81 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
         self.assertEqual(engine.phase, SOPPhase.COMPLETED)
         self.assertEqual(len(executor.asked), 1)
         self.assertEqual(len(verifier.asked), 2)
+
+    async def test_parallel_requests_can_be_answered_separately(self) -> None:
+        """A partial answer parks the same attempt on the unanswered call."""
+        confirm = _park()
+        external = RequireExternalExecutionEvent(
+            reply_id=confirm.reply_id,
+            tool_calls=[ToolCallBlock(id="call-2", name="lookup", input="{}")],
+        )
+        result = ExternalExecutionResultEvent(
+            reply_id=confirm.reply_id,
+            execution_results=[
+                ToolResultBlock(id="call-2", name="lookup", output="found"),
+            ],
+        )
+
+        for role in ("executor", "verifier"):
+            with self.subTest(role=role):
+                handover = _finished("ex", {"handover": "did A"})
+                verdict = _finished("ve", {"passed": True})
+                waiting = AssistantMsg(name=role, content="Still waiting")
+                progress = AssistantMsg(name=role, content="Still working")
+                participant = _Scripted(
+                    role,
+                    [
+                        [confirm, progress, external, waiting],
+                        [progress, waiting],
+                        [
+                            progress,
+                            handover if role == "executor" else verdict,
+                        ],
+                    ],
+                )
+                executor = (
+                    participant
+                    if role == "executor"
+                    else _Scripted("ex", [[handover]])
+                )
+                verifier = (
+                    participant
+                    if role == "verifier"
+                    else _Scripted("ve", [[verdict]])
+                )
+                engine = SOPEngine(
+                    SOP("demo", [SOPStep("A", "do a", executor, verifier)]),
+                )
+                record = engine.state.steps[0]
+
+                events = await self._drive(engine, UserMsg("user", "go"))
+                self.assertEqual(events[1:-1], [confirm, progress, external])
+                self.assertEqual(engine.phase, SOPPhase.AWAITING)
+
+                events = await self._drive(engine, result)
+                self.assertEqual(events[1:-1], [progress])
+                self.assertEqual(engine.phase, SOPPhase.AWAITING)
+                self.assertEqual(record.verifications, [])
+                self.assertEqual(
+                    record.submission is not None,
+                    role == "verifier",
+                )
+
+                events = await self._drive(engine, _answer())
+                self.assertEqual(events[1:-1], [progress])
+                self.assertEqual(engine.phase, SOPPhase.COMPLETED)
+                self.assertEqual(
+                    [v.passed for v in record.verifications],
+                    [True],
+                )
+                self.assertEqual(
+                    len(executor.asked),
+                    3 if role == "executor" else 1,
+                )
+                self.assertEqual(
+                    len(verifier.asked),
+                    3 if role == "verifier" else 1,
+                )
 
     async def test_the_verifier_sees_what_the_step_was_given(self) -> None:
         """Judging a submission means seeing what was asked for, too."""
