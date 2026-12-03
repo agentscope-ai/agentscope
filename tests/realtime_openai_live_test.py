@@ -902,7 +902,10 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(model.close)
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def handshake(*args: object, **kwargs: object) -> _FakeWebSocket:
+        async def handshake(
+            *_args: object,
+            **_kwargs: object,
+        ) -> _FakeWebSocket:
             entered.set()
             try:
                 await release.wait()
