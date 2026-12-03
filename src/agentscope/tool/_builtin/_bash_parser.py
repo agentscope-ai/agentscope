@@ -21,6 +21,81 @@ from tree_sitter import Language, Parser, Node
 from .._constants import DANGEROUS_NODE_TYPES, DANGEROUS_COMMANDS
 
 
+# Node types that can carry a literal path argument. Quoting changes the
+# tree-sitter node type (``string``/``raw_string``), and adjacent pieces
+# become ``concatenation``; reading only ``word`` silently drops quoted
+# targets from the containment and dangerous-path checks.
+_PATH_ARG_NODE_TYPES = frozenset(
+    {"word", "string", "raw_string", "ansi_c_string", "concatenation"},
+)
+# Values resolved at runtime cannot be checked at parse time. They are
+# reported as indeterminate so the permission layer can fail closed
+# instead of treating an unlisted target as safe.
+_DYNAMIC_NODE_TYPES = frozenset(
+    {
+        "simple_expansion",
+        "expansion",
+        "command_substitution",
+        "process_substitution",
+        "arithmetic_expansion",
+    },
+)
+
+
+def _shell_path_value(node: Node) -> Tuple[Optional[str], bool]:
+    """Decode a shell argument node to ``(literal, indeterminate)``.
+
+    ``indeterminate`` is true when the value depends on runtime expansion or
+    on escape decoding we do not model. The caller must not treat such an
+    argument as an in-workspace literal path.
+
+    Args:
+        node (`Node`):
+            The argument node to decode
+
+    Returns:
+        `Tuple[Optional[str], bool]`:
+            The literal value (or ``None``) and whether it is indeterminate
+    """
+    node_type = node.type
+    text = node.text.decode("utf8")
+
+    if node_type == "word":
+        if "$" in text or "`" in text:
+            return None, True
+        return text, False
+
+    if node_type == "raw_string":
+        return text[1:-1], False
+
+    if node_type == "string":
+        dynamic = any(
+            child.type in _DYNAMIC_NODE_TYPES for child in node.children
+        )
+        inner = text[1:-1]
+        if dynamic or "\\" in inner:
+            return None, True
+        return inner, False
+
+    if node_type == "ansi_c_string":
+        inner = text[2:-1]
+        if "\\" in inner:
+            return None, True
+        return inner, False
+
+    if node_type == "concatenation":
+        parts = []
+        for child in node.children:
+            part, dynamic = _shell_path_value(child)
+            if dynamic:
+                return None, True
+            if part is not None:
+                parts.append(part)
+        return "".join(parts), False
+
+    return None, True
+
+
 # Commands that are considered safe and don't require permission rules,
 # so any command that writes must not be listed here
 SAFE_COMMANDS: Set[str] = {
@@ -336,7 +411,7 @@ class BashCommandParser:
             root = tree.root_node
 
             # Extract paths from commands
-            self._extract_paths_from_node(root, paths)
+            self._extract_paths_from_node(root, paths, [False])
 
         except Exception:
             # Fallback to simple token-based extraction
@@ -344,22 +419,37 @@ class BashCommandParser:
 
         return paths
 
+    def has_indeterminate_file_paths(self, command: str) -> bool:
+        """Whether a filesystem argument depends on runtime expansion.
+
+        Quoted and concatenated literals can be checked normally, but a
+        value such as ``$HOME/x`` or ``$(pwd)/x`` cannot be resolved while
+        parsing. Returning true tells the permission layer to fail closed
+        instead of treating them as in-workspace paths.
+
+        Args:
+            command (`str`):
+                The bash command string
+
+        Returns:
+            `bool`:
+                True if any argument needs runtime expansion
+        """
+        indeterminate = [False]
+        try:
+            tree = self.parser.parse(bytes(command, "utf8"))
+            self._extract_paths_from_node(
+                tree.root_node,
+                [],
+                indeterminate,
+            )
+        except Exception:
+            return False
+        return indeterminate[0]
+
     @staticmethod
     def _decode_path_node(node: Node) -> Optional[str]:
-        """Return the literal value of a shell word node, if it is known.
-
-        ``extract_file_paths`` and ``extract_redirections`` feed the
-        working-directory containment check and the dangerous-path check,
-        so a target that is not reported is a target that is not inspected.
-        Quoting changes the tree-sitter node type without changing the
-        value: ``'a'`` is a ``raw_string``, ``"a"`` is a ``string`` and
-        ``a'b'`` is a ``concatenation``. Only ``word`` nodes used to be
-        read, so quoting an outside path hid it from both checks.
-
-        A value that cannot be resolved at parse time is reported as
-        unknown (``None``) instead of being guessed: parameter expansion,
-        command substitution and backslash escapes inside double quotes,
-        and ANSI-C quoting (``$'...'``), whose escapes would need decoding.
+        """Return the literal value of a shell node, if it is known.
 
         Args:
             node (`Node`):
@@ -369,32 +459,14 @@ class BashCommandParser:
             `Optional[str]`:
                 The literal value, or ``None`` when it is not known
         """
-        if node.type == "word":
-            return node.text.decode("utf8")
-
-        if node.type in ("raw_string", "string"):
-            text = node.text.decode("utf8")
-            if node.type == "string" and any(
-                marker in text for marker in ("$", "`", "\\")
-            ):
-                return None
-            return text[1:-1]
-
-        if node.type == "concatenation":
-            parts = []
-            for child in node.children:
-                part = BashCommandParser._decode_path_node(child)
-                if part is None:
-                    return None
-                parts.append(part)
-            return "".join(parts)
-
-        return None
+        value, _ = _shell_path_value(node)
+        return value
 
     def _extract_paths_from_node(
         self,
         node: Node,
         paths: List[Tuple[str, str]],
+        indeterminate: List[bool],
     ) -> None:
         """Recursively extract file paths from AST nodes.
 
@@ -403,6 +475,9 @@ class BashCommandParser:
                 The AST node to process
             paths (`List[Tuple[str, str]]`):
                 List to append (command_name, path) tuples to
+            indeterminate (`List[bool]`):
+                Single-element flag set when an argument needs runtime
+                expansion and therefore cannot be checked as a literal
         """
         # Check for redirections
         if node.type == "file_redirect":
@@ -411,9 +486,13 @@ class BashCommandParser:
             # descriptor decode to ``None``.
             target = None
             for child in node.children:
-                decoded = self._decode_path_node(child)
-                if decoded:
-                    target = decoded
+                if child.type not in _PATH_ARG_NODE_TYPES:
+                    continue
+                path, dynamic = _shell_path_value(child)
+                if dynamic:
+                    indeterminate[0] = True
+                elif path is not None:
+                    target = path
             if target:
                 paths.append(("redirect", target))
         # Check for commands
@@ -426,8 +505,15 @@ class BashCommandParser:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
                 elif cmd_name:
-                    arg = self._decode_path_node(child)
-                    if arg:
+                    # sed's first positional argument is its script, so a
+                    # quoted ``s/x/y/`` must not become a path candidate.
+                    # Only unquoted ``word`` arguments stay eligible for sed.
+                    if cmd_name == "sed" and child.type != "word":
+                        continue
+                    arg, dynamic = _shell_path_value(child)
+                    if dynamic:
+                        indeterminate[0] = True
+                    elif arg is not None:
                         args.append(arg)
 
             # Check if this is a file-manipulating command
@@ -451,7 +537,7 @@ class BashCommandParser:
 
         # Recursively process children
         for child in node.children:
-            self._extract_paths_from_node(child, paths)
+            self._extract_paths_from_node(child, paths, indeterminate)
 
     def _extract_paths_fallback(
         self,

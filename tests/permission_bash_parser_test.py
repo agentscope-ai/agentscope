@@ -741,11 +741,11 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         test_cases = [
             (
                 "sed -i 's/old/new/' file.txt",
-                [("sed", "s/old/new/"), ("sed", "file.txt")],
+                [("sed", "file.txt")],
             ),
             (
                 "sed 's/pattern/replacement/' input.txt",
-                [("sed", "s/pattern/replacement/"), ("sed", "input.txt")],
+                [("sed", "input.txt")],
             ),
         ]
         for cmd, expected in test_cases:
@@ -903,6 +903,40 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     self.parser.extract_file_paths(cmd),
                     [("cp", "x")],
+                )
+
+    async def test_dynamic_arguments_are_flagged(self) -> None:
+        """A runtime-expanded argument is reported as indeterminate."""
+        for cmd in (
+            'cp "$HOME/x" ./a',
+            "cp $(pwd)/x ./a",
+            "cp x$RANDOM ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+        for cmd in (
+            "cp '/tmp/x' ./a",
+            'cp "/tmp/x" ./a',
+            "cp /tmp/x ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                )
+
+    async def test_sed_script_not_extracted_as_path(self) -> None:
+        """A quoted sed script is not a file target."""
+        for cmd in (
+            "sed -i 's/x/y/' file.txt",
+            "sed 's/pattern/repl/' input.txt",
+            "sed -e 's/a/b/' -e 's/c/d/' notes.txt",
+        ):
+            with self.subTest(cmd=cmd):
+                paths = self.parser.extract_file_paths(cmd)
+                self.assertTrue(paths)
+                self.assertTrue(
+                    all(not path.startswith("s/") for _cmd, path in paths),
                 )
 
     async def asyncTearDown(self) -> None:

@@ -641,6 +641,31 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
         sys.platform == "win32",
         "Bash tool is not supported on Windows",
     )
+    async def test_accept_edits_bash_dynamic_path_not_auto_allowed(
+        self,
+    ) -> None:
+        """A runtime-expanded target cannot be proven inside the working
+        directory, so the filesystem fast path must fail closed instead of
+        auto-allowing the remaining in-workspace decoy."""
+        cases = [
+            'cp "$HOME/secret" /tmp/project/decoy',
+            "cp $(pwd)/secret /tmp/project/decoy",
+        ]
+        for command in cases:
+            decision = await self.engine.check_permission(
+                Bash(),
+                {"command": command},
+            )
+            self.assertNotEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Dynamic target must not be auto-allowed: {command}",
+            )
+
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "Bash tool is not supported on Windows",
+    )
     async def test_accept_edits_bash_filesystem_command_no_args_not_allowed(
         self,
     ) -> None:
