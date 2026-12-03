@@ -7,10 +7,13 @@ Tests cover both non-streaming and streaming modes, verifying that:
 - Stream mode yields n delta ChatResponses (is_last=False) followed by
   1 final ChatResponse (is_last=True) with the full accumulated content.
 """
+
 from typing import Any
 import unittest
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock
+
+from pydantic import ValidationError
 
 from utils import AnyString
 
@@ -794,6 +797,69 @@ class TestDeepSeekModelParameters(unittest.TestCase):
             parameters=DeepSeekChatModel.Parameters(reasoning_effort="max"),
         )
         self.assertEqual(model.parameters.reasoning_effort, "max")
+
+    def test_reasoning_effort_compatibility_mapping(self) -> None:
+        """Map compatibility values low/medium to high and xhigh to max."""
+        for raw_val, expected in (
+            ("low", "high"),
+            ("medium", "high"),
+            ("xhigh", "max"),
+            ("high", "high"),
+            ("max", "max"),
+        ):
+            params = DeepSeekChatModel.Parameters.model_validate(
+                {"reasoning_effort": raw_val},
+            )
+            self.assertEqual(params.reasoning_effort, expected)
+
+        for raw_effort, expected in (
+            ("low", "high"),
+            ("medium", "high"),
+            ("xhigh", "max"),
+        ):
+            params = DeepSeekChatModel.Parameters(
+                reasoning_effort=raw_effort,  # type: ignore[arg-type]
+            )
+            self.assertEqual(params.reasoning_effort, expected)
+
+        with self.assertRaises(ValidationError):
+            DeepSeekChatModel.Parameters.model_validate(
+                {"reasoning_effort": "invalid"},
+            )
+
+
+class TestDeepSeekReasoningEffortAPI(IsolatedAsyncioTestCase):
+    """Verify mapped reasoning_effort aliases are forwarded to _call_api."""
+
+    async def test_compatibility_reasoning_effort_forwarded(self) -> None:
+        """Mapped reasoning_effort values reach chat.completions.create."""
+        for raw_val, expected in (
+            ("low", "high"),
+            ("medium", "high"),
+            ("xhigh", "max"),
+        ):
+            model = DeepSeekChatModel(
+                credential=DeepSeekCredential(api_key="test"),
+                model="deepseek-reasoner",
+                stream=False,
+                context_size=65_536,
+                parameters=DeepSeekChatModel.Parameters.model_validate(
+                    {"reasoning_effort": raw_val},
+                ),
+            )
+            mock_client = MagicMock()
+            mock_create = AsyncMock(
+                return_value=_mock_completion(text="Hello!"),
+            )
+            mock_client.chat.completions.create = mock_create
+            model.client = mock_client
+
+            await model([])
+
+            self.assertEqual(
+                mock_create.await_args.kwargs["reasoning_effort"],
+                expected,
+            )
 
 
 # ---------------------------------------------------------------------------
