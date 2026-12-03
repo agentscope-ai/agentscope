@@ -926,7 +926,8 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 )
 
     async def test_sed_script_not_extracted_as_path(self) -> None:
-        """A quoted sed script is not a file target."""
+        """Only the sed script is skipped; quoted input files stay visible
+        to the containment check."""
         for cmd in (
             "sed -i 's/x/y/' file.txt",
             "sed 's/pattern/repl/' input.txt",
@@ -938,6 +939,21 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 self.assertTrue(
                     all(not path.startswith("s/") for _cmd, path in paths),
                 )
+
+        expected = [("sed", "./decoy"), ("sed", "/tmp/outside")]
+        for cmd in (
+            "sed -i s/a/b/ ./decoy /tmp/outside",
+            "sed -i 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i 's/a/b/' './decoy' '/tmp/outside'",
+            "sed -i -e 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i --expression='s/a/b/' ./decoy '/tmp/outside'",
+            "sed -e 's/a/b/' -e 's/c/d/' './decoy' '/tmp/outside'",
+            "sed -ne'5p' './decoy' '/tmp/outside'",
+            "sed -f script.sed './decoy' '/tmp/outside'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
 
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""

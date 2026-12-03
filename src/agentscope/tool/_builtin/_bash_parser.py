@@ -505,11 +505,6 @@ class BashCommandParser:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
                 elif cmd_name:
-                    # sed's first positional argument is its script, so a
-                    # quoted ``s/x/y/`` must not become a path candidate.
-                    # Only unquoted ``word`` arguments stay eligible for sed.
-                    if cmd_name == "sed" and child.type != "word":
-                        continue
                     arg, dynamic = _shell_path_value(child)
                     if dynamic:
                         indeterminate[0] = True
@@ -530,14 +525,74 @@ class BashCommandParser:
                 "mkdir",
                 "rmdir",
             ]:
-                # Extract file arguments (skip flags)
-                for arg in args:
-                    if not arg.startswith("-"):
-                        paths.append((cmd_name, arg))
+                # sed consumes its script as one argument that is not a
+                # file. Classify that position once; skipping every quoted
+                # operand would hide quoted input files from containment.
+                file_args = (
+                    self._sed_file_operands(args)
+                    if cmd_name == "sed"
+                    else [arg for arg in args if not arg.startswith("-")]
+                )
+                for arg in file_args:
+                    paths.append((cmd_name, arg))
 
         # Recursively process children
         for child in node.children:
             self._extract_paths_from_node(child, paths, indeterminate)
+
+    @staticmethod
+    def _sed_file_operands(args: List[str]) -> List[str]:
+        """Return sed's input files from its decoded arguments.
+
+        Design intent: sed reads its script from the first non-option
+        operand unless -e/-f supplied one. Only that position is a script;
+        every later non-option operand is an input file, regardless of
+        quoting. The previous 'skip all non-word operands' rule hid quoted
+        file names from the containment and dangerous-path checks.
+
+        Assumption: an option value is either attached to its flag
+        (``-e's/a/b/'``, ``--expression=...``) or is the next token
+        (``-e 's/a/b/'``). Both forms are consumed here so they cannot be
+        mistaken for the script operand or a file.
+
+        Args:
+            args (`List[str]`):
+                Decoded sed arguments, in source order
+
+        Returns:
+            `List[str]`:
+                Input-file operands only
+        """
+        files: List[str] = []
+        script_seen = False
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            name, separator, _inline = (
+                arg.partition("=") if arg.startswith("--") else (arg, "", "")
+            )
+
+            if name in ("-e", "--expression", "-f", "--file"):
+                # A separator means the value is inline; a longer token
+                # means the value is attached to a short flag. Otherwise
+                # the following token is the script and must be consumed.
+                script_seen = True
+                if not separator and len(arg) == len(name):
+                    if index + 1 < len(args):
+                        index += 1
+            elif name.startswith("-"):
+                flags = name[1:]
+                if "e" in flags or "f" in flags:
+                    script_seen = True
+                # -ne '5p' / -ie 's/a/b/' keep the value in the next token.
+                if flags.endswith(("e", "f")) and index + 1 < len(args):
+                    index += 1
+            elif not script_seen:
+                script_seen = True
+            else:
+                files.append(arg)
+            index += 1
+        return files
 
     def _extract_paths_fallback(
         self,
