@@ -4,10 +4,16 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
-from agentscope.app._service._model import get_model
-from agentscope.app.storage import ChatModelConfig
+from agentscope.app._router._schema import CreateSessionRequest
+from agentscope.app._router._session import _validate_session_config
+from agentscope.app._service._model import (
+    get_model,
+    validate_chat_model_config,
+)
+from agentscope.app.storage import ChatModelConfig, PipelineVoiceConfig
 from agentscope.credential import CredentialFactory, OpenAICredential
 from agentscope.model import (
     ChatModelBase,
@@ -493,3 +499,147 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
 
         self.assertIsInstance(model, CustomChatModel)
         self.assertEqual(64000, model.context_size)
+
+
+def _chat_access() -> MagicMock:
+    """An access service resolving to a DeepSeek credential."""
+    return MagicMock(
+        get_resource=AsyncMock(return_value=SimpleNamespace()),
+        resolve_credential=AsyncMock(
+            return_value=SimpleNamespace(data=_CREDENTIAL),
+        ),
+    )
+
+
+def _chat_config(parameters: dict, **kwargs: object) -> ChatModelConfig:
+    """A DeepSeek chat model config with the given parameters."""
+    return ChatModelConfig(
+        type="deepseek",
+        credential_id="cred-1",
+        model="deepseek-chat",
+        parameters=parameters,
+        **kwargs,
+    )
+
+
+class ValidateChatModelConfigTest(IsolatedAsyncioTestCase):
+    """Write-time validation of chat model parameters."""
+
+    async def test_valid_parameters_pass(self) -> None:
+        """In-range parameters are accepted without building a model."""
+        await validate_chat_model_config(
+            "user-1",
+            _chat_config({"temperature": 0.5, "top_p": 0.9}),
+            _chat_access(),
+        )
+
+    async def test_empty_parameters_pass(self) -> None:
+        """Omitting parameters is valid; card defaults fill them later."""
+        await validate_chat_model_config(
+            "user-1",
+            _chat_config({}),
+            _chat_access(),
+        )
+
+    async def test_none_config_is_noop(self) -> None:
+        """A missing chat config has nothing to validate."""
+        await validate_chat_model_config("user-1", None, _chat_access())
+
+    async def test_out_of_range_temperature_rejected(self) -> None:
+        """DeepSeek caps temperature at 2, so 99 fails with 400."""
+        with self.assertRaises(HTTPException) as raised:
+            await validate_chat_model_config(
+                "user-1",
+                _chat_config({"temperature": 99}),
+                _chat_access(),
+            )
+        self.assertEqual(400, raised.exception.status_code)
+        self.assertIn("deepseek-chat", raised.exception.detail)
+
+    async def test_out_of_range_top_p_rejected(self) -> None:
+        """DeepSeek caps top_p at 1, so 2 fails with 400."""
+        with self.assertRaises(HTTPException) as raised:
+            await validate_chat_model_config(
+                "user-1",
+                _chat_config({"top_p": 2}),
+                _chat_access(),
+            )
+        self.assertEqual(400, raised.exception.status_code)
+        self.assertIn("deepseek-chat", raised.exception.detail)
+
+    async def test_unknown_model_class_rejected(self) -> None:
+        """A model class the credential cannot serve fails with 400."""
+        with self.assertRaises(HTTPException) as raised:
+            await validate_chat_model_config(
+                "user-1",
+                _chat_config({}, model_class="openai_chat"),
+                _chat_access(),
+            )
+        self.assertEqual(400, raised.exception.status_code)
+
+
+class ValidateSessionConfigChatParametersTest(IsolatedAsyncioTestCase):
+    """``_validate_session_config`` covers every chat model config."""
+
+    def _body(
+        self,
+        chat_parameters: dict,
+        fallback_parameters: dict | None = None,
+        pipeline_parameters: dict | None = None,
+    ) -> CreateSessionRequest:
+        """A create-session body with the given chat parameters."""
+        kwargs: dict = {
+            "agent_id": "agent-1",
+            "chat_model_config": _chat_config(chat_parameters),
+        }
+        if fallback_parameters is not None:
+            kwargs["fallback_chat_model_config"] = _chat_config(
+                fallback_parameters,
+            )
+        if pipeline_parameters is not None:
+            kwargs["pipeline_voice_config"] = PipelineVoiceConfig(
+                chat_model_config=_chat_config(pipeline_parameters),
+            )
+        return CreateSessionRequest(**kwargs)
+
+    async def test_valid_primary_and_fallback_pass(self) -> None:
+        """Legal parameters on both configs are accepted."""
+        await _validate_session_config(
+            self._body({"temperature": 0.5}, {"temperature": 1.0}),
+            "user-1",
+            _chat_access(),
+            MagicMock(),
+        )
+
+    async def test_invalid_primary_rejected(self) -> None:
+        """An out-of-range primary temperature fails session creation."""
+        with self.assertRaises(HTTPException) as raised:
+            await _validate_session_config(
+                self._body({"temperature": 99}),
+                "user-1",
+                _chat_access(),
+                MagicMock(),
+            )
+        self.assertEqual(400, raised.exception.status_code)
+
+    async def test_invalid_fallback_rejected(self) -> None:
+        """The fallback config is validated like the primary one."""
+        with self.assertRaises(HTTPException) as raised:
+            await _validate_session_config(
+                self._body({"temperature": 0.5}, {"temperature": 99}),
+                "user-1",
+                _chat_access(),
+                MagicMock(),
+            )
+        self.assertEqual(400, raised.exception.status_code)
+
+    async def test_invalid_pipeline_voice_chat_rejected(self) -> None:
+        """The pipeline voice chat config is validated as well."""
+        with self.assertRaises(HTTPException) as raised:
+            await _validate_session_config(
+                self._body({"temperature": 0.5}, None, {"temperature": 99}),
+                "user-1",
+                _chat_access(),
+                MagicMock(),
+            )
+        self.assertEqual(400, raised.exception.status_code)

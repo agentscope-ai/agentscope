@@ -47,6 +47,7 @@ from .._service import (
     SessionStatus,
     SessionProjection,
     SubagentHitlProjector,
+    validate_chat_model_config,
     validate_tts_model_config,
 )
 from ..storage import (
@@ -80,6 +81,11 @@ async def _validate_pipeline_voice(
             access,
             user_id,
             config.chat_model_config,
+        )
+        await validate_chat_model_config(
+            user_id,
+            config.chat_model_config,
+            access,
         )
         await _ensure_credential_exists(
             access,
@@ -237,10 +243,20 @@ async def _validate_session_config(
 ) -> None:
     """Validate the model and knowledge base references in a request."""
     await _ensure_credential_exists(access, user_id, body.chat_model_config)
+    await validate_chat_model_config(
+        user_id,
+        body.chat_model_config,
+        access,
+    )
     await _ensure_credential_exists(
         access,
         user_id,
         body.fallback_chat_model_config,
+    )
+    await validate_chat_model_config(
+        user_id,
+        body.fallback_chat_model_config,
+        access,
     )
     await validate_tts_model_config(
         user_id,
