@@ -2,7 +2,7 @@
 """The goal pipeline class."""
 
 from copy import deepcopy
-from typing import AsyncGenerator, Literal
+from typing import AsyncGenerator, Literal, TypeAlias
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +13,7 @@ from ..message import UserMsg, Msg, TextBlock, DataBlock
 from ..event import (
     UserConfirmResultEvent,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserInterruptEvent,
@@ -52,7 +53,7 @@ class _VerificationResult(BaseModel):
     )
 
 
-_VerifierInstruction = (
+_VerifierInstruction: TypeAlias = (
     Msg
     | UserConfirmResultEvent
     | UserInterruptEvent
@@ -332,15 +333,25 @@ class GoalPipeline:
                             RequireExternalExecutionEvent,
                             RequireUserConfirmEvent,
                         ),
+                    ) or (
+                        isinstance(_, (Msg, ReplyEndEvent))
+                        and _.finished_reason
+                        == ReplyFinishedReason.INTERRUPTED
                     ):
                         break_loop = True
                         yield _
                     else:
                         yield _
 
-                if break_loop:
-                    # Escape the loop for hitl events
-                    break
+                # A partial HITL result can leave calls pending without
+                # emitting another request. Drain the stream before stopping.
+                if break_loop or (
+                    final_msg is None
+                    and self.verifier.state.has_awaiting_tool_calls(
+                        self.verifier.name,
+                    )
+                ):
+                    return
                 if final_msg is None:
                     self._verifier_retries += 1
                     self._check_retry_budget(

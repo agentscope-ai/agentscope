@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Test the goal pipeline."""
 # pylint: disable=too-many-public-methods
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
@@ -12,6 +13,8 @@ from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
     ConfirmResult,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
+    ReplyStartEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
@@ -33,7 +36,7 @@ from agentscope.tool import FunctionTool, Toolkit
 from agentscope.types import ReplyFinishedReason
 
 
-def _report(text: str = "已完成，见 main.py") -> Msg:
+def _report(text: str = "Done. See main.py") -> Msg:
     """An executor's final message carrying its achievement report."""
     return Msg(
         name="executor",
@@ -65,6 +68,47 @@ def _no_output(name: str) -> Msg:
     )
 
 
+def _instruction(name: str, *blocks: str | dict) -> dict:
+    """Match a full user message, allowing generated IDs and timestamps."""
+    return {
+        "name": name,
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": block,
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            }
+            if isinstance(block, str)
+            else block
+            for block in blocks
+        ],
+        "id": AnyString(),
+        "metadata": {},
+        "created_at": AnyString(),
+        "finished_at": AnyString(),
+        "usage": None,
+        "finished_reason": None,
+        "structured_output": None,
+        "error": None,
+    }
+
+
+def _retry_reminder(*goal: dict) -> dict:
+    """Build the expected verifier reminder around the original goal."""
+    return _instruction(
+        "system",
+        "<system-reminder>You have failed to generate valid verification "
+        "result. You should call the 'GenerateStructuredOutput' tool with "
+        "a valid structured output that matches the schema. Recall the "
+        "verification requirements as follows:\n<goal>",
+        *goal,
+        "</goal></system-reminder>",
+    )
+
+
 def _confirm_request() -> RequireUserConfirmEvent:
     """A tool call parked on a human."""
     return RequireUserConfirmEvent(
@@ -90,6 +134,7 @@ class StubAgent:
             reply_id=f"{name}-reply",
             context=[],
             summary="",
+            has_awaiting_tool_calls=lambda name: False,
         )
         self.received: list[Any] = []
         self.conversation_before_calls: list[tuple[list[Any], Any]] = []
@@ -119,7 +164,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Prepare the input every test starts from."""
-        self.query = UserMsg(name="user", content="写一个爬虫")
+        self.query = UserMsg(name="user", content="Build a crawler")
 
     async def _run(self, pipe: GoalPipeline, inputs: Any) -> list:
         """Drain one pipeline run into what it yielded."""
@@ -128,7 +173,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
     async def test_passes_on_first_round(self) -> None:
         """A passing verdict ends the run, and the verifier is told both
         the goal and what the executor reported."""
-        executor = StubAgent("executor", [[_report("见 main.py")]])
+        executor = StubAgent("executor", [[_report("See main.py")]])
         verifier = StubAgent("verifier", [[_verdict("pass")]])
         pipe = GoalPipeline(executor, verifier)
 
@@ -136,27 +181,47 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
 
         self.assertListEqual(
             [chunk.structured_output for chunk in yielded],
-            [{"report": "见 main.py"}],
+            [{"report": "See main.py"}],
         )
-        told = verifier.received[0].get_text_content()
-        self.assertIn("写一个爬虫", told)
-        self.assertIn("见 main.py", told)
+        self.assertEqual(
+            [msg.model_dump() for msg in verifier.received],
+            [
+                _instruction(
+                    "user",
+                    "<system-reminder>Now you should verify the work done "
+                    "by the executor. The goal is as follows, you should "
+                    "verify whether the executor has achieved the goal.\n"
+                    "<goal>",
+                    self.query.content[0].model_dump(),
+                    "</goal>\nThe executor's achievement report is as "
+                    "follows:\n<report>See main.py</report></system-reminder>",
+                ),
+            ],
+        )
 
     async def test_refusal_reaches_the_executor(self) -> None:
         """A refusal is fed back verbatim and the run tries again."""
         executor = StubAgent("executor", [[_report()], [_report()]])
         verifier = StubAgent(
             "verifier",
-            [[_verdict("fail", "缺 requirements.txt")], [_verdict("pass")]],
+            [
+                [_verdict("fail", "Missing requirements.txt")],
+                [_verdict("pass")],
+            ],
         )
         pipe = GoalPipeline(executor, verifier)
 
         await self._run(pipe, self.query)
 
         self.assertEqual(len(executor.received), 2)
-        self.assertIn(
-            "缺 requirements.txt",
-            executor.received[1].get_text_content(),
+        self.assertEqual(
+            executor.received[1].model_dump(),
+            _instruction(
+                "system",
+                "<system-reminder>You've failed to pass the verification. "
+                "Now recorrect your work based on the following feedback:\n"
+                "Missing requirements.txt</system-reminder>",
+            ),
         )
 
     async def test_resets_verifier_conversation_between_refused_rounds(
@@ -204,7 +269,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
     async def test_stops_at_max_iters(self) -> None:
         """A verdict that never passes stops once the budget is spent."""
         executor = StubAgent("executor", [[_report()]])
-        verifier = StubAgent("verifier", [[_verdict("fail", "还是不行")]])
+        verifier = StubAgent("verifier", [[_verdict("fail", "Still failing")]])
         pipe = GoalPipeline(executor, verifier, max_iters=2)
 
         await self._run(pipe, self.query)
@@ -217,7 +282,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         executor = StubAgent("executor", [[_report()]])
         verifier = StubAgent(
             "verifier",
-            [[_verdict("impossible", "目标自相矛盾")]],
+            [[_verdict("impossible", "Conflicting goals")]],
         )
         pipe = GoalPipeline(executor, verifier)
 
@@ -239,9 +304,9 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         await self._run(pipe, self.query)
 
         self.assertEqual(len(verifier.received), 2)
-        self.assertIn(
-            "GenerateStructuredOutput",
-            verifier.received[1].get_text_content(),
+        self.assertEqual(
+            verifier.received[1].model_dump(),
+            _retry_reminder(self.query.content[0].model_dump()),
         )
         # A malfunction is not charged to the executor.
         self.assertEqual(len(executor.received), 1)
@@ -267,50 +332,12 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         )
         pipe = GoalPipeline(executor, verifier)
 
+        expected = _retry_reminder(
+            *(block.model_dump() for block in query.content),
+        )
         await self._run(pipe, query)
 
-        self.assertListEqual(
-            [block.model_dump() for block in verifier.received[1].content],
-            [
-                {
-                    "type": "text",
-                    "text": "<system-reminder>You have failed to generate "
-                    "valid verification result. You should call the "
-                    "'GenerateStructuredOutput' tool with a valid structured "
-                    "output that matches the schema. Recall the verification "
-                    "requirements as follows:\n<goal>",
-                    "id": AnyString(),
-                    "created_at": AnyString(),
-                    "finished_at": None,
-                },
-                {
-                    "type": "text",
-                    "text": "Check this chart",
-                    "id": AnyString(),
-                    "created_at": AnyString(),
-                    "finished_at": None,
-                },
-                {
-                    "type": "data",
-                    "id": AnyString(),
-                    "source": {
-                        "type": "base64",
-                        "data": "aGVsbG8=",
-                        "media_type": "image/png",
-                    },
-                    "name": None,
-                    "created_at": AnyString(),
-                    "finished_at": None,
-                },
-                {
-                    "type": "text",
-                    "text": "</goal></system-reminder>",
-                    "id": AnyString(),
-                    "created_at": AnyString(),
-                    "finished_at": None,
-                },
-            ],
-        )
+        self.assertEqual(verifier.received[1].model_dump(), expected)
 
     async def test_reprompts_an_executor_that_skips_the_tool(self) -> None:
         """The same for the executor: a missing report is asked for again
@@ -325,9 +352,15 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         await self._run(pipe, self.query)
 
         self.assertEqual(len(executor.received), 2)
-        self.assertIn(
-            "GenerateStructuredOutput",
-            executor.received[1].get_text_content(),
+        self.assertEqual(
+            executor.received[1].model_dump(),
+            _instruction(
+                "system",
+                "<system-reminder>You have failed to generate valid "
+                "execution report. You should call the "
+                "'GenerateStructuredOutput' tool with a valid structured "
+                "output that matches the schema. ",
+            ),
         )
         self.assertEqual(len(verifier.received), 1)
 
@@ -516,7 +549,10 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         )
         verifier = StubAgent(
             "verifier",
-            [[_verdict("fail", "不行")], [_verdict("fail", "还是不行")]],
+            [
+                [_verdict("fail", "Failed")],
+                [_verdict("fail", "Still failing")],
+            ],
         )
         pipe = GoalPipeline(executor, verifier, max_iters=2)
 
@@ -615,12 +651,10 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
 
                 self.assertEqual(len(verifier.received), 3)
                 self.assertIs(verifier.received[1], resume_event)
-                retry_msg = verifier.received[2]
-                self.assertIsInstance(retry_msg, Msg)
-                self.assertEqual(retry_msg.role, "user")
-                retry_text = retry_msg.get_text_content()
-                self.assertIn("GenerateStructuredOutput", retry_text)
-                self.assertIn("写一个爬虫", retry_text)
+                self.assertEqual(
+                    verifier.received[2].model_dump(),
+                    _retry_reminder(self.query.content[0].model_dump()),
+                )
 
     async def test_real_agent_verifier_retries_after_hitl_resume_max_iters(
         self,
@@ -725,10 +759,169 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                 ConfirmResult(confirmed=True, tool_call=parked_call),
             ],
         )
-        await self._run(pipe, confirm)
+        events = await self._run(pipe, confirm)
 
+        self.assertEqual(
+            [
+                (type(e), e.reply_id, getattr(e, "finished_reason", None))
+                for e in events
+                if isinstance(e, (ReplyStartEvent, ReplyEndEvent))
+            ],
+            [
+                (
+                    ReplyEndEvent,
+                    confirm.reply_id,
+                    ReplyFinishedReason.EXCEED_MAX_ITERS,
+                ),
+                (ReplyStartEvent, verifier.state.reply_id, None),
+                (
+                    ReplyEndEvent,
+                    verifier.state.reply_id,
+                    ReplyFinishedReason.COMPLETED,
+                ),
+            ],
+        )
+        self.assertNotEqual(confirm.reply_id, verifier.state.reply_id)
         self.assertEqual(vf_model.cnt, 3)
         self.assertEqual(
             verifier.state.reply_context.structured_output,
             {"result": "pass", "message": ""},
         )
+
+    async def _park_verifier(
+        self,
+        names: list[str],
+        *,
+        external: bool = False,
+    ) -> tuple[GoalPipeline, MockModel, list[ToolCallBlock]]:
+        """Park a real verifier on one or more concurrent tool calls."""
+
+        async def check() -> str:
+            """Return a dummy check result."""
+            return "ok"
+
+        permission = PermissionDecision(
+            behavior=PermissionBehavior.ALLOW
+            if external
+            else PermissionBehavior.ASK,
+            message="Run check?",
+        )
+        tools = []
+        for name in names:
+            tool = FunctionTool(check, name=name, permission=permission)
+            tool.is_external_tool = external
+            tools.append(tool)
+        model = MockModel(context_size=100_000)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(id=name, name=name, input="{}")
+                        for name in names
+                    ],
+                    is_last=True,
+                ),
+            ],
+        )
+        verifier = Agent(
+            name="verifier",
+            system_prompt="Verify the report.",
+            model=model,
+            toolkit=Toolkit(tools=tools),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        pipe = GoalPipeline(StubAgent("executor", [[_report()]]), verifier)
+        await self._run(pipe, self.query)
+        calls = verifier.state.get_awaiting_tool_calls(verifier.name)
+        self.assertEqual([call.name for call in calls], names)
+        return pipe, model, calls
+
+    async def test_interrupt_after_approval_ends_verification(self) -> None:
+        """Forward the interruption without starting another reply."""
+        pipe, model, calls = await self._park_verifier(["check"])
+        model.set_responses([asyncio.CancelledError()])
+        events = await self._run(
+            pipe,
+            UserConfirmResultEvent(
+                reply_id=pipe.verifier.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(confirmed=True, tool_call=calls[0]),
+                ],
+            ),
+        )
+        self.assertEqual(
+            [
+                (type(event), getattr(event, "finished_reason", None))
+                for event in events
+                if isinstance(event, (ReplyStartEvent, ReplyEndEvent, Msg))
+            ],
+            [
+                (ReplyEndEvent, ReplyFinishedReason.INTERRUPTED),
+                (Msg, ReplyFinishedReason.INTERRUPTED),
+            ],
+        )
+        self.assertEqual(
+            (model.cnt, pipe.verifier.state.reply_context.structured_output),
+            (1, None),
+        )
+
+    async def test_partial_verifier_results_wait_for_remaining_calls(
+        self,
+    ) -> None:
+        """Each batch resumes the same reply without spending a retry."""
+        verdict = {"result": "pass", "message": ""}
+        for external in (False, True):
+            with self.subTest(external=external):
+                pipe, model, calls = await self._park_verifier(
+                    ["first", "second"],
+                    external=external,
+                )
+                pipe.max_retries = 0
+                state = pipe.verifier.state
+                reply_id = state.reply_id
+                model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[
+                                ToolCallBlock(
+                                    id="verdict",
+                                    name="GenerateStructuredOutput",
+                                    input=json.dumps(verdict),
+                                ),
+                            ],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                for index, call in enumerate(calls):
+                    if external:
+                        event = ExternalExecutionResultEvent(
+                            reply_id=reply_id,
+                            execution_results=[
+                                ToolResultBlock(
+                                    id=call.id,
+                                    name=call.name,
+                                    output="ok",
+                                    state=ToolResultState.SUCCESS,
+                                ),
+                            ],
+                        )
+                    else:
+                        event = UserConfirmResultEvent(
+                            reply_id=reply_id,
+                            confirm_results=[
+                                ConfirmResult(confirmed=True, tool_call=call),
+                            ],
+                        )
+                    await self._run(pipe, event)
+                    self.assertEqual(
+                        (
+                            state.reply_id,
+                            model.cnt,
+                            state.get_awaiting_tool_calls(pipe.verifier.name),
+                            state.reply_context.structured_output,
+                        ),
+                        (reply_id, 0, [calls[1]], None)
+                        if index == 0
+                        else (reply_id, 1, [], verdict),
+                    )
