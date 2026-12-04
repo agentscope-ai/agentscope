@@ -175,6 +175,55 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_index_verified_after_insertion_before_ready(self) -> None:
+        """A saved document remains indexing until the final check."""
+        checks = []
+
+        async def ensure_index() -> None:
+            if self.vectors.insert.await_count:
+                checks.append(self.storage.record.status)
+
+        with patch.object(
+            KnowledgeBase,
+            "ensure_collection",
+            side_effect=ensure_index,
+        ):
+            await self.worker.process("owner", "kb-1", "doc-1")
+        self.assertEqual(checks, ["indexing"])
+        self.assertEqual(
+            self.storage.status_writes,
+            ["parsing", "chunking", "indexing", "ready"],
+        )
+
+    async def test_index_permission_failure_keeps_saved_chunks(self) -> None:
+        """Persistent index failures surface without undoing the write."""
+
+        async def ensure_index() -> None:
+            if self.vectors.insert.await_count:
+                raise PermissionError("index creation denied")
+
+        with patch.object(
+            KnowledgeBase,
+            "ensure_collection",
+            side_effect=ensure_index,
+        ):
+            await self.worker.process("owner", "kb-1", "doc-1")
+        self.assertEqual(
+            self.storage.status_writes,
+            ["parsing", "chunking", "indexing", "error"],
+        )
+        self.assertEqual(
+            self.storage.record.data.error,
+            "PermissionError: index creation denied",
+        )
+        self.vectors.delete.assert_awaited_once()
+        self.vectors.insert.assert_awaited_once()
+        await self.worker.process("owner", "kb-1", "doc-1")
+        self.assertEqual(
+            (self.storage.record.status, self.storage.record.data.error),
+            ("ready", ""),
+        )
+
     async def test_error_document_is_reindexed(self) -> None:
         """A failed document can be indexed on a later delivery."""
         self.embedding.side_effect = RuntimeError("embedding unavailable")

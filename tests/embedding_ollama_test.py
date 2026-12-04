@@ -321,19 +321,19 @@ class OllamaEmbeddingCacheHostTest(IsolatedAsyncioTestCase):
         """The resolved OLLAMA_HOST must isolate cached vectors."""
         with TemporaryDirectory() as cache_dir:
             cache = FileEmbeddingCache(cache_dir=cache_dir)
-            with patch.dict(
-                os.environ,
-                {"OLLAMA_HOST": "http://host-a:11434"},
+            with patch(
+                "os.environ",
+                {**os.environ, "OLLAMA_HOST": "http://host-a:11434"},
             ):
                 model_a = self._make_model(cache, None, [1.0, 0.0])
-            with patch.dict(
-                os.environ,
-                {"OLLAMA_HOST": "http://host-b:11434"},
+            with patch(
+                "os.environ",
+                {**os.environ, "OLLAMA_HOST": "http://host-b:11434"},
             ):
                 model_b = self._make_model(cache, None, [0.0, 1.0])
-            with patch.dict(
-                os.environ,
-                {"OLLAMA_HOST": "http://host-a:11434/"},
+            with patch(
+                "os.environ",
+                {**os.environ, "OLLAMA_HOST": "http://host-a:11434/"},
             ):
                 model_a_again = self._make_model(cache, None, [0.5, 0.5])
 

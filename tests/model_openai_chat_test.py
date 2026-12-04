@@ -899,6 +899,36 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_stream_tool_call_name_arriving_after_the_opening_delta(
+        self,
+    ) -> None:
+        """A late tool name replaces the placeholder recorded earlier."""
+        chunks = [
+            _make_stream_chunk(
+                tool_calls=[
+                    _make_tool_call_delta(0, "call-1", None, '{"ci'),
+                ],
+            ),
+            _make_stream_chunk(
+                tool_calls=[
+                    _make_tool_call_delta(0, None, "get_weather", 'ty":"BJ"}'),
+                ],
+            ),
+            _make_stream_chunk(
+                has_choices=False,
+                usage={"prompt_tokens": 10, "completion_tokens": 5},
+            ),
+        ]
+        mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
+        self.mock_client.chat.completions.create = mock_create
+
+        gen = await self.model([])
+        responses = [r async for r in gen]
+
+        final_block = responses[-1].content[0]
+        self.assertEqual(final_block.name, "get_weather")
+        self.assertEqual(final_block.input, '{"city":"BJ"}')
+
     async def test_stream_usage_in_final(
         self,
     ) -> None:

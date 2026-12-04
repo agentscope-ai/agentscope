@@ -874,7 +874,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         r"^\s*---\s*\n(?P<body>.*?)\n---\s*(?:\n|$)",
         re.DOTALL,
     )
-    _FIELD_RE = re.compile(r"^(?P<key>\w+)\s*:\s*(?P<value>.+)$", re.MULTILINE)
+    _FIELD_RE = re.compile(
+        r"^(?P<key>\w+)[ \t]*:[ \t]*(?P<value>.*)$",
+        re.MULTILINE,
+    )
 
     @classmethod
     def _parse_frontmatter_fields(cls, content: str) -> dict[str, str]:

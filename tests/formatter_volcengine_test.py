@@ -3,8 +3,10 @@
 VolcengineMultiAgentFormatter, with exact ground-truth comparisons.
 """
 
+from base64 import b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import mock_open, patch
 from urllib.parse import unquote
@@ -937,7 +939,13 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         )
 
     async def test_local_audio_files(self) -> None:
-        """Native file URIs decode special characters exactly once."""
+        """Decode file URIs once and encode audio off the event loop."""
+        loop_thread = get_ident()
+
+        def encode(data: bytes) -> bytes:
+            self.assertNotEqual(get_ident(), loop_thread)
+            return b64encode(data)
+
         with TemporaryDirectory() as directory:
             for filename in (
                 "audio #1.wav",
@@ -962,9 +970,14 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                     VolcengineChatFormatter(),
                     VolcengineMultiAgentFormatter(),
                 ):
-                    with self.subTest(filename=filename):
+                    with (
+                        self.subTest(filename=filename),
+                        patch("base64.b64encode", side_effect=encode) as mock,
+                    ):
+                        result = await formatter.format([msg])
+                        mock.assert_called_once_with(b"audio")
                         self.assertEqual(
-                            await formatter.format([msg]),
+                            result,
                             [
                                 {
                                     "role": "user",
