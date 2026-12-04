@@ -3,12 +3,10 @@
 
 import asyncio
 from typing import Any
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from pydantic import Field
 
-from ._formatter_base import _read_local_file_as_base64
+from ._formatter_base import _read_local_file_as_base64, file_url_to_path
 from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
@@ -104,14 +102,10 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
             payload["data"] = source.data
         else:
             url = str(source.url)
-            parsed = urlsplit(url)
-            if parsed.scheme == "file":
-                path = parsed.path
-                if parsed.netloc and parsed.netloc != "localhost":
-                    path = "//" + parsed.netloc + path
+            if url.startswith("file://"):
                 payload["data"] = await asyncio.to_thread(
                     _read_local_file_as_base64,
-                    url2pathname(path),
+                    file_url_to_path(url),
                 )
             else:
                 payload["url"] = url
