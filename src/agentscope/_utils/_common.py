@@ -198,9 +198,23 @@ def _json_loads_with_repair(
         if isinstance(res, dict):
             if parsed is None:
                 # ``stream_stable`` can substitute a scalar rather than drop
-                # it (``tru`` -> ``"tru, "``). A stable repair of the same
-                # text is the reference: if the two disagree, the stream
-                # repair changed a value and must not reach the tool.
+                # it (``tru`` -> ``"tru, "``, ``NaN`` -> ``"NaN, "``). A
+                # stable repair of the same text is the reference: if the two
+                # disagree, the stream repair changed a value and must not
+                # reach the tool.
+                #
+                # The comparison runs only when ``parsed is None`` because
+                # that is the only path where the stream repair's output has
+                # no independent reference. When ``json.loads`` succeeded the
+                # ``_has_dropped_keys`` guard below already compares against
+                # that parse. Comparing unconditionally would also work, but
+                # it would spend a second repair on every well-formed call
+                # that supplies a schema, which is the common case.
+                #
+                # This guard is what actually catches a streamed ``NaN``: by
+                # the time the repair finishes, the value is the *string*
+                # ``"NaN, "``, not a float, so the ``allow_nan=False`` check
+                # below cannot see it.
                 try:
                     stable = repair_json(
                         json_str,
@@ -209,7 +223,14 @@ def _json_loads_with_repair(
                         return_objects=True,
                     )
                 except ValueError:
-                    stable = res
+                    # A reference parse we cannot compute is not evidence that
+                    # the stream repair was faithful. Leaving ``stable = res``
+                    # here would let any substitution through exactly when the
+                    # confidence is lowest, so treat it as a failure instead
+                    # and let the caller report the original decode error.
+                    raise ValueError(
+                        "stream-stable repair produced no stable reference",
+                    ) from None
                 if stable != res:
                     raise ValueError(
                         "stream-stable repair changed the parsed values",
