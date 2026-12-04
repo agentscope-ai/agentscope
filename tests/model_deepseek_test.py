@@ -801,7 +801,15 @@ class TestDeepSeekModelParameters(unittest.TestCase):
     def test_reasoning_effort_accepts_supported_and_alias_values(self) -> None:
         """Accept API levels and compatibility aliases without remapping."""
         efforts: tuple[
-            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Literal[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ],
             ...,
         ] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         for effort in efforts:
@@ -825,7 +833,15 @@ class TestDeepSeekReasoningEffortAPI(IsolatedAsyncioTestCase):
     async def test_reasoning_effort_forwarded_unchanged(self) -> None:
         """Supported levels and compatibility aliases reach create."""
         efforts: tuple[
-            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Literal[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ],
             ...,
         ] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         for effort in efforts:
