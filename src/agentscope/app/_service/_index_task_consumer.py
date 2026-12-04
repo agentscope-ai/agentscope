@@ -42,6 +42,7 @@ class IndexTaskConsumer:
         self._max_concurrency = getattr(worker, "max_concurrency", max_batch)
         self._task: asyncio.Task | None = None
         self._dispatcher: asyncio.Task | None = None
+        self._stopping = False
         self._wake = asyncio.Event()
         self._queues = [MessageBusKeys.index_tasks_queue()]
         if getattr(worker, "supports_configured_uploads", False):
@@ -62,6 +63,7 @@ class IndexTaskConsumer:
         get picked up immediately on startup, without waiting for
         a fresh signal.
         """
+        self._stopping = False
         ready = asyncio.Event()
         self._task = asyncio.create_task(
             self._loop(ready),
@@ -85,6 +87,8 @@ class IndexTaskConsumer:
         will let it expire so the sweeper re-dispatches the document
         on the next loop tick.
         """
+        # A Redis command completing during cancellation can still return.
+        self._stopping = True
         tasks = [t for t in (self._task, self._dispatcher) if t is not None]
         for task in tasks:
             task.cancel()
@@ -131,7 +135,7 @@ class IndexTaskConsumer:
 
     async def _dispatch_loop(self) -> None:
         """Coalesce queue signals and task completions into one drain."""
-        while True:
+        while not self._stopping:
             await self._wake.wait()
             self._wake.clear()
             await self._drain_and_dispatch()
@@ -141,7 +145,7 @@ class IndexTaskConsumer:
         for queue in tuple(self._queues):
             free = self._max_concurrency - len(self._inflight)
             limit = min(free, self._max_batch)
-            if limit <= 0:
+            if self._stopping or limit <= 0:
                 return
             count = await self._drain_queue(queue, limit)
             if count:
