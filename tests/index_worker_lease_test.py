@@ -270,6 +270,37 @@ class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(storage.released), 1)
 
+    async def test_renewal_returning_after_cancel_releases_lease(self) -> None:
+        """Finishing an in-flight renewal must not start another heartbeat."""
+        storage = _LeaseStorage()
+        worker = _SlowPipelineWorker(storage, pipeline_seconds=0)
+        renewing = asyncio.Event()
+
+        async def renew(**_kwargs: Any) -> bool:
+            if renewing.is_set():
+                return False
+            renewing.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                pass
+            return True
+
+        with (
+            patch.object(worker, "_run_pipeline", lambda *_: renewing.wait()),
+            patch.object(
+                storage,
+                "renew_knowledge_document_lease",
+                side_effect=renew,
+            ) as renew_lease,
+        ):
+            await asyncio.wait_for(worker.process("u", "kb", "doc"), timeout=2)
+
+        self.assertEqual(
+            (renew_lease.await_count, len(storage.released)),
+            (1, 1),
+        )
+
     async def test_external_cancel_stops_tasks_and_leaves_recoverable_lease(
         self,
     ) -> None:

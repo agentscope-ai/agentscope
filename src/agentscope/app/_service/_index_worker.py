@@ -904,19 +904,19 @@ class IndexWorker:
 
         Two exit paths:
 
-        - The surrounding pipeline finishes first and cancels this
-          task — silent return via :class:`asyncio.CancelledError`.
+        - The surrounding pipeline finishes first and cancels this task.
         - The renewal fails (the sweeper reaped this worker and
           another worker now holds the lease).  The task **returns
           normally** in this case; :meth:`process` is racing this task
           against the pipeline and treats a normal return as the
           "lost-lease" signal, cancelling the pipeline before it
           double-writes the vector store.
-
-        Anything other than ``ok=False`` keeps the loop alive.
         """
         interval_seconds = self._renew_interval.total_seconds()
-        while True:
+        task = asyncio.current_task()
+        assert task is not None
+        # An in-flight renewal can return successfully after cancellation.
+        while not task.cancelling():
             try:
                 await asyncio.sleep(interval_seconds)
             except asyncio.CancelledError:
