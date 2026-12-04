@@ -20,7 +20,6 @@ from agentscope.message import (
 )
 from agentscope.middleware import RAGMiddleware
 from agentscope.middleware._rag import _format_results, _search_across
-from agentscope.exception._model import EmbeddingCredentialNotFoundError
 from agentscope.model import StructuredResponse
 from agentscope.rag import (
     Chunk,
@@ -1391,23 +1390,6 @@ class SearchAcrossFailureIsolation(IsolatedAsyncioTestCase):
             stop.set()
             await asyncio.gather(search_task, return_exceptions=True)
         await asyncio.wait_for(cleanup_finished.wait(), timeout=2)
-
-    async def test_missing_credential_preserves_empty_results(self) -> None:
-        """Skip a stale KB even when the remaining KB has no hits."""
-        results = await _search_across(
-            [
-                _StubKnowledgeBase([], name="active"),
-                _StubKnowledgeBase(
-                    [],
-                    error=EmbeddingCredentialNotFoundError("missing"),
-                    name="stale",
-                ),
-            ],
-            ["query"],
-            top_k=2,
-            score_threshold=None,
-        )
-        self.assertEqual(results, [])
 
     async def test_failure_is_not_reported_as_no_hits(self) -> None:
         """If the knowledge bases that worked found nothing, the error

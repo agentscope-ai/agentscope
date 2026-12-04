@@ -53,7 +53,6 @@ from pydantic.json_schema import SkipJsonSchema
 from ._base import MiddlewareBase
 from .._logging import logger
 from ..event import HintBlockEvent
-from ..exception._model import EmbeddingCredentialNotFoundError
 from ..message import (
     DataBlock,
     HintBlock,
@@ -421,17 +420,21 @@ async def _search_across(
 
     async def _search_one(
         kb: "KnowledgeBase",
-    ) -> list["VectorSearchResult"] | Exception:
-        """Turn a per-KB failure into a value so the others still merge."""
+    ) -> list["VectorSearchResult"] | Exception | None:
+        """Distinguish unavailable models from failed or empty searches."""
+        load = getattr(kb, "get_embedding_model", None)
+        if load is not None:
+            try:
+                await load()
+            except Exception:
+                logger.exception("Cannot load model for KB %r.", kb.name)
+                return None
         try:
             return await kb.search(
                 queries=queries_list,
                 top_k=rerank_candidate_k,
                 score_threshold=score_threshold,
             )
-        except EmbeddingCredentialNotFoundError:
-            logger.warning("Missing embedding credential for %r.", kb.name)
-            return []
         except Exception as error:
             return error
 
@@ -452,6 +455,8 @@ async def _search_across(
     failures: list[tuple["KnowledgeBase", Exception]] = []
     successful: list[list["VectorSearchResult"]] = []
     for kb, hits in zip(knowledge_bases, per_kb):
+        if hits is None:
+            continue
         if isinstance(hits, Exception):
             failures.append((kb, hits))
         else:
@@ -462,6 +467,8 @@ async def _search_across(
         # Nothing else to show, so report the failure instead of
         # "No relevant content found."  The caller logs it.
         raise failures[0][1]
+    if per_kb and not successful:
+        raise RuntimeError("No selected knowledge base is available.")
 
     # Only the knowledge bases that are really skipped get a warning;
     # one that left nothing to merge was re-raised above.

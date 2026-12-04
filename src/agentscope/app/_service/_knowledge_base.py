@@ -30,6 +30,7 @@ from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
 )
+from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
 from ..storage import (
     ChunkerConfig,
     KnowledgeDocumentData,
@@ -37,7 +38,6 @@ from ..storage import (
 )
 from ..._logging import logger
 from ...rag import ApproxTokenChunker, Chunk
-from ...exception._model import EmbeddingCredentialNotFoundError
 from .._bus_ops import enqueue_index_task
 from ._access import (
     KnowledgeBaseStatusCounts,
@@ -917,7 +917,7 @@ class KnowledgeBaseService:
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
         try:
             return await knowledge.search(queries=[query], top_k=top_k)
-        except EmbeddingCredentialNotFoundError as exc:
+        except KnowledgeBaseNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
@@ -964,7 +964,8 @@ class KnowledgeBaseService:
             knowledge_base_id,
         )
         try:
-            return await self._manager.get_knowledge(
+            return await _get_lazy_knowledge(
+                self._manager,
                 record.user_id,
                 knowledge_base_id,
             )

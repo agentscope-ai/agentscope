@@ -23,6 +23,7 @@ from ...workspace import WorkspaceBase
 from ..channel import ChannelBase, ChannelClients, ChatKind
 from ..message_bus import MessageBus
 from ..middleware import StateChangeMiddleware
+from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from ..storage import ChannelOrigin, SessionRecord, StorageBase
 from ..workspace_manager import WorkspaceManagerBase
@@ -338,7 +339,8 @@ class RealtimeService:
                     user_id,
                     knowledge_id,
                 )
-                knowledge = await self._knowledge_base_manager.get_knowledge(
+                knowledge = await _get_lazy_knowledge(
+                    self._knowledge_base_manager,
                     record.user_id,
                     knowledge_id,
                 )

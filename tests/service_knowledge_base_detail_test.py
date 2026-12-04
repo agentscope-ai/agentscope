@@ -56,9 +56,11 @@ from agentscope.app.storage import (
 )
 from agentscope.credential import OpenAICredential
 from agentscope.embedding import EmbeddingModelBase
-from agentscope.message import TextBlock
+from agentscope.message import TextBlock, ToolResultState
+from agentscope.middleware import RAGMiddleware
 from agentscope.rag import Chunk, ElasticsearchStore, KnowledgeBase
 from agentscope.rag._vdb._vector_store import VectorRecord
+from agentscope.tool import ToolBase
 
 
 class _NoChunkListingVectorStore(_FakeVectorStore):
@@ -217,6 +219,72 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
         """Release fakeredis and the temporary blob directory."""
         await self._fr.aclose()
         self._tmp.cleanup()
+
+
+class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
+    """Check direct model access and chat retrieval with stale credentials."""
+
+    manager_cls = CollectionPerKbManager
+
+    def test_default_handle_has_model_immediately(self) -> None:
+        """Existing callers can read the model synchronously."""
+        with TestClient(self._app) as client:
+            knowledge = client.portal.call(
+                self._app.state.knowledge_base_manager.get_knowledge,
+                "user-1",
+                self._kb_id,
+            )
+            self.assertIsInstance(
+                knowledge.embedding_model,
+                EmbeddingModelBase,
+            )
+
+    def test_chat_distinguishes_unavailable_from_no_hits(self) -> None:
+        """Skip stale models only when another selected KB can search."""
+
+        async def make_tool() -> ToolBase:
+            manager = self._app.state.knowledge_base_manager
+            stale = await manager.get_knowledge(
+                "user-1",
+                self._kb_id,
+                lazy=True,
+            )
+            healthy = AsyncMock(spec=KnowledgeBase)
+            healthy.name = "healthy"
+            healthy.description = ""
+            healthy.search.return_value = []
+            tools = await RAGMiddleware([stale, healthy]).list_tools()
+            return tools[0]
+
+        headers = {"X-User-ID": "user-1"}
+        with TestClient(self._app, headers=headers) as client:
+            tool = client.portal.call(make_tool)
+            updated = client.patch(
+                "/credential/cred-1",
+                json={
+                    "data": {
+                        "type": "dashscope_credential",
+                        "name": "replacement",
+                        "api_key": "test",
+                    },
+                },
+            )
+            self.assertEqual(updated.status_code, 200)
+            search = client.post(
+                f"/knowledge_bases/{self._kb_id}/search",
+                json={"query": "query"},
+            )
+            self.assertEqual(search.status_code, 400)
+            result = client.portal.call(tool.call, "query")
+            self.assertEqual(
+                (result.state, result.content[0].text),
+                (ToolResultState.SUCCESS, "No relevant content found."),
+            )
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            result = client.portal.call(tool.call, "query", ["kb"])
+            self.assertEqual(result.state, ToolResultState.ERROR)
+            self.assertIn("No selected knowledge base", result.content[0].text)
 
 
 class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):

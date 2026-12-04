@@ -511,11 +511,14 @@ class IndexWorker:
             user_id,
             knowledge_base_id,
         )
-        # Resolve credentials before deleting any previously indexed chunks.
-        model = await knowledge.get_embedding_model()
+        # A custom manager may return a lazy handle. Resolve it before
+        # inspecting capabilities or deleting previously indexed chunks.
+        load = getattr(knowledge, "get_embedding_model", None)
+        if load is not None:
+            await load()
         if (
             any(isinstance(chunk.content, DataBlock) for chunk in chunks)
-            and not model.supports_multimodal
+            and not knowledge.embedding_model.supports_multimodal
         ):
             text_chunks = [
                 chunk

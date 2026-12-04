@@ -5,10 +5,6 @@ from enum import StrEnum
 from ._base import DeveloperOrientedException
 
 
-class EmbeddingCredentialNotFoundError(LookupError):
-    """The credential pinned to a knowledge base no longer exists."""
-
-
 class ContentBlockedPhase(StrEnum):
     """The phase in which a model provider blocked content."""
 

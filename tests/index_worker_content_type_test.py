@@ -103,10 +103,6 @@ class _Knowledge:
         self.inserted_metadata: dict[str, object] = {}
         self.embedding_model = SimpleNamespace(supports_multimodal=False)
 
-    async def get_embedding_model(self) -> SimpleNamespace:
-        """Return the model capabilities configured by the test."""
-        return self.embedding_model
-
     async def delete_document(self, document_id: str) -> None:
         """Accept the worker's cleanup call."""
         del document_id
