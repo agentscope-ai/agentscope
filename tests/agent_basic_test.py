@@ -2301,6 +2301,61 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             ["voice.wav", None, ""],
         )
 
+    async def test_model_url_attachment_survives_event_replay(self) -> None:
+        """Replay each URL attachment once from the completed response."""
+        self.model.context_size = 32_768
+        attachment = DataBlock(
+            id="image",
+            name="image.png",
+            source=URLSource(
+                url="https://example.test/image.png",
+                media_type="image/png",
+            ),
+        )
+        final = ChatResponse(content=[attachment], is_last=True)
+        delta = ChatResponse(content=[attachment], is_last=False)
+
+        for mode, response in (
+            ("non-streaming", final),
+            ("final-only", [final]),
+            ("delta-and-final", [delta, final]),
+        ):
+            with self.subTest(mode=mode):
+                self.model.set_responses([response])
+                events = [
+                    event
+                    async for event in self.agent.reply_stream(
+                        UserMsg("user", "Send an image."),
+                    )
+                ]
+                self.assertEqual(
+                    [event.type for event in events],
+                    [
+                        "REPLY_START",
+                        "MODEL_CALL_START",
+                        "DATA_BLOCK_START",
+                        "DATA_BLOCK_DELTA",
+                        "DATA_BLOCK_END",
+                        "MODEL_CALL_END",
+                        "REPLY_END",
+                    ],
+                )
+                reply = AssistantMsg(
+                    id=self.agent.state.reply_id,
+                    name=self.agent.name,
+                    content=[],
+                )
+                for event in events:
+                    reply.append_event(event)
+                self.assertEqual(
+                    [
+                        (block.id, block.name, block.source)
+                        for block in reply.content
+                        if isinstance(block, DataBlock)
+                    ],
+                    [(attachment.id, attachment.name, attachment.source)],
+                )
+
     async def test_event_block_id_matches_data_block_id(self) -> None:
         """Base64 and URL data blocks keep their ID and name on the event."""
         agent = Agent(
