@@ -205,6 +205,7 @@ class ToolBase(ABC):
 
     async def __call__(
         self,
+        /,
         *args: Any,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
@@ -217,6 +218,8 @@ class ToolBase(ABC):
         parameters; any positional argument actually passed here is rejected
         (raising :exc:`TypeError`) so it fails loudly instead of being silently
         dropped.
+        The receiver is positional-only so a tool can accept ``self`` as an
+        input key.
 
         Middlewares are applied in an onion fashion: the first registered
         middleware is the outermost layer and runs its pre-logic before
