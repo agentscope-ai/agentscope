@@ -23,7 +23,7 @@ _SCHEMA_MAP_KEYWORDS = frozenset(
 _NAMED_SCHEMA_MAPS = _SCHEMA_MAP_KEYWORDS | {"$defs", "definitions"}
 # These keywords hold instance data, which must be kept verbatim.
 _INSTANCE_VALUE_KEYWORDS = frozenset(
-    {"default", "const", "enum", "examples"},
+    {"default", "const", "enum", "example", "examples"},
 )
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
@@ -521,7 +521,13 @@ def _flatten_json_schema(schema: dict) -> dict:
             return siblings
         # Adjacent applicators can interact even when their keys differ
         # (e.g. properties beside a target's additionalProperties).
-        annotations = {"title", "description", "default", "examples"}
+        annotations = {
+            "title",
+            "description",
+            "default",
+            "example",
+            "examples",
+        }
         target_keys = resolved.keys() - annotations
         sibling_keys = siblings.keys() - annotations
         if resolved.get("type") == siblings.get("type"):
