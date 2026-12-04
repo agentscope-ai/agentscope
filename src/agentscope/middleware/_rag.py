@@ -32,6 +32,7 @@ service, to the knowledge-base manager) that constructs the
 import asyncio
 import json
 from copy import deepcopy
+from string import Formatter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -74,8 +75,7 @@ _DEFAULT_HINT_TEMPLATE = (
     "knowledge base(s) and may be helpful for the current "
     "request:\n<content>{context}</content></system-reminder>"
 )
-# Wrapper around the formatted search results.  Must contain a single
-# ``{context}`` placeholder — :func:`_wrap_hint` splits on it.
+# Wrapper around the formatted search results with one context field.
 
 _MAX_CANDIDATE_K = 50
 # Upper bound on the candidates handed to the reranker, both as the
@@ -630,6 +630,49 @@ def _format_results(
     return merged
 
 
+def _split_hint_template(template: str) -> tuple[str, str]:
+    """Parse a hint template and return the text around its context field.
+
+    Args:
+        template (`str`):
+            Hint format string.
+
+    Returns:
+        `tuple[str, str]`:
+            The literal prefix and suffix with escaped braces resolved.
+
+    Raises:
+        ValueError: If the format string or its fields are invalid.
+    """
+    prefix: list[str] = []
+    suffix: list[str] = []
+    literals = prefix
+    count = 0
+    for literal, field_name, format_spec, conversion in Formatter().parse(
+        template,
+    ):
+        literals.append(literal)
+        if field_name is None:
+            continue
+        if field_name != "context":
+            raise ValueError(
+                f"hint_template has an unknown placeholder: {field_name!r}.",
+            )
+        if format_spec or conversion is not None:
+            raise ValueError(
+                "hint_template must use '{context}' without a format "
+                "specification or conversion.",
+            )
+        count += 1
+        literals = suffix
+    if count != 1:
+        raise ValueError(
+            "hint_template must contain exactly one '{context}' "
+            f"placeholder; found {count}.",
+        )
+    return "".join(prefix), "".join(suffix)
+
+
 def _wrap_hint(
     template: str,
     blocks: list[TextBlock | DataBlock],
@@ -637,11 +680,9 @@ def _wrap_hint(
     """Substitute ``{context}`` in ``template`` with the rendered blocks.
 
     When every block is a :class:`TextBlock` the result is a single
-    ``str`` (cheap, no block overhead).  When the blocks include
-    multimodal :class:`DataBlock` content the template is split on
-    ``{context}`` and the surrounding text is prepended / appended as
-    :class:`TextBlock` items, producing a ``list[TextBlock |
-    DataBlock]`` that preserves the binary payloads end-to-end.
+    ``str``. When the blocks include multimodal :class:`DataBlock`
+    content, the prefix and suffix are added as text around the blocks
+    to preserve the binary payloads.
 
     Args:
         template (`str`):
@@ -654,22 +695,22 @@ def _wrap_hint(
             A plain string for text-only payloads, or a list of blocks
             when binary payloads are involved.
     """
+    prefix, suffix = _split_hint_template(template)
     if all(isinstance(b, TextBlock) for b in blocks):
         joined = "\n".join(b.text for b in blocks)  # type: ignore[union-attr]
-        return template.format(context=joined)
+        return prefix + joined + suffix
 
-    prefix, _, end = template.partition("{context}")
     wrapped: list[TextBlock | DataBlock] = list(blocks)
     if prefix:
         if isinstance(wrapped[0], TextBlock):
             wrapped[0] = TextBlock(text=prefix + wrapped[0].text)
         else:
             wrapped.insert(0, TextBlock(text=prefix))
-    if end:
+    if suffix:
         if isinstance(wrapped[-1], TextBlock):
-            wrapped[-1] = TextBlock(text=wrapped[-1].text + end)
+            wrapped[-1] = TextBlock(text=wrapped[-1].text + suffix)
         else:
-            wrapped.append(TextBlock(text=end))
+            wrapped.append(TextBlock(text=suffix))
     return wrapped
 
 
@@ -835,22 +876,8 @@ class RAGMiddleware(MiddlewareBase):
         @field_validator("hint_template")
         @classmethod
         def _validate_hint_template(cls, value: str) -> str:
-            """Reject templates with anything other than exactly one
-            ``{context}`` placeholder — :func:`_wrap_hint` substitutes on
-            the first occurrence, so zero placeholders silently drop the
-            matched content and multiple placeholders duplicate it."""
-            count = value.count("{context}")
-            if count != 1:
-                raise ValueError(
-                    "hint_template must contain exactly one '{context}' "
-                    f"placeholder; found {count}.",
-                )
-            try:
-                value.format(context="")
-            except (IndexError, KeyError) as e:
-                raise ValueError(
-                    f"hint_template has an unknown placeholder: {e}.",
-                ) from e
+            """Require exactly one context field in the hint template."""
+            _split_hint_template(value)
             return value
 
     def __init__(
