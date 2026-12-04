@@ -152,6 +152,19 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(self._snapshot(), before)
 
+    async def test_loader_failure_preserves_previous_chunks(self) -> None:
+        """A retry must resolve the model before clearing stored vectors."""
+        with patch.object(
+            KnowledgeBase,
+            "get_embedding_model",
+            side_effect=LookupError("missing credential"),
+        ):
+            await self.worker.process("owner", "kb-1", "doc-1")
+
+        self.assertEqual(self.storage.record.status, "error")
+        self.vectors.delete.assert_not_awaited()
+        self.vectors.insert.assert_not_awaited()
+
     async def test_pending_document_is_still_indexed(self) -> None:
         """A pending document completes its first indexing run."""
         await self.worker.process("owner", "kb-1", "doc-1")

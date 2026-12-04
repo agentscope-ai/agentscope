@@ -149,6 +149,9 @@ class _FakeKnowledge:
         self._vector_store = vector_store
         self._collection_name = collection_name
 
+    async def get_embedding_model(self) -> None:
+        """Text-only uploads use fixed vectors in this fake."""
+
     async def ensure_collection(self) -> None:
         """The in-memory collection is immediately searchable."""
 

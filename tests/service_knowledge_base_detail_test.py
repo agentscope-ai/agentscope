@@ -43,6 +43,10 @@ from agentscope.app.access import (
     ResourceRef,
 )
 from agentscope.app.rag.blob_store import LocalBlobStore
+from agentscope.app.rag.knowledge_base_manager import (
+    CollectionPerKbManager,
+    KnowledgeBaseManagerBase,
+)
 from agentscope.app.storage import (
     EmbeddingModelConfig,
     KnowledgeBaseData,
@@ -112,6 +116,7 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
     """Shared app bootstrap + seed data for the detail endpoints."""
 
     vector_store_cls: type[_FakeVectorStore] = _FakeVectorStore
+    manager_cls: type[KnowledgeBaseManagerBase] = _FakeKbManager
 
     async def asyncSetUp(self) -> None:
         """Boot the app and seed a KB, a ready document and chunks."""
@@ -128,7 +133,7 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
             storage=storage,
             message_bus=message_bus,
             workspace_manager=_NoopWorkspaceManager(),
-            knowledge_base_manager=_FakeKbManager(
+            knowledge_base_manager=self.manager_cls(
                 storage=storage,
                 vector_store=self._vector_store,
             ),
@@ -212,6 +217,130 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
         """Release fakeredis and the temporary blob directory."""
         await self._fr.aclose()
         self._tmp.cleanup()
+
+
+class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
+    """Stored documents remain manageable after their credential is removed."""
+
+    manager_cls = CollectionPerKbManager
+
+    def test_missing_collection_needs_no_search_index(self) -> None:
+        """Prepare only the document collection for preview and deletion."""
+        store = self._vector_store
+        collection = f"kb_{self._kb_id}"
+        path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        with (
+            TestClient(self._app, headers={"X-User-ID": "user-1"}) as client,
+            patch.object(
+                store,
+                "ensure_document_collection",
+                side_effect=store.create_collection,
+            ) as prepare,
+            patch.object(store, "create_collection") as create,
+            patch.object(store, "ensure_search_index") as index,
+        ):
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            client.portal.call(store.delete_collection, collection)
+            page = client.get(f"{path}/chunks")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.json()["chunks"], [])
+            prepare.assert_awaited_once_with(collection, dimensions=1)
+
+            prepare.reset_mock()
+            client.portal.call(store.delete_collection, collection)
+            self.assertEqual(client.delete(path).status_code, 204)
+            prepare.assert_awaited_once_with(collection, dimensions=1)
+            create.assert_not_awaited()
+            index.assert_not_awaited()
+
+    def test_browse_and_delete_indexed_document(self) -> None:
+        """Only operations that embed new input still need the credential."""
+        kb = f"/knowledge_bases/{self._kb_id}"
+        path = f"{kb}/documents/doc-1"
+        with TestClient(self._app, headers={"X-User-ID": "user-1"}) as client:
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            search = client.post(f"{kb}/search", json={"query": "hello"})
+            self.assertEqual(search.status_code, 404)
+            self.assertIn("cred-1", search.json()["detail"])
+
+            page = client.get(f"{path}/chunks", params={"page_size": 2})
+            deleted = client.delete(path)
+            self.assertEqual(
+                (page.status_code, deleted.status_code),
+                (200, 204),
+            )
+            self.assertEqual(page.json()["total"], 5)
+            self.assertEqual(
+                [item["content"]["text"] for item in page.json()["chunks"]],
+                ["chunk-0", "chunk-1"],
+            )
+            self.assertEqual(client.get(path).status_code, 404)
+            self.assertEqual(
+                client.portal.call(
+                    self._vector_store.list_chunks,
+                    f"kb_{self._kb_id}",
+                    "doc-1",
+                ),
+                [],
+            )
+
+
+class _CustomCollectionManager(CollectionPerKbManager):
+    """Serve a different vector collection through the existing runtime API."""
+
+    async def get_knowledge(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> KnowledgeBase:
+        """Use a custom collection for this manager's documents."""
+        return KnowledgeBase(
+            name="custom",
+            description="",
+            collection="custom",
+            vector_store=self._vector_store,
+            embedding_model=AsyncMock(spec=EmbeddingModelBase),
+        )
+
+
+class CustomDocumentCollectionTest(_KnowledgeBaseDetailTestBase):
+    """A manager's runtime selects the collection used for file operations."""
+
+    manager_cls = _CustomCollectionManager
+
+    async def test_browse_and_delete_use_custom_collection(self) -> None:
+        """Read and remove the custom chunk, preserving the default ones."""
+        record = VectorRecord(
+            vector=[1.0],
+            document_id="doc-1",
+            chunk=Chunk(
+                content=TextBlock(text="custom content"),
+                source="hello.md",
+                chunk_index=0,
+                total_chunks=1,
+            ),
+        )
+        await self._vector_store.insert("custom", [record])
+        path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        with TestClient(self._app, headers={"X-User-ID": "user-1"}) as client:
+            page = client.get(f"{path}/chunks")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(
+                [c["content"]["text"] for c in page.json()["chunks"]],
+                ["custom content"],
+            )
+            self.assertEqual(client.delete(path).status_code, 204)
+        self.assertEqual(
+            await self._vector_store.list_chunks("custom", "doc-1"),
+            [],
+        )
+        remaining = await self._vector_store.list_chunks(
+            f"kb_{self._kb_id}",
+            "doc-1",
+        )
+        self.assertEqual(len(remaining), 5)
 
 
 class DocumentChunkBrowsingTest(_KnowledgeBaseDetailTestBase):

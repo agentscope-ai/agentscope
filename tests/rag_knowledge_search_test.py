@@ -26,6 +26,50 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
         self.store.has_collection.return_value = True
         self.knowledge = KnowledgeBase("kb", "test", model, self.store, "docs")
 
+    async def test_lazy_model_shared_by_search_and_insert(self) -> None:
+        """Document reads skip loading. Concurrent first users share it."""
+        model = self.knowledge.embedding_model
+        model.return_value = EmbeddingResponse(embeddings=[[1.0]])
+        self.store.search.return_value = []
+
+        async def load() -> EmbeddingModelBase:
+            await asyncio.sleep(0)
+            return model
+
+        loader = AsyncMock(side_effect=LookupError("missing"))
+        kb = KnowledgeBase(
+            "kb",
+            "test",
+            None,
+            self.store,
+            "docs",
+            model_loader=loader,
+            dimensions=1,
+        )
+        await kb.list_documents()
+        await kb.list_chunks("doc")
+        await kb.delete_document("doc")
+        loader.assert_not_awaited()
+        with self.assertRaisesRegex(RuntimeError, "get_embedding_model"):
+            _ = kb.embedding_model
+        with self.assertRaisesRegex(LookupError, "missing"):
+            await kb.search(["query"])
+
+        loader.side_effect = load
+        chunk = Chunk(
+            content=TextBlock(text="body"),
+            source="file.txt",
+            chunk_index=0,
+            total_chunks=1,
+        )
+        results = await asyncio.gather(
+            kb.search(["query"]),
+            kb.insert_document([chunk], document_id="doc"),
+        )
+        self.assertEqual(results, [[], "doc"])
+        self.assertEqual(loader.await_count, 2)
+        self.assertIs(kb.embedding_model, model)
+
     async def _start_blocked_search(
         self,
     ) -> tuple[asyncio.Task, list[asyncio.Future], set[int]]:

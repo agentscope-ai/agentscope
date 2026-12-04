@@ -53,6 +53,7 @@ from pydantic.json_schema import SkipJsonSchema
 from ._base import MiddlewareBase
 from .._logging import logger
 from ..event import HintBlockEvent
+from ..exception._model import EmbeddingCredentialNotFoundError
 from ..message import (
     DataBlock,
     HintBlock,
@@ -428,6 +429,9 @@ async def _search_across(
                 top_k=rerank_candidate_k,
                 score_threshold=score_threshold,
             )
+        except EmbeddingCredentialNotFoundError:
+            logger.warning("Missing embedding credential for %r.", kb.name)
+            return []
         except Exception as error:
             return error
 

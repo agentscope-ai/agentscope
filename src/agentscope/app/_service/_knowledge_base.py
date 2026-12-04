@@ -37,6 +37,7 @@ from ..storage import (
 )
 from ..._logging import logger
 from ...rag import ApproxTokenChunker, Chunk
+from ...exception._model import EmbeddingCredentialNotFoundError
 from .._bus_ops import enqueue_index_task
 from ._access import (
     KnowledgeBaseStatusCounts,
@@ -914,7 +915,13 @@ class KnowledgeBaseService:
                 caller.
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        return await knowledge.search(queries=[query], top_k=top_k)
+        try:
+            return await knowledge.search(queries=[query], top_k=top_k)
+        except EmbeddingCredentialNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
 
     # ------------------------------------------------------------------
     # Internal helpers

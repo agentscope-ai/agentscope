@@ -29,6 +29,7 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
 from ._document import Chunk
 from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
@@ -37,6 +38,8 @@ from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
 from ._vdb import DocumentSummary
+
+_ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
 
 
 class KnowledgeBase:
@@ -73,10 +76,13 @@ class KnowledgeBase:
         self,
         name: str,
         description: str,
-        embedding_model: EmbeddingModelBase,
+        embedding_model: EmbeddingModelBase | None,
         vector_store: VectorStoreBase,
         collection: str,
         metadata_filter: dict | None = None,
+        *,
+        model_loader: _ModelLoader | None = None,
+        dimensions: int | None = None,
     ) -> None:
         """Initialize the runtime handle.
 
@@ -89,11 +95,15 @@ class KnowledgeBase:
                 this knowledge base and when should I search it?" — the
                 LLM uses it to decide whether to call the search tool
                 in agentic mode.
-            embedding_model (`EmbeddingModelBase`):
+            embedding_model (`EmbeddingModelBase | None`):
                 The embedding model used to embed both queries and
                 inserted chunks.  Must be the same model used at
                 indexing time and at retrieval time, otherwise vectors
-                will not be comparable.
+                will not be comparable. Pass ``None`` with a loader.
+            model_loader (`Callable`, optional):
+                Async factory used on the first search or insertion.
+            dimensions (`int`, optional):
+                Stored vector size, required with a model loader.
             vector_store (`VectorStoreBase`):
                 The shared vector-store connection.  The store must
                 already be entered (its own ``__aenter__`` already
@@ -118,9 +128,20 @@ class KnowledgeBase:
                 deployments where every knowledge base owns its
                 collection outright.
         """
+        if (embedding_model is None) == (model_loader is None):
+            raise ValueError("Provide one embedding model or model loader.")
+        self._dimensions: int | Callable[[], int]
+        if embedding_model is not None:
+            self._dimensions = lambda: embedding_model.dimensions
+        elif dimensions is not None:
+            self._dimensions = dimensions
+        else:
+            raise ValueError("A model loader requires stored dimensions.")
         self.name = name
         self.description = description
         self._embedding_model = embedding_model
+        self._model_loader = model_loader
+        self._model_lock = asyncio.Lock()
         self._vector_store = vector_store
         self._collection = collection
         self._metadata_filter = metadata_filter
@@ -134,8 +155,23 @@ class KnowledgeBase:
 
     @property
     def embedding_model(self) -> EmbeddingModelBase:
-        """The bound embedding model."""
+        """The supplied or previously loaded model.
+
+        Raises:
+            RuntimeError: If the lazy model has yet to be loaded.
+        """
+        if self._embedding_model is None:
+            raise RuntimeError("Call await knowledge.get_embedding_model().")
         return self._embedding_model
+
+    async def get_embedding_model(self) -> EmbeddingModelBase:
+        """Load the model once per handle. Failed loads can be retried."""
+        if self._model_loader is not None:
+            async with self._model_lock:
+                if self._model_loader is not None:
+                    self._embedding_model = await self._model_loader()
+                    self._model_loader = None
+        return self.embedding_model
 
     @property
     def vector_store(self) -> VectorStoreBase:
@@ -161,7 +197,7 @@ class KnowledgeBase:
         await self._ensure_document_collection()
         await self._vector_store.ensure_search_index(
             self._collection,
-            dimensions=lambda: self._embedding_model.dimensions,
+            dimensions=self._dimensions,
         )
 
     async def _ensure_document_collection(self) -> None:
@@ -174,7 +210,7 @@ class KnowledgeBase:
                 return
             await self._vector_store.ensure_document_collection(
                 self._collection,
-                dimensions=lambda: self._embedding_model.dimensions,
+                dimensions=self._dimensions,
             )
             self._collection_ready = True
 
@@ -231,12 +267,13 @@ class KnowledgeBase:
         if not queries:
             return []
 
-        if not self._embedding_model.supports_multimodal:
+        model = await self.get_embedding_model()
+        if not model.supports_multimodal:
             queries = [q for q in queries if not isinstance(q, DataBlock)]
             if not queries:
                 return []
 
-        response = await self._embedding_model(queries)
+        response = await model(queries)
         await self.ensure_collection()
 
         async def search_vector(
@@ -350,6 +387,7 @@ class KnowledgeBase:
             return document_id or _generate_id()
         document_id = document_id or _generate_id()
 
+        model = await self.get_embedding_model()
         await self._ensure_document_collection()
 
         # Precedence: metadata_filter wins (security boundary), then
@@ -367,9 +405,7 @@ class KnowledgeBase:
             for chunk in chunks
         ]
 
-        response = await self._embedding_model(
-            [chunk.content for chunk in chunks],
-        )
+        response = await model([chunk.content for chunk in chunks])
 
         if len(response.embeddings) != len(chunks):
             raise RuntimeError(
@@ -390,7 +426,7 @@ class KnowledgeBase:
             try:
                 await self._vector_store.ensure_search_index(
                     self._collection,
-                    dimensions=lambda: self._embedding_model.dimensions,
+                    dimensions=self._dimensions,
                     wait=False,
                 )
             except asyncio.CancelledError:

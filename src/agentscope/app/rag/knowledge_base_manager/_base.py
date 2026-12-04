@@ -6,8 +6,8 @@ The manager is the **lifecycle owner** of knowledge bases:
 - it creates / lists / deletes :class:`KnowledgeBaseRecord` rows in
   storage,
 - it allocates / drops the matching vector store collections,
-- it resolves an embedding model from the record's credential and
-  hands a ready-to-use :class:`KnowledgeBase` runtime back to callers.
+- it binds an embedding model or an async model loader to the
+  :class:`KnowledgeBase` runtime returned to callers.
 
 Different subclasses encode different *isolation strategies*: one
 collection per knowledge base, a single shared collection scoped by
@@ -286,7 +286,7 @@ class KnowledgeBaseManagerBase(ABC):
         Implementations are responsible for:
 
         - looking the record up in storage (authorisation);
-        - resolving the embedding model from the record's credential;
+        - binding the embedding model or a loader for the credential;
         - constructing the :class:`KnowledgeBase` with the strategy's
           collection name and metadata filter.
 

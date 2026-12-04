@@ -20,12 +20,14 @@ from typing import TYPE_CHECKING
 from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import KnowledgeBaseNotFoundError
+from ....exception._model import EmbeddingCredentialNotFoundError
 from ....rag import KnowledgeBase
 from ....rag._vdb._vector_store import _rollback_collection
 from ..._service._embedding import build_embedding_model
 from ...storage import KnowledgeBaseRecord, KnowledgeBaseData
 
 if TYPE_CHECKING:
+    from ....embedding import EmbeddingModelBase
     from ...storage import ChunkerConfig, EmbeddingModelConfig
 
 
@@ -154,9 +156,8 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
 
         Looks the record up in storage (raising
         :class:`KnowledgeBaseNotFoundError` for unknown / un-owned
-        ids), constructs the embedding model from the pinned
-        credential, and returns a ready-to-use handle bound to the
-        record's collection.
+        ids) and binds the stored collection. The owner's credential
+        is resolved on the first search or indexing operation.
 
         Args:
             user_id (`str`):
@@ -166,7 +167,8 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
 
         Returns:
             `KnowledgeBase`:
-                A runtime handle bound to this knowledge base.
+                A runtime handle with a lazy model. For direct access,
+                await its ``get_embedding_model()`` method first.
 
         Raises:
             `KnowledgeBaseNotFoundError`:
@@ -182,29 +184,26 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 f"Knowledge base {knowledge_base_id!r} not found.",
             )
 
-        # KB manager is an owner-internal path: the credential lives
-        # under the same owner as the knowledge base, so we read it
-        # directly from storage rather than routing through the access
-        # service (which is only relevant when the viewer differs from
-        # the owner).
-        credential_record = await self._storage.get_credential(
-            record.user_id,
-            record.data.embedding_model_config.credential_id,
-        )
-        if credential_record is None:
-            raise KnowledgeBaseNotFoundError(
-                f"Credential "
-                f"{record.data.embedding_model_config.credential_id!r} for "
-                f"knowledge base {knowledge_base_id!r} not found.",
+        config = record.data.embedding_model_config
+
+        async def load_model() -> "EmbeddingModelBase":
+            credential = await self._storage.get_credential(
+                record.user_id,
+                config.credential_id,
             )
-        embedding_model = build_embedding_model(
-            credential_record=credential_record,
-            config=record.data.embedding_model_config,
-        )
+            if credential is None:
+                raise EmbeddingCredentialNotFoundError(
+                    f"Credential {config.credential_id!r} for "
+                    f"knowledge base {knowledge_base_id!r} not found.",
+                )
+            return build_embedding_model(credential, config)
+
         return KnowledgeBase(
             name=record.data.name,
             description=record.data.description,
-            embedding_model=embedding_model,
+            embedding_model=None,
+            model_loader=load_model,
+            dimensions=config.dimensions,
             vector_store=self._vector_store,
             collection=record.data.collection_name,
             metadata_filter=None,
