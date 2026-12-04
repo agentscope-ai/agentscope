@@ -19,7 +19,11 @@ need no dialect-specific timezone handling.
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 
+import sqlalchemy as sa
+
 from .._base import StorageBase
+from .._model._session import _origin_kwargs
+from .._model._session_list import SessionListItem
 from .._model import (
     AgentRecord,
     ChannelRecord,
@@ -31,12 +35,16 @@ from .._model import (
     ScheduleRecord,
     SessionRecord,
     SessionConfig,
-    SessionSource,
+    SessionOrigin,
     SkillRecord,
+    SOPRecord,
+    SOPRunRecord,
     TeamRecord,
+    VoiceProfileRecord,
 )
 from .._utils import _dump_with_secrets
 from ._mappers import _from_record, _to_record
+from ._session_list import read_session_list_batch, read_sqlite_session_page
 from ._tables import (
     _Base,
     AgentRow,
@@ -49,10 +57,14 @@ from ._tables import (
     ScheduleRow,
     SessionRow,
     SkillRow,
+    SOPRow,
+    SOPRunRow,
     TeamRow,
+    VoiceProfileRow,
 )
 from ....credential import CredentialBase
 from ....message import Msg
+from ....sop import SOPPhase, SOPRunState
 from ....state import AgentState
 
 if TYPE_CHECKING:
@@ -230,7 +242,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
         alembic_dir = Path(__file__).resolve().parent / "_alembic"
         cfg = Config(str(alembic_dir / "alembic.ini"))
         cfg.set_main_option("script_location", str(alembic_dir))
-        cfg.set_main_option("sqlalchemy.url", self._url)
+        # ConfigParser requires literal percent signs to be escaped.
+        cfg.set_main_option("sqlalchemy.url", self._url.replace("%", "%%"))
 
         await asyncio.to_thread(command.upgrade, cfg, "head")
 
@@ -377,6 +390,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         record.created_at = _to_naive_utc(record.created_at)
         new_row = _from_record(row_cls, record)
         indexed = tuple(row_cls.get_indexed_fields())
+        indexed += tuple(row_cls.get_index_paths())
         values = {
             col: getattr(new_row, col)
             for col in ("id", "created_at", "updated_at", "payload") + indexed
@@ -643,7 +657,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             else:  # invited — only the borrowed session goes
                 await self._delete_session_impl(
                     sess,
-                    member.owner_id,
+                    user_id,
                     member.agent_id,
                     member.session_id,
                 )
@@ -1048,6 +1062,161 @@ class AsyncSQLAlchemyStorage(StorageBase):
         return ok
 
     # ------------------------------------------------------------------
+    # SOPs
+    # ------------------------------------------------------------------
+
+    async def upsert_sop(self, user_id: str, record: SOPRecord) -> SOPRecord:
+        """Persist a procedure (create or overwrite)."""
+        _ = user_id  # scoping is enforced by the caller
+        return await self._write_row(SOPRow, record)
+
+    async def get_sop(self, user_id: str, sop_id: str) -> SOPRecord | None:
+        """Fetch one procedure; owner-scoped."""
+        async with self._session() as sess:
+            row = await sess.get(SOPRow, sop_id)
+        if row is None or row.user_id != user_id:
+            return None
+        return _to_record(row, SOPRecord)
+
+    async def list_sops(self, user_id: str) -> list[SOPRecord]:
+        """Return the user's procedures."""
+        from sqlalchemy import select
+
+        async with self._session() as sess:
+            rows = (
+                (
+                    await sess.execute(
+                        select(SOPRow).where(SOPRow.user_id == user_id),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return [_to_record(r, SOPRecord) for r in rows]
+
+    async def delete_sop(self, user_id: str, sop_id: str) -> bool:
+        """Delete a procedure, its runs and their sessions atomically."""
+        from sqlalchemy import select
+
+        async with self._session() as sess:
+            row = await sess.get(SOPRow, sop_id)
+            if row is None or row.user_id != user_id:
+                return False
+            runs = (
+                (
+                    await sess.execute(
+                        select(SOPRunRow).where(
+                            SOPRunRow.user_id == user_id,
+                            SOPRunRow.sop_id == sop_id,
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for run in runs:
+                await self._delete_sop_run_impl(sess, user_id, run)
+            await sess.delete(row)
+            await sess.commit()
+        return True
+
+    async def _delete_sop_run_impl(
+        self,
+        sess: "AsyncSession",
+        user_id: str,
+        row: Any,
+    ) -> None:
+        """Delete a run row and the sessions it opened, on *sess*."""
+        record = _to_record(row, SOPRunRecord)
+        for session_id in record.sessions.values():
+            session_row = await sess.get(SessionRow, session_id)
+            if session_row is not None:
+                await self._delete_session_impl(
+                    sess,
+                    user_id,
+                    session_row.agent_id,
+                    session_id,
+                )
+        await sess.delete(row)
+
+    async def upsert_sop_run(
+        self,
+        user_id: str,
+        record: SOPRunRecord,
+    ) -> SOPRunRecord:
+        """Persist a run (create or overwrite)."""
+        _ = user_id  # scoping is enforced by the caller
+        return await self._write_row(SOPRunRow, record)
+
+    async def get_sop_run(
+        self,
+        user_id: str,
+        sop_run_id: str,
+    ) -> SOPRunRecord | None:
+        """Fetch one run; owner-scoped."""
+        async with self._session() as sess:
+            row = await sess.get(SOPRunRow, sop_run_id)
+        if row is None or row.user_id != user_id:
+            return None
+        return _to_record(row, SOPRunRecord)
+
+    async def list_sop_runs(
+        self,
+        user_id: str,
+        sop_id: str | None = None,
+        phase: SOPPhase | None = None,
+    ) -> list[SOPRunRecord]:
+        """Return the user's runs, newest first, filtered in the database."""
+        from sqlalchemy import select
+
+        stmt = select(SOPRunRow).where(SOPRunRow.user_id == user_id)
+        if sop_id is not None:
+            stmt = stmt.where(SOPRunRow.sop_id == sop_id)
+        if phase is not None:
+            stmt = stmt.where(SOPRunRow.phase == phase.value)
+        stmt = stmt.order_by(
+            SOPRunRow.created_at.desc(),
+            SOPRunRow.id.desc(),
+        )
+
+        async with self._session() as sess:
+            rows = (await sess.execute(stmt)).scalars().all()
+        return [_to_record(r, SOPRunRecord) for r in rows]
+
+    async def update_sop_run(
+        self,
+        user_id: str,
+        sop_run_id: str,
+        state: SOPRunState,
+        sessions: dict[str, str] | None = None,
+    ) -> None:
+        """Read-modify-write on the payload; raises if absent."""
+        async with self._session() as sess:
+            row = await sess.get(SOPRunRow, sop_run_id)
+            if row is None or row.user_id != user_id:
+                raise KeyError(f"SOP run {sop_run_id!r} not found.")
+            record = _to_record(row, SOPRunRecord)
+            record.state = state
+            if sessions is not None:
+                record.sessions = sessions
+            record.updated_at = _utcnow()
+            new_row = _from_record(SOPRunRow, record)
+            row.payload = new_row.payload
+            row.updated_at = new_row.updated_at
+            row.phase = new_row.phase
+            await sess.commit()
+
+    async def delete_sop_run(self, user_id: str, sop_run_id: str) -> bool:
+        """Delete one run and its sessions in one transaction."""
+        async with self._session() as sess:
+            row = await sess.get(SOPRunRow, sop_run_id)
+            if row is None or row.user_id != user_id:
+                return False
+            await self._delete_sop_run_impl(sess, user_id, row)
+            await sess.commit()
+        return True
+
+    # ------------------------------------------------------------------
     # Sessions
     # ------------------------------------------------------------------
 
@@ -1058,7 +1227,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
         config: SessionConfig,
         state: AgentState | None = None,
         session_id: str | None = None,
-        source: SessionSource = SessionSource.USER,
+        origin: SessionOrigin | None = None,
+        source: str | None = None,
         source_schedule_id: str | None = None,
         source_chat_id: str | None = None,
         source_chat_name: str | None = None,
@@ -1081,11 +1251,14 @@ class AsyncSQLAlchemyStorage(StorageBase):
             user_id=user_id,
             agent_id=agent_id,
             config=config,
-            source=source,
-            source_schedule_id=source_schedule_id,
-            source_chat_id=source_chat_id,
-            source_chat_name=source_chat_name,
-            source_channel_id=source_channel_id,
+            **_origin_kwargs(
+                origin,
+                source,
+                source_schedule_id,
+                source_channel_id,
+                source_chat_id,
+                source_chat_name,
+            ),
             state=state if state is not None else AgentState(),
             **new_id_kwargs,
         )
@@ -1155,13 +1328,94 @@ class AsyncSQLAlchemyStorage(StorageBase):
                             SessionRow.user_id == user_id,
                             SessionRow.agent_id == agent_id,
                         )
-                        .order_by(SessionRow.created_at.desc()),
+                        .order_by(
+                            SessionRow.created_at.desc(),
+                            SessionRow.id.desc(),
+                        ),
                     )
                 )
                 .scalars()
                 .all()
             )
         return [_to_record(r, SessionRecord) for r in rows]
+
+    async def list_sessions_page(
+        self,
+        user_id: str,
+        agent_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[SessionListItem], int]:
+        """Read a page of trimmed records in creation order.
+
+        Keep ``list_sessions`` unchanged for full-record consumers. JSON
+        projections also support old rows without a data backfill.
+        """
+        if offset < 0 or (limit is not None and limit < 1):
+            raise ValueError("offset must be >= 0 and limit must be >= 1")
+        async with self._session() as sess:
+            dialect = sess.bind.dialect.name
+            if dialect not in ("sqlite", "postgresql", "mysql"):
+                return await super().list_sessions_page(
+                    user_id,
+                    agent_id,
+                    limit=limit,
+                    offset=offset,
+                )
+            filters = (
+                SessionRow.user_id == user_id,
+                SessionRow.agent_id == agent_id,
+            )
+            paginated = limit is not None or offset > 0
+            if paginated and dialect == "sqlite":
+                return await read_sqlite_session_page(
+                    sess,
+                    *filters,
+                    limit=limit,
+                    offset=offset,
+                )
+            # PostgreSQL batch reads need a savepoint even for a full list.
+            if dialect == "postgresql" or paginated:
+                await sess.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"},
+                )
+            total = None
+            if paginated:
+                total = await sess.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SessionRow)
+                    .where(*filters),
+                )
+                if offset >= total:
+                    return [], total
+            ids = list(
+                await sess.scalars(
+                    sa.select(SessionRow.id)
+                    .where(*filters)
+                    .order_by(
+                        SessionRow.created_at.desc(),
+                        SessionRow.id.desc(),
+                    )
+                    .limit(limit)
+                    .offset(offset),
+                ),
+            )
+            items = []
+            # MySQL can sort the original JSON even when SELECT removes
+            # heavy fields. Sort only IDs, then read without ORDER BY.
+            # Bound IN parameters for legacy unpaginated requests too.
+            for start in range(0, len(ids), 200):
+                batch = ids[start : start + 200]
+                by_id = await read_session_list_batch(
+                    sess,
+                    dialect,
+                    *filters,
+                    SessionRow.id.in_(batch),
+                )
+                # A concurrent delete can occur between the reads.
+                items.extend(by_id[key] for key in batch if key in by_id)
+        return items, len(items) if total is None else total
 
     async def get_session(
         self,
@@ -1216,7 +1470,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                             SessionRow.user_id == user_id,
                             SessionRow.source_schedule_id == schedule_id,
                         )
-                        .order_by(SessionRow.created_at.desc()),
+                        .order_by(
+                            SessionRow.created_at.desc(),
+                            SessionRow.id.desc(),
+                        ),
                     )
                 )
                 .scalars()
@@ -1231,10 +1488,12 @@ class AsyncSQLAlchemyStorage(StorageBase):
     ) -> list[SessionRecord]:
         """Sessions derived from *channel_id* — newest first.
 
-        ``source_channel_id`` lives in the JSON payload (not a promoted
-        column), so it is matched inside the payload.
+        The channel id lives in the JSON payload rather than a column,
+        and in two shapes: nested under ``source`` since that became a
+        tagged union, flat for rows written before. Both are matched, so
+        no backfill is needed.
         """
-        from sqlalchemy import select
+        from sqlalchemy import or_, select
 
         async with self._session() as sess:
             rows = (
@@ -1243,10 +1502,21 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         select(SessionRow)
                         .where(
                             SessionRow.user_id == user_id,
-                            SessionRow.payload["source_channel_id"].as_string()
-                            == channel_id,
+                            or_(
+                                SessionRow.payload["origin"][
+                                    "channel_id"
+                                ].as_string()
+                                == channel_id,
+                                SessionRow.payload[
+                                    "source_channel_id"
+                                ].as_string()
+                                == channel_id,
+                            ),
                         )
-                        .order_by(SessionRow.created_at.desc()),
+                        .order_by(
+                            SessionRow.created_at.desc(),
+                            SessionRow.id.desc(),
+                        ),
                     )
                 )
                 .scalars()
@@ -1505,14 +1775,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         session_id: str,
         msg: Msg,
     ) -> None:
-        """Insert-or-update by ``(session_id, msg_id)``.
-
-        Semantics mirror :meth:`RedisStorage.upsert_message` closely
-        enough for every caller in the codebase — the Redis version
-        only replaces when the *tail* message matches; ours replaces
-        on any matching id.  The looser rule is safe because callers
-        never reuse a message id across turns.
-        """
+        """Insert-or-update by ``(session_id, msg_id)``."""
         _ = user_id  # scoping enforced by caller
         now = _utcnow()
         payload = msg.model_dump(mode="json")
@@ -1536,6 +1799,26 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 ),
             )
             await sess.commit()
+
+    async def delete_message(
+        self,
+        user_id: str,
+        session_id: str,
+        message_id: str,
+    ) -> bool:
+        """Delete one message by ``(session_id, message_id)``."""
+        _ = user_id
+        from sqlalchemy import delete
+
+        async with self._session() as sess:
+            result = await sess.execute(
+                delete(MessageRow).where(
+                    MessageRow.session_id == session_id,
+                    MessageRow.msg_id == message_id,
+                ),
+            )
+            await sess.commit()
+        return bool(result.rowcount)
 
     async def get_message(
         self,
@@ -1890,6 +2173,59 @@ class AsyncSQLAlchemyStorage(StorageBase):
             row.updated_at = new_row.updated_at
             await sess.commit()
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """Reset an unchanged, unleased error row with a conditional write."""
+        from sqlalchemy import update
+
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return False
+            if (
+                row.status != "error"
+                or row.processing_node is not None
+                or row.lease_expires_at is not None
+            ):
+                return False
+            previous_updated_at = row.updated_at
+            record = _to_record(row, KnowledgeDocumentRecord)
+            record.status = "pending"
+            record.data.error = None
+            record.data.chunk_count = 0
+            record.updated_at = _utcnow()
+            record.retry_started_at = record.updated_at
+            new_row = _from_record(KnowledgeDocumentRow, record)
+            result = await sess.execute(
+                update(KnowledgeDocumentRow)
+                .where(
+                    KnowledgeDocumentRow.id == document_id,
+                    KnowledgeDocumentRow.user_id == user_id,
+                    KnowledgeDocumentRow.knowledge_base_id
+                    == knowledge_base_id,
+                    KnowledgeDocumentRow.status == "error",
+                    KnowledgeDocumentRow.processing_node.is_(None),
+                    KnowledgeDocumentRow.lease_expires_at.is_(None),
+                    KnowledgeDocumentRow.updated_at == previous_updated_at,
+                )
+                .values(
+                    status="pending",
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                )
+                .execution_options(synchronize_session=False),
+            )
+            await sess.commit()
+            return result.rowcount > 0
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
@@ -1904,6 +2240,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
         now = _to_naive_utc(now) if now is not None else _utcnow()
         deadline = now + lease_ttl
+        retry_start = KnowledgeDocumentRow.payload[
+            "retry_started_at"
+        ].as_string()
 
         async with self._session() as sess:
             result = await sess.execute(
@@ -1913,6 +2252,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
+                    or_(
+                        retry_start.is_(None),
+                        KnowledgeDocumentRow.status.notin_(("ready", "error")),
+                    ),
                     or_(
                         KnowledgeDocumentRow.processing_node.is_(None),
                         KnowledgeDocumentRow.lease_expires_at.is_(None),
@@ -2034,4 +2377,122 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 .scalars()
                 .all()
             )
-        return [_to_record(r, KnowledgeDocumentRecord) for r in rows]
+        # Keep the indexed creation-time prefilter for uploads. A retry
+        # starts later and gets its own grace period.
+        records = (_to_record(r, KnowledgeDocumentRecord) for r in rows)
+        return [
+            record
+            for record in records
+            if record.retry_started_at is None
+            or record.retry_started_at < threshold
+        ]
+
+    # ---- Voice Profile ----
+
+    async def upsert_voice_profile(
+        self,
+        user_id: str,
+        record: VoiceProfileRecord,
+    ) -> str:
+        """Insert a voice profile or update it under an ownership predicate.
+
+        Primary-key collisions never transfer ownership. Concurrent writes
+        from the same owner may update the payload; a different owner gets
+        ``PermissionError``. Updates preserve the stored creation time.
+        """
+        record.user_id = user_id
+        record.created_at = _to_naive_utc(record.created_at)
+        record.updated_at = _utcnow()
+        row = _from_record(VoiceProfileRow, record)
+        async with self._session() as sess:
+            try:
+                await sess.execute(
+                    sa.insert(VoiceProfileRow).values(
+                        id=record.id,
+                        user_id=user_id,
+                        created_at=record.created_at,
+                        updated_at=record.updated_at,
+                        payload=row.payload,
+                    ),
+                )
+            except sa.exc.IntegrityError as exc:
+                await sess.rollback()
+                # Ownership is enforced by the write itself, not a precheck.
+                owned = (
+                    VoiceProfileRow.id == record.id,
+                    VoiceProfileRow.user_id == user_id,
+                )
+                result = await sess.execute(
+                    sa.update(VoiceProfileRow)
+                    .where(*owned)
+                    .values(payload=row.payload, updated_at=record.updated_at),
+                )
+                if result.rowcount == 0:
+                    owner = await sess.scalar(
+                        sa.select(VoiceProfileRow.user_id).where(
+                            VoiceProfileRow.id == record.id,
+                        ),
+                    )
+                    if owner is not None and owner != user_id:
+                        raise PermissionError(
+                            "Cannot overwrite another user's voice profile.",
+                        ) from exc
+                    raise
+                record.created_at = (
+                    await sess.execute(
+                        sa.select(VoiceProfileRow.created_at).where(*owned),
+                    )
+                ).scalar_one()
+            await sess.commit()
+        return record.id
+
+    async def get_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> VoiceProfileRecord | None:
+        """Fetch one voice profile; owner-scoped."""
+        async with self._session() as sess:
+            row = await sess.get(VoiceProfileRow, profile_id)
+        if row is None or row.user_id != user_id:
+            return None
+        return _to_record(row, VoiceProfileRecord)
+
+    async def list_voice_profiles(
+        self,
+        user_id: str,
+    ) -> list[VoiceProfileRecord]:
+        """Return all voice profiles for *user_id*."""
+        from sqlalchemy import select
+
+        async with self._session() as sess:
+            rows = (
+                (
+                    await sess.execute(
+                        select(VoiceProfileRow).where(
+                            VoiceProfileRow.user_id == user_id,
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return [_to_record(r, VoiceProfileRecord) for r in rows]
+
+    async def delete_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> bool:
+        """Delete a voice profile; owner-scoped."""
+        from sqlalchemy import delete
+
+        async with self._session() as sess:
+            result = await sess.execute(
+                delete(VoiceProfileRow).where(
+                    VoiceProfileRow.id == profile_id,
+                    VoiceProfileRow.user_id == user_id,
+                ),
+            )
+            await sess.commit()
+        return result.rowcount > 0

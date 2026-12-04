@@ -2,10 +2,13 @@
 """Glob tool test case."""
 import os
 import tempfile
+from pathlib import Path
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from utils import AnyString
-from agentscope.tool import Glob
+from agentscope.tool import ExecResult, Glob, LocalBackend
+from agentscope.tool._builtin._scripts import _glob_helper
 from agentscope.permission import (
     PermissionContext,
     PermissionBehavior,
@@ -13,6 +16,7 @@ from agentscope.permission import (
 )
 
 
+# pylint: disable=too-many-public-methods
 class GlobToolTest(IsolatedAsyncioTestCase):
     """The glob tool test case."""
 
@@ -73,6 +77,45 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         # Read/Glob/Grep are read-only, return PASSTHROUGH
         self.assertEqual(decision.behavior, PermissionBehavior.PASSTHROUGH)
 
+    async def test_invalid_helper_output(self) -> None:
+        """Malformed helper output must not masquerade as no matches."""
+        backend = LocalBackend()
+        backend.is_dir = AsyncMock(return_value=True)
+        backend.exec_shell = AsyncMock()
+        tool = Glob(backend=backend)
+        for output in (
+            b"not-json",
+            b"null",
+            b"{}",
+            b'"path.py"',
+            b"[1]",
+            b"[null]",
+        ):
+            with self.subTest(output=output):
+                backend.exec_shell.return_value = ExecResult(0, output, b"")
+                chunk = await tool(pattern="*.py", path=self.temp_dir)
+                self.assertEqual(
+                    chunk.model_dump(
+                        exclude={
+                            "id": True,
+                            "content": {"__all__": {"id", "created_at"}},
+                        },
+                    ),
+                    {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Glob helper returned invalid output: "
+                                "expected a JSON array of file paths.",
+                                "finished_at": None,
+                            },
+                        ],
+                        "state": "error",
+                        "is_last": True,
+                        "metadata": {},
+                    },
+                )
+
     async def test_simple_pattern(self) -> None:
         """Test simple glob pattern."""
         chunk = await self.glob_tool(
@@ -88,6 +131,24 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         self.assertIn("test2.py", content)
         self.assertNotIn("test.txt", content)
 
+    async def test_dash_prefixed_patterns(self) -> None:
+        """The helper must receive option-like patterns as literal values."""
+        for name, pattern in (
+            ("-report.txt", "-report*.txt"),
+            ("--help", "--help"),
+            ("-report=one.txt", "-report=*.txt"),
+        ):
+            with self.subTest(pattern=pattern):
+                target = os.path.join(self.temp_dir, name)
+                with open(target, "w", encoding="utf-8"):
+                    pass
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertEqual(chunk.state, "running")
+                self.assertEqual(chunk.content[0].text, target)
+
     async def test_recursive_pattern(self) -> None:
         """Test recursive glob pattern."""
         chunk = await self.glob_tool(
@@ -101,6 +162,244 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         self.assertIn("test1.py", content)
         self.assertIn("test2.py", content)
         self.assertIn("test3.py", content)
+
+    async def test_current_directory_segments(self) -> None:
+        """Standalone dot segments do not change the matched files."""
+        for pattern, expected in (
+            ("./*.py", ["test1.py", "test2.py"]),
+            ("./**/*.py", ["subdir/test3.py", "test1.py", "test2.py"]),
+            ("subdir/./*.py", ["subdir/test3.py"]),
+            (r".\subdir\.\*.py", ["subdir/test3.py"]),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertListEqual(
+                    sorted(chunk.content[0].text.splitlines()),
+                    [
+                        os.path.join(self.temp_dir, *name.split("/"))
+                        for name in expected
+                    ],
+                )
+
+    async def test_parent_directory_segments(self) -> None:
+        """``..`` segments resolve to the parent directory instead of
+        silently matching nothing."""
+        for pattern, expected in (
+            ("subdir/../*.py", ["test1.py", "test2.py"]),
+            ("./subdir/../subdir/*.py", ["subdir/test3.py"]),
+            (r".\subdir\..\*.py", ["test1.py", "test2.py"]),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertListEqual(
+                    sorted(
+                        os.path.realpath(name)
+                        for name in chunk.content[0].text.splitlines()
+                    ),
+                    [
+                        os.path.realpath(
+                            os.path.join(self.temp_dir, *name.split("/")),
+                        )
+                        for name in expected
+                    ],
+                )
+
+    async def test_parent_directory_segment_from_nested_path(self) -> None:
+        """A relative ``path`` with ``..`` keeps working, and a ``..``
+        pattern segment can climb out of it."""
+        chunk = await self.glob_tool(
+            pattern="../*.py",
+            path=os.path.join(self.temp_dir, "subdir"),
+        )
+        self.assertListEqual(
+            sorted(
+                os.path.realpath(name)
+                for name in chunk.content[0].text.splitlines()
+            ),
+            [
+                os.path.realpath(os.path.join(self.temp_dir, name))
+                for name in ("test1.py", "test2.py")
+            ],
+        )
+
+    async def test_parent_directory_segment_from_symlink(self) -> None:
+        """Follow native path semantics for symlinks and parent segments."""
+        nested = os.path.join(self.temp_dir, "subdir", "nested")
+        os.makedirs(nested)
+        link = os.path.join(self.temp_dir, "alias")
+        try:
+            os.symlink(nested, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+
+        expected = (
+            [
+                os.path.join(self.temp_dir, name)
+                for name in ("test1.py", "test2.py")
+            ]
+            if os.name == "nt"
+            else [os.path.join(self.temp_dir, "subdir", "test3.py")]
+        )
+        for path in (link, os.path.join(link, "..", "nested")):
+            with self.subTest(path=path):
+                chunk = await self.glob_tool(pattern="../*.py", path=path)
+                # Windows collapses alias/.. before following the symlink.
+                if os.name == "nt" and path != link:
+                    self.assertEqual(
+                        (chunk.state, chunk.content[0].text),
+                        ("error", f"Directory not found: {path}"),
+                    )
+                    continue
+                self.assertEqual(chunk.state, "running")
+                self.assertListEqual(
+                    sorted(
+                        os.path.realpath(name)
+                        for name in chunk.content[0].text.splitlines()
+                    ),
+                    [os.path.realpath(name) for name in expected],
+                )
+
+    async def test_parent_directory_segment_at_root(self) -> None:
+        """Continue matching after a parent segment at the filesystem root."""
+        directory = Path(self.temp_dir).resolve()
+        root = directory.anchor
+        pattern = os.path.join(
+            "..",
+            os.path.relpath(directory, root),
+            "*.py",
+        )
+        chunk = await self.glob_tool(pattern=pattern, path=root)
+        self.assertListEqual(
+            sorted(
+                os.path.realpath(name)
+                for name in chunk.content[0].text.splitlines()
+            ),
+            [
+                os.path.realpath(os.path.join(self.temp_dir, name))
+                for name in ("test1.py", "test2.py")
+            ],
+        )
+
+    async def test_dot_prefixed_names_are_preserved(self) -> None:
+        """Normalizing '.' must not strip dots from hidden names."""
+        directory = os.path.join(self.temp_dir, ".config")
+        os.makedirs(directory)
+        path = os.path.join(directory, ".env")
+        with open(path, "w", encoding="utf-8"):
+            pass
+
+        result = await self.glob_tool(
+            pattern="./.config/./.env",
+            path=self.temp_dir,
+        )
+
+        self.assertEqual(result.content[0].text, path)
+
+    async def test_default_head_limit_truncates_large_result(self) -> None:
+        """Test the default head limit returns the newest 250 files."""
+        expected_paths = []
+        for index in range(251):
+            file_path = os.path.join(self.temp_dir, f"match_{index}.log")
+            with open(file_path, "w", encoding="utf-8"):
+                pass
+            os.utime(file_path, (index, index))
+            expected_paths.append(file_path)
+
+        chunk = await self.glob_tool(
+            pattern="match_*.log",
+            path=self.temp_dir,
+        )
+
+        expected = "\n".join(reversed(expected_paths[1:]))
+        expected += "\n\n[Showing results with pagination = limit: 250]"
+        self.assertEqual(chunk.content[0].text, expected)
+
+    async def test_head_limit_zero_returns_all_results(self) -> None:
+        """Test zero disables the default head limit."""
+        expected_paths = []
+        for index in range(4):
+            file_path = os.path.join(self.temp_dir, f"unlimited_{index}.txt")
+            with open(file_path, "w", encoding="utf-8"):
+                pass
+            os.utime(file_path, (index, index))
+            expected_paths.append(file_path)
+
+        chunk = await self.glob_tool(
+            pattern="unlimited_*.txt",
+            path=self.temp_dir,
+            head_limit=0,
+        )
+        self.assertEqual(
+            chunk.content[0].text,
+            "\n".join(reversed(expected_paths)),
+        )
+
+    async def test_negative_head_limit_returns_error(self) -> None:
+        """Test a negative head limit returns an error."""
+        chunk = await self.glob_tool(
+            pattern="*.py",
+            path=self.temp_dir,
+            head_limit=-1,
+        )
+
+        self.assertEqual(chunk.state, "error")
+        self.assertEqual(
+            chunk.content[0].text,
+            "Error: head_limit must be non-negative.",
+        )
+
+    async def test_offset_paginates_results(self) -> None:
+        """Test that callers can retrieve later pages of results."""
+        expected_paths = []
+        for index in range(6):
+            file_path = os.path.join(self.temp_dir, f"paged_{index}.txt")
+            with open(file_path, "w", encoding="utf-8"):
+                pass
+            os.utime(file_path, (index, index))
+            expected_paths.append(file_path)
+
+        second_page = await self.glob_tool(
+            pattern="paged_*.txt",
+            path=self.temp_dir,
+            head_limit=2,
+            offset=2,
+        )
+        self.assertEqual(
+            second_page.content[0].text,
+            f"{expected_paths[3]}\n{expected_paths[2]}\n\n"
+            "[Showing results with pagination = limit: 2, offset: 2]",
+        )
+
+        last_page = await self.glob_tool(
+            pattern="paged_*.txt",
+            path=self.temp_dir,
+            head_limit=2,
+            offset=4,
+        )
+        self.assertEqual(
+            last_page.content[0].text,
+            "\n".join([expected_paths[1], expected_paths[0]]),
+        )
+
+    async def test_negative_offset_returns_error(self) -> None:
+        """Test a negative offset returns an error."""
+        chunk = await self.glob_tool(
+            pattern="*.py",
+            path=self.temp_dir,
+            offset=-1,
+        )
+
+        self.assertEqual(chunk.state, "error")
+        self.assertEqual(
+            chunk.content[0].text,
+            "Error: offset must be non-negative.",
+        )
 
     async def test_windows_style_separator_pattern(self) -> None:
         """Test glob patterns that use backslashes as path separators."""
@@ -140,7 +439,10 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(chunk.state, "running")
-        self.assertIn("No files found", chunk.content[0].text)
+        self.assertEqual(
+            chunk.content[0].text,
+            "No files found matching pattern: *.nonexistent",
+        )
 
     async def test_match_rule_path(self) -> None:
         """Test match_rule with path patterns."""
@@ -236,3 +538,100 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         expected_pattern = os.path.abspath(cwd).rstrip("/") + "/**"
         suggestion_contents = [s.rule_content for s in suggestions]
         self.assertIn(expected_pattern, suggestion_contents)
+
+    async def test_glob_includes_symlinked_files(self) -> None:
+        """File symlinks should match leaf patterns just like '**'."""
+        target = os.path.join(self.temp_dir, "AGENTS.md")
+        with open(target, "w", encoding="utf-8"):
+            pass
+
+        link = os.path.join(self.temp_dir, "CLAUDE.md")
+        nested_link = os.path.join(self.temp_dir, "subdir", "LINKED.md")
+        broken_link = os.path.join(self.temp_dir, "BROKEN.md")
+        try:
+            os.symlink(target, link)
+            os.symlink(target, nested_link)
+            os.symlink(os.path.join(self.temp_dir, "missing.md"), broken_link)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"File symlinks are unavailable: {error}")
+
+        expected = sorted(
+            [
+                os.path.abspath(target),
+                os.path.abspath(link),
+                os.path.abspath(nested_link),
+            ],
+        )
+        for pattern in ("*.md", "**/*.md", "**"):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertEqual(chunk.state, "running")
+                matched = sorted(
+                    os.path.abspath(line)
+                    for line in chunk.content[0].text.splitlines()
+                )
+                if pattern == "*.md":
+                    self.assertListEqual(
+                        matched,
+                        sorted(
+                            [os.path.abspath(target), os.path.abspath(link)],
+                        ),
+                    )
+                elif pattern == "**/*.md":
+                    self.assertListEqual(matched, expected)
+                else:
+                    for item in expected:
+                        self.assertIn(item, matched)
+
+    def test_glob_helper_follows_file_symlinks_on_last_segment(
+        self,
+    ) -> None:
+        """_match_parts follows file symlinks without traversing dir links."""
+        regular = MagicMock()
+        regular.name = "AGENTS.md"
+        regular.path = os.path.join(self.temp_dir, "AGENTS.md")
+        regular.is_file.return_value = True
+        regular.is_dir.return_value = False
+
+        file_symlink = MagicMock()
+        file_symlink.name = "CLAUDE.md"
+        file_symlink.path = os.path.join(self.temp_dir, "CLAUDE.md")
+        file_symlink.is_file.side_effect = (
+            lambda *, follow_symlinks=True: follow_symlinks
+        )
+        file_symlink.is_dir.return_value = False
+
+        dir_symlink = MagicMock()
+        dir_symlink.name = "linked_dir.md"
+        dir_symlink.path = os.path.join(self.temp_dir, "linked_dir.md")
+        dir_symlink.is_file.return_value = False
+        dir_symlink.is_dir.side_effect = (
+            lambda *, follow_symlinks=True: follow_symlinks
+        )
+
+        broken_symlink = MagicMock()
+        broken_symlink.name = "BROKEN.md"
+        broken_symlink.path = os.path.join(self.temp_dir, "BROKEN.md")
+        broken_symlink.is_file.return_value = False
+        broken_symlink.is_dir.return_value = False
+
+        scandir_cm = MagicMock()
+        scandir_cm.__enter__.return_value = [
+            regular,
+            file_symlink,
+            dir_symlink,
+            broken_symlink,
+        ]
+        scandir_cm.__exit__.return_value = False
+
+        with patch("os.scandir", return_value=scandir_cm):
+            for pattern in ("*.md", "**/*.md"):
+                with self.subTest(pattern=pattern):
+                    matches = _glob_helper.glob_match(pattern, self.temp_dir)
+                    self.assertListEqual(
+                        matches,
+                        [regular.path, file_symlink.path],
+                    )

@@ -17,12 +17,17 @@ from ._model import (
     ScheduleRecord,
     SessionRecord,
     SessionConfig,
-    SessionSource,
+    SessionOrigin,
     SkillRecord,
+    SOPRecord,
+    SOPRunRecord,
     TeamRecord,
+    VoiceProfileRecord,
 )
+from ._model._session_list import SessionListItem
 from ...credential import CredentialBase
 from ...message import Msg
+from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
 
 
@@ -370,7 +375,8 @@ class StorageBase(ABC):
         config: SessionConfig,
         state: AgentState | None = None,
         session_id: str | None = None,
-        source: SessionSource = SessionSource.USER,
+        origin: SessionOrigin | None = None,
+        source: str | None = None,
         source_schedule_id: str | None = None,
         source_chat_id: str | None = None,
         source_chat_name: str | None = None,
@@ -389,16 +395,14 @@ class StorageBase(ABC):
             session_id (`str | None`, optional): If provided, update the
                 existing session with this id. If ``None``, create a new
                 session.
-            source (`SessionSource`, optional): The source that created this
-                session. Defaults to ``SessionSource.USER``.
-            source_schedule_id (`str | None`, optional): The schedule that
-                created this session. When set, the session is indexed under
-                the schedule for execution history queries.
-            source_chat_id (`str | None`, optional): The platform chat this
-                session serves.
-            source_chat_name (`str | None`, optional): That chat's title, as
-                supplied by the inbound message.
-            source_channel_id (`str | None`, optional): The owning channel.
+            origin (`SessionOrigin | None`, optional): How the session came
+                to exist — a :class:`ScheduleOrigin` also indexes it under
+                its schedule. Defaults to :class:`UserOrigin`.
+            source / source_schedule_id / source_chat_id /
+                source_chat_name / source_channel_id: **Deprecated** —
+                the flat shape ``origin`` replaced. Passing any of them
+                still builds the matching origin, so callers written
+                against the old signature keep working.
 
         Returns:
             `SessionRecord`: The created or updated record.
@@ -464,6 +468,37 @@ class StorageBase(ABC):
         Returns:
             `list[SessionRecord]`: List of all sessions for the (user, agent).
         """
+
+    async def list_sessions_page(
+        self,
+        user_id: str,
+        agent_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[SessionListItem], int]:
+        """Return read-only summaries and the total matching count.
+
+        Omit ``limit`` to return every remaining session. Existing storage
+        backends inherit this fallback; SQL projects and pages in the DB.
+        Complete records remain available through ``list_sessions``.
+        """
+        if offset < 0 or (limit is not None and limit < 1):
+            raise ValueError("offset must be >= 0 and limit must be >= 1")
+        records = await self.list_sessions(user_id, agent_id)
+        records = sorted(
+            records,
+            key=lambda record: (record.created_at, record.id),
+            reverse=True,
+        )
+        end = None if limit is None else offset + limit
+        return (
+            [
+                SessionListItem.from_record(record)
+                for record in records[offset:end]
+            ],
+            len(records),
+        )
 
     @abstractmethod
     async def delete_session(
@@ -741,14 +776,31 @@ class StorageBase(ABC):
     ) -> None:
         """Persist a message to the session's message list.
 
-        If the last message in the list has the same ``id`` as *msg*, it is
-        replaced (merge/overwrite for the same reply_id across continuation
-        calls).  Otherwise, *msg* is appended as a new entry.
+        If a message in the list has the same ``id`` as *msg*, it is replaced
+        in place. Otherwise, *msg* is appended as a new entry.
 
         Args:
             user_id (`str`): The owner user id.
             session_id (`str`): The session id.
             msg (`Msg`): The message to persist.
+        """
+
+    @abstractmethod
+    async def delete_message(
+        self,
+        user_id: str,
+        session_id: str,
+        message_id: str,
+    ) -> bool:
+        """Delete one message from a session.
+
+        Args:
+            user_id (`str`): The owner user id.
+            session_id (`str`): The session id.
+            message_id (`str`): The message id to delete.
+
+        Returns:
+            `bool`: Whether a matching message was deleted.
         """
 
     @abstractmethod
@@ -798,6 +850,168 @@ class StorageBase(ABC):
             chronological order, has_more). ``has_more`` is ``True``
             when older messages exist before the returned page.
         """
+
+    # ------------------------------------------------------------------
+    # SOP persistence
+    # ------------------------------------------------------------------
+
+    async def upsert_sop(self, user_id: str, record: SOPRecord) -> SOPRecord:
+        """Create or overwrite a procedure.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            record (`SOPRecord`):
+                The procedure to store.
+
+        Returns:
+            `SOPRecord`:
+                The stored record, with its timestamps refreshed.
+        """
+        raise NotImplementedError
+
+    async def get_sop(self, user_id: str, sop_id: str) -> SOPRecord | None:
+        """Fetch one procedure; owner-scoped.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_id (`str`):
+                The procedure id.
+
+        Returns:
+            `SOPRecord | None`:
+                The record, or ``None`` if the user has no such one.
+        """
+        raise NotImplementedError
+
+    async def list_sops(self, user_id: str) -> list[SOPRecord]:
+        """List the user's procedures.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+
+        Returns:
+            `list[SOPRecord]`:
+                Every procedure the user owns.
+        """
+        raise NotImplementedError
+
+    async def delete_sop(self, user_id: str, sop_id: str) -> bool:
+        """Delete a procedure, every run of it, and their conversations.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_id (`str`):
+                The procedure id.
+
+        Returns:
+            `bool`:
+                Whether there was one to delete.
+        """
+        raise NotImplementedError
+
+    async def upsert_sop_run(
+        self,
+        user_id: str,
+        record: SOPRunRecord,
+    ) -> SOPRunRecord:
+        """Create or overwrite a run.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            record (`SOPRunRecord`):
+                The run to store.
+
+        Returns:
+            `SOPRunRecord`:
+                The stored record, with its timestamps refreshed.
+        """
+        raise NotImplementedError
+
+    async def get_sop_run(
+        self,
+        user_id: str,
+        sop_run_id: str,
+    ) -> SOPRunRecord | None:
+        """Fetch one run; owner-scoped.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_run_id (`str`):
+                The run id.
+
+        Returns:
+            `SOPRunRecord | None`:
+                The record, or ``None`` if the user has no such one.
+        """
+        raise NotImplementedError
+
+    async def list_sop_runs(
+        self,
+        user_id: str,
+        sop_id: str | None = None,
+        phase: SOPPhase | None = None,
+    ) -> list[SOPRunRecord]:
+        """List the user's runs, newest first.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_id (`str | None`, optional):
+                Only runs of this procedure. ``None`` means all of them.
+            phase (`SOPPhase | None`, optional):
+                Only runs in this phase. ``None`` means all of them.
+
+        Returns:
+            `list[SOPRunRecord]`:
+                The matching runs.
+        """
+        raise NotImplementedError
+
+    async def update_sop_run(
+        self,
+        user_id: str,
+        sop_run_id: str,
+        state: SOPRunState,
+        sessions: dict[str, str] | None = None,
+    ) -> None:
+        """Update a run's state (and sessions), leaving its definition.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_run_id (`str`):
+                The run id.
+            state (`SOPRunState`):
+                How the run is going now.
+            sessions (`dict[str, str] | None`, optional):
+                The run's conversations. ``None`` leaves them as is.
+
+        Raises:
+            `KeyError`:
+                If the user has no such run.
+        """
+        raise NotImplementedError
+
+    async def delete_sop_run(self, user_id: str, sop_run_id: str) -> bool:
+        """Delete one run and the conversations it opened.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_run_id (`str`):
+                The run id.
+
+        Returns:
+            `bool`:
+                Whether there was one to delete.
+        """
+        raise NotImplementedError
 
     # ------------------------------------------------------------------
     # Team persistence
@@ -865,7 +1079,8 @@ class StorageBase(ABC):
              is fully removed because it was spawned solely for this
              team.
            - ``role == "invited"`` — call :meth:`delete_session` for
-             the borrowed team-scoped session only. The invited
+             the borrowed team-scoped session under the team owner's
+             namespace only. The invited
              agent's :class:`AgentRecord` and any other sessions it
              owns survive the team's dissolution.
         2. Clear ``team_id`` on the leader session referenced by
@@ -1108,6 +1323,28 @@ class StorageBase(ABC):
                 ``None`` leaves the existing value unchanged.
         """
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """Atomically move an unleased error document back to pending.
+
+        Match owner, KB, id, status='error', processing_node=None and
+        lease_expires_at=None. Clear data.error and data.chunk_count while
+        retaining identity, upload metadata and blob_uri. Return True only
+        for the caller that performs the transition; return False for missing,
+        held or non-error records. Never implement this as an unguarded upsert.
+
+        Set retry_started_at in the same write and retain it through
+        subsequent status changes to guard against late redeliveries.
+
+        The default raises NotImplementedError so third-party backends remain
+        instantiable without silently providing a non-atomic implementation.
+        """
+        raise NotImplementedError("Atomic document retry is not supported")
+
     @abstractmethod
     async def acquire_knowledge_document_lease(
         self,
@@ -1119,6 +1356,9 @@ class StorageBase(ABC):
         now: datetime | None = None,
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
+
+        Reject terminal records with a retry_started_at timestamp in
+        the same atomic operation. Untagged uploads retain their behavior.
 
         Succeeds only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
@@ -1256,10 +1496,86 @@ class StorageBase(ABC):
 
         Args:
             threshold (`datetime`):
-                Cut-off creation time; only ``pending`` records
-                ``created_at < threshold`` are returned.
+                Cut-off for retry_started_at, or created_at for uploads.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:
                 Orphan ``pending`` documents to redispatch.
+        """
+
+    # ------------------------------------------------------------------
+    # Voice profile persistence
+    # ------------------------------------------------------------------
+
+    @abstractmethod
+    async def upsert_voice_profile(
+        self,
+        user_id: str,
+        record: VoiceProfileRecord,
+    ) -> str:
+        """Create or update a voice profile record.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            record (`VoiceProfileRecord`):
+                The voice profile record to persist.
+
+        Returns:
+            `str`:
+                The id of the stored voice profile.
+        """
+
+    @abstractmethod
+    async def get_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> VoiceProfileRecord | None:
+        """Fetch a single voice profile record by id.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            profile_id (`str`):
+                The voice profile id.
+
+        Returns:
+            `VoiceProfileRecord | None`:
+                The record, or ``None`` if not found.
+        """
+
+    @abstractmethod
+    async def list_voice_profiles(
+        self,
+        user_id: str,
+    ) -> list[VoiceProfileRecord]:
+        """List all voice profiles for a given user.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+
+        Returns:
+            `list[VoiceProfileRecord]`:
+                All voice profile records for the user.
+        """
+
+    @abstractmethod
+    async def delete_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> bool:
+        """Delete a voice profile record.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            profile_id (`str`):
+                The voice profile id.
+
+        Returns:
+            `bool`:
+                ``True`` if deleted, ``False`` if not found.
         """

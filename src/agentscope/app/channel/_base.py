@@ -17,7 +17,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from datetime import datetime
 from enum import Enum
-from typing import Any, AsyncIterator, Awaitable, Callable, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generic,
+    TypeVar,
+    TYPE_CHECKING,
+)
 
 from pydantic import BaseModel, Field, TypeAdapter
 
@@ -41,6 +49,7 @@ _NO_TEXT_REPLY = "(Agent returned no text content)"
 _AGENT_ERROR_REPLY = (
     "❌ Agent encountered an error. Please check the agent configuration."
 )
+_WikiEntry = TypeVar("_WikiEntry", "WikiSpace", "WikiNode")
 # Deserialize a bus event dict back into its typed AgentEvent.
 _EVENT_ADAPTER: TypeAdapter = TypeAdapter(AgentEvent)
 
@@ -98,38 +107,63 @@ class ChannelEvent(BaseModel):
 class ChannelConfirmationResultEvent(BaseModel):
     """A user's decision on a pending tool-approval, delivered inbound.
 
-    Enters through the *same* gateway entry point as messages. Carries
-    only lookup keys — the authoritative pending tool call is read from
-    the session state, never trusted from this round-tripped payload.
+    Enters through the *same* gateway entry point as messages. The opaque
+    ``approval_id`` selects all server-side routing and authorization data.
     """
 
     channel_id: str
     """Source channel instance identifier."""
 
     chat_id: str
-    """Platform chat the decision came from; routes to the session."""
+    """Platform chat for origin validation. An empty value asks the gateway
+    to use the destination from the approval record."""
 
     channel_user_id: str
-    """Platform user who decided; routes to the session."""
-
-    agent_id: str = ""
-    """Target agent resolved when the card was sent; used directly on
-    click so a re-route or metadata-based rule can't misroute the
-    decision. Empty on older cards → fall back to routing."""
-
-    session_id: str = ""
-    """Target session resolved when the card was sent; paired with
-    ``agent_id`` to resume the exact run that is asking."""
-
-    tool_call_id: str
-    """Id of the tool call being answered — the correlation key, matched
-    against the session's awaiting confirmations."""
+    """Platform user who decided; used for authorization and audit."""
 
     approved: bool
     """The user's decision."""
 
     actor: str = ""
     """Platform-side id of whoever made the decision (for audit)."""
+
+    approval_id: str = ""
+    """Opaque id of the server-side approval record; empty is stale."""
+
+
+class ChannelAuthConfirmationResultEvent(ChannelConfirmationResultEvent):
+    """Read-only authorization probe for a confirmation-card decision.
+
+    The gateway validates the approval, its origin, and its requester, but
+    does not claim the approval or enqueue a resumed run.
+    """
+
+
+class ChannelDecisionStatus(str, Enum):
+    """Outcome returned to a platform after a confirmation-card click."""
+
+    AUTHORIZED = "authorized"
+    """The decision identity was verified without claiming or resuming it."""
+
+    ACCEPTED = "accepted"
+    """The decision passed validation and a resume request was enqueued.
+    Applies to both approve and deny; tool execution may not have started.
+    """
+
+    UNAUTHORIZED = "unauthorized"
+    """The clicker does not match the recorded requester. The pending
+    approval is retained so the requester can still approve or deny it.
+    """
+
+    STALE = "stale"
+    """The approval is missing, invalid for this channel/chat, already
+    claimed, or no longer matches the current pending tool call.
+    """
+
+    ERROR = "error"
+    """An error prevented normal decision processing. Report the failure
+    to the clicker without marking the shared card as resolved.
+    """
 
 
 class ChannelStatus(BaseModel):
@@ -187,10 +221,84 @@ class ChatKind(str, Enum):
     PRIVATE = "private"
 
 
+class WikiSpace(BaseModel):
+    """One wiki space — what a platform calls a knowledge base."""
+
+    space_id: str
+    """The space's platform id."""
+
+    name: str
+    """Display name, as the platform shows it."""
+
+    root_node_id: str
+    """Where browsing starts; pass it to
+    :meth:`ChannelBase.list_wiki_nodes`."""
+
+    description: str | None = None
+    """What the space is for, when the platform records one."""
+
+    url: str | None = None
+    """Link to the space in the platform's own UI, for a person to open."""
+
+
+class WikiNode(BaseModel):
+    """One entry in a wiki space's tree — a folder or a document."""
+
+    node_id: str
+    """The entry's platform id, used to browse or read it."""
+
+    name: str
+    """Display name, as the platform shows it."""
+
+    has_children: bool = False
+    """Whether it can be browsed with :meth:`ChannelBase.list_wiki_nodes`."""
+
+    is_document: bool = False
+    """Whether it can be read with :meth:`ChannelBase.read_wiki_document`."""
+
+    url: str | None = None
+    """Link to the entry in the platform's own UI, for a person to open."""
+
+    updated_at: datetime | None = None
+    """When it last changed, so the agent can judge how current it is."""
+
+
+class WikiPage(BaseModel, Generic[_WikiEntry]):
+    """One page of a wiki listing, and where the next one starts."""
+
+    items: list[_WikiEntry]
+    """The entries on this page, in the platform's own order."""
+
+    next_token: str | None = None
+    """Pass back to the same call for the next page; ``None`` at the end."""
+
+
+class WikiDocument(BaseModel):
+    """A bounded read of one wiki document.
+
+    Bounded because a document is read in block ranges: a long one costs
+    several calls rather than one reply too large for the model to use.
+    """
+
+    node_id: str
+    """The document's platform id."""
+
+    name: str
+    """Display name, as the platform shows it."""
+
+    content: list[TextBlock | DataBlock]
+    """The range that was read, in the same block types as
+    :attr:`ChannelEvent.content`, so it reaches the agent unconverted."""
+
+    next_start_index: int | None = None
+    """Where a follow-up read resumes; ``None`` once the document ends."""
+
+
 class ChannelCapability(BaseModel):
     """Platform capability declaration for gateway degradation decisions.
 
-    All flags describe the send direction (agent → platform).
+    Flags describe the send direction (agent → platform) unless the flag
+    says otherwise.
     """
 
     text: bool = True
@@ -209,6 +317,12 @@ class ChannelCapability(BaseModel):
 
     max_message_length: int = 4000
     """Max characters per message; longer replies are split before send."""
+
+    wiki: bool = False
+    """Whether the platform has a wiki the agent can browse and read as
+    the message sender — the read direction, unlike the flags above. A
+    channel that sets it implements the three wiki methods on
+    :class:`ChannelBase`, and inherits the tools that call them."""
 
 
 class ChannelBase(ABC):
@@ -284,7 +398,7 @@ class ChannelBase(ABC):
     _emit: (
         Callable[
             ["ChannelEvent | ChannelConfirmationResultEvent"],
-            Awaitable[None],
+            Awaitable["ChannelDecisionStatus | None"],
         ]
         | None
     ) = None
@@ -304,7 +418,7 @@ class ChannelBase(ABC):
         self,
         emit: Callable[
             ["ChannelEvent | ChannelConfirmationResultEvent"],
-            Awaitable[None],
+            Awaitable["ChannelDecisionStatus | None"],
         ],
     ) -> None:
         """Store ``emit``, set up resources, then connect and loop
@@ -463,15 +577,106 @@ class ChannelBase(ABC):
     async def list_tools(  # pylint: disable=unused-argument
         self,
         workspace: "WorkspaceBase",
+        channel_user_id: str | None = None,
     ) -> list["ToolBase"]:
         """Platform tools exposed to the agent — e.g. send a file to a
-        different user/group than the conversation. Default: none.
+        different user/group than the conversation.
+
+        Default: the wiki tools, for a platform that has a wiki and a
+        session that acts as a known user. A subclass adds its own
+        platform tools to what this returns.
 
         Args:
             workspace (`WorkspaceBase`): The calling session's workspace,
                 so file-sending tools read from it, not the host.
+            channel_user_id (`str | None`, optional): The platform user the
+                session acts as, for tools that read with that user's own
+                permissions. ``None`` when the session has no single such
+                user — a shared group session, or a chat whose audience the
+                platform cannot classify.
         """
-        return []
+        from ._tools import ListWikiNodes, ListWikiSpaces, ReadWikiDocument
+
+        if not (self.capabilities.wiki and channel_user_id):
+            return []
+        return [
+            ListWikiSpaces(self, channel_user_id),
+            ListWikiNodes(self, channel_user_id),
+            ReadWikiDocument(self, channel_user_id),
+        ]
+
+    # -- Optional wiki access, read as one platform user --
+
+    async def list_wiki_spaces(  # pylint: disable=unused-argument
+        self,
+        channel_user_id: str,
+        limit: int,
+        next_token: str | None = None,
+    ) -> WikiPage[WikiSpace]:
+        """Wiki spaces readable by one platform user.
+
+        Every wiki call names the user it acts as, so the platform applies
+        that user's own permissions rather than the bot's. Default: empty,
+        for a platform with no wiki.
+
+        Args:
+            channel_user_id (`str`): The platform user to read as.
+            limit (`int`): Maximum spaces to return.
+            next_token (`str | None`, optional): Token from a previous page.
+
+        Returns:
+            `WikiPage[WikiSpace]`: One page of spaces.
+        """
+        return WikiPage(items=[])
+
+    async def list_wiki_nodes(  # pylint: disable=unused-argument
+        self,
+        channel_user_id: str,
+        parent_node_id: str,
+        limit: int,
+        next_token: str | None = None,
+    ) -> WikiPage[WikiNode]:
+        """Direct children of one wiki space root or folder.
+
+        Default: empty, for a platform with no wiki.
+
+        Args:
+            channel_user_id (`str`): The platform user to read as.
+            parent_node_id (`str`): The space root or folder to browse.
+            limit (`int`): Maximum children to return.
+            next_token (`str | None`, optional): Token from a previous page.
+
+        Returns:
+            `WikiPage[WikiNode]`: One page of child entries.
+        """
+        return WikiPage(items=[])
+
+    async def read_wiki_document(  # pylint: disable=unused-argument
+        self,
+        channel_user_id: str,
+        node_id: str,
+        start_index: int,
+        max_blocks: int,
+    ) -> WikiDocument | None:
+        """Read a bounded range of one wiki document.
+
+        Default: ``None``, for a platform with no wiki.
+
+        Args:
+            channel_user_id (`str`): The platform user to read as.
+            node_id (`str`): The document to read.
+            start_index (`int`): First block index to read.
+            max_blocks (`int`): Maximum blocks to read.
+
+        Returns:
+            `WikiDocument | None`: The range that was read, or ``None``
+            when the node is not a document this platform can read.
+
+        Raises:
+            `RuntimeError`: If the platform refuses the read, with a
+            message naming what the operator has to fix.
+        """
+        return None
 
     def _split_long_message(self, text: str) -> list[str]:
         """Split text into chunks within the platform length limit.

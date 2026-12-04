@@ -31,6 +31,8 @@ _CLASS_NAME_MAP = {
     "deepseek": ProviderNameValues.DEEPSEEK,
     "xai": ProviderNameValues.XAI,
     "moonshot": ProviderNameValues.MOONSHOT,
+    "minimax": ProviderNameValues.MINIMAX,
+    "volcengine": ProviderNameValues.VOLCENGINE,
 }
 
 # Map base URL fragments to provider names for OpenAI-compatible APIs
@@ -39,6 +41,7 @@ _BASE_URL_PROVIDER_MAP = [
     ("dashscope", ProviderNameValues.DASHSCOPE),
     ("deepseek", ProviderNameValues.DEEPSEEK),
     ("moonshot", ProviderNameValues.MOONSHOT),
+    ("volces.com", ProviderNameValues.VOLCENGINE),
     ("generativelanguage.googleapis.com", ProviderNameValues.GCP_GEMINI),
     ("openai.azure.com", ProviderNameValues.AZURE_AI_OPENAI),
     ("amazonaws.com", ProviderNameValues.AWS_BEDROCK),
@@ -199,8 +202,13 @@ def _get_llm_request_attributes(
         SpanAttributes.GEN_AI_REQUEST_MODEL: instance.model,
         # recommended attributes
         SpanAttributes.GEN_AI_REQUEST_TEMPERATURE: kwargs.get("temperature"),
-        SpanAttributes.GEN_AI_REQUEST_TOP_P: kwargs.get("p")
-        or kwargs.get("top_p"),
+        # ``or`` would drop a falsy-but-valid value such as ``p=0``
+        # (greedy decoding), so fall back on None instead.
+        SpanAttributes.GEN_AI_REQUEST_TOP_P: (
+            kwargs.get("p")
+            if kwargs.get("p") is not None
+            else kwargs.get("top_p")
+        ),
         SpanAttributes.GEN_AI_REQUEST_TOP_K: kwargs.get("top_k"),
         SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS: kwargs.get("max_tokens"),
         SpanAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY: kwargs.get(
@@ -255,6 +263,7 @@ def _get_llm_span_name(attributes: Dict[str, str]) -> str:
 
 def _get_llm_output_messages(
     chat_response: ChatResponse | None,
+    finish_reason: str | None,
 ) -> list[dict[str, Any]]:
     """Extract and format LLM output messages for tracing.
 
@@ -265,6 +274,7 @@ def _get_llm_output_messages(
         chat_response (` ChatResponse | None`):
             Chat response object with content blocks. Should be a ChatResponse
             instance containing content blocks (text, tool_use, etc.).
+        finish_reason (`str | None`): Finish reason for a final response.
 
     Returns:
         `list[dict[str, Any]]`:
@@ -289,42 +299,30 @@ def _get_llm_output_messages(
             ]
 
         parts = []
-        finish_reason = _get_chat_response_finish_reason(chat_response)
-
         for block in chat_response.content:
             part = _convert_block_to_part(block)
             if part:
                 parts.append(part)
 
-        output_message = {
-            "role": "assistant",
-            "parts": parts,
-            "finish_reason": finish_reason,
-        }
-
-        return [output_message]
-
     except Exception:
-        return [
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "text",
-                        "content": "<error processing response>",
-                    },
-                ],
-                "finish_reason": "error",
-            },
-        ]
+        parts = [{"type": "text", "content": "<error processing response>"}]
+        if finish_reason is not None:
+            finish_reason = "error"
+
+    output_message = {"role": "assistant", "parts": parts}
+    if finish_reason is not None:
+        output_message["finish_reason"] = finish_reason
+    return [output_message]
 
 
 def _get_chat_response_finish_reason(
     chat_response: ChatResponse | None,
-) -> str:
+) -> str | None:
     """Get the finish reason to record for a chat response."""
     if not isinstance(chat_response, ChatResponse):
         return "unknown"
+    if not chat_response.is_last:
+        return None
 
     if chat_response.finished_reason == FinishedReason.INTERRUPTED:
         return "interrupted"
@@ -357,10 +355,12 @@ def _get_llm_response_attributes(
             "id",
             "unknown_id",
         ),
-        SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS: _serialize_to_str(
-            [_get_chat_response_finish_reason(chat_response)],
-        ),
     }
+    finish_reason = _get_chat_response_finish_reason(chat_response)
+    if finish_reason is not None:
+        attributes[
+            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] = _serialize_to_str([finish_reason])
     if hasattr(chat_response, "usage") and chat_response.usage:
         usage = chat_response.usage
         attributes[
@@ -382,7 +382,7 @@ def _get_llm_response_attributes(
                 SpanAttributes.AGENTSCOPE_CACHE_CREATION_INPUT_TOKENS
             ] = cache_creation
 
-    output_messages = _get_llm_output_messages(chat_response)
+    output_messages = _get_llm_output_messages(chat_response, finish_reason)
     if output_messages:
         attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES] = _serialize_to_str(
             output_messages,
