@@ -689,6 +689,7 @@ class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
         ):
             host.name = "nt"
             host.path.expanduser.side_effect = lambda path: path
+            host.path.expandvars.side_effect = lambda path: path
             host.path.realpath.side_effect = lambda path: path
             host.path.basename.side_effect = ntpath.basename
             for os_name, path, protected in (

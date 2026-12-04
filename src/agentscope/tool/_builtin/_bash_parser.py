@@ -140,6 +140,52 @@ FIND_MUTATING_PREDICATES = {
     "-okdir",
 }
 
+# AST node types that always name a path. ``word`` is a plain literal;
+# ``simple_expansion`` / ``expansion`` are a variable on its own
+# (``rm -r $HOME``, ``rm -r ${HOME}``). Leaving any of them out hides
+# the argument from every check that judges a path. ``raw_string``
+# (single quotes) is deliberately absent: the shell expands nothing
+# inside it, so its text is already the literal path — and skipping it
+# also keeps a ``sed`` script from reading as a path.
+_PATH_ARG_TYPES = (
+    "word",
+    "simple_expansion",
+    "expansion",
+)
+
+# Node types that only name a path once something inside them expands:
+# ``concatenation`` mixes literals with expansions (``$HOME/.env``) and
+# ``string`` is the double-quoted form (``"$HOME/.env"``). A purely
+# literal one of either — ``"file with spaces.txt"`` — carries no
+# variable, and quoted literal arguments were never extracted, so
+# accepting them here would silently change what the existing checks
+# see for ordinary quoted paths.
+_VARIABLE_PATH_ARG_TYPES = (
+    "concatenation",
+    "string",
+)
+
+
+def _names_a_path(node: Node) -> bool:
+    """Return whether an argument node names a path worth judging.
+
+    Args:
+        node (`Node`):
+            A child of a ``command`` or ``file_redirect`` node.
+
+    Returns:
+        `bool`:
+            True for a literal or a variable-spelled argument, False
+            for a quoted literal or a node type that never names a
+            path.
+    """
+    if node.type in _PATH_ARG_TYPES:
+        return True
+    if node.type in _VARIABLE_PATH_ARG_TYPES:
+        return b"$" in node.text
+    return False
+
+
 # Only split shell text whose words have literal values. Quoted globs are
 # literal; unquoted globs, expansions and line continuations need review.
 _LITERAL_SHELL_TEXT = re.compile(
@@ -351,6 +397,16 @@ class BashCommandParser:
     ) -> None:
         """Recursively extract file paths from AST nodes.
 
+        An argument that names a path through a shell variable —
+        ``$HOME/.env``, ``"$HOME/.env"``, ``${HOME}/x`` — parses as a
+        ``concatenation`` or ``string`` node rather than a ``word``, so
+        those are accepted too and their source text is taken verbatim.
+        The ``$VAR`` spelling is kept for the caller to expand: the
+        checks that judge a path decide what a variable means, and
+        dropping the argument instead would hide it from them. Quoted
+        arguments with nothing to expand keep their old behaviour and
+        stay out of the result.
+
         Args:
             node (`Node`):
                 The AST node to process
@@ -361,7 +417,7 @@ class BashCommandParser:
         if node.type == "file_redirect":
             # Extract the target file
             for child in node.children:
-                if child.type == "word":
+                if _names_a_path(child):
                     path = child.text.decode("utf8")
                     paths.append(("redirect", path.strip("'\"")))
         # Check for commands
@@ -373,7 +429,7 @@ class BashCommandParser:
             for child in node.children:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
-                elif child.type == "word" and cmd_name:
+                elif _names_a_path(child) and cmd_name:
                     arg = child.text.decode("utf8")
                     args.append(arg.strip("'\""))
 
