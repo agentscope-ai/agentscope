@@ -60,6 +60,9 @@ class InMemoryMessageBus(
     numeric prefix (as :meth:`log_read` does internally).
     """
 
+    # An uncontended asyncio.Lock is acquired without suspending.
+    _available_lock_timeout_secs = 0.0
+
     def __init__(self) -> None:
         """Initialise empty in-memory stores."""
         # Global auto-increment counter for entry ids.

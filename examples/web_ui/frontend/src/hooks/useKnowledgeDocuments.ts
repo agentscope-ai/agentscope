@@ -2,33 +2,76 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type { KnowledgeDocumentView } from '@/api';
+import { useUploadContext } from '@/context/UploadContext';
+import { useDocumentStatusPolling } from '@/hooks/useDocumentStatusPolling';
 
-/**
- * Owns the document list for a single knowledge base.
- *
- * Re-fetches on mount, when `knowledgeBaseId` changes, and via the
- * caller-driven `refetch`. In-flight uploads render from the upload
- * provider until their record shows up here, so the only refetch the
- * panel owes is the one after a polling tick lifts a row to a terminal
- * state — that is what makes `chunk_count` reflect the worker's final
- * commit.
- */
+const emptyDocuments: KnowledgeDocumentView[] = [];
+
+/** Use the same server records for rendering and scheduling status requests. */
 export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
-	const [documents, setDocuments] = useState<KnowledgeDocumentView[]>([]);
+	const { dismissDocument } = useUploadContext();
+	const [documents, setDocuments] = useState<KnowledgeDocumentView[] | null>(null);
+	// Async list and status responses both merge into the latest snapshot.
+	const latest = useRef(emptyDocuments);
+	// SQL timestamps may tie. Break ties by when each read began, with a
+	// successful retry establishing a new baseline for that document.
+	const nextOrder = useRef(0);
+	const appliedOrder = useRef(new Map<string, number>());
+	// An in-flight list or status response can predate a successful DELETE.
+	const deletedIds = useRef(new Set<string>());
+	const publish = useCallback((rows: KnowledgeDocumentView[]) => {
+		latest.current = deletedIds.current.size
+			? rows.filter((doc) => !deletedIds.current.has(doc.id))
+			: rows;
+		setDocuments(latest.current);
+	}, []);
+	const merge = useCallback((items: KnowledgeDocumentView[], order: number) => {
+		const rows = new Map(latest.current.map((row) => [row.id, row]));
+		for (const item of items) {
+			if (deletedIds.current.has(item.id)) continue;
+			const previous = rows.get(item.id);
+			if (previous) {
+				const previousOrder = appliedOrder.current.get(item.id) ?? 0;
+				if (item.updated_at < previous.updated_at) continue;
+				if (item.updated_at === previous.updated_at && order < previousOrder) continue;
+			}
+			rows.set(item.id, item);
+			appliedOrder.current.set(item.id, order);
+		}
+		return rows;
+	}, []);
+	const applyStatuses = useCallback(
+		(items: KnowledgeDocumentView[], order = ++nextOrder.current) => {
+			const rows = merge(items, order);
+			publish(Array.from(rows.values()));
+			return items.filter((item) => rows.get(item.id) === item);
+		},
+		[merge, publish],
+	);
+	const beginPoll = useCallback(() => {
+		const order = ++nextOrder.current;
+		return (items: KnowledgeDocumentView[]) => applyStatuses(items, order);
+	}, [applyStatuses]);
+	useDocumentStatusPolling({
+		knowledgeBaseId,
+		documents: documents ?? emptyDocuments,
+		beginPoll,
+	});
 	// Starts true when there is something to fetch, so the first render
 	// already says "loading" instead of "no documents".
 	const [loading, setLoading] = useState(knowledgeBaseId !== null);
 	const [error, setError] = useState<Error | null>(null);
-	// Discards stale responses if the user switches KBs mid-flight.
 	const requestSeq = useRef(0);
 
 	const refetch = useCallback(async () => {
+		const seq = ++requestSeq.current;
 		if (!knowledgeBaseId) {
-			setDocuments([]);
+			publish([]);
 			setLoading(false);
 			return;
 		}
-		const seq = ++requestSeq.current;
+		const knownAtStart = new Set(latest.current.map((doc) => doc.id));
+		const order = ++nextOrder.current;
 		setLoading(true);
 		setError(null);
 		try {
@@ -37,18 +80,36 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 			// the paginated endpoint.
 			const list = await knowledgeBaseApi.listAllDocuments(knowledgeBaseId);
 			if (seq !== requestSeq.current) return;
-			setDocuments(list);
+			const listed = new Set(list.map((doc) => doc.id));
+			// Drop deleted rows and keep uploads discovered while fetching pages.
+			const rows = merge(list, order);
+			const retained = latest.current.filter(
+				(doc) => !listed.has(doc.id) && !knownAtStart.has(doc.id),
+			);
+			publish([...list.map((doc) => rows.get(doc.id) ?? doc), ...retained]);
 		} catch (e) {
 			if (seq !== requestSeq.current) return;
 			setError(e as Error);
 		} finally {
 			if (seq === requestSeq.current) setLoading(false);
 		}
-	}, [knowledgeBaseId]);
+	}, [knowledgeBaseId, merge, publish]);
 
 	useEffect(() => {
 		void refetch();
 	}, [refetch]);
 
-	return { documents, loading, error, refetch, setDocuments };
+	const deleteDocument = useCallback(
+		async (id: string) => {
+			if (!knowledgeBaseId) return;
+			await knowledgeBaseApi.deleteDocument(knowledgeBaseId, id);
+			deletedIds.current.add(id);
+			dismissDocument(knowledgeBaseId, id);
+			publish(latest.current);
+			await refetch();
+		},
+		[knowledgeBaseId, dismissDocument, publish, refetch],
+	);
+
+	return { documents, loading, error, refetch, applyStatuses, deleteDocument };
 }

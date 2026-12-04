@@ -1642,6 +1642,7 @@ class ChatService:
                         middlewares.append(
                             RAGMiddleware(
                                 knowledge_bases=knowledges,
+                                existing_collections_only=True,
                                 parameters=RAGMiddleware.Parameters(
                                     **(kb_cfg.parameters or {}),
                                 ),

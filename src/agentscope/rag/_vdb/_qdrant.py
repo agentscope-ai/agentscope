@@ -15,7 +15,9 @@ constructor arguments:
 """
 import math
 import uuid
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Iterable, Iterator
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ._vector_store import (
     DocumentSummary,
@@ -27,6 +29,22 @@ from .._document import Chunk
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
+
+
+_PointItem = TypeVar("_PointItem")
+
+
+def _point_batches(items: Iterable[_PointItem]) -> Iterator[list[_PointItem]]:
+    """Bound the number of points sent in a client request."""
+    remaining = iter(items)
+    while batch := list(islice(remaining, 256)):
+        yield batch
+
+
+def _chunk_point_id(document_id: str, chunk_index: int) -> str:
+    """Derive the store's canonical ID for a document and position."""
+    raw = f"{document_id}\0{chunk_index}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, raw))
 
 
 class QdrantStore(VectorStoreBase):
@@ -241,8 +259,7 @@ class QdrantStore(VectorStoreBase):
             `str`:
                 A UUIDv5 string (Qdrant requires UUID-shaped IDs).
         """
-        raw = f"{record.document_id}\0{record.chunk.chunk_index}"
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, raw))
+        return _chunk_point_id(record.document_id, record.chunk.chunk_index)
 
     async def delete(
         self,
@@ -267,6 +284,21 @@ class QdrantStore(VectorStoreBase):
         """
         from qdrant_client import models
 
+        await self.get_client().delete(
+            collection_name=collection,
+            points_selector=models.FilterSelector(
+                filter=self._document_filter(document_id, metadata_filter),
+            ),
+        )
+
+    def _document_filter(
+        self,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> Any:
+        """Select this document's points within the knowledge base scope."""
+        from qdrant_client import models
+
         conditions = [
             models.FieldCondition(
                 key="document_id",
@@ -276,12 +308,111 @@ class QdrantStore(VectorStoreBase):
         base_filter = self._build_metadata_filter(metadata_filter)
         if base_filter is not None:
             conditions.extend(base_filter.must)
-        await self.get_client().delete(
-            collection_name=collection,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(must=conditions),
-            ),
-        )
+        return models.Filter(must=conditions)
+
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Compact the points left by a native hook before publishing ready."""
+        from qdrant_client import models
+
+        client = self.get_client()
+        scope = self._document_filter(document_id, metadata_filter)
+        positions = []
+        offset = None
+        while True:
+            points, offset = await client.scroll(
+                collection,
+                scroll_filter=scope,
+                limit=256,
+                offset=offset,
+                with_payload=["chunk.chunk_index", "chunk.total_chunks"],
+                with_vectors=False,
+            )
+            for point in points:
+                chunk = point.payload["chunk"]
+                positions.append(
+                    (chunk["chunk_index"], chunk["total_chunks"], point.id),
+                )
+            if offset is None:
+                break
+
+        count = len(positions)
+        changes = {}
+        for index, (old, total, point_id) in enumerate(
+            sorted(positions, key=lambda row: row[0]),
+        ):
+            if old != index or total != count:
+                changes[point_id] = index
+        if not changes:
+            return count
+
+        old_ids = {row[2] for row in positions}
+        # Snapshot changed points before overwriting any overlapping IDs.
+        replacements = []
+        for batch in _point_batches(changes):
+            points = await client.retrieve(
+                collection,
+                batch,
+                with_payload=True,
+                with_vectors=True,
+            )
+            for point in points:
+                index = changes[point.id]
+                chunk = point.payload["chunk"]
+                target = point.id
+                if self._point_id is QdrantStore._point_id:
+                    if target == _chunk_point_id(
+                        document_id,
+                        chunk["chunk_index"],
+                    ):
+                        target = _chunk_point_id(document_id, index)
+                elif isinstance(point.vector, list):
+                    record = VectorRecord(
+                        document_id=document_id,
+                        vector=point.vector,
+                        chunk=chunk,
+                    )
+                    if target == self._point_id(record):
+                        record.chunk.chunk_index = index
+                        record.chunk.total_chunks = count
+                        target = self._point_id(record)
+                chunk.update(
+                    chunk_index=index,
+                    total_chunks=count,
+                )
+                replacements.append(
+                    models.PointStruct(
+                        id=target,
+                        vector=point.vector,
+                        payload=point.payload,
+                    ),
+                )
+        if len(replacements) != len(changes):
+            raise RuntimeError("Uploaded points changed during publication.")
+        final_ids = old_ids.difference(changes)
+        final_ids.update(point.id for point in replacements)
+        if len(final_ids) != count:
+            raise ValueError("Compaction would overwrite a custom point ID.")
+        # A custom hook may share the collection with another metadata scope.
+        for batch in _point_batches(final_ids - old_ids):
+            if await client.retrieve(
+                collection,
+                batch,
+                with_payload=False,
+                with_vectors=False,
+            ):
+                raise ValueError("A target point ID is outside this upload.")
+
+        for batch in _point_batches(replacements):
+            await client.upsert(collection, batch, wait=True)
+        for batch in _point_batches(old_ids - final_ids):
+            await client.delete(collection, batch, wait=True)
+        return count
 
     # ------------------------------------------------------------------
     # Search

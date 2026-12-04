@@ -233,6 +233,53 @@ class QdrantStoreTest(IsolatedAsyncioTestCase):
         """Close the store after each test."""
         await self._exit_stack.aclose()
 
+    async def test_compact_upload_across_scroll_pages(self) -> None:
+        """Keep native vectors and payloads while moving overlapping IDs."""
+        store = self.store
+        collection = "tagged"
+        await store.create_collection(collection, dimensions=2)
+        records = [
+            _make_record(str(i), [1.0, 0.0], "doc", i, 258)
+            for i in range(1, 258)
+        ]
+        await store.insert(collection, records)
+        client = store.get_client()
+        # pylint: disable-next=protected-access
+        ids = [store._point_id(r) for r in records]
+        await client.set_payload(collection, {"custom": "last"}, [ids[-1]])
+        for _ in range(2):
+            self.assertEqual(
+                await store.finalize_document_upload(
+                    collection,
+                    "doc",
+                    None,
+                    258,
+                ),
+                257,
+            )
+        rows = await client.retrieve(
+            collection,
+            ids[-2:],
+            with_payload=True,
+            with_vectors=True,
+        )
+        expected = records[-1].chunk.model_dump(mode="json")
+        expected.update(chunk_index=256, total_chunks=257)
+        self.assertEqual(
+            [(r.id, r.vector, r.payload) for r in rows],
+            [
+                (
+                    ids[-2],
+                    [1.0, 0.0],
+                    {
+                        "document_id": "doc",
+                        "chunk": expected,
+                        "custom": "last",
+                    },
+                ),
+            ],
+        )
+
     async def test_collection_lifecycle(self) -> None:
         """Collections can be created, checked, and deleted."""
         self.assertEqual(await self.store.has_collection("kb-1"), False)

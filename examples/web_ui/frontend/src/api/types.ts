@@ -455,6 +455,8 @@ export interface ListBackgroundTasksResponse {
  * hint we add via `json_schema_extra` for multi-line strings.
  */
 export interface JSONSchemaProperty {
+	/** Pydantic lookup order for a field that accepts nested input. */
+	'x-input-paths'?: (string | number)[][];
 	type?: string;
 	format?: string;
 	description?: string;
@@ -474,6 +476,7 @@ export interface JSONSchema {
 	title?: string;
 	type?: string;
 	properties: Record<string, JSONSchemaProperty>;
+	additionalProperties?: boolean | Record<string, unknown>;
 	required?: string[];
 }
 
@@ -1000,6 +1003,7 @@ export interface ChunkerInfo {
 }
 
 export interface ListChunkersResponse {
+	chunker_updates_enabled?: boolean;
 	chunkers: ChunkerInfo[];
 }
 
@@ -1015,6 +1019,9 @@ export interface KnowledgeBaseView {
 	description: string;
 	embedding_model_config: EmbeddingModelConfig;
 	chunker_config?: ChunkerConfig;
+	editable_chunker_parameters?: Record<string, unknown> | null;
+	reindex_id?: string | null;
+	reindex_pending?: boolean;
 	created_at: string;
 	updated_at: string;
 	/**
@@ -1081,13 +1088,14 @@ export interface CreateKnowledgeBaseResponse {
 }
 
 /**
- * Body for `PATCH /knowledge_bases/{id}`. Only mutable fields can be
- * sent; the embedding model is pinned at creation time and cannot
- * change because the underlying collection is sized to its dimension.
+ * Body for `PATCH /knowledge_bases/{id}`. Changing the chunker rebuilds
+ * every existing document. The embedding model remains pinned because
+ * the underlying collection is sized to its dimension.
  */
 export interface UpdateKnowledgeBaseRequest {
 	name?: string;
 	description?: string;
+	chunker_config?: ChunkerConfig;
 }
 
 /**

@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-public-methods
 """The storage base class."""
+import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any, Self
-
 
 from ._model import (
     AgentRecord,
@@ -24,11 +27,22 @@ from ._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
+from ._model._knowledge_base import KnowledgeBaseCleanup
 from ._model._session_list import SessionListItem
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
+
+
+_pending_cleanup: ContextVar[KnowledgeBaseCleanup | None] = ContextVar(
+    "pending_knowledge_cleanup",
+    default=None,
+)
+_cleanup_lookup: ContextVar[str | None] = ContextVar(
+    "knowledge_cleanup_lookup",
+    default=None,
+)
 
 
 class StorageBase(ABC):
@@ -1166,6 +1180,115 @@ class StorageBase(ABC):
                 All knowledge base records belonging to the user.
         """
 
+    @property
+    def supports_reindex_recovery(self) -> bool:
+        """Whether this backend can enumerate unfinished dispatches."""
+        return (
+            type(self).list_pending_knowledge_base_reindexes
+            is not StorageBase.list_pending_knowledge_base_reindexes
+        )
+
+    async def list_pending_knowledge_base_reindexes(
+        self,
+    ) -> list[KnowledgeBaseRecord]:
+        """Return knowledge bases with unfinished reindex dispatch.
+
+        Backends supporting chunker updates must implement this scan
+        so the index sweeper can resume dispatch after a process crash.
+        """
+        raise NotImplementedError
+
+    @property
+    def supports_knowledge_cleanup(self) -> bool:
+        """Whether a hosted deletion receipt can survive metadata removal."""
+        return (
+            type(self).get_knowledge_cleanup
+            is not StorageBase.get_knowledge_cleanup
+            and type(self).update_knowledge_cleanup
+            is not StorageBase.update_knowledge_cleanup
+            and type(self).finish_knowledge_cleanup
+            is not StorageBase.finish_knowledge_cleanup
+        )
+
+    @contextmanager
+    def retain_knowledge_cleanup(
+        self,
+        cleanup: KnowledgeBaseCleanup,
+    ) -> Iterator[None]:
+        """Attach a receipt to the custom manager's metadata deletion.
+
+        Backends supporting this extension persist the result of
+        ``_cleanup_for_delete`` alongside the actual delete. Implement
+        the read, update and finish operations on the retained receipt.
+        On a missing KB, the owner-scoped lookup must
+        consult ``_deleted_knowledge_base`` for DELETE authorization and
+        custom store routing.
+        """
+        if not self.supports_knowledge_cleanup:
+            raise NotImplementedError(
+                "Blob cleanup requires durable deletion receipts.",
+            )
+        token = _pending_cleanup.set(cleanup)
+        try:
+            yield
+        finally:
+            _pending_cleanup.reset(token)
+
+    def _cleanup_for_delete(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseCleanup | None:
+        receipt = _pending_cleanup.get()
+        if (
+            receipt
+            and receipt.record.user_id == owner
+            and receipt.record.id == kb
+        ):
+            return receipt
+        return None
+
+    @staticmethod
+    @contextmanager
+    def resolving_knowledge_cleanup(kb: str) -> Iterator[None]:
+        """Allow DELETE authorization and store routing to read its receipt."""
+        token = _cleanup_lookup.set(kb)
+        try:
+            yield
+        finally:
+            _cleanup_lookup.reset(token)
+
+    async def _deleted_knowledge_base(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseRecord | None:
+        if _cleanup_lookup.get() == kb:
+            receipt = await self.get_knowledge_cleanup(owner, kb)
+            if receipt:
+                return receipt.record
+        return None
+
+    async def get_knowledge_cleanup(
+        self,
+        owner: str,
+        kb: str,
+    ) -> KnowledgeBaseCleanup | None:
+        """Read unfinished cleanup for a previously deleted knowledge base."""
+        del owner, kb
+        return None
+
+    async def update_knowledge_cleanup(
+        self,
+        receipt: KnowledgeBaseCleanup,
+    ) -> bool:
+        """Update an existing owner-scoped receipt after manager success."""
+        raise NotImplementedError
+
+    async def finish_knowledge_cleanup(self, owner: str, kb: str) -> None:
+        """Remove a receipt retained by the metadata deletion transaction."""
+        raise NotImplementedError
+
     @abstractmethod
     async def delete_knowledge_base(
         self,
@@ -1241,6 +1364,21 @@ class StorageBase(ABC):
                 The record, or ``None`` if not found.
         """
 
+    async def get_knowledge_documents(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        ids: set[str],
+    ) -> list[KnowledgeDocumentRecord]:
+        """Fetch selected uploads, honoring legacy single-record lookups."""
+        rows = await asyncio.gather(
+            *(
+                self.get_knowledge_document(user_id, knowledge_base_id, key)
+                for key in ids
+            ),
+        )
+        return [row for row in rows if row is not None]
+
     @abstractmethod
     async def list_knowledge_documents(
         self,
@@ -1296,6 +1434,8 @@ class StorageBase(ABC):
         status: KnowledgeDocumentStatus,
         error: str | None = None,
         chunk_count: int | None = None,
+        *,
+        expected_lease_token: str | None = None,
     ) -> None:
         """Update only the status-related fields of a document record.
 
@@ -1304,6 +1444,9 @@ class StorageBase(ABC):
         ``ready`` / ``error``).  Cheaper than a full upsert and avoids
         races with concurrent lease writes by touching only the status
         / error / chunk_count fields.
+
+        To support reindexing, check ``expected_lease_token`` atomically
+        with the status update. The original signature supports uploads.
 
         Args:
             user_id (`str`):
@@ -1321,6 +1464,10 @@ class StorageBase(ABC):
             chunk_count (`int | None`, optional):
                 The final chunk count, set when ``status == 'ready'``.
                 ``None`` leaves the existing value unchanged.
+            expected_lease_token (`str | None`, optional):
+                Atomically update only if ``processing_node`` matches
+                this token. A missing record or mismatched token is a
+                no-op. ``None`` omits the ownership condition.
         """
 
     async def retry_knowledge_document(
@@ -1328,15 +1475,22 @@ class StorageBase(ABC):
         user_id: str,
         knowledge_base_id: str,
         document_id: str,
+        *,
+        reindex_id: str | None = None,
+        requires_configured_chunker: bool = False,
     ) -> bool:
-        """Atomically move an unleased error document back to pending.
+        """Atomically move a failed document with a free or expired lease
+        back to pending.
 
-        Match owner, KB, id, status='error', processing_node=None and
-        lease_expires_at=None. Clear data.error and data.chunk_count while
-        retaining identity, upload metadata and blob_uri. Return True only
+        Match the owner, KB, id, error status, holder and deadline. Both
+        lease fields must be absent or both present with an expired deadline.
+        Clear the lease and error, and reset the chunk count for
+        ordinary retries. Rebuilds retain the last published count. Keep
+        the document identity, upload metadata and blob_uri. Return True only
         for the caller that performs the transition; return False for missing,
         held or non-error records. Never implement this as an unguarded upsert.
 
+        When supplied, join reindex_id and reserve the protected lease.
         Set retry_started_at in the same write and retain it through
         subsequent status changes to guard against late redeliveries.
 
@@ -1354,13 +1508,16 @@ class StorageBase(ABC):
         processing_node: str,
         lease_ttl: timedelta,
         now: datetime | None = None,
+        *,
+        allow_reindex: bool = False,
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
 
-        Reject terminal records with a retry_started_at timestamp in
-        the same atomic operation. Untagged uploads retain their behavior.
-
-        Succeeds only if no other worker currently holds a live lease —
+        Only workers supporting fenced rebuilds opt into these leases.
+        A redelivery can claim an ordinary failed upload until its first
+        manual retry. Other terminal documents must first be reset to
+        ``pending`` to start another pass. Acquisition succeeds
+        only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
         the past relative to ``now``.  On success the record's
         ``processing_node`` and ``data.lease_expires_at`` fields are
@@ -1376,9 +1533,9 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document whose lease is being acquired.
             processing_node (`str`):
-                Stable identifier of the calling worker (e.g.
-                ``hostname:pid:uuid``).  Persisted as
-                ``processing_node`` on success.
+                Unique token for this processing attempt. Persisted as
+                ``processing_node`` on success; never reuse it for a
+                later attempt, even on the same worker.
             lease_ttl (`timedelta`):
                 How long the lease should live from ``now``.
             now (`datetime | None`, optional):
@@ -1388,7 +1545,7 @@ class StorageBase(ABC):
         Returns:
             `bool`:
                 ``True`` when the lease was acquired by this caller,
-                ``False`` when another worker already holds it.
+                ``False`` when absent, terminal, or already leased.
         """
 
     @abstractmethod
@@ -1418,7 +1575,7 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document being renewed.
             processing_node (`str`):
-                The caller's processing node id; must match the
+                This attempt's lease token; must match the
                 record's current ``processing_node`` for renewal to
                 succeed.
             lease_ttl (`timedelta`):
@@ -1455,9 +1612,23 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document whose lease is being released.
             processing_node (`str`):
-                The caller's processing node id; must match the
+                This attempt's lease token; must match the
                 record's current holder.
         """
+
+    async def list_index_recovery_candidates(
+        self,
+        now: datetime,
+        threshold: datetime,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
+        """Return expired leases and overdue pending documents separately."""
+        expired = await self.list_knowledge_documents_with_expired_lease(
+            now=now,
+        )
+        pending = await self.list_knowledge_documents_pending_since(
+            threshold=threshold,
+        )
+        return expired, pending
 
     @abstractmethod
     async def list_knowledge_documents_with_expired_lease(
@@ -1496,7 +1667,9 @@ class StorageBase(ABC):
 
         Args:
             threshold (`datetime`):
-                Cut-off for retry_started_at, or created_at for uploads.
+                Cut-off for the current pending pass. Compare against
+                ``data.pending_since``, falling back to ``retry_started_at``
+                or the upload creation time.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:

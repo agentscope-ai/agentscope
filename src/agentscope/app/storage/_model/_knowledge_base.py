@@ -63,14 +63,15 @@ class KnowledgeBaseData(BaseModel):
     chunker_config: ChunkerConfig | None = Field(
         default=None,
         description=(
-            "Chunker configuration pinned at creation time. "
+            "Current chunker configuration. Updating it requires "
+            "reindexing every existing document. "
             "``None`` only for legacy records created before "
             "per-KB chunker support was introduced; the index "
             "worker falls back to ``ApproxTokenChunker()`` in "
             "that case.  New records always have an explicit value."
         ),
     )
-    """Chunker configuration pinned at creation time.
+    """Current chunker configuration.
 
     ``None`` only for legacy records; new creations always set this.
     """
@@ -82,6 +83,38 @@ class KnowledgeBaseData(BaseModel):
         ),
     )
     """The vector store collection name (e.g. ``kb_<uuid_hex>``)."""
+
+    reindex_id: str | None = None
+    """Latest chunker change, including changes to an empty KB."""
+
+    deletion_pending: bool = False
+    """Collection removal has started; further mutations must be rejected."""
+
+    reindex_pending: bool = False
+    """Whether documents still need to be dispatched for this batch."""
+
+    def pending_batch_id(self) -> str | None:
+        """Return the dispatch target, rejecting incomplete pending state."""
+        if not self.reindex_pending:
+            return None
+        if not self.reindex_id:
+            raise ValueError("Pending reindex requires a batch ID.")
+        return self.reindex_id
+
+    def restore_dispatch(
+        self,
+        reindex_id: str | None,
+        reindex_pending: bool,
+        chunker_config: dict | None,
+    ) -> None:
+        """Restore the batch target after reading a legacy KB payload."""
+        self.reindex_id = reindex_id
+        self.reindex_pending = reindex_pending
+        self.chunker_config = (
+            ChunkerConfig.model_validate(chunker_config)
+            if chunker_config is not None
+            else None
+        )
 
 
 class KnowledgeBaseRecord(_RecordBase):
@@ -142,3 +175,12 @@ class KnowledgeBaseRecord(_RecordBase):
         remainder = {k: v for k, v in obj.items() if k not in legacy_keys}
         remainder["data"] = {k: obj[k] for k in legacy_keys if k in obj}
         return remainder
+
+
+class KnowledgeBaseCleanup(BaseModel):
+    """Resources needed to finish a hosted delete after metadata removal."""
+
+    record: KnowledgeBaseRecord
+    blob_uris: list[str]
+    manager_completed: bool = False
+    vector_cleanup_pending: bool = False

@@ -17,27 +17,75 @@ lifecycle.  Given a ``document_id`` it:
 The worker is intentionally embeddable: a single instance can live
 inside the API process (embedded deployment) or inside a dedicated
 worker process (dedicated deployment).  Coordination across workers
-is done entirely through the storage lease — workers do not need to
-know about each other.
+uses the storage lease and the shared knowledge-base mutation lock.
 """
 import asyncio
 import contextlib
 import mimetypes
+import uuid
+from collections.abc import AsyncIterator
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
-from typing import Any, TYPE_CHECKING
-
-from pydantic import ValidationError
+from typing import Any, TYPE_CHECKING, TypedDict
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker
+from ...rag import (
+    ApproxTokenChunker,
+    ElasticsearchStore,
+    KnowledgeBase,
+    MilvusLiteStore,
+    MongoDBStore,
+    QdrantStore,
+    ZvecStore,
+)
+from ..message_bus import MessageBusKeys
+from ._knowledge_reindex import (
+    finish_write,
+    status_update_keywords,
+    supports_rebuilds,
+    supports_reindex_leases,
+)
 
 if TYPE_CHECKING:
+    from ..message_bus import MessageBus
     from ..rag.blob_store import BlobStoreBase
     from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
     from ..storage import KnowledgeBaseRecord, StorageBase
     from ...rag import ChunkerBase, ParserBase, Section
+
+
+# These implementations upsert every prepared chunk at its original index.
+_NATIVE_INSERTS = {
+    store: store.insert
+    for store in (
+        ElasticsearchStore,
+        MilvusLiteStore,
+        MongoDBStore,
+        QdrantStore,
+        ZvecStore,
+    )
+}
+
+
+def _writes_prepared_chunks_unchanged(knowledge: KnowledgeBase) -> bool:
+    """Recognize built-in writes that preserve chunk positions and count."""
+    store = knowledge.vector_store
+    return (
+        getattr(store.insert, "__func__", store.insert)
+        is _NATIVE_INSERTS.get(type(store))
+        and getattr(knowledge.prepare_document, "__func__", None)
+        is KnowledgeBase.prepare_document
+        and getattr(knowledge.write_document_records, "__func__", None)
+        is KnowledgeBase.write_document_records
+    )
+
+
+class _LeaseOptions(TypedDict, total=False):
+    """Keywords supported by leases that fence reindex tasks."""
+
+    allow_reindex: bool
+
 
 # Read blob bytes in chunks bounded so the worker never holds the whole
 # file in memory at once even when the parser is byte-oriented.
@@ -152,6 +200,8 @@ class IndexWorker:
         max_concurrency: int = 4,
         lease_ttl: timedelta = timedelta(seconds=90),
         parser_executor: ProcessPoolExecutor | None = None,
+        *,
+        message_bus: "MessageBus",
         **kwargs: Any,
     ) -> None:
         """Initialize the worker.
@@ -180,9 +230,9 @@ class IndexWorker:
 
                 Same registry the upload service uses, passed in by DI.
             node_id (`str`):
-                Stable identifier for this worker process.  Used as
-                ``processing_node`` on the lease so the sweeper can
-                tell whose work expired.  Typically
+                Stable identifier for this worker process, used for
+                logging. Each processing attempt uses a separate UUID
+                as its lease holder. Typically
                 ``f"{hostname}:{pid}:{uuid}"``.
             chunkers (`list[type[ChunkerBase]] | None`, optional):
                 The chunker classes that can be rebuilt from a knowledge
@@ -204,6 +254,9 @@ class IndexWorker:
                 third-party byte-oriented parsers.  Injected so a
                 single pool can be shared across the app (built in
                 lifespan).
+            message_bus (`MessageBus`):
+                Shared with the API service. Serializes final vector
+                writes with document and knowledge-base deletion.
             **kwargs (`Any`):
                 Deprecated. ``chunker`` (a shared chunker instance) is
                 still accepted for backward compatibility; only its
@@ -227,12 +280,14 @@ class IndexWorker:
         self._storage = storage
         self._blob_store = blob_store
         self._manager = knowledge_base_manager
+        self._bus = message_bus
         self._parsers_by_media_type = _build_parser_registry(parsers)
         self._chunkers_by_type = {
             cls.chunker_type: cls for cls in chunker_classes
         }
         self._node_id = node_id
         self._lease_ttl = lease_ttl
+        self._max_concurrency = max_concurrency
         self._sem = asyncio.Semaphore(max_concurrency)
         self._parser_executor = parser_executor
         # Renewal cadence: refresh while there is still half the
@@ -245,6 +300,21 @@ class IndexWorker:
             raise ValueError("lease_ttl must be positive.")
         self._renew_interval = lease_ttl / 2
 
+    @property
+    def supports_configured_uploads(self) -> bool:
+        """Whether this worker can explicitly claim protected leases."""
+        return supports_reindex_leases(self._storage)
+
+    @property
+    def supports_rebuilds(self) -> bool:
+        """Whether this worker can safely overwrite a document in place."""
+        return supports_rebuilds(self._storage)
+
+    @property
+    def max_concurrency(self) -> int:
+        """Return the number of processing slots on this worker."""
+        return self._max_concurrency
+
     async def process(
         self,
         user_id: str,
@@ -255,16 +325,15 @@ class IndexWorker:
 
         Steps:
 
-        1. **Lease** — CAS-acquire the processing lease; bail if some
-           other worker already holds it (duplicate dispatch / sweep).
-        2. **Throttle** — wait on the per-worker semaphore so the
-           number of in-flight parses stays bounded.
+        1. **Throttle** — wait for an available processing slot.
+        2. **Lease** — acquire the lease if the document is eligible.
         3. **Pipeline** — parse → chunk → embed + write vector store,
            updating status before each phase.  A background heartbeat
            keeps the lease alive while parsing runs.
         4. **Finalise** — on success mark ``ready`` with the final
            chunk count; on failure mark ``error`` with a sanitised
-           message.  The lease is released regardless.
+           message. If the error write fails, the lease expires so the
+           sweeper can recover the interrupted stage.
 
         Args:
             user_id (`str`):
@@ -274,30 +343,81 @@ class IndexWorker:
             document_id (`str`):
                 The document to process.
         """
-        acquired = await self._storage.acquire_knowledge_document_lease(
-            user_id=user_id,
-            knowledge_base_id=knowledge_base_id,
-            document_id=document_id,
-            processing_node=self._node_id,
-            lease_ttl=self._lease_ttl,
-        )
+        async with self._sem:
+            await self._process_document(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
+
+    async def _process_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> None:
+        """Hold the lease and heartbeat for one admitted document."""
+        lease_token = uuid.uuid4().hex
+        configured = self.supports_configured_uploads
+        options: _LeaseOptions = {"allow_reindex": True} if configured else {}
+        upload_only = configured and not self.supports_rebuilds
+        # A delayed upload can now refer to a rebuild. Serialize the check
+        # and lease claim with the API that assigns the document's batch.
+        async with (
+            self._bus.acquire_lock(
+                MessageBusKeys.knowledge_base_mutation_lock(
+                    user_id,
+                    knowledge_base_id,
+                ),
+            )
+            if upload_only
+            else contextlib.nullcontext()
+        ):
+            if upload_only:
+                record = await self._storage.get_knowledge_document(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                )
+                if record is None or record.data.reindex_id is not None:
+                    return
+            acquired = await self._storage.acquire_knowledge_document_lease(
+                user_id=user_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                processing_node=lease_token,
+                lease_ttl=self._lease_ttl,
+                **options,
+            )
         if not acquired:
             logger.debug(
-                "Skipping %s — another worker holds the lease.",
+                "Skipping %s — document is not eligible for processing.",
                 document_id,
             )
             return
 
+        logger.debug(
+            "Processing %s on worker %s with lease %s.",
+            document_id,
+            self._node_id,
+            lease_token,
+        )
         pipeline_task = asyncio.create_task(
-            self._guarded_pipeline(
+            self._run_pipeline(
                 user_id,
                 knowledge_base_id,
                 document_id,
+                lease_token,
             ),
             name=f"pipeline:{document_id}",
         )
         heartbeat_task = asyncio.create_task(
-            self._heartbeat(user_id, knowledge_base_id, document_id),
+            self._heartbeat(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                lease_token,
+            ),
             name=f"lease-renew:{document_id}",
         )
         try:
@@ -334,6 +454,7 @@ class IndexWorker:
                 await heartbeat_task
             await pipeline_task
         except asyncio.CancelledError:
+            # The sweeper recovers interrupted stages by their expired lease.
             pipeline_task.cancel()
             heartbeat_task.cancel()
             await asyncio.gather(
@@ -343,36 +464,22 @@ class IndexWorker:
             )
             raise
         except Exception as exc:  # noqa: BLE001 — terminal error sink
-            await self._mark_error(
+            if not await self._mark_error(
                 user_id,
                 knowledge_base_id,
                 document_id,
                 exc,
-            )
-        finally:
-            # Release is CAS-guarded server-side on ``processing_node``
-            # (storage._base.release_knowledge_document_lease) — calling
-            # it after a stolen lease is a safe no-op.
-            await self._storage.release_knowledge_document_lease(
-                user_id=user_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                processing_node=self._node_id,
-            )
+                lease_token,
+            ):
+                # An interrupted stage needs its deadline for recovery.
+                return
 
-    async def _guarded_pipeline(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-    ) -> None:
-        """Run the throttled pipeline inside the per-worker semaphore."""
-        async with self._sem:
-            await self._run_pipeline(
-                user_id,
-                knowledge_base_id,
-                document_id,
-            )
+        await self._storage.release_knowledge_document_lease(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            processing_node=lease_token,
+        )
 
     # ------------------------------------------------------------------
     # Pipeline
@@ -383,6 +490,7 @@ class IndexWorker:
         user_id: str,
         knowledge_base_id: str,
         document_id: str,
+        lease_token: str,
     ) -> None:
         """Walk the document through parse → chunk → index."""
         record = await self._storage.get_knowledge_document(
@@ -417,9 +525,19 @@ class IndexWorker:
                 document_id,
             )
             return
-        chunker = self._resolve_chunker_from_record(kb_record)
-
+        if kb_record.data.deletion_pending:
+            return
         data = record.data
+        replacing = data.reindex_id is not None
+        chunker = self._resolve_chunker_from_record(
+            kb_record,
+            strict=data.requires_new_worker,
+        )
+        if replacing and not self.supports_rebuilds:
+            raise RuntimeError("Storage cannot fence rebuild writes.")
+        status_options: dict[str, Any] = {}
+        if "expected_lease_token" in status_update_keywords(self._storage):
+            status_options["expected_lease_token"] = lease_token
         media_type = data.content_type or None
         if media_type:
             media_type = media_type.split(";", 1)[0].strip().lower() or None
@@ -480,6 +598,7 @@ class IndexWorker:
             "parsing",
             # Clear stale errors; None leaves the stored value unchanged.
             error="" if getattr(data, "error", None) else None,
+            **status_options,
         )
         file_bytes = await self._read_blob(data.blob_uri)
         sections = await self._parse(parser, file_bytes, data.filename)
@@ -490,6 +609,7 @@ class IndexWorker:
             knowledge_base_id,
             document_id,
             "chunking",
+            **status_options,
         )
         chunks = await chunker.chunk(sections)
         if not chunks:
@@ -506,6 +626,7 @@ class IndexWorker:
             knowledge_base_id,
             document_id,
             "indexing",
+            **status_options,
         )
         knowledge = await self._manager.get_knowledge(
             user_id,
@@ -534,40 +655,150 @@ class IndexWorker:
                 )
                 for index, chunk in enumerate(text_chunks)
             ]
-        # A retry re-runs the whole pipeline. Records are keyed by
-        # (document_id, chunk_index), so re-inserting overwrites in
-        # place — but a re-parse that yields fewer chunks would leave
-        # the old tail behind, so drop the previous vectors first.
-        #
-        # The trade-off: between this delete and the insert below the
-        # document is unsearchable, where before it kept a complete but
-        # stale set; and a first-time index pays a no-op delete. The
-        # narrow alternative — insert, then drop only
-        # ``chunk_index >= len(chunks)`` — needs a vector-store API that
-        # deletes by more than ``document_id``, which is not worth a new
-        # abstract method for a retry-only window.
-        await knowledge.delete_document(document_id)
-        await knowledge.insert_document(
-            chunks=chunks,
-            document_id=document_id,
-            document_metadata={
-                "filename": data.filename,
-                "media_type": media_type,
-                "size_bytes": data.size,
-            },
-        )
-
-        # Insertion can succeed while the vector index is unavailable.
-        await knowledge.ensure_collection()
-
-        # ---- ready ----
-        await self._storage.update_knowledge_document_status(
+        metadata = {
+            "filename": data.filename,
+            "media_type": media_type,
+            "size_bytes": data.size,
+        }
+        records = None
+        insert = knowledge.insert_document
+        if getattr(insert, "__func__", None) is KnowledgeBase.insert_document:
+            # Keep standard embedding outside the mutation lock. A custom
+            # upload hook owns both embedding and insertion in one call.
+            records = await knowledge.prepare_document(
+                chunks=chunks,
+                document_id=document_id,
+                document_metadata=metadata,
+            )
+        async with self._vector_write_lock(
             user_id,
             knowledge_base_id,
             document_id,
-            "ready",
-            chunk_count=len(chunks),
-        )
+            lease_token,
+        ):
+            # Deletion may have completed while parsing or waiting for
+            # the lock. Never recreate vectors for a removed document.
+            current = await self._storage.get_knowledge_document(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
+            current_kb = await self._manager.get_knowledge_base(
+                user_id,
+                knowledge_base_id,
+            )
+            if (
+                current is None
+                or current.status in {"ready", "error"}
+                or current.data.reindex_id != data.reindex_id
+            ):
+                return
+            if (
+                current_kb is None
+                or (
+                    replacing and current_kb.data.reindex_id != data.reindex_id
+                )
+                or current_kb.data.deletion_pending
+            ):
+                return
+            store = (
+                knowledge.vector_store
+                if isinstance(knowledge, KnowledgeBase)
+                else None
+            )
+            if store is not None:
+                await finish_write(
+                    store.prepare_for_replacement(knowledge.collection),
+                )
+            # CAS renewal verifies ownership and refreshes the lease
+            # immediately before writing; the heartbeat stays active.
+            if not await self._storage.renew_knowledge_document_lease(
+                user_id=user_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                processing_node=lease_token,
+                lease_ttl=self._lease_ttl,
+            ):
+                return
+            chunk_count = len(chunks)
+            await finish_write(knowledge.delete_document(document_id))
+            if records is None:
+                await finish_write(
+                    insert(
+                        chunks=chunks,
+                        document_id=document_id,
+                        document_metadata=metadata,
+                    ),
+                )
+            else:
+                await finish_write(knowledge.write_document_records(records))
+            if store is not None and (
+                records is None
+                or not _writes_prepared_chunks_unchanged(
+                    knowledge,
+                )
+            ):
+                chunk_count = await finish_write(
+                    store.finalize_document_upload(
+                        knowledge.collection,
+                        document_id,
+                        knowledge.metadata_filter,
+                        chunk_count,
+                    ),
+                )
+            if replacing and store is not None:
+                await finish_write(store.refresh_search(knowledge.collection))
+            await finish_write(knowledge.ensure_collection())
+            await self._storage.update_knowledge_document_status(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                "ready",
+                chunk_count=chunk_count,
+                **status_options,
+            )
+
+    @contextlib.asynccontextmanager
+    async def _vector_write_lock(
+        self,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+        lease_token: str,
+    ) -> AsyncIterator[None]:
+        """Advertise the writer before taking the expiring mutation lock."""
+        namespace = MessageBusKeys.knowledge_vector_writes(user_id, kb_id)
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                await finish_write(
+                    self._bus.registry_set(
+                        namespace,
+                        lease_token,
+                        document_id,
+                    ),
+                )
+                await stack.enter_async_context(
+                    self._bus.acquire_lock(
+                        MessageBusKeys.knowledge_base_mutation_lock(
+                            user_id,
+                            kb_id,
+                        ),
+                    ),
+                )
+                yield
+            finally:
+                # Clear our own attempt before admitting a waiting DELETE.
+                try:
+                    await finish_write(
+                        self._bus.registry_del(namespace, lease_token),
+                    )
+                except Exception:
+                    # DELETE ignores a marker once its document lease ends.
+                    logger.warning(
+                        "Failed to clear vector write marker for %s",
+                        document_id,
+                        exc_info=True,
+                    )
 
     def _csv_media_type(
         self,
@@ -609,37 +840,34 @@ class IndexWorker:
     def _resolve_chunker_from_record(
         self,
         kb_record: "KnowledgeBaseRecord",
+        *,
+        strict: bool,
     ) -> "ChunkerBase":
-        """Resolve the chunker from a pre-fetched KB record.
-
-        Instantiates the matching chunker class using the record's
-        ``chunker_config``.  Falls back to
-        :class:`~agentscope.rag.ApproxTokenChunker` for legacy
-        records that predate per-KB chunker support
-        (``chunker_config`` is ``None``).
-        """
+        """Use the configured chunker, allowing fallback for ordinary jobs."""
         cfg = kb_record.data.chunker_config
-        if cfg is not None:
-            chunker_cls = self._chunkers_by_type.get(cfg.type)
-            if chunker_cls is None:
-                logger.warning(
-                    "Unknown chunker type %r on KB %s — "
-                    "falling back to ApproxTokenChunker.",
-                    cfg.type,
-                    kb_record.id,
-                )
-                return ApproxTokenChunker()
+        if cfg is None:
+            return ApproxTokenChunker()
+        chunker_cls = self._chunkers_by_type.get(cfg.type)
+        if chunker_cls is None:
+            message = f"Unknown chunker type {cfg.type!r} on this worker."
+            if strict:
+                raise ValueError(message)
+        else:
             try:
                 return chunker_cls(
-                    parameters=chunker_cls.Parameters(**cfg.parameters),
+                    parameters=chunker_cls.Parameters.model_validate(
+                        cfg.parameters,
+                    ),
                 )
-            except (ValidationError, TypeError, ValueError) as exc:
-                logger.warning(
-                    "Invalid chunker parameters on KB %s: %s — "
-                    "falling back to ApproxTokenChunker.",
-                    kb_record.id,
-                    exc,
-                )
+            except (TypeError, ValueError) as exc:
+                message = f"Invalid parameters for chunker {cfg.type!r}: {exc}"
+                if strict:
+                    raise ValueError(message) from exc
+        logger.warning(
+            "%s Falling back to ApproxTokenChunker for KB %s.",
+            message,
+            kb_record.id,
+        )
         return ApproxTokenChunker()
 
     async def _read_blob(self, blob_uri: str) -> bytes:
@@ -670,24 +898,25 @@ class IndexWorker:
         user_id: str,
         knowledge_base_id: str,
         document_id: str,
+        lease_token: str,
     ) -> None:
         """Renew the lease in the background while processing runs.
 
         Two exit paths:
 
-        - The surrounding pipeline finishes first and cancels this
-          task — silent return via :class:`asyncio.CancelledError`.
+        - The surrounding pipeline finishes first and cancels this task.
         - The renewal fails (the sweeper reaped this worker and
           another worker now holds the lease).  The task **returns
           normally** in this case; :meth:`process` is racing this task
           against the pipeline and treats a normal return as the
           "lost-lease" signal, cancelling the pipeline before it
           double-writes the vector store.
-
-        Anything other than ``ok=False`` keeps the loop alive.
         """
         interval_seconds = self._renew_interval.total_seconds()
-        while True:
+        task = asyncio.current_task()
+        assert task is not None
+        # An in-flight renewal can return successfully after cancellation.
+        while not task.cancelling():
             try:
                 await asyncio.sleep(interval_seconds)
             except asyncio.CancelledError:
@@ -696,7 +925,7 @@ class IndexWorker:
                 user_id=user_id,
                 knowledge_base_id=knowledge_base_id,
                 document_id=document_id,
-                processing_node=self._node_id,
+                processing_node=lease_token,
                 lease_ttl=self._lease_ttl,
             )
             if not ok:
@@ -716,8 +945,9 @@ class IndexWorker:
         knowledge_base_id: str,
         document_id: str,
         exc: BaseException,
-    ) -> None:
-        """Persist a sanitised error and mark the document failed."""
+        lease_token: str,
+    ) -> bool:
+        """Return whether the error write completed under the lease."""
         logger.exception(
             "Indexing failed for %s/%s",
             knowledge_base_id,
@@ -726,18 +956,32 @@ class IndexWorker:
         )
         message = _sanitise_error(exc)
         try:
+            status_options: dict[str, Any] = {}
+            if "expected_lease_token" in status_update_keywords(self._storage):
+                status_options["expected_lease_token"] = lease_token
+            elif not await self._storage.renew_knowledge_document_lease(
+                user_id=user_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                processing_node=lease_token,
+                lease_ttl=self._lease_ttl,
+            ):
+                return False
             await self._storage.update_knowledge_document_status(
                 user_id,
                 knowledge_base_id,
                 document_id,
                 "error",
                 error=message,
+                **status_options,
             )
+            return True
         except Exception:  # noqa: BLE001 — last-resort log
             logger.exception(
                 "Failed to persist error status for %s",
                 document_id,
             )
+            return False
 
 
 # ----------------------------------------------------------------------

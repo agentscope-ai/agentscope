@@ -268,6 +268,40 @@ class VectorStoreBase(ABC):
                 :class:`Chunk` and its embedding vector).
         """
 
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Return the count to publish after a custom native upload."""
+        try:
+            summaries = await self.list_documents(
+                collection,
+                metadata_filter=metadata_filter,
+            )
+        except NotImplementedError:
+            return chunk_count
+        return next(
+            (
+                item.chunk_count
+                for item in summaries
+                if item.document_id == document_id
+            ),
+            0,
+        )
+
+    async def prepare_for_replacement(self, collection: str) -> None:
+        """Make earlier writes visible to deletion in this collection.
+
+        The target collection may not exist on its first use. Stores whose
+        deletions already see pending writes need no preparation.
+        """
+
+    async def refresh_search(self, collection: str) -> None:
+        """Flush deferred search updates on backends with explicit refresh."""
+
     @abstractmethod
     async def delete(
         self,

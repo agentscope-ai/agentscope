@@ -5,14 +5,21 @@ from __future__ import annotations
 
 import asyncio
 import math
+from copy import deepcopy
+import re
 from contextlib import AsyncExitStack
+from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Any
+from unittest import skipUnless
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+from bson import BSON
 from bson.binary import Binary
+from bson.codec_options import DEFAULT_CODEC_OPTIONS
+from pymongo import UpdateOne
 from pymongo.errors import CollectionInvalid, OperationFailure
 from utils import AnyString
 
@@ -168,7 +175,11 @@ class _FakeMongoCollection:
     def __init__(self, database: "_FakeMongoDatabase", name: str) -> None:
         self._database = database
         self._name = name
-        self._docs: dict[str, dict[str, Any]] = {}
+        self.codec_options = DEFAULT_CODEC_OPTIONS
+        self._docs: dict[str | bytes, dict[str, Any]] = {}
+        # A snapshot models mongot lag independently of mongod writes.
+        self.search_snapshot: dict[str, dict] | None = None
+        self.indexes: dict[str, dict] = {}
         self._index_queryable: bool | None = None
         self.uuid = Binary.from_uuid(uuid4())
         self.options: dict[str, Any] = {}
@@ -181,17 +192,9 @@ class _FakeMongoCollection:
         """Return a chainable cursor over matching documents."""
         del projection  # the fake returns whole documents regardless
         matched = [
-            doc
+            deepcopy(doc)
             for doc in self._docs.values()
-            if all(
-                _read_dotted(doc, key)
-                == (
-                    value["$eq"]
-                    if isinstance(value, dict) and "$eq" in value
-                    else value
-                )
-                for key, value in filter_doc.items()
-            )
+            if self._matches_match_stage(doc, filter_doc)
         ]
         return _FakeFindCursor(matched)
 
@@ -202,34 +205,87 @@ class _FakeMongoCollection:
     ) -> None:
         del ordered
         for operation in operations:
-            self._docs[operation._doc["_id"]] = dict(operation._doc)
+            selector = operation._filter["_id"]
+            if isinstance(selector, dict):
+                selector = BSON.encode({"_id": selector})
+            if not operation._upsert:
+                if "$set" in operation._doc:
+                    await self.update_many(operation._filter, operation._doc)
+                elif selector in self._docs and self._matches_match_stage(
+                    self._docs[selector],
+                    operation._filter,
+                ):
+                    self._docs[selector] = deepcopy(operation._doc)
+                continue
+            if "_id" in operation._doc:
+                self._docs[selector] = deepcopy(operation._doc)
+                continue
+            row_id = operation._doc["$setOnInsert"]["_id"]
+            if isinstance(selector, re.Pattern):
+                row_id = next(
+                    (
+                        key
+                        for key in self._docs
+                        if isinstance(key, str) and selector.fullmatch(key)
+                    ),
+                    row_id,
+                )
+            key = (
+                BSON.encode({"_id": row_id})
+                if isinstance(row_id, dict)
+                else row_id
+            )
+            self._docs[key] = {"_id": row_id, **operation._doc["$set"]}
+
+    async def count_documents(self, query: dict) -> int:
+        return sum(
+            self._matches_match_stage(row, query)
+            for row in self._docs.values()
+        )
+
+    async def update_many(self, query: dict, update: dict) -> None:
+        for row in self._docs.values():
+            if self._matches_match_stage(row, query):
+                for path, value in update["$set"].items():
+                    *parents, key = path.split(".")
+                    target = row
+                    for parent in parents:
+                        target = target[parent]
+                    target[key] = value
 
     async def delete_many(self, filter_doc: dict[str, Any]) -> None:
-        document_id = filter_doc["document_id"]
         to_remove = [
             doc_id
             for doc_id, doc in self._docs.items()
-            if doc.get("document_id") == document_id
+            if self._matches_match_stage(doc, filter_doc)
         ]
         for doc_id in to_remove:
             del self._docs[doc_id]
 
     async def create_search_index(self, model: Any) -> None:
-        del model
         if self._database.fail_next_index_creation:
             self._database.fail_next_index_creation = False
             raise RuntimeError("simulated createSearchIndexes failure")
+        self.indexes[model.document["name"]] = model.document["definition"]
+        self._index_queryable = True
+
+    async def update_search_index(self, name: str, definition: dict) -> None:
+        self.indexes[name] = deepcopy(definition)
         self._index_queryable = True
 
     async def list_search_indexes(self, name: str) -> _FakeAsyncIterator:
-        del name
         if self._index_queryable is None:
             return _FakeAsyncIterator([])
-        return _FakeAsyncIterator([{"queryable": self._index_queryable}])
-
-    async def update_search_index(self, name: str, definition: dict) -> None:
-        del name, definition
-        self._index_queryable = True
+        return _FakeAsyncIterator(
+            [
+                {
+                    "name": name,
+                    "status": "READY" if self._index_queryable else "BUILDING",
+                    "queryable": self._index_queryable,
+                    "latestDefinition": self.indexes.get(name, {}),
+                },
+            ],
+        )
 
     async def aggregate(
         self,
@@ -245,7 +301,15 @@ class _FakeMongoCollection:
         pipeline: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         if pipeline and "$vectorSearch" in pipeline[0]:
-            return self._vector_search(pipeline[0]["$vectorSearch"])
+            hits = self._vector_search(pipeline[0]["$vectorSearch"])
+            for stage in pipeline[1:]:
+                if "$match" in stage:
+                    hits = [
+                        h
+                        for h in hits
+                        if self._matches_match_stage(h, stage["$match"])
+                    ]
+            return hits
         return self._list_documents(pipeline)
 
     def _vector_search(self, stage: dict[str, Any]) -> list[dict[str, Any]]:
@@ -254,16 +318,37 @@ class _FakeMongoCollection:
         query_vector = stage["queryVector"]
         top_k = stage["limit"]
         metadata_filter = stage.get("filter")
+        vector_field = next(
+            f
+            for f in self.indexes[stage["index"]]["fields"]
+            if f["type"] == "vector"
+        )
 
         scored: list[dict[str, Any]] = []
-        for doc in self._docs.values():
-            if not self._matches_metadata_filter(doc, metadata_filter):
+        indexed = (
+            self._docs
+            if self.search_snapshot is None
+            else self.search_snapshot
+        )
+        for doc in indexed.values():
+            if not self._matches_match_stage(doc, metadata_filter or {}):
                 continue
+            vector = doc["vector"]
+            if isinstance(vector, Binary):
+                vector = vector.as_vector().data
+            score = _cosine_similarity(query_vector, vector)
+            if vector_field["similarity"] == "euclidean":
+                score = 1 / (1 + math.dist(query_vector, vector))
+            elif vector_field["similarity"] == "dotProduct":
+                score = (
+                    1 + sum(x * y for x, y in zip(query_vector, vector))
+                ) / 2
             scored.append(
                 {
+                    "_id": doc["_id"],
                     "document_id": doc["document_id"],
                     "chunk": doc["chunk"],
-                    "score": _cosine_similarity(query_vector, doc["vector"]),
+                    "score": score,
                 },
             )
 
@@ -292,31 +377,30 @@ class _FakeMongoCollection:
         match: dict[str, Any],
     ) -> bool:
         for key, expected in match.items():
+            if key == "$and":
+                if not all(
+                    _FakeMongoCollection._matches_match_stage(doc, clause)
+                    for clause in expected
+                ):
+                    return False
+                continue
+            value = _read_dotted(doc, key)
+            if isinstance(expected, dict) and "$ne" in expected:
+                if value == expected["$ne"]:
+                    return False
+                continue
+            if isinstance(expected, dict) and "$in" in expected:
+                if value not in expected["$in"]:
+                    return False
+                continue
+            if isinstance(expected, dict) and "$nin" in expected:
+                if value in expected["$nin"]:
+                    return False
+                continue
             if isinstance(expected, dict) and "$eq" in expected:
                 expected = expected["$eq"]
-            value = doc
-            for part in key.split("."):
-                value = value[part]
             if value != expected:
                 return False
-        return True
-
-    @staticmethod
-    def _matches_metadata_filter(
-        doc: dict[str, Any],
-        metadata_filter: dict[str, Any] | None,
-    ) -> bool:
-        if not metadata_filter:
-            return True
-
-        for clause in metadata_filter.get("$and", []):
-            for key, condition in clause.items():
-                expected = condition["$eq"]
-                value = doc
-                for part in key.split("."):
-                    value = value[part]
-                if value != expected:
-                    return False
         return True
 
     @staticmethod
@@ -404,8 +488,47 @@ class _FakeMongoClient:
         self._databases.clear()
 
 
+class _FixedKeyMongoStore(MongoDBStore):
+    """Bypass the base insert and change the vectors on each write."""
+
+    writes = 0
+
+    def record_id(self, document_id: str, chunk: Chunk) -> Any:
+        return chunk.metadata.get(
+            "sdk_key",
+            f"{document_id}-{chunk.chunk_index}",
+        )
+
+    async def insert(
+        self,
+        collection: str,
+        records: list[VectorRecord],
+    ) -> None:
+        self.writes += 1
+        operations = []
+        for record in records:
+            row_id = self.record_id(record.document_id, record.chunk)
+            operations.append(
+                UpdateOne(
+                    {"_id": row_id},
+                    {
+                        "$setOnInsert": {"_id": row_id},
+                        "$set": {
+                            "document_id": record.document_id,
+                            "chunk": record.chunk.model_dump(),
+                            "vector": [float(self.writes)],
+                        },
+                    },
+                    upsert=True,
+                ),
+            )
+        await self._col(collection).bulk_write(operations)
+
+
 class _MongoDBStoreTestCase(IsolatedAsyncioTestCase):
     """Share the in-memory MongoDB store fixture."""
+
+    # pylint: disable=too-many-public-methods
 
     async def asyncSetUp(self) -> None:
         """Create a MongoDB store with a mocked pymongo client."""
@@ -880,6 +1003,7 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
         await self.store.insert("kb-1", [record])
         response = SimpleNamespace(embeddings=[record.vector])
         model = AsyncMock(return_value=response)
+        model.dimensions = len(record.vector)
 
         def handle() -> KnowledgeBase:
             return KnowledgeBase("kb", "", model, self.store, "kb-1")
@@ -1049,6 +1173,7 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
             await self.store.ensure_collection("kb-1", 3)
             update.assert_not_awaited()
             create.assert_not_awaited()
+            col.indexes["vector_index"] = repaired["latestDefinition"]
             col._index_queryable = repaired["queryable"]
             results = await self.store.search(
                 "kb-1",
@@ -1339,6 +1464,194 @@ class MongoDBStoreTest(_MongoDBStoreTestCase):
                 "chunk.metadata.scope": {"$eq": {"$ne": "alpha"}},
                 "chunk.metadata.label": {"$eq": {"$regex": "^private"}},
             },
+        )
+
+    async def test_published_chunks_keep_their_sdk_key(self) -> None:
+        """SDK upserts keep string and ordered BSON keys after publication."""
+        store = _FixedKeyMongoStore("mongodb://mock", "test-db")
+        await store.create_collection("kb", 1)
+        for doc_id, index, key in (
+            ("business", 1, "sku"),
+            ("compound", 0, {"doc": "compound", "i": {"part": 1}}),
+            ("sparse", 1, {"doc": "sparse", "i": {"part": 1}}),
+        ):
+            with self.subTest(doc=doc_id):
+                record = _make_record("first", [1], doc_id, index, index + 1)
+                record.chunk.metadata["sdk_key"] = key
+                await store.insert("kb", [record])
+                count = await store.finalize_document_upload(
+                    "kb",
+                    doc_id,
+                    None,
+                    1,
+                )
+                [chunk] = await store.list_chunks("kb", doc_id)
+                chunk.content = TextBlock(text="updated")
+                await store.insert(
+                    "kb",
+                    [record.model_copy(update={"chunk": chunk})],
+                )
+                ids = [
+                    BSON.encode({"_id": r["_id"]})
+                    async for r in store._col("kb").find(
+                        {"document_id": doc_id},
+                    )
+                ]
+                hits = await store.search("kb", [1.0], 5)
+                self.assertEqual(
+                    (
+                        count,
+                        chunk.chunk_index,
+                        chunk.total_chunks,
+                        ids,
+                        await store.list_chunks("kb", doc_id),
+                        [h.chunk for h in hits if h.document_id == doc_id],
+                    ),
+                    (1, 0, 1, [BSON.encode({"_id": key})], [chunk], [chunk]),
+                )
+
+    async def test_sdk_key_tracks_total_when_first_chunk_survives(
+        self,
+    ) -> None:
+        """Updating a compacted chunk replaces the surviving MongoDB row."""
+
+        class FirstChunk(_FixedKeyMongoStore):
+            """Keep one chunk under a key that includes its published count."""
+
+            def record_id(self, document_id: str, chunk: Chunk) -> str:
+                return (
+                    f"{document_id}:{chunk.chunk_index}:{chunk.total_chunks}"
+                )
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                await super().insert(collection, records[:1])
+
+        store = FirstChunk("mongodb://mock", "test-db")
+        await store.create_collection("kb", 1)
+        first = _make_record("first", [1], "doc", 0, 2)
+        second = _make_record("next", [1], "doc", 1, 2)
+        await store.insert("kb", [first, second])
+        count = await store.finalize_document_upload("kb", "doc", None, 2)
+        [chunk] = await store.list_chunks("kb", "doc")
+        chunk.content = TextBlock(text="updated")
+        await store.insert("kb", [first.model_copy(update={"chunk": chunk})])
+        self.assertEqual(
+            (
+                count,
+                chunk.total_chunks,
+                store.writes,
+                list(store._col("kb")._docs),
+                await store.list_chunks("kb", "doc"),
+            ),
+            (1, 1, 2, ["doc:0:1"], [chunk]),
+        )
+
+    async def test_unrecognized_key_leaves_sparse_rows_intact(self) -> None:
+        """Keep the original position for an opaque legacy key."""
+        store = _FixedKeyMongoStore("mongodb://mock", "test-db")
+        await store.create_collection("kb", 1)
+        record = _make_record("retained", [1], "doc", 1, 2)
+        await store.insert("kb", [record])
+        with patch.object(type(store), "record_id", MongoDBStore.record_id):
+            count = await store.finalize_document_upload("kb", "doc", None, 2)
+        self.assertEqual(count, 1)
+        self.assertEqual(
+            (
+                store.writes,
+                list(store._col("kb")._docs),
+                await store.list_chunks("kb", "doc"),
+            ),
+            (1, ["doc-1"], [record.chunk]),
+        )
+
+    @skipUnless(
+        find_spec("pymongo") and hasattr(Binary, "as_vector"),
+        "PyMongo BSON vector support is required",
+    )
+    async def test_compact_float32_bindata(self) -> None:
+        """Preserve raw BSON vectors while rekeying without a second insert."""
+        from bson.binary import BinaryVectorDtype
+
+        vectors = []
+
+        class BinaryStore(MongoDBStore):
+            """Keep the last duplicate under a positional string key."""
+
+            def record_id(self, document_id: str, chunk: Chunk) -> str:
+                return f"{document_id}-{chunk.chunk_index}"
+
+            async def insert(
+                self,
+                collection: str,
+                records: list[VectorRecord],
+            ) -> None:
+                by_text = {r.chunk.content.text: r for r in records}
+                for r in by_text.values():
+                    vectors.append(r.vector)
+                    key = self.record_id(r.document_id, r.chunk)
+                    vector = Binary.from_vector(
+                        r.vector,
+                        BinaryVectorDtype.FLOAT32,
+                    )
+                    await self._col(collection).bulk_write(
+                        [
+                            UpdateOne(
+                                {"_id": key},
+                                {
+                                    "$setOnInsert": {"_id": key},
+                                    "$set": {
+                                        "document_id": r.document_id,
+                                        "vector": vector,
+                                        "chunk": r.chunk.model_dump(),
+                                    },
+                                },
+                                upsert=True,
+                            ),
+                        ],
+                    )
+
+        store = BinaryStore("mongodb://mock", "test-db")
+        await store.create_collection("kb", 2)
+        original = [0.5, -1.25]
+        records = [
+            _make_record("same", v, "doc", i, 2)
+            for i, v in enumerate(([2.0, 3.0], original))
+        ]
+        await store.insert("kb", records)
+        count = await store.finalize_document_upload("kb", "doc", None, 2)
+        col = store._col("kb")
+        [chunk] = await store.list_chunks("kb", "doc")
+        self.assertEqual(
+            (
+                count,
+                vectors,
+                chunk.chunk_index,
+                chunk.total_chunks,
+                col._docs["doc-0"]["vector"],
+            ),
+            (
+                1,
+                [original],
+                0,
+                1,
+                Binary.from_vector(original, BinaryVectorDtype.FLOAT32),
+            ),
+        )
+        chunk.content = TextBlock(text="updated")
+        await store.insert(
+            "kb",
+            [VectorRecord(document_id="doc", chunk=chunk, vector=[2, 1])],
+        )
+        self.assertEqual(
+            (
+                list(col._docs),
+                [h.chunk for h in await store.search("kb", [2, 1], 5)],
+            ),
+            (["doc-0"], [chunk]),
         )
 
     async def test_search_candidate_limits(self) -> None:

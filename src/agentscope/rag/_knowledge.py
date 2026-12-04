@@ -29,6 +29,9 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
+from collections.abc import Awaitable
+from contextvars import ContextVar
+from typing import TypeVar
 
 from ._document import Chunk
 from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
@@ -37,6 +40,17 @@ from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
 from ._vdb import DocumentSummary
+
+
+_Result = TypeVar("_Result")
+_read_handle: ContextVar["KnowledgeBase | None"] = ContextVar(
+    "knowledge_base_read_handle",
+    default=None,
+)
+
+
+class _MissingCollection(Exception):
+    """An existing collection was removed or has not been created yet."""
 
 
 class KnowledgeBase:
@@ -156,6 +170,24 @@ class KnowledgeBase:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    async def read_existing(
+        self,
+        operation: Awaitable[list[_Result]],
+    ) -> list[_Result]:
+        """Run a read on this handle without creating a missing collection."""
+        token = _read_handle.set(self)
+        try:
+            return await operation
+        except _MissingCollection:
+            return []
+        except Exception:
+            # The collection may disappear after ensure_collection succeeds.
+            if not await self.vector_store.has_collection(self.collection):
+                return []
+            raise
+        finally:
+            _read_handle.reset(token)
+
     async def ensure_collection(self) -> None:
         """Prepare the collection and vector index for search."""
         await self._ensure_document_collection()
@@ -166,6 +198,10 @@ class KnowledgeBase:
 
     async def _ensure_document_collection(self) -> None:
         """Prepare the backing collection for document reads and writes."""
+        if _read_handle.get() is self:
+            if not await self.vector_store.has_collection(self.collection):
+                raise _MissingCollection
+            return
         if self._collection_ready:
             return
         async with self._collection_lock:
@@ -346,11 +382,24 @@ class KnowledgeBase:
                 If the embedding model returns a number of vectors
                 that does not match the number of chunks.
         """
-        if not chunks:
-            return document_id or _generate_id()
         document_id = document_id or _generate_id()
+        records = await self.prepare_document(
+            chunks,
+            document_id,
+            document_metadata,
+        )
+        await self.write_document_records(records)
+        return document_id
 
-        await self._ensure_document_collection()
+    async def prepare_document(
+        self,
+        chunks: list[Chunk],
+        document_id: str,
+        document_metadata: dict | None = None,
+    ) -> list[VectorRecord]:
+        """Embed a document without modifying the backing collection."""
+        if not chunks:
+            return []
 
         # Precedence: metadata_filter wins (security boundary), then
         # chunk metadata, then document_metadata.  See docstring.
@@ -377,7 +426,15 @@ class KnowledgeBase:
                 f"vectors for {len(chunks)} chunks.",
             )
 
-        records = [
+        dimensions = getattr(self._embedding_model, "dimensions", None)
+        for vector in response.embeddings:
+            if dimensions is not None and len(vector) != dimensions:
+                raise ValueError(
+                    f"Expected {dimensions} embedding dimensions, "
+                    f"received {len(vector)}.",
+                )
+
+        return [
             VectorRecord(
                 vector=vector,
                 document_id=document_id,
@@ -385,6 +442,15 @@ class KnowledgeBase:
             )
             for vector, chunk in zip(response.embeddings, chunks)
         ]
+
+    async def write_document_records(
+        self,
+        records: list[VectorRecord],
+    ) -> None:
+        """Write previously prepared chunks without invoking the model."""
+        if not records:
+            return
+        await self._ensure_document_collection()
         if not self._index_submission_attempted:
             self._index_submission_attempted = True
             try:
@@ -405,7 +471,6 @@ class KnowledgeBase:
                     exc,
                 )
         await self._vector_store.insert(self._collection, records)
-        return document_id
 
     async def delete_document(self, document_id: str) -> None:
         """Remove every record for one source document within this scope.
