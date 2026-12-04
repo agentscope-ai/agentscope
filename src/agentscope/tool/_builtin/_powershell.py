@@ -305,6 +305,11 @@ are easier for the user to review and authorize:
         encoded_user_command = base64.b64encode(
             command.encode("utf-16-le"),
         ).decode("ascii")
+        # ``$?`` is always true once ``&`` returns, so the exit status
+        # would no longer say whether the command's last statement
+        # failed. Check it inside the block, as ``-Command`` would. A
+        # script with named begin/process/end blocks takes no trailing
+        # statement and runs as written.
         powershell_script = (
             "$ProgressPreference = "
             "[System.Management.Automation.ActionPreference]::"
@@ -314,7 +319,13 @@ are easier for the user to review and authorize:
             "$AgentScopeCommand = [System.Text.Encoding]::Unicode.GetString("
             "[System.Convert]::FromBase64String("
             f"'{encoded_user_command}'))\n"
-            "& ([ScriptBlock]::Create($AgentScopeCommand))"
+            "$AgentScopeBlock = [ScriptBlock]::Create($AgentScopeCommand)\n"
+            "if ($AgentScopeBlock.Ast.EndBlock.Unnamed) {\n"
+            "    $AgentScopeBlock = [ScriptBlock]::Create(\n"
+            "        $AgentScopeCommand + \"`n\" + 'if (-not $?) { exit 1 }'\n"
+            "    )\n"
+            "}\n"
+            "& $AgentScopeBlock"
         )
         encoded_command = base64.b64encode(
             powershell_script.encode("utf-16-le"),
