@@ -9,7 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import agentscope.formatter._formatter_base as formatter_base
@@ -144,6 +147,81 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
             second, _ = self._formatter.convert_tool_result_to_string(blocks)
 
         self.assertEqual(first, second)
+
+    def test_replay_repairs_modified_or_missing_file(self) -> None:
+        """An equal-length edit or deletion must not change the result."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        result = self._formatter.convert_tool_result_to_string(blocks)
+        path = Path(self._saved_path(result[0]))
+        path.write_bytes(b"x" * len(self._video_bytes))
+        for _ in range(2):
+            replay = self._formatter.convert_tool_result_to_string(blocks)
+            self.assertEqual(replay, result)
+            self.assertEqual(path.read_bytes(), self._video_bytes)
+            path.unlink()
+
+    def test_concurrent_first_use_shares_one_directory(self) -> None:
+        """Concurrent first calls must leave only one directory to clean."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        gate = Barrier(8)
+
+        def format_once() -> str:
+            gate.wait(timeout=10)
+            text, _ = self._formatter.convert_tool_result_to_string(blocks)
+            return text
+
+        with tempfile.TemporaryDirectory() as root:
+            with (
+                patch.object(tempfile, "tempdir", root),
+                ThreadPoolExecutor(max_workers=8) as pool,
+            ):
+                futures = [pool.submit(format_once) for _ in range(8)]
+                results = [future.result() for future in futures]
+            self.assertEqual(results, [results[0]] * 8)
+            path = Path(self._saved_path(results[0]))
+            self.assertEqual(path.read_bytes(), self._video_bytes)
+            _cleanup_unsupported_media_temp_files()
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Requires fork")
+    def test_fork_after_first_use_preserves_parent_cache(self) -> None:
+        """Normal child exit must clean only the child's own directory."""
+        script = """
+import os
+import sys
+from pathlib import Path
+
+from agentscope.formatter import OpenAIChatFormatter
+from agentscope.message import Base64Source, DataBlock
+
+fmt = OpenAIChatFormatter()
+source = Base64Source(data="YWJj", media_type="video/mp4")
+blocks = [DataBlock(source=source)]
+
+def saved_path():
+    text, _ = fmt.convert_tool_result_to_string(blocks)
+    return Path(text.split("saved locally at: ")[1].split(".</")[0])
+
+parent = saved_path()
+pid = os.fork()
+if pid == 0:
+    child = saved_path()
+    assert child.parent != parent.parent
+    assert child.read_bytes() == b"abc"
+    sys.exit(0)
+
+assert os.waitpid(pid, 0)[1] == 0
+assert parent.read_bytes() == b"abc"
+assert saved_path() == parent
+"""
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(
+                [sys.executable, "-c", script],
+                env={**os.environ, "TMPDIR": root},
+                timeout=20,
+                check=True,
+            )
+            self.assertEqual(list(Path(root).iterdir()), [])
 
     def test_replace_failure_is_propagated_without_invalid_path(self) -> None:
         """A failed atomic write must not return a missing target path."""

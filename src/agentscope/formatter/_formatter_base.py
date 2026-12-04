@@ -2,12 +2,14 @@
 """The formatter module."""
 import atexit
 import base64
+import hashlib
 import mimetypes
 import os
 import shutil
 import tempfile
 from abc import abstractmethod
 from fnmatch import fnmatchcase
+from threading import Lock
 from typing import Any, AsyncGenerator, Awaitable, Callable, List
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -26,6 +28,16 @@ from ..message import (
 )
 
 _UNSUPPORTED_MEDIA_TEMP_DIR: str | None = None
+_MEDIA_LOCK = Lock()
+_MEDIA_DIGESTS: dict[str, bytes] = {}
+
+
+def _reset_media_cache_after_fork() -> None:
+    """Discard inherited paths and a possibly locked parent mutex."""
+    global _UNSUPPORTED_MEDIA_TEMP_DIR, _MEDIA_LOCK
+    _UNSUPPORTED_MEDIA_TEMP_DIR = None
+    _MEDIA_LOCK = Lock()
+    _MEDIA_DIGESTS.clear()
 
 
 def _get_unsupported_media_temp_dir() -> str:
@@ -41,13 +53,58 @@ def _get_unsupported_media_temp_dir() -> str:
 def _cleanup_unsupported_media_temp_files() -> None:
     """Remove unsupported media files owned by the current process."""
     global _UNSUPPORTED_MEDIA_TEMP_DIR
-    temp_dir = _UNSUPPORTED_MEDIA_TEMP_DIR
-    _UNSUPPORTED_MEDIA_TEMP_DIR = None
-    if temp_dir is not None:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    with _MEDIA_LOCK:
+        temp_dir = _UNSUPPORTED_MEDIA_TEMP_DIR
+        _UNSUPPORTED_MEDIA_TEMP_DIR = None
+        _MEDIA_DIGESTS.clear()
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 atexit.register(_cleanup_unsupported_media_temp_files)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_media_cache_after_fork)
+
+
+def _persist_unsupported_media(data: str, extension: str) -> str:
+    """Reuse or repair a media file while holding the process cache lock."""
+    stable_name = shortuuid.uuid(name=data)
+    temp_dir = _get_unsupported_media_temp_dir()
+    stable_path = os.path.join(
+        temp_dir,
+        f"as-unsup-{stable_name}{extension}",
+    )
+    expected = _MEDIA_DIGESTS.get(stable_path)
+    if expected is not None:
+        try:
+            with open(stable_path, "rb") as cached:
+                actual = hashlib.file_digest(cached, "sha256").digest()
+            if actual == expected:
+                return stable_path
+        except FileNotFoundError:
+            pass
+
+    decoded_data = base64.b64decode(data)
+    staging_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            suffix=extension,
+            dir=temp_dir,
+            prefix="staging-",
+            delete=False,
+        ) as temp_file:
+            staging_path = temp_file.name
+            temp_file.write(decoded_data)
+        os.replace(staging_path, stable_path)
+    except OSError:
+        if staging_path:
+            try:
+                os.remove(staging_path)
+            except OSError:
+                pass
+        raise
+    _MEDIA_DIGESTS[stable_path] = hashlib.sha256(decoded_data).digest()
+    return stable_path
 
 
 # Pin audio extensions because host MIME tables vary.
@@ -228,32 +285,11 @@ class FormatterBase(BaseModel):
             )
 
         extension = _media_type_extension(block.source.media_type)
-        stable_name = shortuuid.uuid(name=block.source.data)
-        temp_dir = _get_unsupported_media_temp_dir()
-        stable_path = os.path.join(
-            temp_dir,
-            f"as-unsup-{stable_name}{extension}",
-        )
-        if not os.path.exists(stable_path):
-            decoded_data = base64.b64decode(block.source.data)
-            staging_path = ""
-            try:
-                with tempfile.NamedTemporaryFile(
-                    suffix=extension,
-                    dir=temp_dir,
-                    prefix="staging-",
-                    delete=False,
-                ) as temp_file:
-                    staging_path = temp_file.name
-                    temp_file.write(decoded_data)
-                os.replace(staging_path, stable_path)
-            except OSError:
-                if staging_path:
-                    try:
-                        os.remove(staging_path)
-                    except OSError:
-                        pass
-                raise
+        with _MEDIA_LOCK:
+            stable_path = _persist_unsupported_media(
+                block.source.data,
+                extension,
+            )
         return (
             f"<system-reminder>A(n) {main_type} file is returned and "
             f"saved locally at: {stable_path}.</system-reminder>"
