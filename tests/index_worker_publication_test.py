@@ -524,18 +524,11 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         """A write-only sweeper defers to a peer with native deduplication."""
         owner, kb = "user-1", self._knowledge_base_id
         await self._store_document("doc", "ready")
-        with patch.object(
-            self._bus,
-            "queue_push_missing",
-            side_effect=OSError("offline"),
-        ):
-            accepted = await self._service.update_knowledge_base(
-                owner,
-                kb,
-                chunker_config=ChunkerConfig(
-                    type="alternate_approx_token",
-                ),
-            )
+        accepted = await self._service.update_knowledge_base(
+            owner,
+            kb,
+            chunker_config=ChunkerConfig(type="alternate_approx_token"),
+        )
         self.assertTrue(accepted.data.reindex_pending)
         pending = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual([row.id for row in pending], [kb])
@@ -1004,10 +997,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         legacy["data"]["name"] = "renamed"
         target = _token_config(1)
         with patch.object(
-            self._bus,
-            "queue_push",
-            side_effect=OSError("queue offline"),
-        ), patch.object(
             self._storage,
             "list_knowledge_documents",
             wraps=self._storage.list_knowledge_documents,
@@ -2140,6 +2129,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             kb,
             chunker_config=config,
         )
+        await self._sweeper._resume_reindexes()
         await worker.process(*key)
 
         async def check_failure(message: str) -> None:
@@ -2468,6 +2458,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                             parameters=_token_config(1).parameters,
                         ),
                     )
+                    await self._sweeper._resume_reindexes()
                 await worker.process(*key)
                 row = await self._storage.get_knowledge_document(*key)
                 self.assertEqual(

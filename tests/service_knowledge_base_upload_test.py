@@ -29,7 +29,6 @@ from pydantic import AliasChoices, AliasPath, Field
 
 from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
-from agentscope.app._service._index_sweeper import IndexSweeper
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.rag.knowledge_base_manager import (
     KnowledgeBaseManagerBase,
@@ -682,35 +681,38 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
 
             await wait_for_chunks(1)
             storage = client.app.state.storage
+            upsert = storage.upsert_knowledge_document
+            writing, release = asyncio.Event(), asyncio.Event()
+
+            async def pause_reset(*args: Any, **kwargs: Any) -> object:
+                writing.set()
+                await asyncio.wait_for(release.wait(), timeout=5)
+                return await upsert(*args, **kwargs)
+
             with patch.object(
                 storage,
                 "upsert_knowledge_document",
-                side_effect=OSError("reset unavailable"),
+                pause_reset,
             ):
-                accepted = client.patch(path, json={"chunker_config": config})
-            self.assertEqual(accepted.status_code, 202, accepted.text)
-            batch = accepted.json()["reindex_id"]
-            self.assertTrue(batch)
-            self.assertEqual(
-                (
-                    accepted.json()["chunker_config"],
-                    accepted.json()["reindex_pending"],
-                ),
-                (config, True),
-            )
-
-            def dispatch_state() -> tuple[str, bool]:
-                [kb] = client.get(
-                    "/knowledge_bases/",
-                    params={"id": self._kb_id},
-                ).json()["knowledge_bases"]
-                return kb["reindex_id"], kb["reindex_pending"]
-
-            self.assertEqual(dispatch_state(), (batch, True))
-            await wait_for_chunks(1)
-            sweeper = IndexSweeper(storage, client.app.state.message_bus)
-            client.portal.call(sweeper._sweep_once)
-            self.assertEqual(dispatch_state(), (batch, False))
+                try:
+                    accepted = client.patch(
+                        path,
+                        json={"chunker_config": config},
+                    )
+                    self.assertEqual(accepted.status_code, 202, accepted.text)
+                    batch = accepted.json()["reindex_id"]
+                    self.assertTrue(batch)
+                    self.assertEqual(
+                        (
+                            accepted.json()["chunker_config"],
+                            accepted.json()["reindex_pending"],
+                        ),
+                        (config, True),
+                    )
+                    client.portal.call(asyncio.wait_for, writing.wait(), 5)
+                    await wait_for_chunks(1)
+                finally:
+                    client.portal.call(release.set)
             await wait_for_chunks(16)
             updated = client.patch(path, json={"chunker_config": config})
             self.assertEqual(updated.status_code, 200, updated.text)

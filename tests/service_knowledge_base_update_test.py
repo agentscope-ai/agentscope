@@ -100,6 +100,7 @@ class _KnowledgeBaseServiceTestCase(IsolatedAsyncioTestCase):
         self._storage = _make_storage(self._redis)
         self._storage._client = self._redis
         self._bus = InMemoryMessageBus()
+        self._sweeper = IndexSweeper(self._storage, self._bus)
         self._manager = _FakeKbManager(
             storage=self._storage,
             vector_store=_FakeVectorStore(),
@@ -166,11 +167,14 @@ class _KnowledgeBaseServiceTestCase(IsolatedAsyncioTestCase):
         self,
         size: int,
     ) -> KnowledgeBaseRecord:
-        """Rebuild the fixture KB through the configured service."""
-        return await self._service.update_knowledge_base(
+        """Accept the configuration and dispatch it before driving a worker."""
+        record = await self._service.update_knowledge_base(
             *self._kb_key,
             chunker_config=_token_config(size),
         )
+        if record.data.reindex_pending:
+            await self._sweeper._resume_reindexes()
+        return record
 
     async def _upload_text(
         self,
@@ -700,10 +704,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             self._bus,
             "publish",
             wraps=self._bus.publish,
-        ) as wake, patch.object(
-            self._storage,
-            "list_pending_knowledge_base_reindexes",
-        ) as scan:
+        ) as wake:
             updated = await self._service.update_knowledge_base(
                 owner,
                 kb,
@@ -712,8 +713,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     parameters={"chunk_size": 64, "overlap": 8},
                 ),
             )
+            enqueue.assert_not_awaited()
+            await self._sweeper._resume_reindexes()
         enqueue.assert_awaited_once()
-        scan.assert_not_awaited()
         wake.assert_awaited_once_with(MessageBusKeys.index_tasks_signal(), {})
         await assert_reset(updated.data.reindex_id)
         await self._assert_dispatched(ids)
@@ -776,6 +778,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             uploaded = await upload_task
 
         self.assertTrue(uploaded.data.requires_new_worker)
+        await self._sweeper._resume_reindexes()
         documents = await self._storage.list_knowledge_documents(*self._kb_key)
         self.assertCountEqual(
             [(d.id, d.status) for d in documents],
@@ -1304,6 +1307,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             *self._kb_key,
             chunker_config=ChunkerConfig(type="alternate_approx_token"),
         )
+        await self._sweeper._resume_reindexes()
         await self._assert_dispatched(["doc-legacy"])
 
     async def _assert_dispatched(self, document_ids: list[str]) -> None:
@@ -1338,7 +1342,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
 
     async def test_retry_recovers_enqueue_failure(self) -> None:
-        """The same PATCH resumes even after its config was persisted."""
+        """Queue failure leaves the accepted batch available for recovery."""
         await self._store_document("doc-a", "ready")
         await self._store_document("doc-b", "ready")
         requested = ChunkerConfig(type="alternate_approx_token")
@@ -1351,6 +1355,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 *self._kb_key,
                 chunker_config=requested,
             )
+            await self._sweeper._resume_reindexes()
         self.assertTrue(accepted.data.reindex_pending)
         self.assertIsNotNone(accepted.data.reindex_id)
 
@@ -1359,10 +1364,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             (stored.data.chunker_config, stored.data.reindex_pending),
             (requested, True),
         )
-        await self._service.update_knowledge_base(
-            *self._kb_key,
-            chunker_config=requested,
-        )
+        await self._sweeper._resume_reindexes()
         await self._assert_dispatched(["doc-a", "doc-b"])
         documents = await self._storage.list_knowledge_documents(*self._kb_key)
         self.assertEqual(
@@ -1405,6 +1407,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     type="alternate_approx_token",
                 ),
             )
+            await self._sweeper._resume_reindexes()
         self.assertTrue(accepted.data.reindex_pending)
         self.assertIsNotNone(accepted.data.reindex_id)
 
@@ -1434,6 +1437,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     type="alternate_approx_token",
                 ),
             )
+            await self._sweeper._resume_reindexes()
         self.assertTrue(accepted.data.reindex_pending)
         self.assertIsNotNone(accepted.data.reindex_id)
         [intent] = await self._storage.list_pending_knowledge_base_reindexes()
@@ -1537,6 +1541,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     type="alternate_approx_token",
                 ),
             )
+            await self._sweeper._resume_reindexes()
         self.assertTrue(accepted.data.reindex_pending)
         await self._bus.queue_drain(MessageBusKeys.reindex_tasks_queue())
         await self._storage.update_knowledge_document_status(
@@ -1562,17 +1567,10 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
     async def test_deleted_knowledge_base_is_not_recovered(self) -> None:
         """A sweeper's stale scan cannot recreate a deleted KB."""
         await self._store_document("doc-ready", "ready")
-        with patch.object(
-            self._bus,
-            "queue_push",
-            side_effect=RuntimeError("queue unavailable"),
-        ):
-            accepted = await self._service.update_knowledge_base(
-                *self._kb_key,
-                chunker_config=ChunkerConfig(
-                    type="alternate_approx_token",
-                ),
-            )
+        accepted = await self._service.update_knowledge_base(
+            *self._kb_key,
+            chunker_config=ChunkerConfig(type="alternate_approx_token"),
+        )
         self.assertTrue(accepted.data.reindex_pending)
         scanned = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual(len(scanned), 1)

@@ -394,12 +394,16 @@ async def list_knowledge_bases(
     "/{knowledge_base_id}",
     response_model=KnowledgeBaseView,
     responses={
-        202: {"model": KnowledgeBaseView, "description": "Batch accepted"},
+        202: {
+            "model": KnowledgeBaseView,
+            "description": "Reindex batch accepted for background dispatch",
+        },
     },
     summary="Update mutable fields on a knowledge base",
 )
 async def update_knowledge_base(
     body: UpdateKnowledgeBaseRequest,
+    request: Request,
     response: Response,
     knowledge_base_id: str = Path(description="The knowledge base id."),
     user_id: str = Depends(get_current_user_id),
@@ -414,8 +418,10 @@ async def update_knowledge_base(
     Args:
         body (`UpdateKnowledgeBaseRequest`):
             The fields to update; omitted fields stay unchanged.
+        request (`Request`):
+            Provides the application sweeper for background dispatch.
         response (`Response`):
-            Carries the acceptance status when dispatch is pending.
+            Carries the acceptance status for a newly saved batch.
         knowledge_base_id (`str`):
             The knowledge base to update.
         user_id (`str`):
@@ -427,15 +433,19 @@ async def update_knowledge_base(
         `KnowledgeBaseView`:
             The knowledge base record after the update.
     """
+
+    def on_reindex_accepted() -> None:
+        response.status_code = status.HTTP_202_ACCEPTED
+        request.app.state.index_sweeper.wake_reindex_dispatch()
+
     record = await service.update_knowledge_base(
         user_id=user_id,
         knowledge_base_id=knowledge_base_id,
         name=body.name,
         description=body.description,
         chunker_config=body.chunker_config,
+        on_reindex_accepted=on_reindex_accepted,
     )
-    if record.data.reindex_pending:
-        response.status_code = status.HTTP_202_ACCEPTED
     # Only reachable via ``_require_edit`` inside the service, so the
     # caller definitionally has edit permission.
     return KnowledgeBaseView.model_validate(

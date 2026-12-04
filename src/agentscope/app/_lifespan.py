@@ -270,6 +270,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 storage=storage,
                 message_bus=message_bus,
             )
+            app.state.index_sweeper = sweeper
             await sweeper.start()
             stack.push_async_callback(sweeper.stop)
 

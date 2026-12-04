@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from ..message_bus import MessageBus
     from ..storage import (
         KnowledgeBaseRecord,
-        KnowledgeDocumentRecord,
         StorageBase,
     )
 
@@ -80,13 +79,8 @@ async def resume_knowledge_base_reindex(
     storage: "StorageBase",
     message_bus: "MessageBus",
     record: "KnowledgeBaseRecord",
-    *,
-    documents: "list[KnowledgeDocumentRecord] | None" = None,
 ) -> "KnowledgeBaseRecord":
     """Resume dispatch while the caller holds the KB mutation lock.
-
-    Initial dispatch can reuse the documents checked under this lock.
-    Recovery reads their current state from storage.
 
     Persist the document resets before submitting the pending tasks together.
     Keep the batch pending until both enqueue and wake succeed. On retry,
@@ -99,11 +93,10 @@ async def resume_knowledge_base_reindex(
         message_bus.supports_queue_deduplication and supports_rebuilds(storage)
     ):
         return record
-    if documents is None:
-        documents = await storage.list_knowledge_documents(
-            record.user_id,
-            record.id,
-        )
+    documents = await storage.list_knowledge_documents(
+        record.user_id,
+        record.id,
+    )
     tasks: list[tuple[str, str, str, str | None]] = []
     for document in documents:
         if document.data.reindex_id != batch:

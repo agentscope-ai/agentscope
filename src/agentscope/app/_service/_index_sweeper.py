@@ -74,6 +74,7 @@ class IndexSweeper:
         self._interval = interval
         self._pending_grace = pending_grace
         self._task: asyncio.Task[None] | None = None
+        self._reindex_requested = asyncio.Event()
 
     async def start(self) -> None:
         """Start the background sweep loop and run one immediate sweep."""
@@ -97,20 +98,33 @@ class IndexSweeper:
             pass
         self._task = None
 
+    def wake_reindex_dispatch(self) -> None:
+        """Wake the loop to dispatch newly accepted batches."""
+        self._reindex_requested.set()
+
     async def _loop(self) -> None:
-        """Run sweeps forever until cancelled."""
-        interval_seconds = self._interval.total_seconds()
+        """Dispatch batches on demand and recover documents periodically."""
+        loop = asyncio.get_running_loop()
+        interval = self._interval.total_seconds()
+        next_sweep = loop.time() + interval
         while True:
             try:
-                await asyncio.sleep(interval_seconds)
-            except asyncio.CancelledError:
-                return
+                async with asyncio.timeout_at(next_sweep):
+                    await self._reindex_requested.wait()
+            except TimeoutError:
+                periodic = True
+            else:
+                periodic = loop.time() >= next_sweep
+            self._reindex_requested.clear()
             try:
-                await self._sweep_once()
-            except asyncio.CancelledError:
-                return
+                if periodic:
+                    await self._sweep_once()
+                else:
+                    await self._resume_reindexes()
             except Exception:  # noqa: BLE001 — keep the loop alive
                 logger.exception("Sweep iteration failed")
+            if periodic:
+                next_sweep = loop.time() + interval
 
     async def _sweep_once(self) -> None:
         """Restore missing queue entries for recoverable document batches."""

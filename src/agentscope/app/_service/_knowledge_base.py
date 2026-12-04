@@ -21,6 +21,7 @@ import asyncio
 import inspect
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import IO, TYPE_CHECKING, AsyncIterator
@@ -55,7 +56,6 @@ from ._access import (
 )
 from ._knowledge_reindex import (
     finish_write,
-    resume_knowledge_base_reindex,
     supports_rebuilds,
     supports_reindex_leases,
 )
@@ -364,13 +364,14 @@ class KnowledgeBaseService:
         name: str | None = None,
         description: str | None = None,
         chunker_config: ChunkerConfig | None = None,
+        *,
+        on_reindex_accepted: Callable[[], None] | None = None,
     ) -> "KnowledgeBaseRecord":
         """Update a knowledge base and rebuild changed chunking.
 
-        A changed chunker configuration resets every terminal document
-        and dispatches it through the existing indexing pipeline. An
-        in-flight document blocks the change so two configurations cannot
-        write the same knowledge base concurrently.
+        Persist a batch for background dispatch when documents need a
+        rebuild. Notify the caller after releasing the mutation lock.
+        An in-flight document blocks the configuration change.
         """
         owner_id = await self._require_edit(user_id, knowledge_base_id)
         async with self._bus.acquire_lock(
@@ -379,13 +380,17 @@ class KnowledgeBaseService:
                 knowledge_base_id,
             ),
         ):
-            return await self._update_knowledge_base_locked(
+            record, accepted = await self._update_knowledge_base_locked(
                 owner_id=owner_id,
                 knowledge_base_id=knowledge_base_id,
                 name=name,
                 description=description,
                 chunker_config=chunker_config,
             )
+
+        if accepted and on_reindex_accepted is not None:
+            on_reindex_accepted()
+        return record
 
     async def _update_knowledge_base_locked(
         self,
@@ -394,8 +399,8 @@ class KnowledgeBaseService:
         name: str | None,
         description: str | None,
         chunker_config: ChunkerConfig | None,
-    ) -> "KnowledgeBaseRecord":
-        """Apply an update while holding the knowledge-base lock."""
+    ) -> "tuple[KnowledgeBaseRecord, bool]":
+        """Return the updated record and whether this call accepted a batch."""
         reindex_id = None
         documents = None
         current = await self._get_mutable_knowledge_base(
@@ -503,22 +508,7 @@ class KnowledgeBaseService:
                 detail="Manager did not save the requested reindex batch.",
             )
 
-        if record.data.pending_batch_id() is None:
-            return record
-        try:
-            return await resume_knowledge_base_reindex(
-                self._storage,
-                self._bus,
-                record,
-                documents=documents,
-            )
-        except Exception:
-            logger.exception(
-                "Reindex batch %s saved for KB %s; dispatch will be retried.",
-                record.data.reindex_id,
-                knowledge_base_id,
-            )
-            return record
+        return record, reindex_id is not None and record.data.reindex_pending
 
     def _require_rebuild_worker(self) -> None:
         """Reject a rebuild before any configuration or document changes."""
