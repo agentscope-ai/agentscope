@@ -532,6 +532,9 @@ class MCPTool(ToolBase):
                         await call_task
                     except asyncio.CancelledError:
                         pass
+                elif not call_task.cancelled():
+                    # The stream may close at a progress yield after a failure.
+                    call_task.exception()
 
     @staticmethod
     def _convert_mcp_content_to_blocks(
