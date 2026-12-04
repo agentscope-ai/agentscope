@@ -21,6 +21,81 @@ from tree_sitter import Language, Parser, Node
 from .._constants import DANGEROUS_NODE_TYPES, DANGEROUS_COMMANDS
 
 
+# Node types that can carry a literal path argument. Quoting changes the
+# tree-sitter node type (``string``/``raw_string``), and adjacent pieces
+# become ``concatenation``; reading only ``word`` silently drops quoted
+# targets from the containment and dangerous-path checks.
+_PATH_ARG_NODE_TYPES = frozenset(
+    {"word", "string", "raw_string", "ansi_c_string", "concatenation"},
+)
+# Values resolved at runtime cannot be checked at parse time. They are
+# reported as indeterminate so the permission layer can fail closed
+# instead of treating an unlisted target as safe.
+_DYNAMIC_NODE_TYPES = frozenset(
+    {
+        "simple_expansion",
+        "expansion",
+        "command_substitution",
+        "process_substitution",
+        "arithmetic_expansion",
+    },
+)
+
+
+def _shell_path_value(node: Node) -> Tuple[Optional[str], bool]:
+    """Decode a shell argument node to ``(literal, indeterminate)``.
+
+    ``indeterminate`` is true when the value depends on runtime expansion or
+    on escape decoding we do not model. The caller must not treat such an
+    argument as an in-workspace literal path.
+
+    Args:
+        node (`Node`):
+            The argument node to decode
+
+    Returns:
+        `Tuple[Optional[str], bool]`:
+            The literal value (or ``None``) and whether it is indeterminate
+    """
+    node_type = node.type
+    text = node.text.decode("utf8")
+
+    if node_type == "word":
+        if "$" in text or "`" in text:
+            return None, True
+        return text, False
+
+    if node_type == "raw_string":
+        return text[1:-1], False
+
+    if node_type == "string":
+        dynamic = any(
+            child.type in _DYNAMIC_NODE_TYPES for child in node.children
+        )
+        inner = text[1:-1]
+        if dynamic or "\\" in inner:
+            return None, True
+        return inner, False
+
+    if node_type == "ansi_c_string":
+        inner = text[2:-1]
+        if "\\" in inner:
+            return None, True
+        return inner, False
+
+    if node_type == "concatenation":
+        parts = []
+        for child in node.children:
+            part, dynamic = _shell_path_value(child)
+            if dynamic:
+                return None, True
+            if part is not None:
+                parts.append(part)
+        return "".join(parts), False
+
+    return None, True
+
+
 # Commands that are considered safe and don't require permission rules,
 # so any command that writes must not be listed here
 SAFE_COMMANDS: Set[str] = {
@@ -336,7 +411,7 @@ class BashCommandParser:
             root = tree.root_node
 
             # Extract paths from commands
-            self._extract_paths_from_node(root, paths)
+            self._extract_paths_from_node(root, paths, [False])
 
         except Exception:
             # Fallback to simple token-based extraction
@@ -344,10 +419,54 @@ class BashCommandParser:
 
         return paths
 
+    def has_indeterminate_file_paths(self, command: str) -> bool:
+        """Whether a filesystem argument depends on runtime expansion.
+
+        Quoted and concatenated literals can be checked normally, but a
+        value such as ``$HOME/x`` or ``$(pwd)/x`` cannot be resolved while
+        parsing. Returning true tells the permission layer to fail closed
+        instead of treating them as in-workspace paths.
+
+        Args:
+            command (`str`):
+                The bash command string
+
+        Returns:
+            `bool`:
+                True if any argument needs runtime expansion
+        """
+        indeterminate = [False]
+        try:
+            tree = self.parser.parse(bytes(command, "utf8"))
+            self._extract_paths_from_node(
+                tree.root_node,
+                [],
+                indeterminate,
+            )
+        except Exception:
+            return False
+        return indeterminate[0]
+
+    @staticmethod
+    def _decode_path_node(node: Node) -> Optional[str]:
+        """Return the literal value of a shell node, if it is known.
+
+        Args:
+            node (`Node`):
+                The AST node to read
+
+        Returns:
+            `Optional[str]`:
+                The literal value, or ``None`` when it is not known
+        """
+        value, _ = _shell_path_value(node)
+        return value
+
     def _extract_paths_from_node(
         self,
         node: Node,
         paths: List[Tuple[str, str]],
+        indeterminate: List[bool],
     ) -> None:
         """Recursively extract file paths from AST nodes.
 
@@ -356,14 +475,26 @@ class BashCommandParser:
                 The AST node to process
             paths (`List[Tuple[str, str]]`):
                 List to append (command_name, path) tuples to
+            indeterminate (`List[bool]`):
+                Single-element flag set when an argument needs runtime
+                expansion and therefore cannot be checked as a literal
         """
         # Check for redirections
         if node.type == "file_redirect":
-            # Extract the target file
+            # Extract the target file. The target follows the operator, so
+            # the last decodable child wins; the operator and any file
+            # descriptor decode to ``None``.
+            target = None
             for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    paths.append(("redirect", path.strip("'\"")))
+                if child.type not in _PATH_ARG_NODE_TYPES:
+                    continue
+                path, dynamic = _shell_path_value(child)
+                if dynamic:
+                    indeterminate[0] = True
+                elif path is not None:
+                    target = path
+            if target:
+                paths.append(("redirect", target))
         # Check for commands
         if node.type == "command":
             # Extract command name and arguments
@@ -373,9 +504,12 @@ class BashCommandParser:
             for child in node.children:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
-                elif child.type == "word" and cmd_name:
-                    arg = child.text.decode("utf8")
-                    args.append(arg.strip("'\""))
+                elif cmd_name:
+                    arg, dynamic = _shell_path_value(child)
+                    if dynamic:
+                        indeterminate[0] = True
+                    elif arg is not None:
+                        args.append(arg)
 
             # Check if this is a file-manipulating command
             if cmd_name in [
@@ -391,14 +525,79 @@ class BashCommandParser:
                 "mkdir",
                 "rmdir",
             ]:
-                # Extract file arguments (skip flags)
-                for arg in args:
-                    if not arg.startswith("-"):
-                        paths.append((cmd_name, arg))
+                # sed consumes its script as one argument that is not a
+                # file. Classify that position once; skipping every quoted
+                # operand would hide quoted input files from containment.
+                file_args = (
+                    self._sed_file_operands(args)
+                    if cmd_name == "sed"
+                    else [arg for arg in args if not arg.startswith("-")]
+                )
+                for arg in file_args:
+                    paths.append((cmd_name, arg))
 
         # Recursively process children
         for child in node.children:
-            self._extract_paths_from_node(child, paths)
+            self._extract_paths_from_node(child, paths, indeterminate)
+
+    @staticmethod
+    def _sed_file_operands(args: List[str]) -> List[str]:
+        """Return sed's input files from its decoded arguments.
+
+        Design intent: sed reads its script from the first non-option
+        operand unless -e/-f supplied one. Only that position is a script;
+        every later non-option operand is an input file, regardless of
+        quoting. The previous 'skip all non-word operands' rule hid quoted
+        file names from the containment and dangerous-path checks.
+
+        Assumption: an option value is either attached to its flag
+        (``-e's/a/b/'``, ``--expression=...``) or is the next token
+        (``-e 's/a/b/'``). Both forms are consumed here so they cannot be
+        mistaken for the script operand or a file.
+
+        Args:
+            args (`List[str]`):
+                Decoded sed arguments, in source order
+
+        Returns:
+            `List[str]`:
+                Input-file operands only
+        """
+        files: List[str] = []
+        script_seen = False
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            name, separator, _inline = (
+                arg.partition("=") if arg.startswith("--") else (arg, "", "")
+            )
+
+            if name in ("-e", "--expression", "-f", "--file"):
+                # A separator means the value is inline; a longer token
+                # means the value is attached to a short flag. Otherwise
+                # the following token is the script and must be consumed.
+                script_seen = True
+                if not separator and len(arg) == len(name):
+                    if index + 1 < len(args):
+                        index += 1
+            elif name.startswith("-"):
+                # Only short-flag clusters carry -e/-f script options.
+                # Long options such as --regexp-extended merely contain
+                # those letters as text; treating them as script options
+                # would mis-record the real script as an input file.
+                if not name.startswith("--"):
+                    flags = name[1:]
+                    if "e" in flags or "f" in flags:
+                        script_seen = True
+                    # -ne '5p' / -ie 's/a/b/' keep the value in next token.
+                    if flags.endswith(("e", "f")) and index + 1 < len(args):
+                        index += 1
+            elif not script_seen:
+                script_seen = True
+            else:
+                files.append(arg)
+            index += 1
+        return files
 
     def _extract_paths_fallback(
         self,
@@ -504,11 +703,16 @@ class BashCommandParser:
                 List to append redirection targets to
         """
         if node.type == "file_redirect":
-            # Extract the target file
+            # Extract the target file. As in ``_extract_paths_from_node``,
+            # quoting changes the node type; the target follows the
+            # operator and file descriptor, which decode to ``None``.
+            target = None
             for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    redirections.append(path.strip("'\""))
+                decoded = self._decode_path_node(child)
+                if decoded:
+                    target = decoded
+            if target:
+                redirections.append(target)
 
         # Recursively process children
         for child in node.children:

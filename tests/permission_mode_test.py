@@ -580,6 +580,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "cp /tmp/project/a /tmp/project/b",
             "mv /tmp/project/a /tmp/project/b",
             "sed -i 's/x/y/g' /tmp/project/foo.txt",
+            "sed -i 's/x/y/g' '/tmp/project/foo.txt'",
         ]
         for command in cases:
             decision = await self.engine.check_permission(
@@ -619,6 +620,18 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "mv /tmp/project/a /Users/someone/other/b",
             # sed in-place modifying a file outside
             "sed -i 's/x/y/g' /Users/someone/other/foo.txt",
+            # Quoting must not hide an outside target from the check.
+            "cp '/Users/someone/other/a' /tmp/project/b",
+            'cp "/Users/someone/other/a" /tmp/project/b',
+            "cp /Users/someone/other/a'/x' /tmp/project/b",
+            "rm '/Users/someone/other/foo'",
+            "echo hi > '/Users/someone/other/foo'",
+            # A quoted outside input file after the sed script must stay
+            # visible even when an in-workspace decoy is present.
+            "sed -i 's/x/y/' /tmp/project/decoy "
+            "'/Users/someone/other/foo.txt'",
+            "sed -i 's/x/y/' '/tmp/project/decoy' "
+            "'/Users/someone/other/foo.txt'",
         ]
         for command in cases:
             decision = await self.engine.check_permission(
@@ -629,6 +642,31 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
                 decision.behavior,
                 PermissionBehavior.ASK,
                 f"Expected ASK for outside-working-dir command: {command}",
+            )
+
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "Bash tool is not supported on Windows",
+    )
+    async def test_accept_edits_bash_dynamic_path_not_auto_allowed(
+        self,
+    ) -> None:
+        """A runtime-expanded target cannot be proven inside the working
+        directory, so the filesystem fast path must fail closed instead of
+        auto-allowing the remaining in-workspace decoy."""
+        cases = [
+            'cp "$HOME/secret" /tmp/project/decoy',
+            "cp $(pwd)/secret /tmp/project/decoy",
+        ]
+        for command in cases:
+            decision = await self.engine.check_permission(
+                Bash(),
+                {"command": command},
+            )
+            self.assertNotEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Dynamic target must not be auto-allowed: {command}",
             )
 
     @unittest.skipIf(

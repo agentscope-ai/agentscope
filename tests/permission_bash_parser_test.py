@@ -739,8 +739,14 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     async def test_sed_command(self) -> None:
         """Test file path extraction from sed commands."""
         test_cases = [
-            ("sed -i 's/old/new/' file.txt", [("sed", "file.txt")]),
-            ("sed 's/pattern/replacement/' input.txt", [("sed", "input.txt")]),
+            (
+                "sed -i 's/old/new/' file.txt",
+                [("sed", "file.txt")],
+            ),
+            (
+                "sed 's/pattern/replacement/' input.txt",
+                [("sed", "input.txt")],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -793,11 +799,14 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     async def test_quoted_paths(self) -> None:
         """Test file path extraction with quoted paths."""
         test_cases = [
-            ('rm "file with spaces.txt"', []),  # Quoted paths not extracted
-            ("rm 'file.txt'", []),  # Quoted paths not extracted
+            (
+                'rm "file with spaces.txt"',
+                [("rm", "file with spaces.txt")],
+            ),
+            ("rm 'file.txt'", [("rm", "file.txt")]),
             (
                 'mv "old file.txt" "new file.txt"',
-                [],  # Quoted paths not extracted
+                [("mv", "old file.txt"), ("mv", "new file.txt")],
             ),
         ]
         for cmd, expected in test_cases:
@@ -838,6 +847,118 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         """Test empty command."""
         result = self.parser.extract_file_paths("")
         self.assertEqual(result, [])
+
+    async def test_quoted_and_concatenated_paths(self) -> None:
+        """Quoting does not hide a target from the containment check."""
+        cases = [
+            (
+                "cp '/tmp/outside/secret.txt' ./a.txt",
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./a.txt"),
+                ],
+            ),
+            (
+                'cp "/tmp/outside/secret.txt" ./b.txt',
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./b.txt"),
+                ],
+            ),
+            (
+                "cp /tmp/outside/secret'.txt' ./c.txt",
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./c.txt"),
+                ],
+            ),
+            (
+                "rm '/tmp/outside/victim.txt' ./decoy",
+                [
+                    ("rm", "/tmp/outside/victim.txt"),
+                    ("rm", "./decoy"),
+                ],
+            ),
+            (
+                "mv note.txt '.bashrc'",
+                [("mv", "note.txt"), ("mv", ".bashrc")],
+            ),
+            (
+                'cp x "/etc/passwd"',
+                [("cp", "x"), ("cp", "/etc/passwd")],
+            ),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+
+    async def test_unresolvable_quoted_paths_are_not_guessed(self) -> None:
+        """Expansions and ANSI-C quoting stay out of the path list."""
+        for cmd in (
+            'cp x "$HOME/y"',
+            'cp x "a`whoami`b"',
+            "cp x $'a\\tb'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [("cp", "x")],
+                )
+
+    async def test_dynamic_arguments_are_flagged(self) -> None:
+        """A runtime-expanded argument is reported as indeterminate."""
+        for cmd in (
+            'cp "$HOME/x" ./a',
+            "cp $(pwd)/x ./a",
+            "cp x$RANDOM ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+        for cmd in (
+            "cp '/tmp/x' ./a",
+            'cp "/tmp/x" ./a',
+            "cp /tmp/x ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                )
+
+    async def test_sed_script_not_extracted_as_path(self) -> None:
+        """Only the sed script is skipped; quoted input files stay visible
+        to the containment check."""
+        for cmd in (
+            "sed -i 's/x/y/' file.txt",
+            "sed 's/pattern/repl/' input.txt",
+            "sed -e 's/a/b/' -e 's/c/d/' notes.txt",
+        ):
+            with self.subTest(cmd=cmd):
+                paths = self.parser.extract_file_paths(cmd)
+                self.assertTrue(paths)
+                self.assertTrue(
+                    all(not path.startswith("s/") for _cmd, path in paths),
+                )
+
+        expected = [("sed", "./decoy"), ("sed", "/tmp/outside")]
+        for cmd in (
+            "sed -i s/a/b/ ./decoy /tmp/outside",
+            "sed -i 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i 's/a/b/' './decoy' '/tmp/outside'",
+            "sed -i -e 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i --expression='s/a/b/' ./decoy '/tmp/outside'",
+            "sed -e 's/a/b/' -e 's/c/d/' './decoy' '/tmp/outside'",
+            "sed -ne'5p' './decoy' '/tmp/outside'",
+            "sed -f script.sed './decoy' '/tmp/outside'",
+            # Long options containing 'e'/'f' as text must not be treated
+            # as script-supplying flags; the script stays at one position.
+            "sed --regexp-extended 's/a/b/' './decoy' '/tmp/outside'",
+            "sed --debug '1d' './decoy' '/tmp/outside'",
+            "sed --follow-symlinks 's/a/b/' './decoy' '/tmp/outside'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
 
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
@@ -942,16 +1063,16 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         test_cases = [
             (
                 'echo "hello" > "output file.txt"',
-                [],
-            ),  # Quoted redirections not extracted
+                ["output file.txt"],
+            ),
             (
                 "cat file.txt > 'backup.txt'",
-                [],
-            ),  # Quoted redirections not extracted
+                ["backup.txt"],
+            ),
             (
                 'ls > "file with spaces.log"',
-                [],
-            ),  # Quoted redirections not extracted
+                ["file with spaces.log"],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -1012,6 +1133,18 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         """Test empty command."""
         result = self.parser.extract_redirections("")
         self.assertEqual(result, [])
+
+    async def test_quoted_redirection_target(self) -> None:
+        """A quoted redirect target is still reported as a write."""
+        for cmd in ("echo hi > '.bashrc'", 'echo hi > "/tmp/outside.txt"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(len(self.parser.extract_redirections(cmd)), 1)
+                self.assertTrue(
+                    any(
+                        cmd_name == "redirect"
+                        for cmd_name, _ in self.parser.extract_file_paths(cmd)
+                    ),
+                )
 
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
