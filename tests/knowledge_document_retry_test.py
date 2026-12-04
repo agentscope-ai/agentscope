@@ -3,6 +3,7 @@
 """Atomic retry contracts against SQLite and the production Redis backend."""
 
 import asyncio
+import shutil
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,24 +15,46 @@ from agentscope.app.storage import (
     AsyncSQLAlchemyStorage,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
+    StorageBase,
 )
 
 
-class DocumentRetryStorageTest(IsolatedAsyncioTestCase):
+class RetryDatabaseTestCase(IsolatedAsyncioTestCase):
+    """Give each retry test a fresh copy of the empty SQLite schema."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # pylint: disable-next=consider-using-with
+        root = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.template = Path(root) / "empty.db"
+
+    async def asyncSetUp(self) -> None:
+        if not self.template.exists():
+            async with AsyncSQLAlchemyStorage(
+                "sqlite+aiosqlite:///" + self.template.as_posix(),
+            ):
+                pass
+        # pylint: disable-next=consider-using-with
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = self.tmp / "retry.db"
+        shutil.copyfile(self.template, database)
+        self.storage: StorageBase = await self.enterAsyncContext(
+            AsyncSQLAlchemyStorage(
+                "sqlite+aiosqlite:///" + database.as_posix(),
+                create_tables=False,
+            ),
+        )
+
+
+class DocumentRetryStorageTest(RetryDatabaseTestCase):
     """Exercise persisted state, ownership and concurrent retries."""
 
     async def asyncSetUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        sql = await self.enterAsyncContext(
-            AsyncSQLAlchemyStorage(
-                "sqlite+aiosqlite:///"
-                + (Path(self.tmp.name) / "retry.db").as_posix(),
-            ),
-        )
+        await super().asyncSetUp()
         redis = make_storage()
         self.addAsyncCleanup(redis._client.aclose)
-        self.stores = [sql, redis]
+        self.stores = [self.storage, redis]
         kb = make_record("owner")
         kb.id = "kb"
         self.doc = KnowledgeDocumentRecord(

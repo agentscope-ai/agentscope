@@ -3,16 +3,14 @@
 """Retry over HTTP with real SQL, blobs, access policy and durable dispatch."""
 
 import io
-import tempfile
 import asyncio
 from datetime import datetime, timedelta
-from pathlib import Path
-from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import fakeredis.aioredis
 import httpx
 from fastapi import FastAPI
+from knowledge_document_retry_test import RetryDatabaseTestCase
 from service_enqueue_index_task_test import _make_bus
 from storage_redis_knowledge_base_test import make_record, make_storage
 
@@ -32,7 +30,6 @@ from agentscope.app.message_bus import MessageBusKeys
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from agentscope.app.storage import (
-    AsyncSQLAlchemyStorage,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
     StorageBase,
@@ -72,22 +69,14 @@ class _KBPolicy(ResourceAccessPolicyBase):
         ]
 
 
-class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
+class DocumentRetryHTTPTest(RetryDatabaseTestCase):
     """Test externally visible state instead of asserting mock calls."""
 
     async def asyncSetUp(self) -> None:
-        # unittest owns cleanup across the full asynchronous test lifetime.
-        # pylint: disable-next=consider-using-with
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        await super().asyncSetUp()
         self.actor = "owner"
-        self.storage: StorageBase = await self.enterAsyncContext(
-            AsyncSQLAlchemyStorage(
-                "sqlite+aiosqlite:///"
-                + (Path(self.tmp) / "api.db").as_posix(),
-            ),
-        )
         self.blobs = await self.enterAsyncContext(
-            LocalBlobStore(Path(self.tmp) / "blobs"),
+            LocalBlobStore(self.tmp / "blobs"),
         )
         fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(fr.aclose)
@@ -112,7 +101,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         manager.get_knowledge_base.side_effect = (
             self.storage.get_knowledge_base
         )
-        self.service = KnowledgeBaseService(
+        self.service: KnowledgeBaseService = KnowledgeBaseService(
             self.storage,
             manager,
             self.blobs,
@@ -314,8 +303,9 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(redis._client.aclose)
         for store in (self.storage, redis):
             with self.subTest(storage=type(store).__name__):
-                self.storage = store
-                await self._setup_service("owner")
+                if store is not self.storage:
+                    self.storage = store
+                    await self._setup_service("owner")
                 await self._check_late_delivery()
 
     async def _check_late_delivery(self) -> None:

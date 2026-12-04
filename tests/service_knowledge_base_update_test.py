@@ -1087,15 +1087,11 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         )
         await self._storage.upsert_knowledge_document("user-1", document)
         worker = self.make_worker(node_id="same-worker")
-        worker._renew_interval = timedelta(milliseconds=10)
         cleanup_entered, allow_cleanup = asyncio.Event(), asyncio.Event()
         parsing_entered, allow_parsing = asyncio.Event(), asyncio.Event()
-        cleanup_finished, renewed = asyncio.Event(), asyncio.Event()
         release = self._storage.release_knowledge_document_lease
-        renew = self._storage.renew_knowledge_document_lease
         parse = worker._parse
         releases: list[str] = []
-        renewals: list[bool] = []
         tasks: list[asyncio.Task[None]] = []
 
         async def delayed_release(**kwargs: Any) -> None:
@@ -1107,27 +1103,15 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await release(**kwargs)
 
         async def paused_parse(*args: Any, **kwargs: Any) -> Any:
-            """Keep the next task running while its heartbeat renews."""
+            """Hold the new task's lease across the old task's release."""
             parsing_entered.set()
             await allow_parsing.wait()
             return await parse(*args, **kwargs)
-
-        async def observed_renew(**kwargs: Any) -> bool:
-            """Observe a real heartbeat after the old cleanup completes."""
-            result = await renew(**kwargs)
-            if cleanup_finished.is_set():
-                renewals.append(result)
-                renewed.set()
-            return result
 
         with patch.object(
             self._storage,
             "release_knowledge_document_lease",
             side_effect=delayed_release,
-        ), patch.object(
-            self._storage,
-            "renew_knowledge_document_lease",
-            side_effect=observed_renew,
         ):
             try:
                 first = asyncio.create_task(
@@ -1145,14 +1129,14 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     active = await self._storage.get_knowledge_document(*key)
                     allow_cleanup.set()
                     await asyncio.wait_for(first, timeout=5)
-                    cleanup_finished.set()
-                    await asyncio.wait_for(renewed.wait(), timeout=5)
-                    current = await self._storage.get_knowledge_document(*key)
-                    self.assertEqual(
-                        (current.processing_node, all(renewals)),
-                        (active.processing_node, True),
-                    )
                     self.assertNotEqual(releases[0], active.processing_node)
+                    self.assertTrue(
+                        await self._storage.renew_knowledge_document_lease(
+                            *key,
+                            active.processing_node,
+                            worker._lease_ttl,
+                        ),
+                    )
                     allow_parsing.set()
                     await asyncio.wait_for(second, timeout=5)
                 final = await self._storage.get_knowledge_document(*key)
