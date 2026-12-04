@@ -66,6 +66,7 @@ class TestChatModelParametersForbidExtra(unittest.TestCase):
     """All chat model ``Parameters`` reject unknown keys."""
 
     def test_unknown_keys_raise(self) -> None:
+        """Unknown keys raise ValidationError for every chat model."""
         for cls in (
             AnthropicChatModel,
             DashScopeChatModel,
@@ -83,6 +84,7 @@ class TestChatModelParametersForbidExtra(unittest.TestCase):
                 _assert_forbids_unknown(self, cls)
 
     def test_valid_keys_still_pass(self) -> None:
+        """Known keys still construct Parameters for every chat model."""
         self.assertEqual(
             DeepSeekChatModel.Parameters(
                 reasoning_effort="high",
@@ -130,6 +132,7 @@ class TestRealtimeModelParametersForbidExtra(unittest.TestCase):
     """Realtime ``Parameters`` inherit ``extra="forbid"`` from the base."""
 
     def test_unknown_keys_raise(self) -> None:
+        """Unknown keys raise ValidationError for every realtime model."""
         for cls in (
             DashScopeAudioRealtimeModel,
             DashScopeRealtimeModel,
@@ -142,6 +145,7 @@ class TestRealtimeModelParametersForbidExtra(unittest.TestCase):
                 _assert_forbids_unknown(self, cls)
 
     def test_model_card_defaults_are_valid_parameters(self) -> None:
+        """Every realtime model card default is a real Parameters field."""
         for cls in (
             DashScopeAudioRealtimeModel,
             DashScopeRealtimeModel,
@@ -164,6 +168,7 @@ class TestASRModelParametersForbidExtra(unittest.TestCase):
     """ASR ``Parameters`` reject unknown keys."""
 
     def test_unknown_keys_raise(self) -> None:
+        """Unknown keys raise ValidationError for every ASR model."""
         for cls in (
             DashScopeASRModel,
             DashScopeRealtimeASRModel,
@@ -173,6 +178,7 @@ class TestASRModelParametersForbidExtra(unittest.TestCase):
                 _assert_forbids_unknown(self, cls)
 
     def test_valid_keys_still_pass(self) -> None:
+        """Known keys still construct Parameters for every ASR model."""
         self.assertEqual(
             OpenAIASRModel.Parameters(language="en").language,
             "en",
@@ -183,6 +189,7 @@ class TestTTSModelParametersForbidExtra(unittest.TestCase):
     """TTS ``Parameters`` reject unknown keys."""
 
     def test_unknown_keys_raise(self) -> None:
+        """Unknown keys raise ValidationError for every TTS model."""
         for cls in (
             DashScopeCosyVoiceTTSModel,
             DashScopeRealtimeTTSModel,
@@ -195,8 +202,10 @@ class TestTTSModelParametersForbidExtra(unittest.TestCase):
                 _assert_forbids_unknown(self, cls)
 
     def test_valid_keys_still_pass(self) -> None:
+        """Known keys still construct Parameters for every TTS model."""
         self.assertEqual(
-            OpenAITTSModel.Parameters(voice="alloy").voice, "alloy"
+            OpenAITTSModel.Parameters(voice="alloy").voice,
+            "alloy",
         )
         self.assertEqual(
             MiniMaxTTSModel.Parameters(speed=1.2).speed,
@@ -208,6 +217,7 @@ class TestClassifierParametersForbidExtra(unittest.TestCase):
     """Classifier ``Parameters`` reject unknown keys."""
 
     def test_unknown_keys_raise(self) -> None:
+        """Unknown keys raise ValidationError for every classifier model."""
         for cls in (JevClassifierModel, OpenAIClassifierModel):
             with self.subTest(model=cls.__name__):
                 _assert_forbids_unknown(self, cls)
@@ -220,6 +230,8 @@ class TestEmbeddingParametersStillAllowsExtra(unittest.TestCase):
     inside ``parameters``."""
 
     def test_provider_passthrough_keys_accepted(self) -> None:
+        """Provider pass-through keys are still accepted by embedding
+        Parameters."""
         params = EmbeddingModelBase.Parameters(
             text_type="query",
             instruct="Find relevant documents",
