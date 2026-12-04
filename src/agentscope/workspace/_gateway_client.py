@@ -172,7 +172,7 @@ class GatewayMCPTool(ToolBase):
             message="MCP tools must be explicitly allowed by the user.",
         )
 
-    async def __call__(self, **kwargs: Any) -> ToolChunk:
+    async def __call__(self, /, **kwargs: Any) -> ToolChunk:
         """Relay a tool call without interpreting its name as URL syntax.
 
         4xx / 5xx responses come back as ``ToolChunk(state=ERROR)`` so

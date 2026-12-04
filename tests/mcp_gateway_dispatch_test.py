@@ -160,7 +160,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
 
         # Resolve the advertised aliases after reversing registration order.
         toolkit = catalog(tools[::-1])
-        arguments = {"tool": "read", "path": "a/b?c#d"}
+        arguments = {"tool": "read", "path": "a/b?c#d", "self": "catalog"}
         for raw in tools:
             with self.subTest(name=raw.name):
                 alias = aliases[raw.name]
