@@ -102,8 +102,26 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(raw)
 
+    def test_reject_stream_stable_substitutions_of_numbers(self) -> None:
+        """``NaN``/``Infinity`` are coerced to strings, then absorb syntax.
+
+        These are not valid JSON, so ``json.loads`` fails and the stream
+        repair runs. It does not leave a float behind for the
+        ``allow_nan=False`` check further down to catch — it produces the
+        string ``"NaN, "`` — so only the stable comparison rejects them.
+        """
+        for raw in (
+            '{"a": NaN, "b": [1,',
+            '{"a": Infinity, "b": [1,',
+            '{"x": NaN, "y": NaN, "z": [1,',
+            '{"a": {"b": NaN}, "c": [1,',
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ToolJSONDecodeError):
+                    _json_loads_with_repair(raw)
+
     def test_stream_stable_still_completes_truncated_arguments(self) -> None:
-        """Syntax completion keeps working; only value rewrites are rejected."""
+        """Syntax completion keeps working; only rewrites are rejected."""
         self.assertDictEqual(
             _json_loads_with_repair('{"a": "ok'),
             {"a": "ok"},
@@ -111,6 +129,13 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
         self.assertDictEqual(
             _json_loads_with_repair('{"a": 1, "b": [1, 2'),
             {"a": 1, "b": [1, 2]},
+        )
+        # A trailing ``NaN`` with nothing after it completes identically in
+        # both modes, so it stays accepted — the comparison only rejects a
+        # value that the two modes disagree about.
+        self.assertDictEqual(
+            _json_loads_with_repair('{"a": NaN'),
+            {"a": "NaN"},
         )
 
     def test_keep_unrepairable_arguments(self) -> None:
