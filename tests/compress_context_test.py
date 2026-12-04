@@ -1396,6 +1396,101 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 await agent.state.tool_context.get_cache(file_path),
             )
 
+    async def test_context_compression_keeps_reserved_write_cache(
+        self,
+    ) -> None:
+        """Read cache is kept when a Write call for the file stays reserved."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            written_path = os.path.join(temp_dir, "created.txt")
+            evicted_path = os.path.join(temp_dir, "evicted.txt")
+            with open(written_path, "w", encoding="utf-8") as f:
+                f.write("hello world\n")
+            with open(evicted_path, "w", encoding="utf-8") as f:
+                f.write("old content\n")
+
+            model = MockModel(context_size=100)
+            agent = Agent(
+                name="Friday",
+                system_prompt="".join(["0" for _ in range(20 * 4)]),
+                model=model,
+                context_config=ContextConfig(
+                    trigger_ratio=0.7,
+                    reserve_ratio=0.6,
+                ),
+                state=AgentState(
+                    session_id="123",
+                    context=[
+                        AssistantMsg(
+                            "Friday",
+                            [
+                                ToolCallBlock(
+                                    id="write-call-1",
+                                    name="Write",
+                                    input=json.dumps(
+                                        {
+                                            "file_path": evicted_path,
+                                            "content": "old content\n",
+                                        },
+                                    ),
+                                ),
+                            ],
+                            id="1",
+                        ),
+                        UserMsg(
+                            "User",
+                            "".join(["2" for _ in range(30 * 4)]),
+                            id="2",
+                        ),
+                        AssistantMsg(
+                            "Friday",
+                            [
+                                ToolCallBlock(
+                                    id="write-call-2",
+                                    name="Write",
+                                    input=json.dumps(
+                                        {
+                                            "file_path": written_path,
+                                            "content": "hello world\n",
+                                        },
+                                    ),
+                                ),
+                            ],
+                            id="3",
+                        ),
+                    ],
+                ),
+                toolkit=Toolkit(),
+            )
+            await agent.state.tool_context.cache_file(
+                file_path=evicted_path,
+                lines=["old content\n"],
+            )
+            await agent.state.tool_context.cache_file(
+                file_path=written_path,
+                lines=["hello world\n"],
+            )
+
+            model.set_structured_response(
+                StructuredResponse(
+                    content={
+                        "task_overview": "1",
+                        "current_state": "2",
+                        "important_discoveries": "3",
+                        "next_steps": "4",
+                        "context_to_preserve": "5",
+                    },
+                ),
+            )
+
+            await agent.compress_context()
+
+            self.assertIsNotNone(
+                await agent.state.tool_context.get_cache(written_path),
+            )
+            self.assertIsNone(
+                await agent.state.tool_context.get_cache(evicted_path),
+            )
+
     async def test_context_compression_clears_unreferenced_read_cache(
         self,
     ) -> None:
