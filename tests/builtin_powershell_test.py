@@ -3,12 +3,13 @@
 """PowerShell tool test cases."""
 
 import base64
-import os
 import shutil
 import sys
 import unittest
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
+
+from pytest import MonkeyPatch
 
 from agentscope.permission import PermissionBehavior, PermissionContext
 from agentscope.tool import ExecResult, LocalBackend, PowerShell
@@ -225,7 +226,8 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
             '[Console]::Error.WriteLine("stderr-$detail")'
         )
 
-        with patch.dict(os.environ, {"TERM": "xterm-256color"}):
+        with MonkeyPatch.context() as env:
+            env.setenv("TERM", "xterm-256color")
             chunks = [chunk async for chunk in await tool(command=command)]
 
         self.assertEqual([chunk.state for chunk in chunks], ["running"])

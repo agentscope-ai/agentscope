@@ -537,7 +537,7 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                         timeout=12345,
                     )
                     before = request_options.model_dump(exclude_none=True)
-                    with patch.dict(os.environ, env, clear=True):
+                    with patch.object(os, "environ", env.copy()):
                         model = GeminiChatModel(
                             credential=GeminiCredential(api_key="test"),
                             model="gemini-4-hydrogen"
