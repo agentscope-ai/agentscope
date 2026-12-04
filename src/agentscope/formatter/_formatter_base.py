@@ -31,7 +31,7 @@ from ..message import (
 
 _UNSUPPORTED_MEDIA_TEMP_DIR: str | None = None
 _MEDIA_LOCK = Lock()
-_MEDIA_DIGESTS: dict[str, bytes] = {}
+_MEDIA_CACHE: dict[str, tuple[str, bytes]] = {}
 
 
 def _reset_media_cache_after_fork() -> None:
@@ -39,7 +39,7 @@ def _reset_media_cache_after_fork() -> None:
     global _UNSUPPORTED_MEDIA_TEMP_DIR, _MEDIA_LOCK
     _UNSUPPORTED_MEDIA_TEMP_DIR = None
     _MEDIA_LOCK = Lock()
-    _MEDIA_DIGESTS.clear()
+    _MEDIA_CACHE.clear()
 
 
 def _get_unsupported_media_temp_dir() -> str:
@@ -54,7 +54,7 @@ def _get_unsupported_media_temp_dir() -> str:
     if current is None and parent_process() is not None:
         # Fork workers may exit via os._exit(), bypassing atexit.
         Finalize(None, _cleanup_unsupported_media_temp_files, exitpriority=-1)
-    _MEDIA_DIGESTS.clear()
+    _MEDIA_CACHE.clear()
     _UNSUPPORTED_MEDIA_TEMP_DIR = temp_dir
     return temp_dir
 
@@ -65,7 +65,7 @@ def _cleanup_unsupported_media_temp_files() -> None:
     with _MEDIA_LOCK:
         temp_dir = _UNSUPPORTED_MEDIA_TEMP_DIR
         _UNSUPPORTED_MEDIA_TEMP_DIR = None
-        _MEDIA_DIGESTS.clear()
+        _MEDIA_CACHE.clear()
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -79,19 +79,21 @@ def _persist_unsupported_media(data: str, extension: str) -> str:
     """Reuse or repair a media file while holding the process cache lock."""
     stable_name = shortuuid.uuid(name=data)
     temp_dir = _get_unsupported_media_temp_dir()
-    stable_path = os.path.join(
-        temp_dir,
-        f"as-unsup-{stable_name}{extension}",
-    )
-    expected = _MEDIA_DIGESTS.get(stable_path)
-    if expected is not None:
+    key = os.path.join(temp_dir, "as-unsup-" + stable_name + extension)
+    stable_path = key
+    entry = _MEDIA_CACHE.get(key)
+    if entry is not None:
+        stable_path, expected = entry
         try:
             with open(stable_path, "rb") as cached:
                 actual = hashlib.file_digest(cached, "sha256").digest()
-            if actual == expected:
-                return stable_path
         except FileNotFoundError:
             pass
+        else:
+            if actual == expected:
+                return stable_path
+            # Keep the caller's edits and redirect future cache hits.
+            stable_path = os.path.join(temp_dir, shortuuid.uuid() + extension)
 
     decoded_data = base64.b64decode(data)
     staging_path = ""
@@ -112,7 +114,7 @@ def _persist_unsupported_media(data: str, extension: str) -> str:
             except OSError:
                 pass
         raise
-    _MEDIA_DIGESTS[stable_path] = hashlib.sha256(decoded_data).digest()
+    _MEDIA_CACHE[key] = (stable_path, hashlib.sha256(decoded_data).digest())
     return stable_path
 
 
@@ -312,9 +314,14 @@ class FormatterBase(BaseModel):
         with the LLM API that doesn't support multimodal data in the tool
         result.
 
-        For URL-based images, the URL is included in the list. For
-        base64-encoded images, the local file path where the image is saved
-        is included in the returned list.
+        For unsupported media, the text includes the source URL or a local
+        path to the decoded Base64 data. Reformatting preserves edits to an
+        exported file and returns a new path for the original content.
+
+        The formatting process removes its temporary directory, including
+        edited files, on normal exit. To use a file after a worker exits,
+        copy it to a caller-managed directory before exit or pass the
+        original `DataBlock` to the consumer for formatting.
 
         Args:
             output (`str | List[TextBlock | DataBlock]`):

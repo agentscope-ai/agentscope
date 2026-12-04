@@ -135,17 +135,36 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
 
         self.assertEqual(first, second)
 
-    def test_replay_repairs_modified_or_missing_file(self) -> None:
-        """An equal-length edit or deletion must not change the result."""
+    def test_replay_preserves_edits_and_reuses_new_path(self) -> None:
+        """Preserve equal-length edits and export the original elsewhere."""
         blocks = self._blocks(self._video_b64, "video/mp4")
         result = self._formatter.convert_tool_result_to_string(blocks)
         path = Path(self._saved_path(result[0]))
-        path.write_bytes(b"x" * len(self._video_bytes))
-        for _ in range(2):
-            replay = self._formatter.convert_tool_result_to_string(blocks)
-            self.assertEqual(replay, result)
-            self.assertEqual(path.read_bytes(), self._video_bytes)
-            path.unlink()
+        edited = b"x" * len(self._video_bytes)
+        path.write_bytes(edited)
+
+        replay = self._formatter.convert_tool_result_to_string(blocks)
+        new_path = Path(self._saved_path(replay[0]))
+        self.assertNotEqual(path, new_path)
+        self.assertEqual(new_path.suffix, path.suffix)
+        self.assertEqual(
+            self._formatter.convert_tool_result_to_string(blocks),
+            replay,
+        )
+        self.assertEqual(path.read_bytes(), edited)
+        self.assertEqual(new_path.read_bytes(), self._video_bytes)
+
+    def test_replay_restores_deleted_file_at_same_path(self) -> None:
+        """A missing file can be recreated without changing the reminder."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        result = self._formatter.convert_tool_result_to_string(blocks)
+        path = Path(self._saved_path(result[0]))
+        path.unlink()
+        self.assertEqual(
+            self._formatter.convert_tool_result_to_string(blocks),
+            result,
+        )
+        self.assertEqual(path.read_bytes(), self._video_bytes)
 
     def test_missing_directory_is_recreated(self) -> None:
         """Recover after directory removal for cached and new content."""
