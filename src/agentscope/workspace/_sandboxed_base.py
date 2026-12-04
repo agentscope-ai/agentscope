@@ -67,6 +67,14 @@ class SandboxedWorkspaceBase(WorkspaceBase):
     _mcp_specs: dict[tuple[str, str], list[MCPClient]]
     """Inherited MCP declarations, repeated for file-scoped type checks."""
 
+    _init_failed: bool = False
+    """True while :meth:`initialize` rolls a failed attempt back.
+
+    Set before the rollback's :meth:`close` runs and reset afterwards.
+    A backend whose teardown normally parks the sandbox for reattach can
+    use it to destroy a sandbox that was created but never handed out.
+    """
+
     _bootstrap_cmd_timeout: float = 1800.0
     """Per-command timeout applied to every :meth:`_setup_mcp_gateway`
     bootstrap step. Subclasses lower this for lighter base images
@@ -188,25 +196,44 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         if self.is_alive:
             return
 
-        # Set up the backend connection
-        await self._provision_backend()
-        assert (
-            self._backend is not None
-        ), "_provision_backend must set self._backend before returning"
+        try:
+            # Set up the backend connection
+            await self._provision_backend()
+            assert (
+                self._backend is not None
+            ), "_provision_backend must set self._backend before returning"
 
-        # Restore MCP declarations from .mcp
-        self._mcp_specs = await self._restore_mcp_specs()
+            # Restore MCP declarations from .mcp
+            self._mcp_specs = await self._restore_mcp_specs()
 
-        # Set up the workspace layout
-        await self._ensure_workspace_layout()
+            # Set up the workspace layout
+            await self._ensure_workspace_layout()
 
-        # The gateway starts empty; each session registers its own
-        # MCPs on its first list_mcps.
-        await self._setup_mcp_gateway()
+            # The gateway starts empty; each session registers its own
+            # MCPs on its first list_mcps.
+            await self._setup_mcp_gateway()
 
-        # Set up the skills if not exists
-        await self._migrate_skill_layout()
-        await self._setup_skills()
+            # Set up the skills if not exists
+            await self._migrate_skill_layout()
+            await self._setup_skills()
+        except BaseException:
+            # A sandbox is billable and outlives the process, so a half
+            # initialized workspace must not be left behind: unwind
+            # whatever was provisioned before letting the error surface.
+            # ``shield`` keeps the teardown running when the failure is a
+            # cancellation of this task.
+            self._init_failed = True
+            try:
+                await asyncio.shield(self.close())
+            except BaseException:
+                logger.exception(
+                    "Cleanup after a failed initialization of workspace "
+                    "(id=%s) failed.",
+                    self.workspace_id,
+                )
+            finally:
+                self._init_failed = False
+            raise
 
         self.is_alive = True
 
