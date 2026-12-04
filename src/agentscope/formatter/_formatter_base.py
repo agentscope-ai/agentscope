@@ -112,6 +112,9 @@ def _persist_unsupported_media(data: str, extension: str) -> str:
                 actual = hashlib.file_digest(cached, "sha256").digest()
         except FileNotFoundError:
             pass
+        except OSError:
+            # Leave an unreadable entry alone and publish to a fresh path.
+            stable_path = os.path.join(temp_dir, shortuuid.uuid() + extension)
         else:
             if actual == expected:
                 return stable_path

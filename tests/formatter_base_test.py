@@ -167,6 +167,26 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
         )
         self.assertEqual(path.read_bytes(), self._video_bytes)
 
+    def test_replay_preserves_directory_at_cached_path(self) -> None:
+        """An unreadable cache entry must not prevent replay."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        result = self._formatter.convert_tool_result_to_string(blocks)
+        path = Path(self._saved_path(result[0]))
+        path.unlink()
+        path.mkdir()
+        marker = path / "caller.txt"
+        marker.write_bytes(b"caller data")
+
+        replay = self._formatter.convert_tool_result_to_string(blocks)
+        new_path = Path(self._saved_path(replay[0]))
+        self.assertNotEqual(new_path, path)
+        self.assertEqual(new_path.read_bytes(), self._video_bytes)
+        self.assertEqual(marker.read_bytes(), b"caller data")
+        self.assertEqual(
+            self._formatter.convert_tool_result_to_string(blocks),
+            replay,
+        )
+
     def test_replay_preserves_file_recreated_during_recovery(self) -> None:
         """A caller can reclaim the missing path before publication."""
         blocks = self._blocks(self._video_b64, "video/mp4")
