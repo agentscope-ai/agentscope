@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any, Dict, Callable
 
 from docstring_parser import parse
-from pydantic import Field, create_model, ConfigDict
+from pydantic import BaseModel, Field, create_model, ConfigDict
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -269,9 +269,9 @@ def _extract_input_schema(
 
         annotation = type_hints.get(name, param.annotation)
 
-        # Use a unique Pydantic field name and preserve the parameter as alias.
+        # Keep private names and BaseModel members out of the field namespace.
         model_name = name
-        if name.startswith("_"):
+        if name.startswith("_") or hasattr(BaseModel, name):
             model_name = f"arg{name}"
             while model_name in all_names or model_name in fields:
                 model_name += "_"
