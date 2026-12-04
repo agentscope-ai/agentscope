@@ -20,7 +20,8 @@ mode.
 import asyncio
 import uuid
 from collections import Counter
-from typing import IO, TYPE_CHECKING, AsyncIterator
+from collections.abc import Awaitable, Callable
+from typing import IO, TYPE_CHECKING, AsyncIterator, TypeVar
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
@@ -54,6 +55,8 @@ if TYPE_CHECKING:
         StorageBase,
     )
     from ...rag import ChunkerBase, VectorSearchResult
+
+_Runtime = TypeVar("_Runtime")
 
 
 class KnowledgeBaseService:
@@ -737,9 +740,13 @@ class KnowledgeBaseService:
             knowledge_base_id,
             document_id,
         )
-        knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
+        documents = await self._resolve_knowledge(
+            user_id,
+            knowledge_base_id,
+            self._manager.get_document_operations,
+        )
         try:
-            chunks = await knowledge.list_chunks(
+            chunks = await documents.list_chunks(
                 document_id,
                 offset=(page - 1) * page_size,
                 limit=page_size,
@@ -872,8 +879,12 @@ class KnowledgeBaseService:
             # document is already gone.
             return
 
-        knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        await knowledge.delete_document(document_id)
+        documents = await self._resolve_knowledge(
+            user_id,
+            knowledge_base_id,
+            self._manager.get_document_operations,
+        )
+        await documents.delete_document(document_id)
         await self._storage.delete_knowledge_document(
             owner_id,
             knowledge_base_id,
@@ -913,7 +924,11 @@ class KnowledgeBaseService:
                 ``404`` if the knowledge base is not visible to the
                 caller.
         """
-        knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
+        knowledge = await self._resolve_knowledge(
+            user_id,
+            knowledge_base_id,
+            self._manager.get_knowledge,
+        )
         return await knowledge.search(queries=[query], top_k=top_k)
 
     # ------------------------------------------------------------------
@@ -944,8 +959,9 @@ class KnowledgeBaseService:
         self,
         user_id: str,
         knowledge_base_id: str,
-    ) -> "object":
-        """Resolve a :class:`KnowledgeBase` for a viewer.
+        resolve: Callable[[str, str], Awaitable[_Runtime]],
+    ) -> _Runtime:
+        """Resolve the requested knowledge base operations for a viewer.
 
         Rewrites ``user_id`` to the owning user id when the caller is a
         shared reader/editor, so the manager reads the correct
@@ -957,10 +973,7 @@ class KnowledgeBaseService:
             knowledge_base_id,
         )
         try:
-            return await self._manager.get_knowledge(
-                record.user_id,
-                knowledge_base_id,
-            )
+            return await resolve(record.user_id, knowledge_base_id)
         except KnowledgeBaseNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
