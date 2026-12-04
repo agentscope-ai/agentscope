@@ -1,23 +1,18 @@
 # -*- coding: utf-8 -*-
 """The formatter module."""
-import atexit
 import base64
-import errno
 import hashlib
 import mimetypes
 import os
-import shutil
 import tempfile
 from abc import abstractmethod
+from contextlib import suppress
 from fnmatch import fnmatchcase
-from multiprocessing import parent_process
-from multiprocessing.util import Finalize
 from threading import Lock
 from typing import Any, AsyncGenerator, Awaitable, Callable, List
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
-import shortuuid
 from pydantic import BaseModel, Field
 
 from .._utils._common import _json_loads_with_repair
@@ -30,116 +25,20 @@ from ..message import (
     URLSource,
 )
 
-_UNSUPPORTED_MEDIA_TEMP_DIR: str | None = None
+
+_MEDIA_CACHE: dict[tuple[str, str, bytes], str] = {}
 _MEDIA_LOCK = Lock()
-_MEDIA_CACHE: dict[str, tuple[str, bytes]] = {}
 
 
 def _reset_media_cache_after_fork() -> None:
-    """Discard inherited paths and a possibly locked parent mutex."""
-    global _UNSUPPORTED_MEDIA_TEMP_DIR, _MEDIA_LOCK
-    _UNSUPPORTED_MEDIA_TEMP_DIR = None
+    """Start a child with its own cache and an unlocked mutex."""
+    global _MEDIA_LOCK
     _MEDIA_LOCK = Lock()
     _MEDIA_CACHE.clear()
 
 
-def _get_unsupported_media_temp_dir() -> str:
-    """Return the process-owned directory for unsupported media files."""
-    global _UNSUPPORTED_MEDIA_TEMP_DIR
-    current = _UNSUPPORTED_MEDIA_TEMP_DIR
-    if current is not None and os.path.isdir(current):
-        return current
-
-    temp_dir = tempfile.mkdtemp(prefix="agentscope-unsupported-media-")
-    os.chmod(temp_dir, 0o700)
-    if current is None and parent_process() is not None:
-        # Fork workers may exit via os._exit(), bypassing atexit.
-        Finalize(None, _cleanup_unsupported_media_temp_files, exitpriority=-1)
-    _MEDIA_CACHE.clear()
-    _UNSUPPORTED_MEDIA_TEMP_DIR = temp_dir
-    return temp_dir
-
-
-def _cleanup_unsupported_media_temp_files() -> None:
-    """Remove unsupported media files owned by the current process."""
-    global _UNSUPPORTED_MEDIA_TEMP_DIR
-    with _MEDIA_LOCK:
-        temp_dir = _UNSUPPORTED_MEDIA_TEMP_DIR
-        _UNSUPPORTED_MEDIA_TEMP_DIR = None
-        _MEDIA_CACHE.clear()
-        if temp_dir is not None:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-atexit.register(_cleanup_unsupported_media_temp_files)
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_media_cache_after_fork)
-
-
-def _publish_media_file(staging_path: str, target: str) -> str:
-    """Publish a complete file without overwriting an existing path."""
-    try:
-        if os.name == "nt":
-            # Windows rename fails if the destination already exists.
-            os.rename(staging_path, target)
-            return target
-        os.link(staging_path, target)
-    except FileExistsError:
-        # The closed, uniquely named file is already safe to return.
-        return staging_path
-    except OSError as exc:
-        # Linux link(2) can report EPERM on filesystems without hard links.
-        if os.name != "nt" and exc.errno == errno.EPERM:
-            return staging_path
-        if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
-            return staging_path
-        raise
-    os.unlink(staging_path)
-    return target
-
-
-def _persist_unsupported_media(data: str, extension: str) -> str:
-    """Reuse or repair a media file while holding the process cache lock."""
-    stable_name = shortuuid.uuid(name=data)
-    temp_dir = _get_unsupported_media_temp_dir()
-    key = os.path.join(temp_dir, "as-unsup-" + stable_name + extension)
-    stable_path = key
-    entry = _MEDIA_CACHE.get(key)
-    if entry is not None:
-        stable_path, expected = entry
-        try:
-            with open(stable_path, "rb") as cached:
-                actual = hashlib.file_digest(cached, "sha256").digest()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            # Leave an unreadable entry alone and publish to a fresh path.
-            stable_path = os.path.join(temp_dir, shortuuid.uuid() + extension)
-        else:
-            if actual == expected:
-                return stable_path
-
-    decoded_data = base64.b64decode(data)
-    staging_path = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            suffix=extension,
-            dir=temp_dir,
-            prefix="as-unsup-",
-            delete=False,
-        ) as temp_file:
-            staging_path = temp_file.name
-            temp_file.write(decoded_data)
-        stable_path = _publish_media_file(staging_path, stable_path)
-    except OSError:
-        if staging_path:
-            try:
-                os.remove(staging_path)
-            except OSError:
-                pass
-        raise
-    _MEDIA_CACHE[key] = (stable_path, hashlib.sha256(decoded_data).digest())
-    return stable_path
 
 
 # Pin audio extensions because host MIME tables vary.
@@ -298,9 +197,8 @@ class FormatterBase(BaseModel):
         """Convert an unsupported data block into its textual fallback.
 
         URL sources remain accessible through their URL. Base64 sources are
-        persisted to a stable path in a process-owned temporary directory so
-        the model can still reference the result when the target API cannot
-        carry that media type directly.
+        persisted to a temporary file so the model can still reference the
+        result when the target API cannot carry that media type directly.
 
         Args:
             block (`DataBlock`):
@@ -319,15 +217,29 @@ class FormatterBase(BaseModel):
                 f"</system-reminder>"
             )
 
-        extension = _media_type_extension(block.source.media_type)
+        data = block.source.data
+        media_type = block.source.media_type
+        key = (block.id, media_type, hashlib.sha256(data.encode()).digest())
         with _MEDIA_LOCK:
-            stable_path = _persist_unsupported_media(
-                block.source.data,
-                extension,
-            )
+            path = _MEDIA_CACHE.get(key)
+            if path is None or not os.path.isfile(path):
+                decoded = base64.b64decode(data)
+                temp_file = tempfile.NamedTemporaryFile(
+                    suffix=_media_type_extension(media_type),
+                    delete=False,
+                )
+                try:
+                    with temp_file:
+                        temp_file.write(decoded)
+                except OSError:
+                    with suppress(OSError):
+                        os.unlink(temp_file.name)
+                    raise
+                path = temp_file.name
+                _MEDIA_CACHE[key] = path
         return (
             f"<system-reminder>A(n) {main_type} file is returned and "
-            f"saved locally at: {stable_path}.</system-reminder>"
+            f"saved locally at: {path}.</system-reminder>"
         )
 
     def convert_tool_result_to_string(
@@ -338,14 +250,10 @@ class FormatterBase(BaseModel):
         with the LLM API that doesn't support multimodal data in the tool
         result.
 
-        For unsupported media, the text includes the source URL or a local
-        path to the decoded Base64 data. Reformatting preserves edits to an
-        exported file and returns a new path for the original content.
-
-        The formatting process removes its temporary directory, including
-        edited files, on normal exit. To use a file after a worker exits,
-        copy it to a caller-managed directory before exit or pass the
-        original `DataBlock` to the consumer for formatting.
+        Unsupported media is represented by its URL or a local file path.
+        Within one process, replaying an unchanged Base64 block reuses
+        the file, including any edits. If it is missing, a new file is
+        created. Exported files survive process exit.
 
         Args:
             output (`str | List[TextBlock | DataBlock]`):
