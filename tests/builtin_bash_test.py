@@ -1062,7 +1062,6 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
         test_cases = [
             "rm -r $HOME",
             'rm -r "$HOME"',
-            "rm -r ${HOME}",
             "rm -r $HOME/..",
             "rm -rf $HOME",
         ]
@@ -1080,6 +1079,24 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
                     "Dangerous removal operation" in decision.message
                     or "dangerous pattern" in decision.message,
                 )
+
+    async def test_braced_home_is_stopped_by_the_injection_check(self) -> None:
+        """``${HOME}`` parses as an ``expansion`` node, which the
+        injection check rejects before any path is judged.
+
+        The command still has to ask, and the ask is still bypass-immune
+        — only the reason comes from the earlier, stricter layer. That
+        layer stays as it is: ``${...}`` also covers forms such as
+        ``${X:-$(cmd)}``, which no path check could resolve.
+        """
+
+        decision = await self.bash_tool.check_permissions(
+            {"command": "rm -r ${HOME}"},
+            self.context,
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("statically analyzed", decision.message)
 
     async def test_safe_rm_commands_pass(self) -> None:
         """Test that safe rm commands pass dangerous removal check."""
