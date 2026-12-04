@@ -2,6 +2,7 @@
 """The formatter module."""
 import atexit
 import base64
+import errno
 import hashlib
 import mimetypes
 import os
@@ -75,6 +76,25 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_media_cache_after_fork)
 
 
+def _publish_media_file(staging_path: str, target: str) -> str:
+    """Publish a complete file without overwriting an existing path."""
+    try:
+        if os.name == "nt":
+            # Windows rename fails if the destination already exists.
+            os.rename(staging_path, target)
+            return target
+        os.link(staging_path, target)
+    except FileExistsError:
+        # The closed, uniquely named file is already safe to return.
+        return staging_path
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
+            return staging_path
+        raise
+    os.unlink(staging_path)
+    return target
+
+
 def _persist_unsupported_media(data: str, extension: str) -> str:
     """Reuse or repair a media file while holding the process cache lock."""
     stable_name = shortuuid.uuid(name=data)
@@ -92,8 +112,6 @@ def _persist_unsupported_media(data: str, extension: str) -> str:
         else:
             if actual == expected:
                 return stable_path
-            # Keep the caller's edits and redirect future cache hits.
-            stable_path = os.path.join(temp_dir, shortuuid.uuid() + extension)
 
     decoded_data = base64.b64decode(data)
     staging_path = ""
@@ -101,12 +119,12 @@ def _persist_unsupported_media(data: str, extension: str) -> str:
         with tempfile.NamedTemporaryFile(
             suffix=extension,
             dir=temp_dir,
-            prefix="staging-",
+            prefix="as-unsup-",
             delete=False,
         ) as temp_file:
             staging_path = temp_file.name
             temp_file.write(decoded_data)
-        os.replace(staging_path, stable_path)
+        stable_path = _publish_media_file(staging_path, stable_path)
     except OSError:
         if staging_path:
             try:

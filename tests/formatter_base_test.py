@@ -166,6 +166,32 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
         )
         self.assertEqual(path.read_bytes(), self._video_bytes)
 
+    def test_replay_preserves_file_recreated_during_recovery(self) -> None:
+        """A caller can reclaim the missing path before publication."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        result = self._formatter.convert_tool_result_to_string(blocks)
+        path = Path(self._saved_path(result[0]))
+        path.unlink()
+        decode = base64.b64decode
+
+        def recreate_before_publish(data: str) -> bytes:
+            path.write_bytes(b"caller data")
+            return decode(data)
+
+        with patch.object(base64, "b64decode", recreate_before_publish):
+            replay = self._formatter.convert_tool_result_to_string(blocks)
+
+        new_path = Path(self._saved_path(replay[0]))
+        self.assertEqual(path.read_bytes(), b"caller data")
+        self.assertNotEqual(path, new_path)
+        self.assertEqual(new_path.suffix, path.suffix)
+        self.assertEqual(new_path.read_bytes(), self._video_bytes)
+        self.assertEqual(
+            self._formatter.convert_tool_result_to_string(blocks),
+            replay,
+        )
+        self.assertEqual(set(path.parent.iterdir()), {path, new_path})
+
     def test_missing_directory_is_recreated(self) -> None:
         """Recover after directory removal for cached and new content."""
         blocks = self._blocks(self._video_b64, "video/mp4")
@@ -279,7 +305,7 @@ assert saved_path() == parent
             )
             self.assertEqual(list(Path(root).iterdir()), [])
 
-    def test_replace_failure_is_propagated_without_invalid_path(self) -> None:
+    def test_publish_failure_is_propagated_without_invalid_path(self) -> None:
         """A failed atomic write must not return a missing target path."""
         blocks = self._blocks(self._video_b64, "video/mp4")
 
@@ -292,11 +318,11 @@ assert saved_path() == parent
                 ),
                 patch.object(
                     formatter_base.os,
-                    "replace",
-                    side_effect=OSError("replace failed"),
+                    "rename" if os.name == "nt" else "link",
+                    side_effect=OSError("publish failed"),
                 ),
             ):
-                with self.assertRaisesRegex(OSError, "replace failed"):
+                with self.assertRaisesRegex(OSError, "publish failed"):
                     self._formatter.convert_tool_result_to_string(blocks)
 
             self.assertEqual(os.listdir(temp_dir), [])
