@@ -8,7 +8,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from ...._utils._common import _generate_id
 from ._base import _RecordBase
-from ....agent import ContextConfig, ReActConfig
+from ....agent import ContextConfig, ReActConfig, ToolDiscoveryConfig
 
 
 class InviteConfig(BaseModel):
@@ -82,6 +82,11 @@ class AgentChatConfig(BaseModel):
         default_factory=ReActConfig,
         description="The react config for the agent.",
         title="React Config",
+    )
+
+    tool_discovery_config: ToolDiscoveryConfig = Field(
+        default_factory=ToolDiscoveryConfig,
+        title="Tool Discovery",
     )
 
     invite_config: InviteConfig = Field(

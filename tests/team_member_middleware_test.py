@@ -13,9 +13,14 @@ from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import MockModel
 
-from agentscope.agent import Agent, InjectionConfig, ReActConfig
+from agentscope.agent import (
+    Agent,
+    InjectionConfig,
+    ReActConfig,
+    ToolDiscoveryConfig,
+)
 from agentscope.app.middleware import TeamMemberLoopMiddleware
-from agentscope.event import ReplyEndEvent
+from agentscope.event import HintBlockEvent, ReplyEndEvent
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
 from agentscope.message import UserMsg
 from agentscope.model import ChatResponse
@@ -124,6 +129,7 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
         max_iters: int = 5,
         max_nudges: int = 3,
         extra_tools: list | None = None,
+        discovery: bool = False,
     ) -> list:
         """Drive one reply and return the streamed items."""
         toolkit = Toolkit(tools=[self.team_say, *(extra_tools or [])])
@@ -133,6 +139,7 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             system_prompt="You are a worker.",
             model=self.model,
             toolkit=toolkit,
+            tool_discovery_config=ToolDiscoveryConfig(enabled=discovery),
             react_config=ReActConfig(max_iters=max_iters),
             middlewares=[
                 TeamMemberLoopMiddleware(
@@ -173,6 +180,49 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
                 "team_say_calls": [{"to": "Leader", "content": "done"}],
             },
         )
+
+    async def test_discovery_report_uses_executed_call(self) -> None:
+        """Only successful wrapped reports to the leader or team count."""
+        for recipient, state, accepted in (
+            ("Leader", ToolResultState.SUCCESS, True),
+            (None, ToolResultState.SUCCESS, True),
+            ("OtherWorker", ToolResultState.SUCCESS, False),
+            ("Leader", ToolResultState.ERROR, False),
+        ):
+            with self.subTest(recipient=recipient, state=state):
+                self.team_say = _FakeTeamSay(state)
+                args = {"content": "done"}
+                if recipient is not None:
+                    args["to"] = recipient
+                items = await self._run(
+                    [
+                        _call(
+                            "call_tool",
+                            name="TeamSay",
+                            arguments_json=json.dumps(args),
+                        ),
+                        _text("finished"),
+                        _text("still finished"),
+                    ],
+                    discovery=True,
+                    max_nudges=1,
+                )
+                self.assertEqual(
+                    (
+                        self.team_say.calls,
+                        sum(isinstance(i, HintBlockEvent) for i in items),
+                        [e.finished_reason for e in self._end_events(items)],
+                    ),
+                    (
+                        [{"to": recipient, "content": "done"}],
+                        0 if accepted else 1,
+                        [
+                            ReplyFinishedReason.COMPLETED
+                            if accepted
+                            else ReplyFinishedReason.ERROR,
+                        ],
+                    ),
+                )
 
     async def test_broadcast_report_passes_through(self) -> None:
         """``TeamSay`` without ``to`` broadcasts and still counts."""

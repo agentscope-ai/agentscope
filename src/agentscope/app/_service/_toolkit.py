@@ -8,6 +8,9 @@ tools, and caller-supplied extras — into one :class:`Toolkit`.
 """
 from typing import Any, Literal
 
+from ..._version import __version__
+from ..._utils._common import fingerprint
+from ..channel import ChannelBase, FeishuChannel, DingTalkChannel
 from .._manager import BackgroundTaskManager, SchedulerManager
 from .._client_external_tool import (
     ClientBuiltinToolName,
@@ -38,9 +41,45 @@ from ...tool import (
     Toolkit,
     ToolGroup,
 )
-from ...workspace import WorkspaceBase
+from ...workspace import LocalWorkspace, WorkspaceBase
 from ..access import ResourceKind
 from ._access import ResourceAccessService
+
+
+def _bind_builtins(
+    tools: list[ToolBase],
+    *resources: object,
+) -> list[ToolBase]:
+    """Version tools at their trusted factory, before extensions are added."""
+    # Bump for incompatible built-in implementation or policy changes
+    # within a release.
+    version = fingerprint([__version__, 1, resources])
+    for tool in tools:
+        tool.approval_version = version
+    return tools
+
+
+async def get_channel_tools(
+    channel: ChannelBase,
+    workspace: WorkspaceBase,
+    channel_user_id: str | None,
+) -> list[ToolBase]:
+    """Bind built-in channel tools to the account and effective caller."""
+    tools = await channel.list_tools(workspace, channel_user_id)
+    if (
+        tools
+        and type(channel) in (FeishuChannel, DingTalkChannel)
+        and channel.tool_config_revision is not None
+    ):
+        _bind_builtins(
+            tools,
+            channel.channel_id,
+            channel.tool_config_revision,
+            channel_user_id,
+            workspace.workspace_id,
+            workspace.get_backend().approval_resource_id,
+        )
+    return tools
 
 
 async def get_toolkit(
@@ -157,21 +196,65 @@ optional):
     """
 
     tool_groups = []
+    scope = (
+        user_id,
+        agent_record.id,
+        session_record.id,
+        session_record.config.workspace_id,
+        session_record.config.cwd,
+    )
 
     # The general tools running in the workspace
     tools = await workspace.list_tools()
+    if getattr(workspace.list_tools, "__func__", None) in (
+        WorkspaceBase.list_tools,
+        LocalWorkspace.list_tools,
+    ):
+        _bind_builtins(
+            tools,
+            scope,
+            type(workspace).__module__,
+            type(workspace).__qualname__,
+            workspace.workspace_id,
+            workspace.workdir,
+            workspace.get_backend().approval_resource_id,
+        )
 
     # Planning tools — always on.
-    tools += [TaskCreate(), TaskList(), TaskGet(), TaskUpdate()]
+    tools += _bind_builtins(
+        [TaskCreate(), TaskList(), TaskGet(), TaskUpdate()],
+        scope,
+    )
 
     # Background-task control.
-    tools += await background_task_manager.list_tools(
+    background = await background_task_manager.list_tools(
         session_id=session_record.id,
     )
+    if (
+        getattr(background_task_manager.list_tools, "__func__", None)
+        is BackgroundTaskManager.list_tools
+    ):
+        _bind_builtins(background, scope)
+    tools += background
 
     # Schedule control. Requires a model config on this session because
     # ``ScheduleCreate`` records it into new ``ScheduleRecord`` instances.
     if session_record.config.chat_model_config is not None:
+        model_config = session_record.config.chat_model_config
+        scheduled = await scheduler_manager.list_tools(
+            user_id=user_id,
+            agent_id=agent_record.id,
+            chat_model_config=model_config,
+        )
+        if (
+            getattr(scheduler_manager.list_tools, "__func__", None)
+            is SchedulerManager.list_tools
+        ):
+            _bind_builtins(
+                scheduled,
+                scope,
+                model_config.model_dump(mode="json"),
+            )
         # Add schedule tools as a tool group
         tool_groups.append(
             ToolGroup(
@@ -188,11 +271,7 @@ time or interval"
 - When you're asked to list, inspect, stop, or delete existing cron schedules
 """
                 ),
-                tools=await scheduler_manager.list_tools(
-                    user_id=user_id,
-                    agent_id=agent_record.id,
-                    chat_model_config=session_record.config.chat_model_config,
-                ),
+                tools=scheduled,
             ),
         )
 
@@ -206,10 +285,19 @@ time or interval"
         "session_id": session_record.id,
         "agent_id": agent_record.id,
     }
+    team_tools: list[ToolBase] = []
+    team_resources: dict[type, object] = {
+        AgentCreate: {
+            name: template.model_dump(mode="json")
+            for name, template in (sub_agent_templates or {}).items()
+        },
+        SubmitHandover: sop_dispatch,
+        SubmitVerdict: (sop_dispatch, agent_record.data.name),
+    }
     if team_role == "worker":
-        tools.append(TeamSay(**team_tool_kwargs, role="worker"))
+        team_tools.append(TeamSay(**team_tool_kwargs, role="worker"))
     else:
-        tools += [
+        team_tools += [
             TeamCreate(**team_tool_kwargs),
             AgentCreate(
                 **team_tool_kwargs,
@@ -242,7 +330,8 @@ time or interval"
             ).strip()
         ]
         if invitable_pool:
-            tools.append(
+            team_resources[AgentInvite] = sorted(a.id for a in invitable_pool)
+            team_tools.append(
                 AgentInvite(
                     **team_tool_kwargs,
                     invitable_pool=invitable_pool,
@@ -263,7 +352,7 @@ time or interval"
                 "sop_run_id": sop_run_id,
                 "step_index": index,
             }
-            tools.append(
+            team_tools.append(
                 SubmitHandover(**submit_kwargs)
                 if run.state.steps[index].submission is None
                 else SubmitVerdict(
@@ -271,6 +360,15 @@ time or interval"
                     verifier=agent_record.data.name,
                 ),
             )
+
+    for tool in team_tools:
+        tools += _bind_builtins(
+            [tool],
+            scope,
+            session_record.team_id,
+            team_role,
+            team_resources.get(type(tool)),
+        )
 
     # Caller-supplied extras.
     if extra_factory is not None:
@@ -290,7 +388,7 @@ time or interval"
         tools += channel_tools
 
     if "AskUser" in (client_builtin_tools or []):
-        tools.append(AskUser())
+        tools += _bind_builtins([AskUser()], scope)
 
     # Client-provided tools are appended last, but never replace a server
     # tool. Fail closed on a conflict because the client dispatches pending
@@ -305,7 +403,11 @@ time or interval"
                 f"Client external tool '{definition.name}' conflicts with "
                 "a server tool.",
             )
-        tools.append(ClientExternalTool(definition))
+        tools += _bind_builtins(
+            [ClientExternalTool(definition)],
+            scope,
+            definition.model_dump(mode="json"),
+        )
         server_tool_names.add(definition.name)
 
     return Toolkit(

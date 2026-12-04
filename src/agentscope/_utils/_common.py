@@ -2,6 +2,7 @@
 """The common utilities for agentscope library."""
 import base64
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -28,6 +29,12 @@ _INSTANCE_VALUE_KEYWORDS = frozenset(
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
+
+
+def fingerprint(value: object) -> str:
+    """Hash canonical JSON without persisting a second copy of the input."""
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def set_id_factory(factory: Callable[[], str]) -> None:

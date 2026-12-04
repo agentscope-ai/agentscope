@@ -40,11 +40,14 @@ import os
 import posixpath
 import shlex
 import shutil
+import socket
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
 from types import ModuleType
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 import aiofiles
 
@@ -211,6 +214,11 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
     work for any backend whose shell is POSIX-like; a backend with a
     cheaper native path may override them (see :class:`LocalBackend`).
     """
+
+    @cached_property
+    def approval_resource_id(self) -> str:
+        """Identify this live backend when its remote identity is opaque."""
+        return uuid4().hex
 
     #: Path-manipulation module whose semantics match the backend's
     #: environment.  Used by :meth:`join_path`, :meth:`dirname`,
@@ -951,6 +959,12 @@ class LocalBackend(BackendBase):
     # the base class default (``posixpath``), so path helpers behave
     # correctly when running on a Windows host.
     _path_module = os.path
+
+    @property
+    def approval_resource_id(self) -> str:
+        """Bind local approvals to the host and resolved working directory."""
+        root = os.path.realpath(self._workdir or os.getcwd())
+        return f"{socket.gethostname()}:{os.path.normcase(root)}"
 
     # The local backend runs commands on the host, so its environment
     # OS is the host OS.

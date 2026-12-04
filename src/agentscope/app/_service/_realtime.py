@@ -28,7 +28,7 @@ from ..storage import ChannelOrigin, SessionRecord, StorageBase
 from ..workspace_manager import WorkspaceManagerBase
 from ._access import ResourceAccessService
 from ._model import get_model
-from ._toolkit import get_toolkit
+from ._toolkit import get_channel_tools, get_toolkit
 
 
 class RealtimeService:
@@ -209,7 +209,8 @@ class RealtimeService:
             else None
         )
         channel_tools = (
-            await channel.list_tools(
+            await get_channel_tools(
+                channel,
                 workspace,
                 channel_origin.channel_user_id
                 if chat_kind is ChatKind.PRIVATE

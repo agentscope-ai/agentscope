@@ -226,7 +226,7 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
                 self.assertEqual(saved.status_code, 200)
                 self.assertEqual(saved.json(), before)
 
-    async def test_invalid_stored_ratios_allow_listing_repair_and_delete(
+    def test_invalid_stored_ratios_allow_listing_repair_and_delete(
         self,
     ) -> None:
         """Old invalid ratios remain readable and manageable after upgrade."""
@@ -234,9 +234,11 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
         valid_data = record.data.model_dump(mode="json")
         # Simulate an invalid record persisted by an older app version.
         record.data.chat_config.context_config.trigger_ratio = 0.15
-        await self.storage.upsert_agent("alice", record)
+        # Use the same event loop as the application's Redis pool.
+        run = self.client.portal.call
+        run(self.storage.upsert_agent, "alice", record)
         healthy = AgentRecord(user_id="alice", data=AgentData(name="healthy"))
-        await self.storage.upsert_agent("alice", healthy)
+        run(self.storage.upsert_agent, "alice", healthy)
 
         listed = self.client.get("/agent/", headers=HEADERS)
         self.assertEqual(listed.status_code, 200)
@@ -266,10 +268,10 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(repaired.status_code, 200)
         self.assertEqual(repaired.json()["data"], valid_data)
-        stored = await self.storage.get_agent("alice", record.id)
+        stored = run(self.storage.get_agent, "alice", record.id)
         self.assertEqual(stored.data.model_dump(mode="json"), valid_data)
 
-        await self.storage.upsert_agent("alice", record)
+        run(self.storage.upsert_agent, "alice", record)
         deleted = self.client.delete(f"/agent/{record.id}", headers=HEADERS)
         self.assertEqual(deleted.status_code, 204)
         self.assertEqual(
@@ -416,7 +418,12 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
         chat_config = schema["properties"]["chat_config"]
         self.assertListEqual(
             sorted(chat_config["properties"]),
-            ["context_config", "invite_config", "react_config"],
+            [
+                "context_config",
+                "invite_config",
+                "react_config",
+                "tool_discovery_config",
+            ],
         )
         self.assertNotIn(
             "summary_schema",
@@ -427,7 +434,7 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
         self.assertIn("data", agent_view["properties"])
         self.assertNotEqual(agent_view.get("additionalProperties"), True)
 
-    async def test_stored_agent_survives_a_round_trip(self) -> None:
+    def test_stored_agent_survives_a_round_trip(self) -> None:
         """A raw legacy Redis record is read and rewritten grouped."""
         record_id = "record-1"
         raw_record = {
@@ -452,9 +459,10 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
             user_id="alice",
             agent_id=record_id,
         )
-        await self.redis.set(key, json.dumps(raw_record))
+        run = self.client.portal.call
+        run(self.redis.set, key, json.dumps(raw_record))
 
-        stored = await self.storage.get_agent("alice", record_id)
+        stored = run(self.storage.get_agent, "alice", record_id)
         expected = AgentRecord.model_validate(
             {
                 **raw_record,
@@ -476,8 +484,8 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(stored.model_dump(), expected.model_dump())
 
-        await self.storage.upsert_agent("alice", stored)
-        rewritten = json.loads(await self.redis.get(key))
+        run(self.storage.upsert_agent, "alice", stored)
+        rewritten = json.loads(run(self.redis.get, key))
         self.assertEqual(
             rewritten["data"],
             expected.data.model_dump(mode="json"),
