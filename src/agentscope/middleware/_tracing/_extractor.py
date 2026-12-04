@@ -37,7 +37,7 @@ _CLASS_NAME_MAP = {
     "zhipu": ProviderNameValues.ZHIPU,
 }
 
-# Map base URL fragments to provider names for OpenAI-compatible APIs
+# Map hostname patterns to provider names for OpenAI-compatible APIs
 _BASE_URL_PROVIDER_MAP = [
     ("api.openai.com", ProviderNameValues.OPENAI),
     ("dashscope", ProviderNameValues.DASHSCOPE),
@@ -45,6 +45,7 @@ _BASE_URL_PROVIDER_MAP = [
     ("moonshot", ProviderNameValues.MOONSHOT),
     ("volces.com", ProviderNameValues.VOLCENGINE),
     ("bigmodel.cn", ProviderNameValues.ZHIPU),
+    ("z.ai", ProviderNameValues.ZHIPU),
     ("generativelanguage.googleapis.com", ProviderNameValues.GCP_GEMINI),
     ("openai.azure.com", ProviderNameValues.AZURE_AI_OPENAI),
     ("amazonaws.com", ProviderNameValues.AWS_BEDROCK),

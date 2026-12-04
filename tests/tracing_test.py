@@ -236,8 +236,7 @@ class TracingExtractorTest(TestCase):
         self.assertEqual(_get_provider_name(model), "zhipu")
 
     def test_zhipu_provider_name_from_openai_base_url(self) -> None:
-        """BigModel's OpenAI-compatible endpoint should map to Zhipu, while
-        unrelated hosts containing ``bigmodel.cn`` should not."""
+        """BigModel and Z.ai endpoints map to Zhipu with host boundaries."""
         cases = [
             ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
             ("https://open.bigmodel.cn/api/coding/paas/v4", "zhipu"),
@@ -247,6 +246,14 @@ class TracingExtractorTest(TestCase):
             ("https://notbigmodel.cn/v1", "openai"),
             ("https://example.org/bigmodel.cn/v1", "openai"),
             ("https://bigmodel.cn@example.org/v1", "openai"),
+            ("https://api.z.ai/api/paas/v4/", "zhipu"),
+            ("https://api.z.ai/api/coding/paas/v4", "zhipu"),
+            ("https://z.ai/api/paas/v4", "zhipu"),
+            ("https://API.Z.AI:443/api/paas/v4", "zhipu"),
+            ("https://api.z.ai.example.org/v1", "openai"),
+            ("https://notz.ai/v1", "openai"),
+            ("https://example.org/api.z.ai/v1", "openai"),
+            ("https://api.z.ai@example.org/v1", "openai"),
         ]
         for base_url, expected in cases:
             with self.subTest(base_url=base_url):
