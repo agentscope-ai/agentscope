@@ -6,7 +6,7 @@ import base64
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...credential import DashScopeCredential
 from ...message import TextBlock
@@ -41,6 +41,8 @@ class DashScopeASRModel(ASRModelBase):
 
     class Parameters(BaseModel):
         """Options supported by Qwen Audio ASR Flash models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         language_hints: list[str] | None = Field(
             default=None,

@@ -5,7 +5,7 @@ import base64
 import threading
 from typing import Any, AsyncGenerator, Literal, TYPE_CHECKING
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse
@@ -195,6 +195,8 @@ class DashScopeRealtimeTTSModel(TTSModelBase):
 
     class Parameters(BaseModel):
         """Frontend-exposed parameters for DashScope Realtime TTS models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         voice: str = Field(
             default="Cherry",

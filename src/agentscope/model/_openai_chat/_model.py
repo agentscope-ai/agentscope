@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..._utils._audio import (
     _build_streaming_wav_header,
@@ -46,6 +46,8 @@ class OpenAIChatModel(ChatModelBase):
 
     class Parameters(BaseModel):
         """The parameters for the OpenAI Chat model."""
+
+        model_config = ConfigDict(extra="forbid")
 
         max_tokens: int | None = Field(
             default=None,

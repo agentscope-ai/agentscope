@@ -3,7 +3,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._anthropic import AnthropicChatModel
 from ...credential import MiniMaxCredential
@@ -20,6 +20,8 @@ class MiniMaxChatModel(AnthropicChatModel):
 
     class Parameters(BaseModel):
         """The parameters for the MiniMax chat model."""
+
+        model_config = ConfigDict(extra="forbid")
 
         max_tokens: int | None = Field(
             default=None,

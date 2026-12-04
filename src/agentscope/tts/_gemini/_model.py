@@ -15,7 +15,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse, TTSUsage
@@ -84,6 +84,8 @@ class GeminiTTSModel(TTSModelBase):
 
     class Parameters(BaseModel):
         """Frontend-exposed parameters for Gemini TTS models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         voice: str = Field(
             default="Kore",

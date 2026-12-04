@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Type, Any, AsyncGenerator
 
 import jsonschema
-from pydantic import BaseModel, ValidationError as PydanticValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError as PydanticValidationError,
+)
 
 from ._model_response import StructuredResponse, ChatResponse, FinishedReason
 from ._model_card import ModelCard
@@ -66,6 +70,8 @@ class ChatModelBase:
     class Parameters(BaseModel):
         """Each subclass should implement this inner class to define its
         parameters."""
+
+        model_config = ConfigDict(extra="forbid")
 
     credential: CredentialBase
     """The API credential."""

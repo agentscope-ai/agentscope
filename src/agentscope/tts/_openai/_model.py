@@ -10,7 +10,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse, TTSUsage
@@ -52,6 +52,8 @@ class OpenAITTSModel(TTSModelBase):
 
     class Parameters(BaseModel):
         """Frontend-exposed parameters for OpenAI TTS models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         voice: str | dict[str, str] = Field(
             default="alloy",

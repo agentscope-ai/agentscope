@@ -6,7 +6,7 @@ from contextlib import aclosing
 from typing import Any, AsyncGenerator, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse
@@ -64,6 +64,8 @@ class MiniMaxTTSModel(TTSModelBase):
 
     class Parameters(BaseModel):
         """Frontend-exposed parameters for MiniMax TTS models."""
+
+        model_config = ConfigDict(extra="forbid")
 
         voice: str = Field(
             default="English_expressive_narrator",
