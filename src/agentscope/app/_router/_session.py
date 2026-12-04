@@ -49,6 +49,10 @@ from .._service import (
     SubagentHitlProjector,
     validate_tts_model_config,
 )
+from .._service._toolkit import (
+    validate_code_mode_backend,
+    validate_code_mode_configuration,
+)
 from ..storage import (
     ASRModelConfig,
     PipelineVoiceConfig,
@@ -398,7 +402,8 @@ async def create_session(
 
     Raises:
         `HTTPException`: 404 if the agent / credential / knowledge base
-            is not visible to the caller.
+            is not visible to the caller. Code Mode validation may
+            also return 422 or 503.
     """
     # Agent must be visible to the caller (own or shared).
     await access.resolve_agent(user_id, body.agent_id)
@@ -409,19 +414,24 @@ async def create_session(
     # ``body.workspace_id`` always wins (used by team invite / borrow
     # flows to force sharing); otherwise defer to the manager's
     # isolation policy — see ``WorkspaceManagerBase.assign_workspace_id``.
+    if body.code_mode:
+        validate_code_mode_backend(workspace_manager.code_mode_backend)
+    session_id = _generate_id()
     resolved_workspace_id = body.workspace_id or (
         await workspace_manager.assign_workspace_id(
             user_id=user_id,
             agent_id=body.agent_id,
-            session_id=_generate_id(),
+            session_id=session_id,
         )
     )
 
     session_record = await storage.upsert_session(
         user_id=user_id,
         agent_id=body.agent_id,
+        session_id=session_id,
         config=SessionConfig(
             workspace_id=resolved_workspace_id,
+            code_mode=body.code_mode,
             chat_model_config=body.chat_model_config,
             fallback_chat_model_config=body.fallback_chat_model_config,
             tts_model_config=body.tts_model_config,
@@ -573,6 +583,7 @@ async def update_session(
     storage: StorageBase = Depends(get_storage),
     access: ResourceAccessService = Depends(get_resource_access_service),
     message_bus: MessageBus = Depends(get_message_bus),
+    workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
 ) -> SessionRecord:
     """Update the configuration of an existing session.
 
@@ -584,11 +595,14 @@ async def update_session(
     Args:
         session_id (`str`): The session to update.
         body (`UpdateSessionRequest`): Fields to update.
+        agent_id (`str`): Agent that owns the session.
         user_id (`str`): Injected authenticated user ID.
         storage (`StorageBase`): Injected storage backend.
         access (`ResourceAccessService`): Injected access service.
         message_bus (`MessageBus`): Injected message bus; used to
             detect an in-flight run.
+        workspace_manager (`WorkspaceManagerBase`): Resolves the execution
+            backend when enabling Code Mode.
 
     Returns:
         `SessionRecord`: The full session record after the update.
@@ -596,7 +610,8 @@ async def update_session(
     Raises:
         `HTTPException`: 404 if the session does not exist, or if the
             referenced credential / KB is not visible to the caller;
-            409 if a chat run is currently active on the session.
+            409 if a run is active or a pending reply blocks the switch.
+            Code Mode validation may also return 422 or 503.
     """
     async with message_bus.acquire_lock(
         MessageBusKeys.session_config_lock(session_id),
@@ -609,6 +624,7 @@ async def update_session(
             storage,
             access,
             message_bus,
+            workspace_manager,
         )
 
 
@@ -620,8 +636,27 @@ async def _patch_session_config(
     storage: StorageBase,
     access: ResourceAccessService,
     message_bus: MessageBus,
+    workspace_manager: WorkspaceManagerBase,
 ) -> SessionRecord:
-    """Merge a PATCH into the latest record under the config lock."""
+    """Merge a PATCH into the latest record under the config lock.
+
+    Args:
+        session_id (`str`): Session to update.
+        body (`UpdateSessionRequest`): Configuration fields supplied by the
+            caller.
+        agent_id (`str`): Agent that owns the session.
+        user_id (`str`): Authenticated owner of the agent.
+        storage (`StorageBase`): Storage for the session and referenced
+            resources.
+        access (`ResourceAccessService`): Access checks for the requested
+            configuration.
+        message_bus (`MessageBus`): Bus used to detect an active chat run.
+        workspace_manager (`WorkspaceManagerBase`): Provider of the backend
+            checked when enabling Code Mode.
+
+    Returns:
+        `SessionRecord`: The updated session record.
+    """
     existing = await storage.get_session(user_id, agent_id, session_id)
     if existing is None:
         raise HTTPException(
@@ -639,6 +674,31 @@ async def _patch_session_config(
                 "is running."
             ),
         )
+
+    code_mode = (
+        body.code_mode
+        if "code_mode" in body.model_fields_set
+        else existing.config.code_mode
+    )
+    if code_mode:
+        validate_code_mode_configuration(
+            body.permission_mode or existing.state.permission_context.mode,
+            in_team=bool(existing.team_id),
+        )
+
+    if (
+        "code_mode" in body.model_fields_set
+        and body.code_mode != existing.config.code_mode
+    ):
+        parked = SessionService.derive_parked_status(existing.state.context)
+        if parked != SessionStatus.IDLE:
+            raise HTTPException(
+                status_code=409,
+                detail="Finish or interrupt the pending reply before "
+                "changing Code Mode.",
+            )
+        if body.code_mode:
+            validate_code_mode_backend(workspace_manager.code_mode_backend)
 
     await _validate_session_config(body, user_id, access, storage)
 

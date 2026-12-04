@@ -8,6 +8,7 @@ import time
 from typing_extensions import deprecated
 
 from ..._logging import logger
+from ...tool import LocalBackend
 from ...workspace import LocalWorkspace
 from ._base import WorkspaceManagerBase, IsolationPolicy
 
@@ -20,6 +21,8 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
     workdir is deterministic for local workspaces so no storage lookup is
     needed.
     """
+
+    code_mode_backend = LocalBackend
 
     def __init__(
         self,

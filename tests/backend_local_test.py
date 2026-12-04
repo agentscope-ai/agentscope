@@ -14,13 +14,17 @@ module runs on Windows too.  Only the handful of cases that genuinely
 rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
+import asyncio
 import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+import psutil
 
 from agentscope.tool import ExecResult, LocalBackend
 from agentscope.tool._builtin._backend import _normalize_newlines
@@ -131,6 +135,40 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         self.assertEqual(result.exit_code, 127)
         self.assertEqual(result.stdout, b"")
         self.assertNotEqual(result.stderr, b"")
+
+    async def test_cancel_stops_command_and_child(self) -> None:
+        """Cancellation returns after the command and its child stop."""
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "ready"
+            child = (
+                "import os, pathlib, time\n"
+                "pathlib.Path('ready').write_text(str(os.getpid()))\n"
+                "time.sleep(20)"
+            )
+            command = (
+                "import subprocess, sys\n"
+                "subprocess.run([sys.executable, '-c', sys.argv[1]], "
+                "check=True)"
+            )
+            task = asyncio.create_task(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", command, child],
+                    cwd=tmp,
+                ),
+            )
+            try:
+                async with asyncio.timeout(5):
+                    while not marker.exists() or not marker.read_text():
+                        await asyncio.sleep(0.01)
+                process = psutil.Process(int(marker.read_text()))
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+            try:
+                self.assertEqual(process.status(), psutil.STATUS_ZOMBIE)
+            except psutil.NoSuchProcess:
+                pass
 
     async def test_exec_default_and_explicit_workdirs(self) -> None:
         """Only an explicit cwd changes the subprocess working directory."""

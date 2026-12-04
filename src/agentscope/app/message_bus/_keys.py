@@ -23,6 +23,18 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     business key, so the public-method count is expected to be high.
     """
 
+    @staticmethod
+    def code_mode_execution(session_id: str) -> str:
+        """Return the non-expiring ownership registry for Code Mode.
+
+        Args:
+            session_id (`str`): Session whose script execution is tracked.
+
+        Returns:
+            `str`: Registry key shared by all workers for this session.
+        """
+        return f"agentscope:code_mode:execution:{session_id}"
+
     # ------------------------------------------------------------------
     # Run-trigger queue — the discriminator carried by each entry on the
     # shared trigger queue, telling the dispatcher how to spawn the run.
