@@ -588,6 +588,43 @@ class PowerShellWindowsIntegrationTest(IsolatedAsyncioTestCase):
         self.assertEqual(chunks[0].content[0].text.strip(), "2")
 
 
+@unittest.skipUnless(
+    sys.platform == "win32" or shutil.which("pwsh"),
+    "PowerShell is required",
+)
+class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
+    """Report a failed command as an error on every installed shell."""
+
+    async def test_failed_last_statement_is_an_error(self) -> None:
+        """Judge success by the last statement, as ``-Command`` does."""
+        native_failure = f'& "{sys.executable}" -c "import sys; sys.exit(3)"'
+        cases = [
+            (native_failure, "error"),
+            ("Get-Item ./agentscope-missing-path", "error"),
+            (f"param()\n{native_failure}", "error"),
+            (f"{native_failure}\nWrite-Output done", "running"),
+            ("end { Write-Output done }", "running"),
+        ]
+        shells = [
+            shell
+            for shell in ("pwsh", "powershell.exe")
+            if shutil.which(shell)
+        ]
+
+        for shell in shells:
+            tool = PowerShell()
+            tool._executable = shell
+            states = []
+            for command, _ in cases:
+                chunks = [chunk async for chunk in await tool(command=command)]
+                states.append((command, [chunk.state for chunk in chunks]))
+
+            self.assertEqual(
+                (shell, states),
+                (shell, [(command, [state]) for command, state in cases]),
+            )
+
+
 class PowerShellExecutableResolutionTest(IsolatedAsyncioTestCase):
     """Pick a shell that the probe proved it can actually start."""
 
