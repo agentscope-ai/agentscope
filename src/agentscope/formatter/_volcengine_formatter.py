@@ -2,14 +2,13 @@
 """The Volcengine Ark formatter module."""
 
 import asyncio
-import base64
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from pydantic import Field
 
+from ._formatter_base import _read_local_file_as_base64
 from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
@@ -110,10 +109,10 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
                 path = parsed.path
                 if parsed.netloc and parsed.netloc != "localhost":
                     path = "//" + parsed.netloc + path
-                data = await asyncio.to_thread(
-                    lambda: Path(url2pathname(path)).read_bytes(),
+                payload["data"] = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    url2pathname(path),
                 )
-                payload["data"] = base64.b64encode(data).decode("ascii")
             else:
                 payload["url"] = url
 
