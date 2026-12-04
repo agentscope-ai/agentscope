@@ -805,7 +805,7 @@ class OpenAIResponseModel(ChatModelBase):
         # as its ``mode``; wrapping "none" in it produces a
         # payload the API rejects, so a disabled tool set goes out
         # as plain "none".
-        if tool_choice.tools and mode != "none":
+        if tool_choice.tools is not None and mode != "none":
             return fmt_tools, {
                 "type": "allowed_tools",
                 "mode": mode,
