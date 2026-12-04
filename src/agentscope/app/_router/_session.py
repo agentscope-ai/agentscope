@@ -63,6 +63,7 @@ from ..storage import (
     TeamRecord,
 )
 from ...message import ToolCallState
+from ...middleware import RAGMiddleware
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...event import CustomEvent
 from ..workspace_manager import WorkspaceManagerBase
@@ -229,6 +230,30 @@ async def _ensure_knowledge_bases_exist(
         )
 
 
+def _validate_knowledge_config_parameters(
+    config: SessionKnowledgeConfig | None,
+) -> None:
+    """Validate ``parameters`` against ``RAGMiddleware.Parameters``.
+
+    ``SessionKnowledgeConfig.parameters`` is a bare dict, so without
+    this check an out-of-range value (e.g. ``top_k=0``) is persisted
+    and only fails later, at chat time, when ``_chat.py`` builds
+    ``RAGMiddleware.Parameters``. Reject it here with the same 400 the
+    TTS write-time check (``validate_tts_model_config``) uses.
+
+    No-op when ``config`` is ``None`` or ``parameters`` is empty.
+    """
+    if config is None or not config.parameters:
+        return
+    try:
+        RAGMiddleware.Parameters(**config.parameters)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid knowledge base parameters.",
+        ) from exc
+
+
 async def _validate_session_config(
     body: CreateSessionRequest | UpdateSessionRequest,
     user_id: str,
@@ -265,6 +290,7 @@ async def _validate_session_config(
         user_id,
         body.knowledge_config,
     )
+    _validate_knowledge_config_parameters(body.knowledge_config)
 
 
 @session_router.get(
