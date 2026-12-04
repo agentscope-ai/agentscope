@@ -311,17 +311,19 @@ def _get_bytes_from_web_url(
         try:
             response = requests.get(url)
             response.raise_for_status()
-            return response.content.decode("utf-8")
-
-        except UnicodeDecodeError:
-            return base64.b64encode(response.content).decode("ascii")
-
+            content = response.content
         except Exception as e:
             logger.info(
                 "Failed to fetch bytes from URL %s. Error %s. Retrying...",
                 url,
                 str(e),
             )
+            continue
+
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            return base64.b64encode(content).decode("ascii")
 
     raise RuntimeError(
         f"Failed to fetch bytes from URL `{url}` after {max_retries} retries.",
