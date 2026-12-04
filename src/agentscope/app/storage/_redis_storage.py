@@ -56,7 +56,7 @@ local keys = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 256)
 for _, key in ipairs(keys) do
     local ttl = redis.call('PTTL', key)
     if ttl == -2 then
-        redis.call('DEL', key .. ':dispatch')
+        redis.call('DEL', ARGV[2] .. key)
         redis.call('SREM', KEYS[2], key)
         redis.call('ZREM', KEYS[1], key)
     else
@@ -165,6 +165,10 @@ class RedisStorage(StorageBase):
             "agentscope:user:{user_id}:knowledge_base:{knowledge_base_id}"
         )
         knowledge_base_index: str = "agentscope:user:{user_id}:knowledge_bases"
+        # Prefix the full parent key to keep arbitrary KB IDs out of these
+        # namespaces. Use the same parent key for expiry and recovery.
+        knowledge_base_dispatch_prefix: str = "agentscope:kb_dispatch:"
+        knowledge_base_cleanup_prefix: str = "agentscope:kb_cleanup:"
         knowledge_base_reindex_index: str = "agentscope:kb_reindexes"
         knowledge_base_expiry_index: str = "agentscope:kb_sidecar_expiries"
 
@@ -2108,6 +2112,12 @@ class RedisStorage(StorageBase):
     # Knowledge base persistence
     # ------------------------------------------------------------------
 
+    def _kb_dispatch_key(self, parent: str) -> str:
+        return f"{self.key_config.knowledge_base_dispatch_prefix}{parent}"
+
+    def _kb_cleanup_key(self, parent: str) -> str:
+        return f"{self.key_config.knowledge_base_cleanup_prefix}{parent}"
+
     def _save_dispatch(
         self,
         pipe: Any,
@@ -2117,7 +2127,7 @@ class RedisStorage(StorageBase):
         """Commit the target configuration and dispatch index together."""
         if data.reindex_id:
             pipe.set(
-                f"{key}:dispatch",
+                self._kb_dispatch_key(key),
                 data.model_dump_json(
                     include={
                         "reindex_id",
@@ -2127,7 +2137,7 @@ class RedisStorage(StorageBase):
                 ),
             )
         else:
-            pipe.delete(f"{key}:dispatch")
+            pipe.delete(self._kb_dispatch_key(key))
         index = self.key_config.knowledge_base_reindex_index
         if data.reindex_pending:
             pipe.sadd(index, key)
@@ -2192,7 +2202,7 @@ class RedisStorage(StorageBase):
                         },
                     )
                     pipe.set(
-                        f"{key}:cleanup",
+                        self._kb_cleanup_key(key),
                         intent.model_dump_json(),
                         nx=True,
                     )
@@ -2240,7 +2250,7 @@ class RedisStorage(StorageBase):
         """Hydrate state that older writers omit when replacing KB JSON."""
         raw, dispatch = await self._client.mget(
             key,
-            f"{key}:dispatch",
+            self._kb_dispatch_key(key),
         )
         if not raw:
             return None
@@ -2344,7 +2354,10 @@ class RedisStorage(StorageBase):
             if receipt is not None:
                 # The manager authorized deletion before vector cleanup.
                 # Keep the manifest even if the parent expired meanwhile.
-                pipe.set(f"{key}:cleanup", receipt.model_dump_json())
+                pipe.set(
+                    self._kb_cleanup_key(key),
+                    receipt.model_dump_json(),
+                )
             for start in range(0, len(document_ids), 256):
                 batch = document_ids[start : start + 256]
                 pipe.delete(
@@ -2364,7 +2377,7 @@ class RedisStorage(StorageBase):
                         for doc in batch
                     ],
                 )
-            pipe.delete(index, f"{key}:dispatch")
+            pipe.delete(index, self._kb_dispatch_key(key))
             pipe.zrem(self.key_config.knowledge_base_expiry_index, key)
             pipe.srem(index_key, knowledge_base_id)
             pipe.srem(self.key_config.knowledge_base_reindex_index, key)
@@ -2382,7 +2395,7 @@ class RedisStorage(StorageBase):
             user_id=owner,
             knowledge_base_id=kb,
         )
-        raw = await self._client.get(f"{key}:cleanup")
+        raw = await self._client.get(self._kb_cleanup_key(key))
         return KnowledgeBaseCleanup.model_validate_json(raw) if raw else None
 
     async def update_knowledge_cleanup(
@@ -2397,7 +2410,7 @@ class RedisStorage(StorageBase):
         )
         return bool(
             await self._client.set(
-                f"{key}:cleanup",
+                self._kb_cleanup_key(key),
                 receipt.model_dump_json(),
                 xx=True,
             ),
@@ -2410,7 +2423,7 @@ class RedisStorage(StorageBase):
             user_id=owner,
             knowledge_base_id=kb,
         )
-        await self._client.delete(f"{key}:cleanup")
+        await self._client.delete(self._kb_cleanup_key(key))
 
     # ------------------------------------------------------------------
     # Knowledge document persistence
@@ -2860,6 +2873,7 @@ class RedisStorage(StorageBase):
                 expiry_index,
                 self.key_config.knowledge_base_reindex_index,
                 int(now.timestamp() * 1000),
+                self.key_config.knowledge_base_dispatch_prefix,
             )
         cls = type(self)
         if (

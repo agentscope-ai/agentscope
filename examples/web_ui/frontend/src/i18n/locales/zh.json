@@ -518,7 +518,7 @@
 		},
 		"reindex": {
 			"title": "将重建知识库索引",
-			"description": "保存后会重建全部已有文档，可能产生新的 Embedding 调用费用。每篇文档替换分块期间，搜索结果可能不完整。",
+			"description": "保存后会重建全部已有文档，可能产生新的 Embedding 调用费用。替换分块期间，搜索结果可能不完整。如果中途失败，搜索结果可能持续缺少该文档的部分或全部内容。可在文档列表中点击「重试」重新索引。",
 			"submit": "保存并重建索引"
 		},
 		"errors": {
@@ -574,6 +574,7 @@
 			"deleteConfirmTitle": "删除文档",
 			"deleteConfirmDescription": "确认删除 \"{{name}}\"？该操作将一并移除文档及其全部已索引分块，且不可撤销。",
 			"deleteError": "删除文档失败。",
+			"indexFailureHint": "搜索结果可能缺少该文档的部分或全部内容。有编辑权限的用户可点击「重试」重新索引。",
 			"dropHintIdle": "或拖拽文件到此处",
 			"unsupportedExtension": "\"{{name}}\" 已跳过——不支持该文件类型。",
 			"status": {

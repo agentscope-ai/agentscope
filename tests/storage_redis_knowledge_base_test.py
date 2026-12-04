@@ -12,6 +12,7 @@ from agentscope.app.storage import (
     KnowledgeBaseRecord,
     RedisStorage,
 )
+from agentscope.app.storage._model._knowledge_base import KnowledgeBaseCleanup
 
 
 def make_storage() -> RedisStorage:
@@ -43,6 +44,46 @@ def make_record(user_id: str, name: str = "kb") -> KnowledgeBaseRecord:
 
 class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
     """Tests for the KnowledgeBaseRecord CRUD methods on RedisStorage."""
+
+    async def test_sidecars_are_isolated_from_custom_kb_ids(self) -> None:
+        """Saving, reindexing and deleting foo must preserve both peers."""
+        storage = make_storage()
+        self.addAsyncCleanup(storage._client.aclose)
+        owner = "user-1"
+        kb, dispatch, cleanup = [
+            make_record(owner).model_copy(update={"id": kb_id})
+            for kb_id in ("foo", "foo:dispatch", "foo:cleanup")
+        ]
+        for record in (dispatch, cleanup, kb):
+            await storage.upsert_knowledge_base(owner, record)
+        self.assertEqual(
+            await storage.get_knowledge_base(owner, dispatch.id),
+            dispatch,
+        )
+        self.assertIsNone(await storage.get_knowledge_cleanup(owner, kb.id))
+
+        kb.data.reindex_id = "batch"
+        kb.data.reindex_pending = True
+        await storage.upsert_knowledge_base(owner, kb)
+        self.assertEqual(
+            await storage.list_pending_knowledge_base_reindexes(),
+            [kb],
+        )
+        receipt = KnowledgeBaseCleanup(record=kb, blob_uris=["local://source"])
+        with storage.retain_knowledge_cleanup(receipt):
+            await storage.delete_knowledge_base(owner, kb.id)
+        self.assertEqual(
+            await storage.get_knowledge_cleanup(owner, kb.id),
+            receipt,
+        )
+        await storage.finish_knowledge_cleanup(owner, kb.id)
+        self.assertEqual(
+            [
+                await storage.get_knowledge_base(owner, r.id)
+                for r in (dispatch, cleanup)
+            ],
+            [dispatch, cleanup],
+        )
 
     async def test_pending_reindex_index_tracks_record_state(self) -> None:
         """Batch intent is discoverable across owners and clears on delete."""
@@ -80,6 +121,7 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
         redis = storage._client
         self.addAsyncCleanup(redis.aclose)
         storage.key_ttl = 60
+        storage.key_config.knowledge_base_dispatch_prefix = "test:dispatch:"
         row = make_record("user-1")
         row.data.reindex_id = "batch"
         owner, kb = row.user_id, row.id
@@ -114,6 +156,8 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
         )
         next_due = await redis.zscore(index, key)
         self.assertGreater(next_due, first_due)
+        peer = make_record(owner).model_copy(update={"id": f"{kb}:dispatch"})
+        await storage.upsert_knowledge_base(owner, peer)
         await redis.pexpire(key, 0)
         # A sweeper with different local TTL settings can still reclaim it.
         storage.key_ttl = None
@@ -121,12 +165,11 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
         await storage.list_index_recovery_candidates(due, due)
         self.assertEqual(
             (
-                await redis.mget(
-                    f"{key}:dispatch",
-                ),
+                await redis.get(storage._kb_dispatch_key(key)),
+                await storage.get_knowledge_base(owner, peer.id),
                 await redis.zscore(index, key),
             ),
-            ([None], None),
+            (None, peer, None),
         )
 
     async def test_upsert_get_list_delete(self) -> None:

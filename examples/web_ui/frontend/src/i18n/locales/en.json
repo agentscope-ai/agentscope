@@ -518,7 +518,7 @@
 		},
 		"reindex": {
 			"title": "The knowledge base will be reindexed",
-			"description": "Saving reindexes all existing documents and may incur embedding charges. Search results for a document can be incomplete while its chunks are replaced.",
+			"description": "Saving reindexes all existing documents and may incur embedding charges. Search results may be incomplete while chunks are replaced. If replacement fails partway through, some or all of that document may remain missing from search results. Select Retry in the document list to reindex it.",
 			"submit": "Save and reindex"
 		},
 		"errors": {
@@ -574,6 +574,7 @@
 			"deleteConfirmTitle": "Delete document",
 			"deleteConfirmDescription": "Delete \"{{name}}\"? This removes the document and every indexed chunk. This action cannot be undone.",
 			"deleteError": "Could not delete document.",
+			"indexFailureHint": "Some or all of this document may be missing from search results. An editor can select Retry to index it again.",
 			"dropHintIdle": "or drop files here",
 			"unsupportedExtension": "\"{{name}}\" was skipped — file type not supported.",
 			"status": {

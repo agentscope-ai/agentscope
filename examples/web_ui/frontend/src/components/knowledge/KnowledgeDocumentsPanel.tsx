@@ -264,6 +264,11 @@ function RowView({ row, onCancel, onDismiss, onDelete, onOpen, onRetry }: RowVie
 				</div>
 			)}
 			{phase === 'error' && error && <p className="text-destructive text-xs">{error}</p>}
+			{phase === 'error' && row.kind === 'server' && (
+				<p className="text-muted-foreground text-xs">
+					{t('knowledge.document.indexFailureHint')}
+				</p>
+			)}
 		</div>
 	);
 }
