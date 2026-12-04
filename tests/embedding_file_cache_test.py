@@ -1,13 +1,53 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Tests for :class:`FileEmbeddingCache` eviction limits."""
+"""Tests for :class:`FileEmbeddingCache`."""
 import os
+import subprocess
+import sys
 import tempfile
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 
 from agentscope.embedding import FileEmbeddingCache
 
 WIDTH = 1536
+
+
+class FileEmbeddingCacheImportTest(TestCase):
+    """Check the NumPy import boundary in a fresh Python process."""
+
+    def test_numpy_is_loaded_on_first_cache_write(self) -> None:
+        """Importing the public API and looking up a miss stay lightweight."""
+        script = """
+import asyncio
+import sys
+from tempfile import TemporaryDirectory
+
+from agentscope.embedding import FileEmbeddingCache
+
+
+async def main():
+    assert "numpy" not in sys.modules
+    with TemporaryDirectory() as cache_dir:
+        cache = FileEmbeddingCache(cache_dir)
+        assert await cache.retrieve("missing") is None
+        assert "numpy" not in sys.modules
+
+        vectors = [[0.5, 1.0]]
+        await cache.store(vectors, "example")
+        assert "numpy" in sys.modules
+        assert await cache.retrieve("example") == vectors
+
+
+asyncio.run(main())
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 def _vectors(count: int) -> list:
