@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import json
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -339,7 +340,7 @@ class TestQueueStorageAndRecovery(IsolatedAsyncioTestCase):
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(redis.aclose)
         for backend in (InMemoryMessageBus(), _make_bus(redis)):
-            async with backend as bus:
+            async with backend as bus, AsyncExitStack() as cleanup:
                 message = UserMsg(
                     "user",
                     [
@@ -383,7 +384,7 @@ class TestQueueStorageAndRecovery(IsolatedAsyncioTestCase):
                     2,
                 )
                 queue = ChatInputQueue(bus, _FakeStorage(), _FakeChatService())
-                self.addAsyncCleanup(queue.close)
+                cleanup.push_async_callback(queue.close)
                 payload, state = await queue._claim_chat_input("s")
                 self.assertEqual(state, "claimed")
                 self.assertEqual(
@@ -430,9 +431,18 @@ class TestQueueStorageAndRecovery(IsolatedAsyncioTestCase):
                         second["id"],
                     ),
                 )
-                with patch(
-                    "agentscope.app._chat_receipts.time",
-                    return_value=receipt["retire_at"] + 1,
+                # The fake clock drives expiry. Give the test's forced
+                # sweep time to finish on a busy runner.
+                with (
+                    patch(
+                        "agentscope.app._chat_receipts.time",
+                        return_value=receipt["retire_at"] + 1,
+                    ),
+                    patch.multiple(
+                        MessageBusKeys,
+                        CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS=60.0,
+                        CHAT_RECEIPT_COLLECTION_TIMEOUT_SECS=60.0,
+                    ),
                 ):
                     self.assertEqual(
                         await queue._recover_pending_chat_inputs_locked(),
