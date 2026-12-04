@@ -37,6 +37,7 @@ from agentscope.event import (
     DataBlockEndEvent,
     DataBlockStartEvent,
     ExternalExecutionResultEvent,
+    HintBlockEvent,
     ModelCallEndEvent,
     ReplyEndEvent,
     ReplyFinishedReason,
@@ -59,6 +60,7 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    HintBlock,
     Msg,
     ToolCallBlock,
     ToolResultBlock,
@@ -1089,6 +1091,39 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """No teardown needed."""
+
+
+class HintBlockReplayTest(TestCase):
+    """Tests for reconstructing one-shot hint blocks."""
+
+    def test_replay_preserves_recorded_hint_timestamp(self) -> None:
+        """Preserve the recorded time when replaying a hint twice."""
+        recorded_at = "2026-11-30T10:00:00+00:00"
+        event = HintBlockEvent(
+            reply_id=_REPLY_ID,
+            block_id="hint-1",
+            source="system",
+            hint="Saved hint",
+            created_at=recorded_at,
+        )
+        expected = HintBlock(
+            id=event.block_id,
+            source=event.source,
+            hint=event.hint,
+            created_at=recorded_at,
+            finished_at=recorded_at,
+        )
+        for playback_at in (
+            "2026-11-30T10:05:00+00:00",
+            "2026-11-30T11:00:00+00:00",
+        ):
+            with self.subTest(playback_at=playback_at), patch(
+                "agentscope._utils._common._timestamp_factory",
+                return_value=playback_at,
+            ):
+                msg = AssistantMsg("agent", [], id=_REPLY_ID)
+                msg.append_event(event)
+                self.assertEqual(msg.content, [expected])
 
 
 class ToolResultDataDeltaMergeTest(TestCase):
