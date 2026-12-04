@@ -140,6 +140,24 @@ FIND_MUTATING_PREDICATES = {
     "-okdir",
 }
 
+# AST node types an argument that names a path can take. ``word`` is a
+# plain literal; ``concatenation`` mixes literals with expansions
+# (``$HOME/.env``); ``string`` is the double-quoted form, which expands
+# variables just the same (``"$HOME/.env"``); ``simple_expansion`` /
+# ``expansion`` are a variable on its own (``rm -r $HOME``). Leaving
+# any of them out hides the argument from every check that judges a
+# path. ``raw_string`` (single quotes) is deliberately absent: the
+# shell expands nothing inside it, so its text is already the literal
+# path — and skipping it also keeps a ``sed`` script from reading as a
+# path.
+_PATH_ARG_TYPES = (
+    "word",
+    "concatenation",
+    "string",
+    "simple_expansion",
+    "expansion",
+)
+
 # Only split shell text whose words have literal values. Quoted globs are
 # literal; unquoted globs, expansions and line continuations need review.
 _LITERAL_SHELL_TEXT = re.compile(
@@ -351,6 +369,14 @@ class BashCommandParser:
     ) -> None:
         """Recursively extract file paths from AST nodes.
 
+        An argument that mixes literal text with a shell variable —
+        ``$HOME/.env``, ``"$HOME/.env"``, ``${HOME}/x`` — parses as a
+        ``concatenation`` or ``string`` node rather than a ``word``, so
+        those are accepted too and their source text is taken verbatim.
+        The ``$VAR`` spelling is kept for the caller to expand: the
+        checks that judge a path decide what a variable means, and
+        dropping the argument instead would hide it from them.
+
         Args:
             node (`Node`):
                 The AST node to process
@@ -361,7 +387,7 @@ class BashCommandParser:
         if node.type == "file_redirect":
             # Extract the target file
             for child in node.children:
-                if child.type == "word":
+                if child.type in _PATH_ARG_TYPES:
                     path = child.text.decode("utf8")
                     paths.append(("redirect", path.strip("'\"")))
         # Check for commands
@@ -373,7 +399,7 @@ class BashCommandParser:
             for child in node.children:
                 if child.type == "command_name":
                     cmd_name = child.text.decode("utf8")
-                elif child.type == "word" and cmd_name:
+                elif child.type in _PATH_ARG_TYPES and cmd_name:
                     arg = child.text.decode("utf8")
                     args.append(arg.strip("'\""))
 

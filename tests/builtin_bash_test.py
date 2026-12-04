@@ -341,6 +341,87 @@ class BashToolTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
 
+    async def test_expansion_scope_keeps_literal_cases(self) -> None:
+        """Variable-aware extraction changes nothing for single-quoted
+        ``$`` text, literal-only compounds, or the read-only fast path."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        cases = [
+            ("sed -i 's/$a/b/' plain.txt", PermissionBehavior.ALLOW),
+            ("rm ./junk && mkdir ./sub", PermissionBehavior.ALLOW),
+            ("cat $SECRET", PermissionBehavior.ALLOW),
+        ]
+        for command, behavior in cases:
+            with self.subTest(command=command):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(decision.behavior, behavior)
+
+    async def test_variable_spelled_dangerous_file_asks(self) -> None:
+        """``$HOME/.env`` is recognized as the ``.env`` it resolves to
+        and asks bypass-immune, exactly like the ``~`` spelling."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        bash = Bash(dangerous_files=[".env"])
+        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        cases = [
+            "rm $HOME/.env",
+            'rm "$HOME/.env"',
+            "rm ${HOME}/.env",
+            "cp x $HOME/.env",
+            "echo x > $HOME/.env",
+        ]
+        with patch.dict(os.environ, {"HOME": root}):
+            for command in cases:
+                with self.subTest(command=command):
+                    decision = await bash.check_permissions(
+                        {"command": command},
+                        context,
+                    )
+                    self.assertEqual(
+                        decision.behavior,
+                        PermissionBehavior.ASK,
+                    )
+                    self.assertTrue(decision.bypass_immune)
+
+    async def test_variable_spelled_target_keeps_auto_allow_honest(
+        self,
+    ) -> None:
+        """A filesystem command whose variable-named target resolves
+        outside the working set is not auto-allowed; a literal-only
+        command still is."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        workdir = os.path.join(root, "ws")
+        outside = os.path.join(root, "outside")
+        for directory in (workdir, outside):
+            os.makedirs(directory)
+
+        bash = Bash(cwd=workdir, backend=LocalBackend(workdir=workdir))
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        with patch.dict(os.environ, {"AS_TEST_OUT": outside}):
+            for command in (
+                "touch $AS_TEST_OUT/x.txt",
+                "cp ./inside.txt $AS_TEST_OUT/x.txt",
+                "rm -f ./junk $AS_TEST_OUT/x.txt",
+            ):
+                with self.subTest(command=command):
+                    decision = await bash.check_permissions(
+                        {"command": command},
+                        context,
+                    )
+                    self.assertNotEqual(
+                        decision.behavior,
+                        PermissionBehavior.ALLOW,
+                    )
+
+        decision = await bash.check_permissions(
+            {"command": "rm -f ./junk"},
+            context,
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
     async def test_symlinked_target_outside_workspace_not_auto_allowed(
         self,
     ) -> None:
@@ -973,6 +1054,32 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
                 self.assertIn("Dangerous removal operation", decision.message)
+
+    async def test_variable_spelled_home_blocked(self) -> None:
+        """A critical path named through ``$HOME`` is judged as the
+        home directory it resolves to, exactly like its ``~`` spelling."""
+
+        test_cases = [
+            "rm -r $HOME",
+            'rm -r "$HOME"',
+            "rm -r ${HOME}",
+            "rm -r $HOME/..",
+            "rm -rf $HOME",
+        ]
+        for cmd in test_cases:
+            with self.subTest(cmd=cmd):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": cmd},
+                    self.context,
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+                # Can be blocked by either dangerous command pattern or
+                # dangerous removal path check
+                self.assertTrue(
+                    "Dangerous removal operation" in decision.message
+                    or "dangerous pattern" in decision.message,
+                )
 
     async def test_safe_rm_commands_pass(self) -> None:
         """Test that safe rm commands pass dangerous removal check."""

@@ -690,6 +690,31 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 result = self.parser.extract_file_paths(cmd)
                 self.assertEqual(result, expected)
 
+    async def test_variable_spelled_paths(self) -> None:
+        """A variable-spelled argument is extracted with its ``$``
+        spelling kept for the caller to expand — dropping it would hide
+        the argument from every check that judges a path."""
+        test_cases = [
+            ("rm $HOME/.env", [("rm", "$HOME/.env")]),
+            ("cp x $HOME/.env", [("cp", "x"), ("cp", "$HOME/.env")]),
+            ("rm -r $HOME", [("rm", "$HOME")]),
+            ('rm -r "$HOME"', [("rm", "$HOME")]),
+            ("rm ${DIR}/x", [("rm", "${DIR}/x")]),
+            (
+                "mv ./a.txt $HOME/x",
+                [("mv", "./a.txt"), ("mv", "$HOME/x")],
+            ),
+            ("echo x > $HOME/.env", [("redirect", "$HOME/.env")]),
+            # Single quotes expand nothing: the text is the literal path.
+            ("rm '$HOME/.env'", []),
+            # A quoted sed script must not read as a path.
+            ("sed -i 's/a/b/' f", [("sed", "f")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
     async def test_chown_command(self) -> None:
         """Test file path extraction from chown commands."""
         test_cases = [

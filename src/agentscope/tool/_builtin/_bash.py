@@ -738,11 +738,14 @@ easier to review tool calls and give permission.
         if path.endswith("/*") or path.endswith("\\*"):
             return True
 
-        # Expand tilde and resolve to an absolute path inside the
-        # backend environment.  Don't resolve symlinks — ``/tmp`` is a
-        # symlink on macOS but is still a root-child and should be
-        # flagged.
+        # Expand tilde and variables, and resolve to an absolute path
+        # inside the backend environment.  Don't resolve symlinks —
+        # ``/tmp`` is a symlink on macOS but is still a root-child and
+        # should be flagged.  Variables are expanded too: the shell
+        # will, so ``$HOME`` must be judged as the home directory it
+        # names rather than as a relative path that looks tame.
         expanded = await self._backend.expanduser(path)
+        expanded = await self._backend.expandvars(expanded)
         if base_dir is None:
             base_dir = await self._get_effective_cwd()
         abs_path = self._backend.abspath(expanded, cwd=base_dir)
