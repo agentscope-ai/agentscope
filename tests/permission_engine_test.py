@@ -7,10 +7,13 @@ path detection, suggestion generation, Bash read-only command analysis,
 and bypass-immune safety checks.
 """
 import functools
+import ntpath
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import PureWindowsPath
 from typing import Any, Callable, List
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -28,6 +31,7 @@ from agentscope.tool import (
     Bash,
     Write,
     Edit,
+    LocalBackend,
     ToolBase,
 )
 
@@ -666,6 +670,146 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         """Clean up test fixtures."""
         self.engine = None
         self.context = None
+
+
+class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
+    """Exercise Windows comparisons independently of the host filesystem."""
+
+    async def test_unresolved_names(self) -> None:
+        """Preserve literal names and skip Windows aliases for POSIX."""
+        backend = LocalBackend()
+        tool = Write(
+            backend=backend,
+            dangerous_files=["report.txt"],
+            dangerous_directories=["private", "archive "],
+        )
+        with (
+            patch("agentscope.tool._base.os") as host,
+            patch("agentscope.tool._base.Path", PureWindowsPath),
+        ):
+            host.name = "nt"
+            host.path.expanduser.side_effect = lambda path: path
+            host.path.realpath.side_effect = lambda path: path
+            host.path.basename.side_effect = ntpath.basename
+            for os_name, path, protected in (
+                ("nt", r"C:\work\report.txt.", True),
+                ("nt", r"C:\work\private.\notes.txt", True),
+                ("nt", r"C:\work\private \notes.txt", False),
+                ("nt", r"C:\work\archive \notes.txt", True),
+                ("nt", r"C:\work\archive\notes.txt", False),
+                ("nt", r"\\?\C:\work\report.txt.", False),
+                ("nt", r"\\?\C:\work\report.txt:metadata", True),
+                ("posix", r"C:\work\report.txt:metadata", False),
+                ("posix", r"C:\work\report.txt", True),
+            ):
+                with self.subTest(backend=os_name, path=path):
+                    backend.os_name = os_name
+                    decision = await tool.check_permissions(
+                        {"file_path": path},
+                        PermissionContext(),
+                    )
+                    expected = (
+                        (PermissionBehavior.ASK, True)
+                        if protected
+                        else (PermissionBehavior.PASSTHROUGH, False)
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        expected,
+                    )
+
+
+@unittest.skipUnless(
+    sys.platform == "win32",
+    "Windows-specific path name resolution",
+)
+class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
+    """Windows opens ``.env.``, ``.env `` and ``.env::$DATA`` as ``.env``,
+    so a new file under such a name is judged as the real target."""
+
+    async def asyncSetUp(self) -> None:
+        """Set up a working directory without the dangerous files."""
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.context = PermissionContext(
+            mode=PermissionMode.ACCEPT_EDITS,
+            working_directories={
+                self.tmp: AdditionalWorkingDirectory(
+                    path=self.tmp,
+                    source="test",
+                ),
+            },
+        )
+        self.engine = PermissionEngine(self.context)
+
+    async def _check(self, tool: ToolBase, *names: str) -> PermissionDecision:
+        """Check a write to ``names`` joined under the working directory."""
+        return await self.engine.check_permission(
+            tool,
+            {"file_path": os.path.join(self.tmp, *names)},
+        )
+
+    async def test_dangerous_file_aliases_ask(self) -> None:
+        """Trailing dots, spaces and a stream suffix do not hide a
+        dangerous file name."""
+        for name in [".env.", ".env ", ".env::$DATA", ".BASHRC. ."]:
+            for tool in (Write(), Edit()):
+                with self.subTest(name=name, tool=tool.name):
+                    decision = await self._check(tool, name)
+                    self.assertEqual(
+                        decision.behavior,
+                        PermissionBehavior.ASK,
+                    )
+                    self.assertTrue(decision.bypass_immune)
+
+    async def test_dangerous_directory_aliases_ask(self) -> None:
+        """A dangerous directory spelled with a trailing dot or a stream
+        suffix is still a dangerous directory."""
+        for names in [
+            (".vscode.", "tasks.json"),
+            (".git::$INDEX_ALLOCATION", "config"),
+        ]:
+            with self.subTest(names=names):
+                decision = await self._check(Write(), *names)
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+
+    async def test_configured_names_are_read_the_same_way(self) -> None:
+        """File aliases match while directory spaces remain significant."""
+        tool = Write(
+            dangerous_files=["secrets.txt."],
+            dangerous_directories=["private "],
+        )
+        for names in [
+            ("secrets.txt",),
+            ("secrets.txt.",),
+            ("private ", "a.txt"),
+        ]:
+            with self.subTest(names=names):
+                decision = await self._check(tool, *names)
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+
+        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+            with self.subTest(mode=mode):
+                self.context.mode = mode
+                decision = await self._check(tool, "private", "a.txt")
+                self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+        self.context.mode = PermissionMode.DONT_ASK
+        decision = await self._check(tool, "private ", "a.txt")
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+
+    async def test_safe_name_with_trailing_dot_is_allowed(self) -> None:
+        """Only names that resolve to a dangerous one are affected."""
+        decision = await self._check(Write(), "notes.txt.")
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_unattended_alias_is_denied(self) -> None:
+        """A sensitive alias requires approval in an unattended session."""
+        self.context.mode = PermissionMode.DONT_ASK
+        decision = await self._check(Write(), ".env.")
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
 
 class PermissionEngineSuggestionTest(IsolatedAsyncioTestCase):

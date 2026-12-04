@@ -334,6 +334,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
             (4, "user", mixed * 1000, "user", mixed * 3),
             (4, "user", euro * 3 + "abcde", "user", euro * 3 + "abc"),
             (4, "user", "Tea", "user", "Tea"),
+            (4, "project", "", "project", None),
             (4, "", "x" * 2000, None, "x" * 16),
             (1, "user", "x" * 2000, "user", None),
             (0, "user", "x" * 2000, None, None),

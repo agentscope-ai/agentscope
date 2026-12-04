@@ -451,6 +451,82 @@ class KnowledgeBaseService:
         )
         return stored
 
+    async def retry_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> KnowledgeDocumentRecord:
+        """Retry an unleased failed document without replacing its source.
+
+        EDIT is required even for idempotent calls. Pending, processing and
+        ready records are returned without dispatch. A held or partial lease
+        and a missing blob produce 409. Persist pending before dispatch;
+        dispatch failures leave recoverable work for the existing sweeper.
+        """
+        owner_id = await self._require_edit(user_id, knowledge_base_id)
+        record = await self._storage.get_knowledge_document(
+            owner_id,
+            knowledge_base_id,
+            document_id,
+        )
+        if record is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if record.status != "error":
+            return record
+        if (
+            record.processing_node is not None
+            or record.lease_expires_at is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Document lease is held.",
+            )
+        if not await self._blob_store.exists(record.data.blob_uri):
+            raise HTTPException(
+                status_code=409,
+                detail="Document source is missing.",
+            )
+        try:
+            changed = await self._storage.retry_knowledge_document(
+                owner_id,
+                knowledge_base_id,
+                document_id,
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Storage does not support atomic retry.",
+            ) from exc
+        if changed:
+            try:
+                await enqueue_index_task(
+                    self._bus,
+                    user_id=owner_id,
+                    knowledge_base_id=knowledge_base_id,
+                    document_id=document_id,
+                )
+            except Exception:
+                # Do not roll back: the push may already have succeeded, or a
+                # worker may already be running. The sweeper can redispatch.
+                logger.exception(
+                    "Retry dispatch failed for document %s",
+                    document_id,
+                )
+        current = await self._storage.get_knowledge_document(
+            owner_id,
+            knowledge_base_id,
+            document_id,
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if not changed and current.status == "error":
+            raise HTTPException(
+                status_code=409,
+                detail="Document changed; retry again.",
+            )
+        return current
+
     async def list_documents(
         self,
         user_id: str,

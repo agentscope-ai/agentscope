@@ -224,6 +224,36 @@ class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
 
     manager_cls = CollectionPerKbManager
 
+    def test_missing_collection_needs_no_search_index(self) -> None:
+        """Prepare only the document collection for preview and deletion."""
+        store = self._vector_store
+        collection = f"kb_{self._kb_id}"
+        path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        with (
+            TestClient(self._app, headers={"X-User-ID": "user-1"}) as client,
+            patch.object(
+                store,
+                "ensure_document_collection",
+                side_effect=store.create_collection,
+            ) as prepare,
+            patch.object(store, "create_collection") as create,
+            patch.object(store, "ensure_search_index") as index,
+        ):
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            client.portal.call(store.delete_collection, collection)
+            page = client.get(f"{path}/chunks")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.json()["chunks"], [])
+            prepare.assert_awaited_once_with(collection, dimensions=1)
+
+            prepare.reset_mock()
+            client.portal.call(store.delete_collection, collection)
+            self.assertEqual(client.delete(path).status_code, 204)
+            prepare.assert_awaited_once_with(collection, dimensions=1)
+            create.assert_not_awaited()
+            index.assert_not_awaited()
+
     def test_browse_and_delete_indexed_document(self) -> None:
         """Only operations that embed new input still need the credential."""
         kb = f"/knowledge_bases/{self._kb_id}"

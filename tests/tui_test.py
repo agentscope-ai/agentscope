@@ -420,6 +420,29 @@ class MessagesUITest(unittest.IsolatedAsyncioTestCase):
         diff = "--- a\n+++ b\n@@ -1 +1 @@\n----\n+++counter;\n"
         self.assertEqual(_diff_stats(diff), (1, 1))
 
+    def test_diff_stats_skips_git_file_headers(self) -> None:
+        diff = (
+            "diff --git a/x b/x\n"
+            "index 1234567..89abcde 100644\n"
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(_diff_stats(diff), (1, 1))
+
+    def test_diff_stats_without_file_headers(self) -> None:
+        diff = "@@ -1,2 +1,2 @@\n-old\n--- item\n+++ item\n+new\n"
+        self.assertEqual(_diff_stats(diff), (2, 2))
+        self.assertEqual(_diff_stats("-old\n+new\n"), (1, 1))
+        self.assertEqual(_diff_stats(""), (0, 0))
+
+    def test_diff_stats_counts_changes_across_git_files(self) -> None:
+        diff = (
+            "diff --git a/x b/x\n"
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- item\n+++ item\n"
+            "diff --git a/y b/y\n"
+            "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(_diff_stats(diff), (2, 2))
+
 
 class ChatUITest(unittest.IsolatedAsyncioTestCase):
     async def test_submission_does_not_append_history(self) -> None:

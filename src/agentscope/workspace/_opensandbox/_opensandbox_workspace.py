@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from ..._logging import logger
 from ...mcp import MCPClient
+from .._lease import validate_renew_interval as _validate_renew_interval
 from .._sandboxed_base import SandboxedWorkspaceBase
 from .._utils import (
     UV_VERSION,
@@ -37,21 +38,6 @@ if TYPE_CHECKING:
         NetworkPolicy,
         SandboxInfo,
     )
-
-
-def _validate_renew_interval(
-    timeout_seconds: int,
-    renew_interval_seconds: float | None,
-) -> None:
-    """An explicit renewal interval must fit within one sandbox lease."""
-    if (
-        renew_interval_seconds is not None
-        and not 0 <= renew_interval_seconds < timeout_seconds
-    ):
-        raise ValueError(
-            "renew_interval_seconds must be non-negative and shorter "
-            "than timeout_seconds",
-        )
 
 
 class OpenSandboxWorkspace(SandboxedWorkspaceBase):
