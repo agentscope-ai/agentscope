@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from functools import lru_cache, partial, update_wrapper
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, Field
+from utils import AnyString
 
 from agentscope.tool import FunctionTool
 from agentscope.tool._utils import _extract_input_schema
@@ -188,6 +189,262 @@ def state_injected_tool(
 ) -> str:
     """Search with the injected agent state."""
     return query
+
+
+class UnderscoreParametersTest(IsolatedAsyncioTestCase):
+    """Keep underscore-prefixed tool parameters in generated schemas."""
+
+    async def test_underscore_parameter(self) -> None:
+        """Preserve parameter metadata and call with the original name."""
+
+        def search(_query: str, limit: int = 5) -> str:
+            """Search things.
+
+            Args:
+                _query: What to look for.
+                limit: Max hits.
+            """
+            return _query * limit
+
+        tool = FunctionTool(search)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "_query": {
+                        "type": "string",
+                        "description": "What to look for.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max hits.",
+                        "default": 5,
+                    },
+                },
+                "required": ["_query"],
+            },
+        )
+        result = await tool.call(_query="ab", limit=2)
+        self.assertEqual(
+            result.model_dump(),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "abab",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "state": "running",
+                "is_last": True,
+                "metadata": {},
+                "id": AnyString(),
+            },
+        )
+
+    def test_sanitized_names_do_not_collide(self) -> None:
+        """Avoid collisions with real parameters and other renamed fields."""
+
+        def collision(
+            _query: str,
+            arg_query: int,
+            arg_query_: float,
+            _query_: bool = True,
+        ) -> None:
+            pass
+
+        self.assertEqual(
+            _extract_input_schema(collision),
+            {
+                "type": "object",
+                "properties": {
+                    "_query": {"type": "string"},
+                    "arg_query": {"type": "integer"},
+                    "arg_query_": {"type": "number"},
+                    "_query_": {"type": "boolean", "default": True},
+                },
+                "required": ["_query", "arg_query", "arg_query_"],
+            },
+        )
+
+    def test_underscore_var_keyword(self) -> None:
+        """Preserve the keyword collector name and value type."""
+
+        def keyword_tool(**_kwargs: str) -> None:
+            pass
+
+        self.assertEqual(
+            _extract_input_schema(keyword_tool, include_var_keyword=True),
+            {
+                "type": "object",
+                "properties": {
+                    "_kwargs": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "default": {},
+                    },
+                },
+            },
+        )
+
+    def test_underscore_var_positional(self) -> None:
+        """Preserve the positional collector name and item type."""
+
+        def positional_tool(*_args: int) -> None:
+            pass
+
+        self.assertEqual(
+            _extract_input_schema(
+                positional_tool,
+                include_var_positional=True,
+            ),
+            {
+                "type": "object",
+                "properties": {
+                    "_args": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "default": [],
+                    },
+                },
+            },
+        )
+
+
+class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
+    """Keep tool parameter names that collide with BaseModel members."""
+
+    async def test_schema_keyword_binds_to_aliased_parameter(self) -> None:
+        """Call a required parameter using the generated schema key."""
+
+        def read_dump(
+            model_dump: Annotated[str, Field(alias="payload")],
+        ) -> str:
+            return model_dump
+
+        tool = FunctionTool(read_dump)
+        (key,) = tool.input_schema["properties"]
+        result = await tool.call(**{key: "abc"})
+        self.assertEqual(result.content[0].text, "abc")
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"model_dump": {"type": "string"}},
+                "required": ["model_dump"],
+            },
+        )
+
+    async def test_schema_keyword_binds_despite_extra_kwargs(self) -> None:
+        """An extra keyword collector must not swallow the supplied value."""
+
+        def capture(
+            json: Annotated[str, Field(alias="payload")] = "",
+            **kwargs: str,
+        ) -> str:
+            return json
+
+        tool = FunctionTool(capture)
+        (key,) = tool.input_schema["properties"]
+        result = await tool.call(**{key: "abc"})
+        self.assertEqual(result.content[0].text, "abc")
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"json": {"type": "string", "default": ""}},
+            },
+        )
+
+    def test_validation_aliases_and_constraints(self) -> None:
+        """Keep callable parameter names and annotated constraints."""
+
+        def inspect_dump(
+            model_dump: Annotated[str, Field(min_length=1)],
+            json: Annotated[str, Field(validation_alias="payload")],
+            schema: Annotated[
+                str,
+                Field(validation_alias=AliasChoices("spec", "legacy")),
+            ],
+            model_validate: Annotated[
+                str,
+                Field(validation_alias=AliasPath("nested", "value")),
+            ],
+        ) -> None:
+            pass
+
+        self.assertEqual(
+            FunctionTool(inspect_dump).input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "model_dump": {"type": "string", "minLength": 1},
+                    "json": {"type": "string"},
+                    "schema": {"type": "string"},
+                    "model_validate": {"type": "string"},
+                },
+                "required": [
+                    "model_dump",
+                    "json",
+                    "schema",
+                    "model_validate",
+                ],
+            },
+        )
+
+    async def test_model_dump_parameter(self) -> None:
+        """Preserve the original keyword without overwriting other fields."""
+
+        def read_dump(model_dump: str, argmodel_dump: int = 2) -> str:
+            """Repeat serialized text.
+
+            Args:
+                model_dump: The serialized text.
+                argmodel_dump: The number of repetitions.
+            """
+            return model_dump * argmodel_dump
+
+        tool = FunctionTool(read_dump)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "model_dump": {
+                        "type": "string",
+                        "description": "The serialized text.",
+                    },
+                    "argmodel_dump": {
+                        "type": "integer",
+                        "description": "The number of repetitions.",
+                        "default": 2,
+                    },
+                },
+                "required": ["model_dump"],
+            },
+        )
+        result = await tool.call(model_dump="ab", argmodel_dump=3)
+        self.assertEqual(
+            result.model_dump(),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "ababab",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "state": "running",
+                "is_last": True,
+                "metadata": {},
+                "id": AnyString(),
+            },
+        )
 
 
 class LazyAnnotationsTest(TestCase):

@@ -6,8 +6,6 @@ import json
 import os
 from typing import Any, List
 
-import numpy as np
-
 from ._cache_base import EmbeddingCacheBase
 from .._logging import logger
 from ..types import (
@@ -93,12 +91,13 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                     f"Path {path_file} exists but is not a file.",
                 )
 
-            if overwrite:
-                np.save(path_file, embeddings)
-                await self._maintain_cache_dir(path_file)
-        else:
-            np.save(path_file, embeddings)
-            await self._maintain_cache_dir(path_file)
+            if not overwrite:
+                return
+
+        import numpy as np
+
+        np.save(path_file, embeddings)
+        await self._maintain_cache_dir(path_file)
 
     async def retrieve(
         self,
@@ -117,7 +116,9 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         path_file = os.path.join(self.cache_dir, filename)
 
         if os.path.exists(path_file):
-            return np.load(os.path.join(self.cache_dir, filename)).tolist()
+            import numpy as np
+
+            return np.load(path_file).tolist()
         return None
 
     async def remove(self, identifier: JSONSerializableObject) -> None:
