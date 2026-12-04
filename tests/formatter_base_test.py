@@ -72,24 +72,19 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
         start = text.index(prefix) + len(prefix)
         return text[start : text.index(".</system-reminder>", start)]
 
-    def test_same_base64_yields_deterministic_path(self) -> None:
-        """Identical Base64 input must produce identical output and path."""
-        blocks = self._blocks(self._video_b64, "video/mp4")
-
-        first, _ = self._formatter.convert_tool_result_to_string(blocks)
-        second, _ = self._formatter.convert_tool_result_to_string(blocks)
-
-        self.assertEqual(first, second)
-        self.assertEqual(self._saved_path(first), self._saved_path(second))
-
-    def test_written_file_contains_decoded_bytes(self) -> None:
-        """The fallback file must contain the decoded payload."""
+    def test_repeated_calls_reuse_one_decoded_file(self) -> None:
+        """Repeated calls return identical results and one intact file."""
         blocks = self._blocks(self._binary_b64, "application/x-binary")
+        first = self._formatter.convert_tool_result_to_string(blocks)
+        for _ in range(4):
+            self.assertEqual(
+                self._formatter.convert_tool_result_to_string(blocks),
+                first,
+            )
 
-        text, _ = self._formatter.convert_tool_result_to_string(blocks)
-
-        with open(self._saved_path(text), "rb") as file:
-            self.assertEqual(file.read(), self._binary_bytes)
+        path = Path(self._saved_path(first[0]))
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), self._binary_bytes)
 
     def test_distinct_contents_yield_distinct_paths(self) -> None:
         """Different payloads must use different stable paths."""
@@ -125,16 +120,6 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
 
         _cleanup_unsupported_media_temp_files()
         self.assertFalse(os.path.exists(temp_dir))
-
-    def test_repeated_calls_leave_one_payload_file(self) -> None:
-        """Repeated formatting must reuse one fallback file."""
-        blocks = self._blocks(self._video_b64, "video/mp4")
-        text = ""
-        for _ in range(5):
-            text, _ = self._formatter.convert_tool_result_to_string(blocks)
-
-        temp_dir = os.path.dirname(self._saved_path(text))
-        self.assertEqual(len(os.listdir(temp_dir)), 1)
 
     def test_cache_hit_skips_redundant_base64_decode(self) -> None:
         """A cache hit must not decode the payload again."""
