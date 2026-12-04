@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from ..._logging import logger
 from ...message import DataBlock
 from ...rag import ApproxTokenChunker
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 
 if TYPE_CHECKING:
     from ..rag.blob_store import BlobStoreBase
@@ -507,15 +508,11 @@ class IndexWorker:
             document_id,
             "indexing",
         )
-        knowledge = await self._manager.get_knowledge(
+        knowledge = await _get_ready_knowledge(
+            self._manager,
             user_id,
             knowledge_base_id,
         )
-        # A custom manager may return a lazy handle. Resolve it before
-        # inspecting capabilities or deleting previously indexed chunks.
-        load = getattr(knowledge, "get_embedding_model", None)
-        if load is not None:
-            await load()
         if (
             any(isinstance(chunk.content, DataBlock) for chunk in chunks)
             and not knowledge.embedding_model.supports_multimodal

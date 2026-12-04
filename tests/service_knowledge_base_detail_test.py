@@ -225,7 +225,7 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
 
 
 class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
-    """Check direct model access and chat retrieval with stale credentials."""
+    """Check direct model access through the default manager."""
 
     manager_cls = CollectionPerKbManager
 
@@ -241,6 +241,12 @@ class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
                 knowledge.embedding_model,
                 EmbeddingModelBase,
             )
+
+
+class ChatKnowledgeAvailabilityTest(_KnowledgeBaseDetailTestBase):
+    """Check the knowledge bases advertised to the model."""
+
+    manager_cls = CollectionPerKbManager
 
     def test_chat_only_advertises_available_knowledge_bases(self) -> None:
         """Filter stale credentials before building the tool schema."""
@@ -317,6 +323,28 @@ class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
             removed = client.delete("/credential/cred-1")
             self.assertEqual(removed.status_code, 204)
             self.assertEqual(client.portal.call(search_tools), [])
+
+
+class _LazyManager(CollectionPerKbManager):
+    """Return lazy handles through the original manager signature."""
+
+    async def get_knowledge(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> KnowledgeBase:
+        """Leave model validation to the caller."""
+        return await super().get_knowledge(
+            user_id,
+            knowledge_base_id,
+            lazy=True,
+        )
+
+
+class LazyChatKnowledgeAvailabilityTest(ChatKnowledgeAvailabilityTest):
+    """Apply the same tool visibility checks to custom lazy handles."""
+
+    manager_cls = _LazyManager
 
 
 class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
