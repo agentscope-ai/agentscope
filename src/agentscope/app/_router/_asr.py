@@ -311,15 +311,19 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         return
     except ValidationError as error:
-        await _send_realtime_error(websocket, str(error))
+        # Invalid input from the client, not a server failure.
+        await _send_realtime_error(
+            websocket,
+            str(error),
+            close_code=status.WS_1008_POLICY_VIOLATION,
+        )
     except HTTPException as error:
+        # Client errors (4xx, e.g. unknown credential or model) are the
+        # caller's fault and must not read as an internal server error;
+        # only 5xx and unknown statuses keep WS_1011_INTERNAL_ERROR.
         close_code = (
             status.WS_1008_POLICY_VIOLATION
-            if error.status_code
-            in {
-                status.HTTP_401_UNAUTHORIZED,
-                status.HTTP_403_FORBIDDEN,
-            }
+            if 400 <= error.status_code < 500
             else status.WS_1011_INTERNAL_ERROR
         )
         await _send_realtime_error(
@@ -328,7 +332,12 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
             close_code=close_code,
         )
     except (json.JSONDecodeError, ValueError) as error:
-        await _send_realtime_error(websocket, str(error))
+        # Malformed frames from the client, not a server failure.
+        await _send_realtime_error(
+            websocket,
+            str(error),
+            close_code=status.WS_1008_POLICY_VIOLATION,
+        )
     except Exception as error:  # pylint: disable=broad-exception-caught
         await _send_realtime_error(websocket, str(error))
 

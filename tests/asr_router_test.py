@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, call, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from agentscope.app._router import asr_router
 from agentscope.app._service import get_asr_model
@@ -388,6 +389,53 @@ class ASRRouterTest(TestCase):
 
         self.assertEqual(event["type"], "error")
         self.assertIn("validation error", event["detail"])
+
+    def test_realtime_client_error_closes_with_1008(self) -> None:
+        """A client error (e.g. unknown credential) must close the
+        realtime socket with 1008, not 1011 internal error."""
+        calls = {"count": 0}
+
+        async def _factory(*_args: object, **_kwargs: object) -> object:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                # Token minting succeeds; model resolution on the
+                # WebSocket fails with a client error.
+                return object()
+            raise HTTPException(
+                status_code=404,
+                detail="Credential not found.",
+            )
+
+        with patch(
+            "agentscope.app._router._asr.get_asr_model",
+            new=_factory,
+        ):
+            token_response = self.client.post(
+                "/asr/realtime/token",
+                json={
+                    "credential_id": "credential-1",
+                    "model": "streaming-asr",
+                },
+            )
+            self.assertEqual(token_response.status_code, 200)
+            with self.client.websocket_connect(
+                f"/asr/realtime?token={token_response.json()['token']}",
+            ) as websocket:
+                websocket.send_json(
+                    {
+                        "type": "start",
+                        "credential_id": "credential-1",
+                        "model": "streaming-asr",
+                        "parameters": {"language_hints": ["en"]},
+                        "sample_rate": 48000,
+                    },
+                )
+                event = websocket.receive_json()
+                self.assertEqual(event["type"], "error")
+                self.assertEqual(event["detail"], "Credential not found.")
+                with self.assertRaises(WebSocketDisconnect) as ctx:
+                    websocket.receive_json()
+            self.assertEqual(ctx.exception.code, 1008)
 
     def test_rejects_invalid_parameters(self) -> None:
         """Reject non-object ASR parameters before model construction."""
