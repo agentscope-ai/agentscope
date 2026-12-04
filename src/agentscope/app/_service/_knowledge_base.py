@@ -30,6 +30,7 @@ from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
 )
+from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
 from ..storage import (
     ChunkerConfig,
     KnowledgeDocumentData,
@@ -914,7 +915,13 @@ class KnowledgeBaseService:
                 caller.
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        return await knowledge.search(queries=[query], top_k=top_k)
+        try:
+            return await knowledge.search(queries=[query], top_k=top_k)
+        except KnowledgeBaseNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -957,7 +964,8 @@ class KnowledgeBaseService:
             knowledge_base_id,
         )
         try:
-            return await self._manager.get_knowledge(
+            return await _get_lazy_knowledge(
+                self._manager,
                 record.user_id,
                 knowledge_base_id,
             )
