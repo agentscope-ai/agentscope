@@ -581,12 +581,17 @@ class BashCommandParser:
                     if index + 1 < len(args):
                         index += 1
             elif name.startswith("-"):
-                flags = name[1:]
-                if "e" in flags or "f" in flags:
-                    script_seen = True
-                # -ne '5p' / -ie 's/a/b/' keep the value in the next token.
-                if flags.endswith(("e", "f")) and index + 1 < len(args):
-                    index += 1
+                # Only short-flag clusters carry -e/-f script options.
+                # Long options such as --regexp-extended merely contain
+                # those letters as text; treating them as script options
+                # would mis-record the real script as an input file.
+                if not name.startswith("--"):
+                    flags = name[1:]
+                    if "e" in flags or "f" in flags:
+                        script_seen = True
+                    # -ne '5p' / -ie 's/a/b/' keep the value in next token.
+                    if flags.endswith(("e", "f")) and index + 1 < len(args):
+                        index += 1
             elif not script_seen:
                 script_seen = True
             else:

@@ -950,6 +950,11 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             "sed -e 's/a/b/' -e 's/c/d/' './decoy' '/tmp/outside'",
             "sed -ne'5p' './decoy' '/tmp/outside'",
             "sed -f script.sed './decoy' '/tmp/outside'",
+            # Long options containing 'e'/'f' as text must not be treated
+            # as script-supplying flags; the script stays at one position.
+            "sed --regexp-extended 's/a/b/' './decoy' '/tmp/outside'",
+            "sed --debug '1d' './decoy' '/tmp/outside'",
+            "sed --follow-symlinks 's/a/b/' './decoy' '/tmp/outside'",
         ):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.parser.extract_file_paths(cmd), expected)
