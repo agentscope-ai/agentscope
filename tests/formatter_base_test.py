@@ -3,6 +3,7 @@
 """Test cases for :class:`FormatterBase`."""
 
 import base64
+import errno
 import multiprocessing
 import os
 import shutil
@@ -305,6 +306,30 @@ assert saved_path() == parent
             )
             self.assertEqual(list(Path(root).iterdir()), [])
 
+    @unittest.skipIf(os.name == "nt", "Windows publishes with rename")
+    def test_unavailable_hard_links_reuse_completed_file(self) -> None:
+        """Unsupported or denied links must leave one reusable file."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        for code in (errno.ENOTSUP, errno.ENOSYS, errno.EPERM):
+            with self.subTest(errno=code):
+                _cleanup_unsupported_media_temp_files()
+                with patch.object(
+                    os,
+                    "link",
+                    side_effect=OSError(code, os.strerror(code)),
+                ) as link:
+                    result = self._formatter.convert_tool_result_to_string(
+                        blocks,
+                    )
+                    self.assertEqual(
+                        self._formatter.convert_tool_result_to_string(blocks),
+                        result,
+                    )
+                    link.assert_called_once()
+                path = Path(self._saved_path(result[0]))
+                self.assertEqual(path.read_bytes(), self._video_bytes)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_publish_failure_is_propagated_without_invalid_path(self) -> None:
         """A failed atomic write must not return a missing target path."""
         blocks = self._blocks(self._video_b64, "video/mp4")
@@ -319,7 +344,7 @@ assert saved_path() == parent
                 patch.object(
                     formatter_base.os,
                     "rename" if os.name == "nt" else "link",
-                    side_effect=OSError("publish failed"),
+                    side_effect=OSError(errno.EACCES, "publish failed"),
                 ),
             ):
                 with self.assertRaisesRegex(OSError, "publish failed"):

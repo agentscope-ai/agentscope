@@ -88,6 +88,9 @@ def _publish_media_file(staging_path: str, target: str) -> str:
         # The closed, uniquely named file is already safe to return.
         return staging_path
     except OSError as exc:
+        # Linux link(2) can report EPERM on filesystems without hard links.
+        if os.name != "nt" and exc.errno == errno.EPERM:
+            return staging_path
         if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
             return staging_path
         raise
