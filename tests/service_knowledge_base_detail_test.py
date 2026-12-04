@@ -53,6 +53,9 @@ from agentscope.app.storage import (
     KnowledgeBaseRecord,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
+    SessionConfig,
+    SessionKnowledgeConfig,
+    SessionRecord,
 )
 from agentscope.credential import OpenAICredential
 from agentscope.embedding import EmbeddingModelBase
@@ -239,26 +242,36 @@ class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
                 EmbeddingModelBase,
             )
 
-    def test_chat_distinguishes_unavailable_from_no_hits(self) -> None:
-        """Skip stale models only when another selected KB can search."""
+    def test_chat_only_advertises_available_knowledge_bases(self) -> None:
+        """Filter stale credentials before building the tool schema."""
+        state = self._app.state
 
-        async def make_tool() -> ToolBase:
-            manager = self._app.state.knowledge_base_manager
-            stale = await manager.get_knowledge(
-                "user-1",
-                self._kb_id,
-                lazy=True,
+        async def search_tools() -> list[ToolBase]:
+            session = SessionRecord(
+                user_id="user-1",
+                agent_id="agent",
+                config=SessionConfig(
+                    workspace_id="workspace",
+                    knowledge_config=SessionKnowledgeConfig(
+                        knowledge_base_ids=[self._kb_id, healthy.id],
+                    ),
+                ),
             )
-            healthy = AsyncMock(spec=KnowledgeBase)
-            healthy.name = "healthy"
-            healthy.description = ""
-            healthy.search.return_value = []
-            tools = await RAGMiddleware([stale, healthy]).list_tools()
-            return tools[0]
+            service = state.realtime_service
+            middlewares = await service._build_delegation_middlewares(
+                user_id="user-1",
+                agent_id="agent",
+                session_id=session.id,
+                session=session,
+                workspace=object(),
+            )
+            for middleware in middlewares:
+                if isinstance(middleware, RAGMiddleware):
+                    return await middleware.list_tools()
+            return []
 
         headers = {"X-User-ID": "user-1"}
         with TestClient(self._app, headers=headers) as client:
-            tool = client.portal.call(make_tool)
             updated = client.patch(
                 "/credential/cred-1",
                 json={
@@ -275,16 +288,35 @@ class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
                 json={"query": "query"},
             )
             self.assertEqual(search.status_code, 400)
-            result = client.portal.call(tool.call, "query")
+            healthy = client.portal.call(
+                state.knowledge_base_manager.create_knowledge_base,
+                "user-1",
+                "healthy",
+                "Current documents",
+                EmbeddingModelConfig(
+                    type="dashscope_credential",
+                    credential_id="cred-1",
+                    model="text-embedding-v3",
+                    dimensions=1024,
+                ),
+            )
+            tools = client.portal.call(search_tools)
+            self.assertEqual(len(tools), 1)
+            tool = tools[0]
+            schema = tool.input_schema["properties"]["knowledge_bases"]
+            array = next(v for v in schema["anyOf"] if v["type"] == "array")
+            self.assertEqual(array["items"]["enum"], ["healthy"])
+            self.assertIn("**healthy**", tool.description)
+            self.assertNotIn("**kb**", tool.description)
+            with patch.object(KnowledgeBase, "search", return_value=[]):
+                result = client.portal.call(tool.call, "query")
             self.assertEqual(
                 (result.state, result.content[0].text),
                 (ToolResultState.SUCCESS, "No relevant content found."),
             )
             removed = client.delete("/credential/cred-1")
             self.assertEqual(removed.status_code, 204)
-            result = client.portal.call(tool.call, "query", ["kb"])
-            self.assertEqual(result.state, ToolResultState.ERROR)
-            self.assertIn("No selected knowledge base", result.content[0].text)
+            self.assertEqual(client.portal.call(search_tools), [])
 
 
 class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
