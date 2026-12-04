@@ -106,6 +106,26 @@ class AGUIProtocolStreamTest(IsolatedAsyncioTestCase):
         self.assertEqual(data["runId"], "reply_1")
         self.assertNotIn("session_id", data)
 
+    async def test_truncated_reply_ends_with_length_error(self) -> None:
+        """Expose truncation to AG-UI clients."""
+        event = ReplyEndEvent(
+            session_id="sess_1",
+            reply_id="reply_1",
+            finished_reason=ReplyFinishedReason.LENGTH,
+        )
+        body = await _collect_stream(
+            self.mw,
+            [f"data: {event.model_dump_json()}\n\n"],
+        )
+        self.assertEqual(
+            json.loads(body.removeprefix("data: ")),
+            {
+                "type": "RUN_ERROR",
+                "code": "length",
+                "message": "The reply reached the model's output limit",
+            },
+        )
+
     async def test_sse_heartbeat_is_passed_through(self) -> None:
         """Test SSE heartbeat frames are not modified."""
         self.assertEqual(

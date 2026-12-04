@@ -14,10 +14,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from utils import AnyString
 
-from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock
+from agentscope.agent import Agent
+from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock, UserMsg
 from agentscope.model import XAIChatModel
 from agentscope.credential import XAICredential
-from agentscope.tool import ToolChoice
+from agentscope.permission import PermissionBehavior, PermissionDecision
+from agentscope.tool import FunctionTool, ToolChoice, Toolkit
 
 A = AnyString()
 
@@ -103,9 +105,6 @@ def _build_xai_sdk_stub() -> None:
     sys.modules["xai_sdk.chat.chat_pb2"] = chat_pb2
 
 
-_build_xai_sdk_stub()
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -128,6 +127,7 @@ def _mock_completion(
 ) -> MagicMock:
     """Build a mock xAI non-streaming response."""
     resp = MagicMock()
+    resp.finish_reason = "REASON_TOOL_CALLS" if tool_calls else "REASON_STOP"
     resp.id = response_id
     resp.content = text
     resp.reasoning_content = reasoning
@@ -398,6 +398,119 @@ class TestXAINonStream(IsolatedAsyncioTestCase):
 
 class TestXAIStream(IsolatedAsyncioTestCase):
     """Tests for XAIChatModel in streaming mode."""
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_tool_continuation_requires_success(
+        self,
+        client: MagicMock,
+    ) -> None:
+        """Failed continuations retain the prefix and never dispatch tools."""
+        inputs = []
+
+        def record(value: str) -> str:
+            """Record a value."""
+            inputs.append(value)
+            return value
+
+        tool = FunctionTool(
+            record,
+            permission=PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message="Test tool",
+            ),
+        )
+        self.model.max_continuations = 2
+        client.return_value.close = AsyncMock()
+        create = client.return_value.chat.create
+        first = _mock_completion(text="prefix")
+        first.finish_reason = "REASON_MAX_LEN"
+        for stream in (False, True):
+            self.model.stream = stream
+            for reason in (
+                "REASON_TIME_LIMIT",
+                "REASON_MAX_CONTEXT",
+                "REASON_MAX_LEN",
+                "REASON_INVALID",
+                "FUTURE_REASON",
+                None,
+                "REASON_TOOL_CALLS",
+            ):
+                with self.subTest(stream=stream, reason=reason):
+                    inputs.clear()
+                    create.reset_mock()
+                    success = reason == "REASON_TOOL_CALLS"
+                    args = '{"value":"Paris"}' if success else '{"value":"Par'
+                    second = _mock_completion(
+                        tool_calls=[
+                            {"id": "t", "name": "record", "arguments": args},
+                        ],
+                    )
+                    second.finish_reason = reason
+                    create.side_effect = [
+                        _MockChatStream(
+                            sample_response=r,
+                            stream_items=[(r, _MockStreamChunk(r.content))],
+                        )
+                        for r in (first, second, _mock_completion(text="done"))
+                    ]
+                    agent = Agent(
+                        name="writer",
+                        system_prompt="Write.",
+                        model=self.model,
+                        toolkit=Toolkit(tools=[tool]),
+                    )
+                    reply = await agent.reply(UserMsg("user", "Go."))
+                    self.assertEqual(
+                        (create.call_count, inputs, reply.finished_reason),
+                        (3, ["Paris"], "completed")
+                        if success
+                        else (2, [], "length"),
+                    )
+                    if not success:
+                        self.assertEqual(
+                            (
+                                reply.get_text_content(),
+                                reply.get_content_blocks("tool_call"),
+                            ),
+                            ("prefix", []),
+                        )
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_terminal_reason_without_usage(
+        self,
+        client: MagicMock,
+    ) -> None:
+        """Require a valid terminal reason even without token counts."""
+        response = _mock_completion()
+        client.return_value.close = AsyncMock()
+        client.return_value.chat.create.return_value = _MockChatStream(
+            sample_response=response,
+            stream_items=[(response, _MockStreamChunk())],
+        )
+        for reason in ("REASON_MAX_LEN", "REASON_MAX_CONTEXT"):
+            response.finish_reason = reason
+            self.model.stream = False
+            complete = await self.model([])
+            self.model.stream = True
+            stream = await self.model([])
+            reasons = [c.finished_reason async for c in stream]
+            self.assertEqual(
+                (complete.finished_reason, reasons),
+                ("length", ["length"]),
+            )
+
+        for reason, error in (
+            ("REASON_TIME_LIMIT", TimeoutError),
+            ("REASON_INVALID", EOFError),
+        ):
+            response.finish_reason = reason
+            self.model.stream = False
+            with self.assertRaises(error):
+                await self.model([])
+            self.model.stream = True
+            with self.assertRaises(error):
+                async for _ in await self.model([]):
+                    pass
 
     def setUp(self) -> None:
         self.model = _make_model(stream=True)
@@ -707,7 +820,10 @@ def _extend_xai_stub_for_tools() -> None:
     xai_chat.tool = _tool_stub
 
 
-_extend_xai_stub_for_tools()
+def setUpModule() -> None:
+    """Let formatter tests register their comparable SDK stub first."""
+    _build_xai_sdk_stub()
+    _extend_xai_stub_for_tools()
 
 
 class TestXAIFormatTools(unittest.TestCase):

@@ -165,6 +165,8 @@ class TextBlockStartEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the text block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Whether this block resumes the preceding text verbatim."""
 
 
 class TextBlockDeltaEvent(EventBase):
