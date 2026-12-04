@@ -9,6 +9,8 @@ import shutil
 import tempfile
 from abc import abstractmethod
 from fnmatch import fnmatchcase
+from multiprocessing import parent_process
+from multiprocessing.util import Finalize
 from threading import Lock
 from typing import Any, AsyncGenerator, Awaitable, Callable, List
 from urllib.parse import urlsplit
@@ -43,11 +45,18 @@ def _reset_media_cache_after_fork() -> None:
 def _get_unsupported_media_temp_dir() -> str:
     """Return the process-owned directory for unsupported media files."""
     global _UNSUPPORTED_MEDIA_TEMP_DIR
-    if _UNSUPPORTED_MEDIA_TEMP_DIR is None:
-        temp_dir = tempfile.mkdtemp(prefix="agentscope-unsupported-media-")
-        os.chmod(temp_dir, 0o700)
-        _UNSUPPORTED_MEDIA_TEMP_DIR = temp_dir
-    return _UNSUPPORTED_MEDIA_TEMP_DIR
+    current = _UNSUPPORTED_MEDIA_TEMP_DIR
+    if current is not None and os.path.isdir(current):
+        return current
+
+    temp_dir = tempfile.mkdtemp(prefix="agentscope-unsupported-media-")
+    os.chmod(temp_dir, 0o700)
+    if current is None and parent_process() is not None:
+        # Fork workers may exit via os._exit(), bypassing atexit.
+        Finalize(None, _cleanup_unsupported_media_temp_files, exitpriority=-1)
+    _MEDIA_DIGESTS.clear()
+    _UNSUPPORTED_MEDIA_TEMP_DIR = temp_dir
+    return temp_dir
 
 
 def _cleanup_unsupported_media_temp_files() -> None:

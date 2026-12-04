@@ -3,7 +3,9 @@
 """Test cases for :class:`FormatterBase`."""
 
 import base64
+import multiprocessing
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -159,6 +161,56 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
             self.assertEqual(replay, result)
             self.assertEqual(path.read_bytes(), self._video_bytes)
             path.unlink()
+
+    def test_missing_directory_is_recreated(self) -> None:
+        """Recover after directory removal for cached and new content."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        text, _ = self._formatter.convert_tool_result_to_string(blocks)
+        path = Path(self._saved_path(text))
+        for data in (self._video_bytes, self._binary_bytes):
+            shutil.rmtree(path.parent)
+            encoded = base64.b64encode(data).decode("ascii")
+            blocks = self._blocks(encoded, "video/mp4")
+            result = self._formatter.convert_tool_result_to_string(blocks)
+            path = Path(self._saved_path(result[0]))
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(
+                self._formatter.convert_tool_result_to_string(blocks),
+                result,
+            )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Requires fork")
+    def test_multiprocessing_worker_cleans_its_directory(self) -> None:
+        """A returning fork worker must clean only its own cache."""
+        blocks = self._blocks(self._video_b64, "video/mp4")
+        text, _ = self._formatter.convert_tool_result_to_string(blocks)
+        parent = Path(self._saved_path(text))
+        ctx = multiprocessing.get_context("fork")
+        reader, writer = ctx.Pipe(duplex=False)
+
+        def export() -> None:
+            result, _ = self._formatter.convert_tool_result_to_string(blocks)
+            child = Path(self._saved_path(result))
+            writer.send((child, child.read_bytes()))
+
+        with reader, writer, tempfile.TemporaryDirectory() as root:
+            with patch.object(tempfile, "tempdir", root):
+                worker = ctx.Process(target=export)
+                worker.start()
+            try:
+                self.assertTrue(reader.poll(20))
+                child, data = reader.recv()
+                worker.join(timeout=20)
+                self.assertEqual(worker.exitcode, 0)
+                self.assertEqual(data, self._video_bytes)
+                self.assertNotEqual(child.parent, parent.parent)
+                self.assertFalse(child.parent.exists())
+                self.assertEqual(parent.read_bytes(), self._video_bytes)
+            finally:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+                worker.close()
 
     def test_concurrent_first_use_shares_one_directory(self) -> None:
         """Concurrent first calls must leave only one directory to clean."""
