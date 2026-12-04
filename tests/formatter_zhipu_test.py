@@ -8,6 +8,8 @@ from agentscope.formatter import (
 )
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
+    DataBlock,
     SystemMsg,
     TextBlock,
     ThinkingBlock,
@@ -90,3 +92,29 @@ class TestZhipuFormatter(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_data_block_is_awaited_not_leaked_as_coroutine(self) -> None:
+        """A data block is awaited, not appended as a bare coroutine.
+
+        ``_format_openai_data_block`` is ``async``. A missing ``await`` used
+        to append the coroutine object to the message content, which only
+        raised ``RuntimeWarning: never awaited`` later and corrupted the
+        payload sent to the GLM API.
+        """
+        formatted = await ZhipuMultiAgentFormatter().format(
+            [
+                UserMsg(
+                    name="Alice",
+                    content=[
+                        DataBlock(
+                            source=Base64Source(
+                                data="iVBORw0KGgo=",
+                                media_type="image/png",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        self.assertNotIn("coroutine", repr(formatted).lower())
