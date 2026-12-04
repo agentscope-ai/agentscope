@@ -56,11 +56,19 @@ export function useKnowledgeBases(selectedId?: string) {
 				if (!view || view.reindex_id !== pendingBatch || !view.reindex_pending) {
 					setKnowledgeBases((current) =>
 						current.flatMap((kb) => {
-							if (kb.id !== selectedId || kb.reindex_id !== pendingBatch || !kb.reindex_pending) {
+							if (
+								kb.id !== selectedId ||
+								kb.reindex_id !== pendingBatch ||
+								!kb.reindex_pending
+							) {
 								return [kb];
 							}
 							if (!view) return [];
-							return [view.reindex_id === pendingBatch ? { ...kb, reindex_pending: false } : view];
+							return [
+								view.reindex_id === pendingBatch
+									? { ...kb, reindex_pending: false }
+									: view,
+							];
 						}),
 					);
 					return;

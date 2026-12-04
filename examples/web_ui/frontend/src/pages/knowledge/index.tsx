@@ -373,7 +373,11 @@ export const KnowledgePage = () => {
 			</Sidebar>
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
 				<DetailPanel
-					key={JSON.stringify([selectedKb?.id, selectedKb?.reindex_id, selectedKb?.reindex_pending])}
+					key={JSON.stringify([
+						selectedKb?.id,
+						selectedKb?.reindex_id,
+						selectedKb?.reindex_pending,
+					])}
 					knowledgeBase={selectedKb}
 					onTest={() => setTestOpen(true)}
 					onEdit={selectedKb ? () => setEditTarget(selectedKb) : undefined}
