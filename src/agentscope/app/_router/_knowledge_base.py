@@ -461,13 +461,14 @@ async def retry_knowledge_document(
     user_id: str = Depends(get_current_user_id),
     service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
 ) -> KnowledgeDocumentView:
-    """Request manual retry; non-error documents are returned unchanged.
+    """Request a manual retry. Non-error documents are returned unchanged.
 
-    Requires EDIT permission on the knowledge base. Returns 404 for hidden or
-    missing resources, 409 for a missing source or any remaining lease
-    (including expired or incomplete leases on failed documents), and 503 when
-    a custom storage backend does not implement atomic retry. A 202 response
-    describes current state, not indexing completion.
+    Requires EDIT permission on the knowledge base. A failed document can be
+    retried if it has no lease or if its lease has a holder and an expired
+    deadline. A missing source, an active lease, or a lease with only a
+    holder or only a deadline returns 409. Hidden or missing resources
+    return 404. A custom storage backend without atomic retry returns 503.
+    A 202 response reports the current document state.
     """
     return KnowledgeDocumentView.from_record(
         await service.retry_document(
