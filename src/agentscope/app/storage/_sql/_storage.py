@@ -2371,7 +2371,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         reindex_id: str | None = None,
         requires_configured_chunker: bool = False,
     ) -> bool:
-        """Reset an unchanged, unleased error row with a conditional write."""
+        """Reset an unchanged error row with a free or expired lease."""
         from sqlalchemy import update
 
         async with self._session() as sess:
@@ -2383,15 +2383,12 @@ class AsyncSQLAlchemyStorage(StorageBase):
             ):
                 return False
             record = _to_record(row, KnowledgeDocumentRecord)
-            if (
-                record.status != "error"
-                or record.processing_node is not None
-                or record.lease_expires_at is not None
-            ):
+            now = _utcnow()
+            if not record.can_start_retry(now.replace(tzinfo=timezone.utc)):
                 return False
             previous_updated_at = row.updated_at
             record.start_retry(
-                _utcnow(),
+                now,
                 reindex_id,
                 requires_configured_chunker,
             )

@@ -2685,17 +2685,16 @@ class RedisStorage(StorageBase):
                         await pipe.unwatch()
                         return False
                     record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    now = datetime.now().astimezone()
                     if (
                         record.user_id != user_id
                         or record.knowledge_base_id != knowledge_base_id
-                        or record.status != "error"
-                        or record.processing_node is not None
-                        or record.lease_expires_at is not None
+                        or not record.can_start_retry(now)
                     ):
                         await pipe.unwatch()
                         return False
                     record.start_retry(
-                        datetime.now(),
+                        now.replace(tzinfo=None),
                         reindex_id,
                         requires_configured_chunker,
                     )

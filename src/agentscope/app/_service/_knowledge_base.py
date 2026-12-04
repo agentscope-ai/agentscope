@@ -844,7 +844,7 @@ class KnowledgeBaseService:
         knowledge_base_id: str,
         document_id: str,
     ) -> KnowledgeDocumentRecord:
-        """Retry an unleased failed document without replacing its source.
+        """Retry a failed document with a free or expired lease.
 
         EDIT is required even for idempotent calls. Pending, processing and
         ready records are returned without dispatch. A held or partial lease
@@ -870,14 +870,6 @@ class KnowledgeBaseService:
                 )
             if record.status != "error":
                 return record
-            if (
-                record.processing_node is not None
-                or record.lease_expires_at is not None
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Document lease is held.",
-                )
             if not await self._blob_store.exists(record.data.blob_uri):
                 raise HTTPException(
                     status_code=409,
@@ -950,9 +942,15 @@ class KnowledgeBaseService:
                     detail="Document not found.",
                 )
             if not changed and current.status == "error":
+                held = (
+                    current.processing_node is not None
+                    or current.lease_expires_at is not None
+                )
                 raise HTTPException(
                     status_code=409,
-                    detail="Document changed; retry again.",
+                    detail="Document lease is held."
+                    if held
+                    else "Document changed; retry again.",
                 )
             return current
 

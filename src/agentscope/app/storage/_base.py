@@ -1479,10 +1479,12 @@ class StorageBase(ABC):
         reindex_id: str | None = None,
         requires_configured_chunker: bool = False,
     ) -> bool:
-        """Atomically move an unleased error document back to pending.
+        """Atomically move a failed document with a free or expired lease
+        back to pending.
 
-        Match owner, KB, id, status='error', processing_node=None and
-        lease_expires_at=None. Clear the error and reset the chunk count for
+        Match the owner, KB, id, error status, holder and deadline. Both
+        lease fields must be absent or both present with an expired deadline.
+        Clear the lease and error, and reset the chunk count for
         ordinary retries. Rebuilds retain the last published count. Keep
         the document identity, upload metadata and blob_uri. Return True only
         for the caller that performs the transition; return False for missing,

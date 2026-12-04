@@ -84,6 +84,10 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
         """Two retry requests must not both transition or change identity."""
         for storage in self.stores:
             with self.subTest(storage=type(storage).__name__):
+                self.doc.data.requires_configured_chunker = True
+                self.doc.processing_node = "old-worker"
+                self.doc.lease_expires_at = datetime.now() - timedelta(days=1)
+                await storage.upsert_knowledge_document("owner", self.doc)
                 before = await storage.get_knowledge_document(
                     "owner",
                     "kb",
@@ -106,6 +110,7 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
                 expected.retry_started_at = doc.updated_at
                 expected.updated_at = doc.updated_at
                 expected.status = "pending"
+                expected.processing_node = expected.lease_expires_at = None
                 expected.data.error = None
                 expected.data.chunk_count = 0
                 self.assertEqual(doc, expected)
@@ -242,15 +247,16 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
                         ),
                     )
 
-    async def test_only_unleased_error_is_eligible(self) -> None:
-        """Retry never steals even an expired or partial lease."""
+    async def test_retry_rejects_non_errors_and_active_or_partial_leases(
+        self,
+    ) -> None:
+        """Retry leaves non-errors and active or incomplete leases intact."""
         for storage in self.stores:
             for state, holder, deadline in (
                 ("pending", None, None),
                 ("ready", None, None),
                 ("parsing", None, None),
-                ("error", "worker", datetime.now() + timedelta(minutes=1)),
-                ("error", "worker", datetime.now() - timedelta(minutes=1)),
+                ("error", "worker", datetime.now() + timedelta(days=1)),
                 ("error", "worker", None),
                 ("error", None, datetime.now()),
             ):

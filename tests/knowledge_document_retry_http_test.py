@@ -5,6 +5,8 @@
 import io
 import asyncio
 from datetime import datetime, timedelta
+from functools import wraps
+from typing import Any
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import fakeredis.aioredis
@@ -229,6 +231,80 @@ class DocumentRetryHTTPTest(RetryDatabaseTestCase):
             "doc",
         )
         self.assertEqual(stored, self.doc)
+
+    async def test_retry_after_worker_loses_error_write_ack(self) -> None:
+        """An expired lease on a committed error allows one new dispatch."""
+        self.doc.status = "pending"
+        await self.storage.upsert_knowledge_document("owner", self.doc)
+        worker = IndexWorker(
+            self.storage,
+            self.blobs,
+            self.service._manager,
+            [TextParser()],
+            "worker",
+            message_bus=self.bus,
+        )
+        committed = asyncio.Event()
+        update = self.storage.update_knowledge_document_status
+
+        @wraps(update)
+        async def delay_ack(*args: Any, **kwargs: Any) -> None:
+            await update(*args, **kwargs)
+            committed.set()
+            await asyncio.Future()
+
+        with (
+            patch.object(worker, "_run_pipeline", side_effect=ValueError()),
+            patch.object(
+                self.storage,
+                "update_knowledge_document_status",
+                delay_ack,
+            ),
+        ):
+            task = asyncio.create_task(worker.process("owner", "kb", "doc"))
+            try:
+                await asyncio.wait_for(committed.wait(), timeout=2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        url = "/knowledge_bases/kb/documents/doc/retry"
+        self.assertEqual((await self.client.post(url)).status_code, 409)
+        row = await self.storage.get_knowledge_document("owner", "kb", "doc")
+        self.assertEqual(row.status, "error")
+        after_expiry = row.lease_expires_at + timedelta(seconds=1)
+        with (
+            patch(
+                "agentscope.app.storage._sql._storage._utcnow",
+                return_value=after_expiry,
+            ),
+            patch("agentscope.app._service._index_sweeper.datetime") as clock,
+        ):
+            clock.now.return_value = after_expiry
+            await IndexSweeper(self.storage, self.bus)._sweep_once()
+            responses = await asyncio.gather(
+                self.client.post(url),
+                self.client.post(url),
+            )
+        self.assertEqual(
+            [(r.status_code, r.json()["status"]) for r in responses],
+            [(202, "pending"), (202, "pending")],
+        )
+        await self._assert_pending()
+        jobs = await self.bus.queue_drain(
+            MessageBusKeys.index_tasks_queue(),
+            max_count=10,
+        )
+        self.assertEqual(
+            [payload for _, payload in jobs],
+            [
+                {
+                    "user_id": "owner",
+                    "knowledge_base_id": "kb",
+                    "document_id": "doc",
+                },
+            ],
+        )
 
     async def test_missing_document_and_ready_are_not_reindexed(self) -> None:
         """Missing ids stay missing and ready records are idempotent reads."""

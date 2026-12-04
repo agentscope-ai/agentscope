@@ -184,6 +184,17 @@ class KnowledgeDocumentRecord(_RecordBase):
     """The mutable document payload (filename, size, blob_uri, error,
     chunk_count)."""
 
+    def can_start_retry(self, now: datetime) -> bool:
+        """Check the decoded lease using the backend's timezone-aware clock."""
+        if self.status != "error":
+            return False
+        deadline = self.lease_expires_at
+        if deadline is None:
+            return self.processing_node is None
+        if deadline.tzinfo is None:
+            now = now.replace(tzinfo=None)
+        return self.processing_node is not None and deadline <= now
+
     def start_retry(
         self,
         now: datetime,
@@ -192,6 +203,8 @@ class KnowledgeDocumentRecord(_RecordBase):
     ) -> None:
         """Start a pending pass and retain the last count during a rebuild."""
         self.status = "pending"
+        self.processing_node = None
+        self.lease_expires_at = None
         self.data.error = None
         self.data.reindex_id = reindex_id or self.data.reindex_id
         if requires_configured_chunker:
