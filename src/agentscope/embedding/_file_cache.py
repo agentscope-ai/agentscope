@@ -184,6 +184,9 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                 entries: evicting oldest-first would still not make it fit.
                 The independent file-count limit is still enforced.
         """
+        if self.max_file_number is None and self.max_cache_size is None:
+            return
+
         rejected_oversized = False
         if new_file and self.max_cache_size is not None:
             new_size_mb = os.path.getsize(new_file) / (1024.0 * 1024.0)

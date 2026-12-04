@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
 
 from agentscope.embedding import FileEmbeddingCache
 
@@ -66,6 +67,19 @@ def _vectors(count: int) -> list:
 
 class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
     """The size limit must never cost more entries than it stores."""
+
+    async def test_unlimited_writes_skip_directory_scan(self) -> None:
+        """Storing or replacing a vector needs no scan without limits."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            with patch("os.scandir", wraps=os.scandir) as scan:
+                await cache.store([[1.0]], "first")
+                await cache.store([[2.0]], "second")
+                await cache.store([[3.0]], "first", overwrite=True)
+
+            self.assertEqual(await cache.retrieve("first"), [[3.0]])
+            self.assertEqual(await cache.retrieve("second"), [[2.0]])
+            scan.assert_not_called()
 
     def test_negative_limits_are_rejected(self) -> None:
         """Invalid budgets fail before the cache directory is accessed."""
