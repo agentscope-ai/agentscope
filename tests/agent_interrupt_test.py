@@ -28,11 +28,16 @@ from agentscope.event import (
     ToolResultStartEvent,
     UserInterruptEvent,
 )
+from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import (
+    AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
+from agentscope.state import AgentState
 from agentscope.model import ChatResponse
 from agentscope.middleware import MiddlewareBase
 from agentscope.permission import (
@@ -1251,3 +1256,78 @@ class AgentInterruptEventTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+
+class InterruptReplyTruncatedInputTest(IsolatedAsyncioTestCase):
+    """``interrupt_reply`` normalizes truncated tool-call inputs (#2469).
+
+    A model stream cut off mid-arguments persists the truncated JSON
+    string in the reply message. The next turn replays it verbatim as
+    the call's ``arguments``, which providers reject as invalid JSON.
+    Closing the reply must repair the stored input so the history stays
+    replayable.
+    """
+
+    @staticmethod
+    def _state_with_call(tool_input: str) -> AgentState:
+        state = AgentState()
+        state.reply_id = "reply-1"
+        state.context = [
+            AssistantMsg(
+                id="reply-1",
+                name="agent",
+                content=[
+                    ToolCallBlock(
+                        id="call-1",
+                        name="search",
+                        input=tool_input,
+                    ),
+                ],
+            ),
+        ]
+        return state
+
+    def test_truncated_input_normalized_to_empty_object(self) -> None:
+        """A truncated input is replaced with ``{}`` on interrupt."""
+        state = self._state_with_call('{"city": "BJ"')
+        list(Agent.interrupt_reply(state, "agent"))
+
+        persisted = state.context[0].content[0]
+        self.assertIsInstance(persisted, ToolCallBlock)
+        self.assertEqual(persisted.input, "{}")
+        self.assertEqual(json.loads(persisted.input), {})
+
+        results = [
+            block
+            for block in state.context[0].content
+            if isinstance(block, ToolResultBlock)
+        ]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].state, ToolResultState.INTERRUPTED)
+
+    def test_valid_input_left_untouched(self) -> None:
+        """A complete input survives the interrupt unchanged."""
+        state = self._state_with_call('{"city": "BJ"}')
+        list(Agent.interrupt_reply(state, "agent"))
+
+        persisted = state.context[0].content[0]
+        self.assertIsInstance(persisted, ToolCallBlock)
+        self.assertEqual(persisted.input, '{"city": "BJ"}')
+
+    def test_empty_input_normalized_to_empty_object(self) -> None:
+        """No streamed arguments at all also normalizes to ``{}``."""
+        state = self._state_with_call("")
+        list(Agent.interrupt_reply(state, "agent"))
+
+        persisted = state.context[0].content[0]
+        self.assertIsInstance(persisted, ToolCallBlock)
+        self.assertEqual(persisted.input, "{}")
+
+    async def test_next_round_replay_carries_valid_json(self) -> None:
+        """The repaired history formats into valid ``arguments``."""
+        state = self._state_with_call('{"city": "BJ"')
+        list(Agent.interrupt_reply(state, "agent"))
+
+        formatted = await OpenAIChatFormatter().format(state.context)
+        arguments = formatted[0]["tool_calls"][0]["function"]["arguments"]
+        self.assertEqual(json.loads(arguments), {})
