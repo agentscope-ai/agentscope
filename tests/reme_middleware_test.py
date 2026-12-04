@@ -561,13 +561,12 @@ class TestConstructorValidation(IsolatedAsyncioTestCase):
 
     async def test_default_llm_omits_thinking_request_parameters(self) -> None:
         """The environment-backed OpenAI path leaves thinking unspecified."""
-        with mock.patch.dict(
+        with mock.patch(
             "os.environ",
             {
                 "LLM_API_KEY": "test",
                 "LLM_BASE_URL": "https://example.test/compatible-mode/v1",
             },
-            clear=True,
         ):
             config = _build_reme_app_config(workspace_dir="memory")
 
@@ -655,13 +654,12 @@ class TestAppLifecycle(IsolatedAsyncioTestCase):
 
         with (
             TemporaryDirectory() as workspace,
-            mock.patch.dict(
+            mock.patch(
                 "os.environ",
                 {
                     "LLM_API_KEY": "test",
                     "LLM_BASE_URL": "https://example.invalid/v1",
                 },
-                clear=True,
             ),
             mock.patch.object(
                 socket.socket,

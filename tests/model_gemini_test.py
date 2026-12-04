@@ -555,7 +555,7 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                         timeout=12345,
                     )
                     before = request_options.model_dump(exclude_none=True)
-                    with patch.dict(os.environ, env, clear=True):
+                    with patch.object(os, "environ", env.copy()):
                         model = GeminiChatModel(
                             credential=GeminiCredential(api_key="test"),
                             model="gemini-4-hydrogen"
@@ -3027,6 +3027,7 @@ class TestGeminiSchemaUtils(unittest.TestCase):
             ("default", data),
             ("const", data),
             ("enum", [{"$ref": "#/$defs/Value"}]),
+            ("example", {"nested": data, "$ref": "#/$defs/Value"}),
             ("examples", [{"nested": data}]),
         ):
             for with_ref in (False, True):
@@ -3049,6 +3050,36 @@ class TestGeminiSchemaUtils(unittest.TestCase):
                             },
                         },
                     )
+
+    def test_flatten_treats_example_as_annotation(self) -> None:
+        """An example sibling merges with the target instead of allOf."""
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {
+                        "Value": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                    "properties": {
+                        "value": {
+                            "$ref": "#/$defs/Value",
+                            "example": {"$ref": "#/$defs/Value"},
+                        },
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "value": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "example": {"$ref": "#/$defs/Value"},
+                    },
+                },
+            },
+        )
 
     def test_flatten_legacy_definitions_ref(self) -> None:
         """Legacy 'definitions' keyword is resolved like '$defs'."""

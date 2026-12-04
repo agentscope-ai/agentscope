@@ -55,14 +55,24 @@ class DeepSeekChatModel(ChatModelBase):
             ),
         )
 
-        reasoning_effort: Literal["high", "max"] | None = Field(
+        reasoning_effort: (
+            Literal[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ]
+            | None
+        ) = Field(
             default=None,
             title="Reasoning Effort",
             description=(
                 "Controls the depth of reasoning in thinking mode. "
-                "Supported values: high (default), max. "
-                "For compatibility, low/medium map to high, "
-                "xhigh maps to max."
+                "Supported values: none, low, high, max (with compatibility "
+                "aliases minimal, medium, xhigh passed through to the API)."
             ),
         )
 

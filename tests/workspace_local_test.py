@@ -867,7 +867,7 @@ This skill is seeded through a tilde path.
                 env["HOMEDRIVE"] = drive
                 env["HOMEPATH"] = tail
 
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 workspace = LocalWorkspace(
                     workdir=self.temp_dir.name,
                     skill_paths=[os.path.join("~", "tilde_skill")],
@@ -914,7 +914,7 @@ This skill is added through a tilde path.
 
             workspace = LocalWorkspace(workdir=self.temp_dir.name)
             await workspace.initialize()
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 await workspace.add_skill(os.path.join("~", "tilde_skill"))
 
         skill_target = os.path.join(

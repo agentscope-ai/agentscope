@@ -269,9 +269,10 @@ class Msg(BaseModel):
         """Update the message by applying a streaming event.
 
         Mutates ``self.content``, ``self.finished_at``, and ``self.usage``:
-        content blocks are appended/updated by block-level events,
-        ``finished_at`` is stamped by ``REPLY_END``, and ``usage`` is
-        initialized then accumulated across each ``MODEL_CALL_END``.
+        content blocks are appended/updated by block-level events, streamed
+        block timestamps are copied from their recorded events, ``finished_at``
+        is stamped by ``REPLY_END``, and ``usage`` is initialized then
+        accumulated across each ``MODEL_CALL_END``.
         Custom events are skipped because they do not update message content.
         Events whose ``reply_id`` does not match ``self.id`` are skipped with
         a warning. Block-level delta/end events whose target block cannot be
@@ -333,6 +334,7 @@ class Msg(BaseModel):
                         id=event.block_id,
                         text="",
                         continues_text=event.continues_text,
+                        created_at=event.created_at,
                     ),
                 )
 
@@ -359,6 +361,7 @@ class Msg(BaseModel):
                             media_type=event.media_type,
                         ),
                         name=event.name,
+                        created_at=event.created_at,
                     ),
                 )
 
@@ -394,7 +397,11 @@ class Msg(BaseModel):
 
             case EventType.THINKING_BLOCK_START:
                 self.content.append(
-                    ThinkingBlock(id=event.block_id, thinking=""),
+                    ThinkingBlock(
+                        id=event.block_id,
+                        thinking="",
+                        created_at=event.created_at,
+                    ),
                 )
 
             case EventType.THINKING_BLOCK_DELTA | EventType.THINKING_BLOCK_END:
@@ -413,13 +420,15 @@ class Msg(BaseModel):
                 # One-shot event — the full HintBlock content arrives in
                 # a single event, so just append it to ``content`` for
                 # persistence and replay.
-                hint_block = HintBlock(
-                    id=event.block_id,
-                    source=event.source,
-                    hint=event.hint,
+                self.content.append(
+                    HintBlock(
+                        id=event.block_id,
+                        source=event.source,
+                        hint=event.hint,
+                        created_at=event.created_at,
+                        finished_at=event.created_at,
+                    ),
                 )
-                hint_block.finished_at = hint_block.created_at
-                self.content.append(hint_block)
 
             case EventType.TOOL_CALL_START:
                 self.content.append(
@@ -427,6 +436,7 @@ class Msg(BaseModel):
                         id=event.tool_call_id,
                         name=event.tool_call_name,
                         input="",
+                        created_at=event.created_at,
                     ),
                 )
 
@@ -450,6 +460,7 @@ class Msg(BaseModel):
                         name=event.tool_call_name,
                         output=[],
                         state=ToolResultState.RUNNING,
+                        created_at=event.created_at,
                     ),
                 )
 
