@@ -486,6 +486,39 @@ class Agent:
             state=ToolResultState.SUCCESS,
         )
 
+    async def _split_context_with_fallback(
+        self,
+        cfg: ContextConfig,
+        tools: list[dict],
+    ) -> tuple[list[Msg], list[Msg]]:
+        """Split context for compression, retrying with reserve ratio 0."""
+        (
+            msgs_to_compress,
+            msgs_to_reserve,
+        ) = await self._split_context_for_compression(
+            cfg.reserve_ratio * self.model.context_size,
+            tools,
+        )
+
+        if len(msgs_to_compress) == 0:
+            # The reserve ratio is too large so that although it exceeds the
+            # trigger threshold, the context to be compressed is empty
+            # Fallback by lowering the reserve ratio to compress more context.
+            logger.warning(
+                "The reserve ratio %.2f is too large to compress any context."
+                "Lower the reserve ratio to 0 as a fallback.",
+                cfg.reserve_ratio,
+            )
+            (
+                msgs_to_compress,
+                msgs_to_reserve,
+            ) = await self._split_context_for_compression(
+                0 * self.model.context_size,
+                tools,
+            )
+
+        return msgs_to_compress, msgs_to_reserve
+
     async def _compress_context_impl(
         self,
         context_config: ContextConfig | None = None,
@@ -540,35 +573,23 @@ class Agent:
 
         # Split the context into the ones to be compressed, and the others to
         # be reserved
-        tools = kwargs.get("tools", [])
         (
             msgs_to_compress,
             msgs_to_reserve,
-        ) = await self._split_context_for_compression(
-            cfg.reserve_ratio * self.model.context_size,
-            tools,
+        ) = await self._split_context_with_fallback(
+            cfg,
+            kwargs.get("tools", []),
         )
 
         if len(msgs_to_compress) == 0:
-            # The reserve ratio is too large so that although it exceeds the
-            # trigger threshold, the context to be compressed is empty
-            # Fallback by lowering the reserve ratio to compress more context.
+            # All messages in context must be preserved (e.g. pinned by an
+            # unfinished tool call), so there is nothing to compress.
             logger.warning(
-                "The reserve ratio %.2f is too large to compress any context."
-                "Lower the reserve ratio to 0 as a fallback.",
-                cfg.reserve_ratio,
+                "[AGENT %s]: No context messages can be compressed; "
+                "skipping compression.",
+                self.name,
             )
-            (
-                msgs_to_compress,
-                msgs_to_reserve,
-            ) = await self._split_context_for_compression(
-                0 * self.model.context_size,
-                tools,
-            )
-
-            # The msgs to be compressed cannot be empty here, unless the
-            # system prompt and summary (if any) already exceed the context
-            # length, which we have handled before.
+            return
 
         # Prepare the messages to compress
         msgs_system = [

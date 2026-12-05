@@ -180,6 +180,23 @@ class FixedPathOffloader:
         return "sessions/123/context.jsonl"
 
 
+class RecordingOffloader(FixedPathOffloader):
+    """Record offload_context invocations for compression skip tests."""
+
+    def __init__(self) -> None:
+        """Initialize recorded calls."""
+        self.calls: list[tuple[str, list[Msg]]] = []
+
+    async def offload_context(
+        self,
+        session_id: str,
+        msgs: list[Msg],
+    ) -> str:
+        """Record the offload arguments and return a fixed path."""
+        self.calls.append((session_id, list(msgs)))
+        return await super().offload_context(session_id, msgs)
+
+
 def _make_failing_compression_agent(
     summary: str = "",
     offloader: Any = None,
@@ -3000,6 +3017,102 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         await agent.compress_context()
 
         self.assertEqual(agent.state, expected_state)
+
+    @staticmethod
+    def _build_pinned_compression_agent(
+        blocks: list[Any],
+    ) -> tuple[Agent, RecordingStructuredMockModel, RecordingOffloader]:
+        """Build an agent exceeding threshold with pinned tool blocks."""
+        model = RecordingStructuredMockModel(context_size=100)
+        offloader = RecordingOffloader()
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are helpful.",
+            model=model,
+            context_config=ContextConfig(
+                trigger_ratio=0.7,
+                reserve_ratio=0.4,
+            ),
+            offloader=offloader,
+            toolkit=Toolkit(),
+            state=AgentState(
+                session_id="123",
+                summary="existing summary",
+                context=[
+                    AssistantMsg(
+                        "Friday",
+                        blocks,
+                        id="reply-1",
+                    ),
+                ],
+            ),
+        )
+        agent.state.reply_id = "reply-1"
+        return agent, model, offloader
+
+    async def test_compress_context_skips_when_unfinished_call_pins_context(
+        self,
+    ) -> None:
+        """Skip compression when unfinished calls leave nothing to
+        compress."""
+        agent, model, offloader = self._build_pinned_compression_agent(
+            [
+                ToolCallBlock(
+                    id="compress-1",
+                    name="CompressContext",
+                    input="{}",
+                ),
+                TextBlock(text="x" * 1000),
+            ],
+        )
+        expected_context = [msg.model_dump() for msg in agent.state.context]
+
+        res = await agent._compress_context_tool()
+
+        self.assertEqual(model.recorded_structured_messages, [])
+        self.assertEqual(offloader.calls, [])
+        self.assertEqual(agent.state.summary, "existing summary")
+        self.assertListEqual(
+            [msg.model_dump() for msg in agent.state.context],
+            expected_context,
+        )
+        self.assertEqual(res.state, ToolResultState.SUCCESS)
+        self.assertEqual(len(res.content), 1)
+        block = res.content[0]
+        self.assertIsInstance(block, TextBlock)
+        assert isinstance(block, TextBlock)
+        self.assertIn("remains unchanged", block.text)
+
+    async def test_compress_context_skips_when_pinned_before_unfinished_call(
+        self,
+    ) -> None:
+        """Skip compression when an unfinished call pins an earlier pair."""
+        agent, model, offloader = self._build_pinned_compression_agent(
+            [
+                ToolCallBlock(id="a", name="Read", input="{}"),
+                ToolCallBlock(
+                    id="compress-1",
+                    name="CompressContext",
+                    input="{}",
+                ),
+                ToolResultBlock(
+                    id="a",
+                    name="Read",
+                    output=[TextBlock(text="x" * 1000)],
+                ),
+            ],
+        )
+        expected_context = [msg.model_dump() for msg in agent.state.context]
+
+        await agent.compress_context()
+
+        self.assertEqual(model.recorded_structured_messages, [])
+        self.assertEqual(offloader.calls, [])
+        self.assertEqual(agent.state.summary, "existing summary")
+        self.assertListEqual(
+            [msg.model_dump() for msg in agent.state.context],
+            expected_context,
+        )
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
