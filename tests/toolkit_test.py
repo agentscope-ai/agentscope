@@ -26,6 +26,7 @@ from agentscope.message import (
     DataBlock,
     Base64Source,
     URLSource,
+    ToolResultState,
 )
 from agentscope.tool import (
     Toolkit,
@@ -34,6 +35,7 @@ from agentscope.tool import (
     ToolResponse,
     ToolGroup,
     FunctionTool,
+    TaskList,
 )
 from agentscope.permission import (
     PermissionContext,
@@ -2059,6 +2061,52 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 "metadata": {},
                 "state": "success",
             },
+        )
+
+    async def test_reset_tools_render_error_preserves_groups(self) -> None:
+        """A failed reset leaves the previously active tools available."""
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup(
+                    name="tasks",
+                    description="Task management",
+                    tools=[TaskList()],
+                ),
+            ],
+            meta_tool_response_template="{{ groups[0].name }}",
+        )
+        state = AgentState()
+
+        async def reset(call_id: str, tool_input: str) -> ToolResponse:
+            """Return the final response from the toolkit's tool stream."""
+            (response,) = [
+                chunk
+                async for chunk in toolkit.call_tool(
+                    ToolCallBlock(
+                        id=call_id,
+                        name="reset_tools",
+                        input=tool_input,
+                    ),
+                    state,
+                )
+                if isinstance(chunk, ToolResponse)
+            ]
+            return response
+
+        activated = await reset("enable-tasks", '{"tasks": true}')
+        self.assertEqual(activated.state, ToolResultState.SUCCESS)
+        self.assertEqual(state.tool_context.activated_groups, ["tasks"])
+        active_schemas = await toolkit.get_tool_schemas(["tasks"])
+
+        failed = await reset("disable-tasks", "{}")
+
+        self.assertEqual(failed.state, ToolResultState.ERROR)
+        self.assertEqual(state.tool_context.activated_groups, ["tasks"])
+        self.assertEqual(
+            await toolkit.get_tool_schemas(
+                state.tool_context.activated_groups,
+            ),
+            active_schemas,
         )
 
     async def test_broken_mcp_is_skipped_not_fatal(self) -> None:
