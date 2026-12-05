@@ -230,7 +230,12 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
         storage = SimpleNamespace(
             get_session=AsyncMock(
                 return_value=SimpleNamespace(
-                    state=SimpleNamespace(reply_id="B"),
+                    state=SimpleNamespace(
+                        reply_id="B",
+                        has_awaiting_tool_calls=Mock(
+                            return_value=True,
+                        ),
+                    ),
                 ),
             ),
         )
@@ -291,7 +296,12 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
         storage = SimpleNamespace(
             get_session=AsyncMock(
                 return_value=SimpleNamespace(
-                    state=SimpleNamespace(reply_id="B"),
+                    state=SimpleNamespace(
+                        reply_id="B",
+                        has_awaiting_tool_calls=Mock(
+                            return_value=True,
+                        ),
+                    ),
                 ),
             ),
         )
@@ -452,3 +462,54 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
             )
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 1)
+
+
+class IdleInterruptNoopTest(IsolatedAsyncioTestCase):
+    """Interrupting an idle session must not spawn a resume-run."""
+
+    async def test_idle_interrupt_does_not_enqueue_trigger(self) -> None:
+        """An interrupt on a session with no lock and no awaiting tool
+        calls is a true no-op: no trigger is enqueued and no run is
+        spawned, so the ChatRunRegistry slot stays free for the
+        caller's next spawn."""
+        bus = InMemoryMessageBus()
+        registry = ChatRunRegistry()
+        # Session is idle: no lock held, no awaiting tool calls.
+        session = SimpleNamespace(state=AgentState(session_id="s"))
+        storage = SimpleNamespace(get_session=AsyncMock(return_value=session))
+        service = ChatService(storage, Mock(), Mock(), Mock(), bus, Mock())
+
+        async with bus, registry:
+            await service.interrupt("u", "s", "a")
+
+            # No trigger should have been enqueued.
+            queued = await bus.queue_drain(MessageBusKeys.wakeup_queue())
+            self.assertEqual(queued, [])
+
+            # The registry slot must be free for a subsequent spawn.
+            self.assertIsNone(registry.get("s"))
+
+    async def test_idle_interrupt_then_spawn_does_not_race(self) -> None:
+        """The original bug: interrupt() on an idle session spawned a
+        resume-run that occupied the ChatRunRegistry slot, so the
+        caller's next spawn raised 'already has an active chat run'.
+        After the fix, spawn succeeds immediately."""
+        bus = InMemoryMessageBus()
+        registry = ChatRunRegistry()
+        session = SimpleNamespace(state=AgentState(session_id="s"))
+        storage = SimpleNamespace(get_session=AsyncMock(return_value=session))
+        service = ChatService(storage, Mock(), Mock(), Mock(), bus, Mock())
+
+        ran = asyncio.Event()
+
+        async def next_run() -> None:
+            ran.set()
+
+        async with bus, registry:
+            await service.interrupt("u", "s", "a")
+            # Let any wrongly-enqueued trigger be consumed.
+            await asyncio.sleep(0)
+            # The caller's next spawn must succeed.
+            task = registry.spawn(next_run(), session_id="s")
+            await asyncio.wait_for(ran.wait(), 1)
+            await task
