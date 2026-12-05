@@ -175,15 +175,26 @@ def _get_finished_reason(state: int) -> ReplyFinishedReason:
     return ReplyFinishedReason.ERROR
 
 
-def _awaiting_input(state: int) -> bool:
-    """Whether a Task in this state is suspended waiting for the caller, so
-    the next message continues it instead of starting a new Task."""
+def _is_running(state: int) -> bool:
+    """Whether the remote server is still processing the Task."""
     from a2a.types import TaskState
 
     return state in (
+        TaskState.TASK_STATE_SUBMITTED,
+        TaskState.TASK_STATE_WORKING,
+    )
+
+
+def _task_id_for_next_reply(task_id: str, state: int) -> str | None:
+    """Keep the ID until the next reply can check an unfinished Task."""
+    from a2a.types import TaskState
+
+    if _is_running(state) or state in (
         TaskState.TASK_STATE_INPUT_REQUIRED,
         TaskState.TASK_STATE_AUTH_REQUIRED,
-    )
+    ):
+        return task_id
+    return None
 
 
 class A2AAgent:
@@ -193,8 +204,8 @@ class A2AAgent:
     inheriting :class:`agentscope.agent.Agent`. A local ``Agent`` owns a model,
     toolkit, state, and reasoning loop; this adapter delegates those concerns
     to the remote A2A server and owns only the remote conversation
-    (``context_id``) and the Task the next message continues (``task_id``),
-    both held in :class:`agentscope.state.A2AAgentState`.
+    (``context_id``) and the unfinished Task (``task_id``) to check before
+    the next message. Both are held in :class:`agentscope.state.A2AAgentState`.
 
     Each A2A Part of a response becomes one content block: text Parts become
     :class:`~agentscope.message.TextBlock`, raw byte and URL Parts become
@@ -345,7 +356,7 @@ class A2AAgent:
                 If the remote Task from an earlier reply is still running,
                 since a second message would execute it again.
         """
-        from a2a.types import GetTaskRequest, TaskState
+        from a2a.types import GetTaskRequest
         from a2a.utils.errors import TaskNotFoundError
 
         # Ensure the client is open
@@ -382,18 +393,17 @@ class A2AAgent:
                 # The server has forgotten the Task; start a new one.
                 self.state.task_id = None
             else:
-                if task.status.state in (
-                    TaskState.TASK_STATE_SUBMITTED,
-                    TaskState.TASK_STATE_WORKING,
-                ):
+                if _is_running(task.status.state):
                     # The server taps the running Task's own queue, so
                     # sending now would execute it a second time.
                     raise RuntimeError(
                         f"A2A task {self.state.task_id} is still running "
                         "on the remote server; retry once it has finished.",
                     )
-                if not _awaiting_input(task.status.state):
-                    self.state.task_id = None
+                self.state.task_id = _task_id_for_next_reply(
+                    task.id,
+                    task.status.state,
+                )
 
         # Build the request before anything is committed, so an input it
         # rejects neither consumes the observed messages nor leaves a
@@ -467,10 +477,9 @@ class A2AAgent:
                     update = response.status_update
                     if update.context_id:
                         self.state.context_id = update.context_id
-                    self.state.task_id = (
-                        update.task_id
-                        if _awaiting_input(update.status.state)
-                        else None
+                    self.state.task_id = _task_id_for_next_reply(
+                        update.task_id,
+                        update.status.state,
                     )
 
                     # Last write wins: the outcome is decided by the
@@ -496,8 +505,9 @@ class A2AAgent:
                     task = response.task
                     if task.context_id:
                         self.state.context_id = task.context_id
-                    self.state.task_id = (
-                        task.id if _awaiting_input(task.status.state) else None
+                    self.state.task_id = _task_id_for_next_reply(
+                        task.id,
+                        task.status.state,
                     )
 
                     finished_reason = _get_finished_reason(
