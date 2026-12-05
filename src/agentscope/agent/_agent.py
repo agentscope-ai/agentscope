@@ -1208,7 +1208,11 @@ class Agent:
                         final_msg = None
                         continue
 
-                    case Reasoning(hint=hint, tool_choice=tool_choice):
+                    case Reasoning(
+                        hint=hint,
+                        tool_choice=tool_choice,
+                        finalization=finalization,
+                    ):
                         made_progress = True
                         final_msg = None
                         if hint:
@@ -1225,6 +1229,7 @@ class Agent:
                         interrupted = False
                         async for evt in self._reasoning(
                             tool_choice=tool_choice,
+                            finalization=finalization,
                         ):
                             if isinstance(evt, Msg):
                                 # Candidate final message; ``_next_action``
@@ -1670,6 +1675,7 @@ class Agent:
     async def _reasoning(
         self,
         tool_choice: ToolChoice | None = None,
+        finalization: bool = False,
     ) -> AsyncGenerator[
         ModelCallStartEvent
         | TextBlockStartEvent
@@ -1690,22 +1696,30 @@ class Agent:
     ]:
         """Reasoning entry point (maybe wrapped by middleware)."""
         if not self._reasoning_middlewares:
-            async for item in self._reasoning_impl(tool_choice=tool_choice):
+            async for item in self._reasoning_impl(
+                tool_choice=tool_choice,
+                finalization=finalization,
+            ):
                 yield item
         else:
 
             async def execute_chain(
                 index: int = 0,
                 tool_choice: ToolChoice = tool_choice,
+                finalization: bool = finalization,
             ) -> AsyncGenerator:
                 if index >= len(self._reasoning_middlewares):
                     async for item in self._reasoning_impl(
                         tool_choice=tool_choice,
+                        finalization=finalization,
                     ):
                         yield item
                 else:
                     mw = self._reasoning_middlewares[index]
-                    input_kwargs = {"tool_choice": tool_choice}
+                    input_kwargs = {
+                        "tool_choice": tool_choice,
+                        "finalization": finalization,
+                    }
 
                     async def next_handler(**kwargs: Any) -> AsyncGenerator:
                         async for item in execute_chain(
@@ -1727,6 +1741,7 @@ class Agent:
     async def _reasoning_impl(
         self,
         tool_choice: ToolChoice | None = None,
+        finalization: bool = False,
     ) -> AsyncGenerator[
         ModelCallStartEvent
         | TextBlockStartEvent
@@ -1841,6 +1856,43 @@ class Agent:
             list(completed_response.content),
             completed_response.usage,
         )
+
+        # Tool calls returned by the forced finalization call must never run.
+        # Pair them with error results to keep the transcript consistent, and
+        # keep any text from the same response as the final answer.
+        is_interrupted = (
+            completed_response.finished_reason == FinishedReason.INTERRUPTED
+        )
+        if finalization and not is_interrupted:
+            finalization_tool_calls = [
+                block
+                for block in completed_response.content
+                if isinstance(block, ToolCallBlock)
+            ]
+            if finalization_tool_calls:
+                for tool_call in finalization_tool_calls:
+                    async for evt in self._handle_error_tool_call(
+                        tool_call,
+                        "Tool calls are not allowed after the maximum "
+                        "reasoning-acting iterations are reached.",
+                        state=ToolResultState.ERROR,
+                    ):
+                        yield evt
+
+                final_blocks = [
+                    block
+                    for block in completed_response.content
+                    if isinstance(block, (TextBlock, DataBlock))
+                ]
+                if final_blocks:
+                    yield AssistantMsg(
+                        id=self.state.reply_id,
+                        name=self.name,
+                        content=final_blocks,
+                        usage=self._get_reply_usage(),
+                        finished_reason=ReplyFinishedReason.COMPLETED,
+                    )
+                return
 
         # A thinking-only response is an intermediate reasoning step rather
         # than a user-visible final answer. Keep the ReAct loop running so the
@@ -3887,6 +3939,7 @@ class Agent:
                     '"Max Iterations Reached"}',
                 ),
                 tool_choice=ToolChoice(mode="none"),
+                finalization=True,
             )
 
         # Equality returned above, so reaching this check means the forced

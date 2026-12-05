@@ -34,6 +34,10 @@ class Reasoning(BaseModel):
 
     hint: HintBlock | None = None
     tool_choice: ToolChoice | None = None
+    finalization: bool = False
+    """Whether this is the forced finalization call made after the
+    reasoning-acting budget is exhausted. Tool calls returned by such a
+    call must not be executed."""
 
 
 class Exit(BaseModel):

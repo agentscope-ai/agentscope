@@ -32,6 +32,7 @@ from agentscope.message import (
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.types import ReplyFinishedReason
@@ -71,6 +72,48 @@ class MockSequentialTool(ToolBase):
         """Execute the tool."""
         return ToolChunk(
             content=[TextBlock(text=f"Sequential result: {input}")],
+        )
+
+
+class MockCountingTool(ToolBase):
+    """A mock tool that records every actual execution."""
+
+    name: str = "mock_counting_tool"
+    description: str = "A mock tool that records executions"
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "input": {"type": "string", "description": "Input string"},
+        },
+        "required": ["input"],
+    }
+    is_concurrency_safe: bool = True
+    is_read_only: bool = False
+    is_external_tool: bool = False
+    is_mcp: bool = False
+
+    def __init__(self, executed: list[str]) -> None:
+        super().__init__()
+        self.executed = executed
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context: PermissionContext,
+    ) -> PermissionDecision:
+        """Check permissions for the tool usage."""
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            decision_reason="Mock tool always allows",
+            message="Mock tool always allows",
+        )
+
+    # pylint: disable=redefined-builtin
+    async def __call__(self, input: str, **kwargs: Any) -> ToolChunk:
+        """Execute the tool."""
+        self.executed.append(input)
+        return ToolChunk(
+            content=[TextBlock(text=f"Counting result: {input}")],
         )
 
 
@@ -1209,6 +1252,147 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 ],
             },
         )
+
+    async def test_max_iters_finalization_tool_call_not_executed(self) -> None:
+        """Tool calls returned by the forced finalization call never run."""
+
+        def tool_call_response(call_id: str) -> ChatResponse:
+            return ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id=call_id,
+                        name="mock_counting_tool",
+                        input=f'{{"input": "{call_id}"}}',
+                    ),
+                ],
+                is_last=True,
+            )
+
+        for stream in (False, True):
+            for max_iters in (0, 1):
+                with self.subTest(stream=stream, max_iters=max_iters):
+                    executed: list[str] = []
+                    model = MockModel()
+                    responses = [
+                        tool_call_response(f"call-{i}")
+                        for i in range(max_iters + 1)
+                    ]
+                    model.set_responses(
+                        [[response] for response in responses]
+                        if stream
+                        else responses,
+                    )
+                    agent = Agent(
+                        name="Friday",
+                        system_prompt="Use the tool.",
+                        model=model,
+                        toolkit=Toolkit(
+                            tools=[MockCountingTool(executed)],
+                        ),
+                        injection_config=InjectionConfig(
+                            inject_runtime_state=False,
+                        ),
+                        react_config=ReActConfig(max_iters=max_iters),
+                    )
+
+                    msg = await agent.reply(
+                        UserMsg(name="user", content="Run the tool."),
+                    )
+
+                    self.assertEqual(
+                        executed,
+                        [f"call-{i}" for i in range(max_iters)],
+                    )
+                    self.assertEqual(model.cnt, max_iters + 1)
+                    self.assertEqual(agent.state.cur_iter, max_iters + 1)
+                    self.assertEqual(
+                        msg.finished_reason,
+                        ReplyFinishedReason.EXCEED_MAX_ITERS,
+                    )
+
+                    # Every tool call, including the rejected finalization
+                    # one, is paired with a tool result in the context.
+                    reply_msg = agent.state.context[-1]
+                    calls = reply_msg.get_content_blocks("tool_call")
+                    results = reply_msg.get_content_blocks("tool_result")
+                    self.assertEqual(len(results), len(calls))
+                    self.assertEqual(results[-1].id, calls[-1].id)
+                    self.assertEqual(
+                        results[-1].state,
+                        ToolResultState.ERROR,
+                    )
+
+    async def test_max_iters_finalization_keeps_text_with_tool_call(
+        self,
+    ) -> None:
+        """Text in the finalization response survives a returned tool call."""
+
+        def tool_call_response(
+            call_id: str,
+            text: str | None = None,
+        ) -> ChatResponse:
+            content: list = []
+            if text is not None:
+                content.append(TextBlock(text=text))
+            content.append(
+                ToolCallBlock(
+                    id=call_id,
+                    name="mock_counting_tool",
+                    input=f'{{"input": "{call_id}"}}',
+                ),
+            )
+            return ChatResponse(content=content, is_last=True)
+
+        for stream in (False, True):
+            for max_iters in (0, 1):
+                with self.subTest(stream=stream, max_iters=max_iters):
+                    executed: list[str] = []
+                    model = MockModel()
+                    responses = [
+                        tool_call_response(f"call-{i}")
+                        for i in range(max_iters)
+                    ]
+                    responses.append(
+                        tool_call_response("call-final", text="Final answer"),
+                    )
+                    model.set_responses(
+                        [[response] for response in responses]
+                        if stream
+                        else responses,
+                    )
+                    agent = Agent(
+                        name="Friday",
+                        system_prompt="Use the tool.",
+                        model=model,
+                        toolkit=Toolkit(
+                            tools=[MockCountingTool(executed)],
+                        ),
+                        injection_config=InjectionConfig(
+                            inject_runtime_state=False,
+                        ),
+                        react_config=ReActConfig(max_iters=max_iters),
+                    )
+
+                    msg = await agent.reply(
+                        UserMsg(name="user", content="Run the tool."),
+                    )
+
+                    self.assertEqual(
+                        executed,
+                        [f"call-{i}" for i in range(max_iters)],
+                    )
+                    self.assertEqual(model.cnt, max_iters + 1)
+                    self.assertEqual(
+                        msg.finished_reason,
+                        ReplyFinishedReason.EXCEED_MAX_ITERS,
+                    )
+                    self.assertEqual(
+                        [
+                            block.text
+                            for block in msg.get_content_blocks("text")
+                        ],
+                        ["Final answer"],
+                    )
 
     async def test_interrupted_reply_preserves_usage(self) -> None:
         """An interrupted final message carries the model usage."""
