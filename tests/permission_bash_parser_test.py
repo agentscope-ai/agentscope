@@ -1838,3 +1838,53 @@ class BashParserReadOnlyOptionTest(unittest.TestCase):
                     self.parser.is_read_only_command(cmd),
                     read_only,
                 )
+
+    def test_find_predicates_with_shell_quoting(self) -> None:
+        """Quoted or escaped find predicates must not look read-only."""
+        expected = {
+            "find .": True,
+            "find . -name x": True,
+            "find . -maxdepth 1 -type d": True,
+            "find . -printf '%p\\n'": True,
+            "find . -name '*.py' -o -name '*.txt'": True,
+            "find . -name -delete": True,
+            "find . -name '-delete'": True,
+            "find . -path './-fprint'": True,
+            "find . -regex '.*-exec.*'": True,
+            'find . "-delete"': False,
+            "find . -delet''e": False,
+            r"find . -delet\e": False,
+            "find . $'-delete'": False,
+            "find . $'\\x2ddelete'": False,
+            'find . "-exec" touch pwned ";"': False,
+            "find . -ex'ec' rm {} +": False,
+            'find . "-fprint" out.txt': False,
+            'find . "-fprintf" out.txt %p': False,
+            "find . -name x -delete": False,
+            "find . -daystart -delete": False,
+            "find . -type f -delete": False,
+            "find . -name '*.py' -o -delete": False,
+        }
+        for cmd, read_only in expected.items():
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.is_read_only_command(cmd),
+                    read_only,
+                )
+
+    def test_ag_and_ack_pager_is_not_read_only(self) -> None:
+        """``--pager`` runs a program over search output."""
+        expected = {
+            "ag foo": True,
+            "ag --pager=sh foo": False,
+            "ag --pager sh foo": False,
+            "ack foo": True,
+            "ack --pager=sh foo": False,
+            "ack --pager sh foo": False,
+        }
+        for cmd, read_only in expected.items():
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.is_read_only_command(cmd),
+                    read_only,
+                )
