@@ -10,7 +10,13 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from utils import AnyString
 
+from agentscope.agent import RealtimeAgent
 from agentscope.credential import OpenAICredential
+from agentscope.event import (
+    ModelCallEndEvent,
+    ReplyEndEvent,
+    ReplyStartEvent,
+)
 from agentscope.realtime import (
     ModelDisconnectedError,
     OpenAIRealtimeModel,
@@ -291,7 +297,11 @@ class OpenAISessionUpdateTest(unittest.TestCase):
                     },
                 },
             ),
-            me.ModelErrorEvent(code="server_error", message="boom"),
+            me.ModelErrorEvent(
+                response=me.ResponseDoneEvent(item_id=""),
+                code="server_error",
+                message="boom",
+            ),
         )
 
 
@@ -606,3 +616,67 @@ class OpenAIDisconnectTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual((model._response_id, model._item_id), ("", ""))
         await model.close()
+
+
+class OpenAIResponseFailureTest(IsolatedAsyncioTestCase):
+    """A failed response still ends its reply and keeps the usage."""
+
+    async def test_failed_response_preserves_user_turn_and_usage(
+        self,
+    ) -> None:
+        """The error carries the terminal response, so the reply settles."""
+        model = OpenAIRealtimeModel("gpt-realtime-2.1", CRED)
+        agent = RealtimeAgent("Friday", "", model)
+        frames = [
+            {"type": "input_audio_buffer.speech_started", "item_id": "u1"},
+            {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.output_item.added", "item": {"id": "i1"}},
+            {
+                "type": "response.done",
+                "response": {
+                    "id": "r1",
+                    "status": "failed",
+                    "usage": {"input_tokens": 18, "output_tokens": 3},
+                },
+            },
+            {"type": TRANSCRIPTION_DONE, "item_id": "u1", "transcript": "Hi"},
+        ]
+        for frame in frames:
+            event = model._parse(frame)
+            if event is None:
+                continue
+            await agent._on_model_event(event)
+
+        lifecycle: list[tuple] = []
+        while not agent._out.empty():
+            public = agent._out.get_nowait().event
+            if isinstance(public, ReplyStartEvent):
+                lifecycle.append(("start", public.reply_id))
+            elif isinstance(public, ReplyEndEvent):
+                lifecycle.append(
+                    ("end", public.reply_id, public.finished_reason),
+                )
+            elif isinstance(public, ModelCallEndEvent):
+                lifecycle.append(
+                    (
+                        "usage",
+                        public.reply_id,
+                        public.input_tokens,
+                        public.output_tokens,
+                    ),
+                )
+        self.assertEqual(
+            lifecycle,
+            [
+                ("start", "u1"),
+                ("start", "i1"),
+                ("usage", "i1", 18, 3),
+                ("end", "i1", "error"),
+                ("end", "u1", "completed"),
+            ],
+        )
+        self.assertEqual(
+            [msg.get_text_content() for msg in agent.state.context],
+            ["Hi"],
+        )
