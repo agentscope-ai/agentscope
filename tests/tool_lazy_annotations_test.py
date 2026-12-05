@@ -9,17 +9,17 @@ resolved back to real types before being handed to pydantic.
 from __future__ import annotations
 
 from functools import lru_cache, partial, update_wrapper
-from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
+from json import dumps
+from typing import Annotated, Any, Callable, Literal
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 from pydantic import AliasChoices, AliasPath, BaseModel, Field
 from utils import AnyString
 
-from agentscope.tool import FunctionTool
+from agentscope.message import ToolCallBlock, ToolResultState
+from agentscope.state import AgentState
+from agentscope.tool import FunctionTool, Toolkit
 from agentscope.tool._utils import _extract_input_schema
-
-if TYPE_CHECKING:
-    from agentscope.state import AgentState
 
 
 class Location(BaseModel):
@@ -333,6 +333,49 @@ class UnderscoreParametersTest(IsolatedAsyncioTestCase):
                 },
             },
         )
+
+
+class FunctionParameterAliasTest(IsolatedAsyncioTestCase):
+    """Verify that the published schema accepts a normal toolkit call."""
+
+    async def test_schema_keys_bind_to_function_parameters(self) -> None:
+        """Keep Python keyword names and annotated constraints together."""
+
+        def lookup(
+            query: Annotated[str, Field(alias="payload", min_length=2)],
+            limit: Annotated[
+                int,
+                Field(
+                    validation_alias=AliasChoices("max_results", "size"),
+                    ge=1,
+                ),
+            ] = 3,
+        ) -> str:
+            return f"{query}: {limit}"
+
+        tool = FunctionTool(lookup)
+        toolkit = Toolkit(tools=[tool])
+        (schema,) = await toolkit.get_tool_schemas()
+        parameters = schema["function"]["parameters"]
+        arguments = dict(zip(parameters["properties"], ("blue", 5)))
+        call = ToolCallBlock(
+            id="lookup",
+            name=tool.name,
+            input=dumps(arguments),
+        )
+        results = [
+            result async for result in toolkit.call_tool(call, AgentState())
+        ]
+        self.assertEqual(
+            results[-1].state,
+            ToolResultState.SUCCESS,
+            results[-1].content,
+        )
+        self.assertEqual(results[-1].content[0].text, "blue: 5")
+        self.assertEqual(parameters["required"], ["query"])
+        self.assertEqual(parameters["properties"]["query"]["minLength"], 2)
+        self.assertEqual(parameters["properties"]["limit"]["minimum"], 1)
+        self.assertEqual(parameters["properties"]["limit"]["default"], 3)
 
 
 class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
