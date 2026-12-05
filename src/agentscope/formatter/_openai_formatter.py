@@ -331,14 +331,15 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # Hold promoted media until the tool messages of this turn are all out.
+        # A tool-result turn can span several messages, so the media must stay
+        # pending across their boundaries.
+        pending_media: list[dict] = []
         i = 0
         while i < len(msgs):
             msg = msgs[i]
             content_blocks = []
             tool_calls = []
-
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
 
             for block in msg.get_content_blocks():
                 if pending_media and not isinstance(block, ToolResultBlock):
@@ -471,8 +472,6 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         type(block),
                     )
 
-            messages.extend(pending_media)
-
             msg_openai = {
                 "role": msg.role,
                 **_format_message_name(msg.name),
@@ -488,6 +487,9 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
 
             # Move to next message
             i += 1
+
+        # Emit the promoted media after all of this turn's tool messages.
+        messages.extend(pending_media)
 
         return messages
 
