@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The basic test of the agent class."""
 import base64
-from typing import Any
+from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString, MockModel
@@ -13,7 +13,9 @@ from agentscope.event import (
     DataBlockDeltaEvent,
     ToolCallEndEvent,
     ToolCallStartEvent,
+    ToolResultEndEvent,
 )
+from agentscope.middleware import MiddlewareBase
 from agentscope.tool import (
     ToolBase,
     Toolkit,
@@ -28,6 +30,7 @@ from agentscope.message import (
     AssistantMsg,
     Base64Source,
     DataBlock,
+    Msg,
     URLSource,
     TextBlock,
     ThinkingBlock,
@@ -1253,20 +1256,50 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             },
         )
 
-    async def test_max_iters_finalization_tool_call_not_executed(self) -> None:
-        """Tool calls returned by the forced finalization call never run."""
-
-        def tool_call_response(call_id: str) -> ChatResponse:
-            return ChatResponse(
-                content=[
+    @staticmethod
+    def _streaming_tool_call_responses(
+        call_ids: list[str],
+        text: str | None = None,
+    ) -> list[ChatResponse]:
+        """Build real streaming chunks with tool-call and text deltas."""
+        chunks: list[ChatResponse] = []
+        full_inputs: dict[str, str] = {}
+        first = True
+        for call_id in call_ids:
+            full_input = f'{{"input": "{call_id}"}}'
+            full_inputs[call_id] = full_input
+            for part in (full_input[:8], full_input[8:]):
+                content: list = []
+                if first and text is not None:
+                    content.append(TextBlock(text=text))
+                    first = False
+                content.append(
                     ToolCallBlock(
                         id=call_id,
                         name="mock_counting_tool",
-                        input=f'{{"input": "{call_id}"}}',
+                        input=part,
                     ),
-                ],
-                is_last=True,
+                )
+                chunks.append(
+                    ChatResponse(content=content, is_last=False),
+                )
+
+        final_content: list = []
+        if text is not None:
+            final_content.append(TextBlock(text=text))
+        final_content.extend(
+            ToolCallBlock(
+                id=call_id,
+                name="mock_counting_tool",
+                input=full_inputs[call_id],
             )
+            for call_id in call_ids
+        )
+        chunks.append(ChatResponse(content=final_content, is_last=True))
+        return chunks
+
+    async def test_max_iters_finalization_tool_call_not_executed(self) -> None:
+        """Tool calls returned by the forced finalization call never run."""
 
         for stream in (False, True):
             for max_iters in (0, 1):
@@ -1274,13 +1307,13 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                     executed: list[str] = []
                     model = MockModel()
                     responses = [
-                        tool_call_response(f"call-{i}")
+                        self._streaming_tool_call_responses([f"call-{i}"])
                         for i in range(max_iters + 1)
                     ]
                     model.set_responses(
-                        [[response] for response in responses]
+                        responses
                         if stream
-                        else responses,
+                        else [response[-1] for response in responses],
                     )
                     agent = Agent(
                         name="Friday",
@@ -1295,10 +1328,18 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                         react_config=ReActConfig(max_iters=max_iters),
                     )
 
-                    msg = await agent.reply(
+                    events = []
+                    msg = None
+                    async for item in agent.reply_stream(
                         UserMsg(name="user", content="Run the tool."),
-                    )
+                        yield_final_msg=True,
+                    ):
+                        if isinstance(item, Msg):
+                            msg = item
+                        else:
+                            events.append(item)
 
+                    self.assertIsNotNone(msg)
                     self.assertEqual(
                         executed,
                         [f"call-{i}" for i in range(max_iters)],
@@ -1308,6 +1349,17 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                     self.assertEqual(
                         msg.finished_reason,
                         ReplyFinishedReason.EXCEED_MAX_ITERS,
+                    )
+
+                    error_ends = [
+                        event
+                        for event in events
+                        if isinstance(event, ToolResultEndEvent)
+                        and event.state == ToolResultState.ERROR
+                    ]
+                    self.assertEqual(
+                        [event.tool_call_id for event in error_ends],
+                        [f"call-{max_iters}"],
                     )
 
                     # Every tool call, including the rejected finalization
@@ -1322,26 +1374,10 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                         ToolResultState.ERROR,
                     )
 
-    async def test_max_iters_finalization_keeps_text_with_tool_call(
+    async def test_max_iters_finalization_keeps_text_and_multiple_calls(
         self,
     ) -> None:
-        """Text in the finalization response survives a returned tool call."""
-
-        def tool_call_response(
-            call_id: str,
-            text: str | None = None,
-        ) -> ChatResponse:
-            content: list = []
-            if text is not None:
-                content.append(TextBlock(text=text))
-            content.append(
-                ToolCallBlock(
-                    id=call_id,
-                    name="mock_counting_tool",
-                    input=f'{{"input": "{call_id}"}}',
-                ),
-            )
-            return ChatResponse(content=content, is_last=True)
+        """Text survives, and every finalization tool call is rejected."""
 
         for stream in (False, True):
             for max_iters in (0, 1):
@@ -1349,16 +1385,19 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                     executed: list[str] = []
                     model = MockModel()
                     responses = [
-                        tool_call_response(f"call-{i}")
+                        self._streaming_tool_call_responses([f"call-{i}"])
                         for i in range(max_iters)
                     ]
                     responses.append(
-                        tool_call_response("call-final", text="Final answer"),
+                        self._streaming_tool_call_responses(
+                            ["call-final-1", "call-final-2"],
+                            text="Final answer",
+                        ),
                     )
                     model.set_responses(
-                        [[response] for response in responses]
+                        responses
                         if stream
-                        else responses,
+                        else [response[-1] for response in responses],
                     )
                     agent = Agent(
                         name="Friday",
@@ -1373,10 +1412,18 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                         react_config=ReActConfig(max_iters=max_iters),
                     )
 
-                    msg = await agent.reply(
+                    events = []
+                    msg = None
+                    async for item in agent.reply_stream(
                         UserMsg(name="user", content="Run the tool."),
-                    )
+                        yield_final_msg=True,
+                    ):
+                        if isinstance(item, Msg):
+                            msg = item
+                        else:
+                            events.append(item)
 
+                    self.assertIsNotNone(msg)
                     self.assertEqual(
                         executed,
                         [f"call-{i}" for i in range(max_iters)],
@@ -1392,6 +1439,77 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                             for block in msg.get_content_blocks("text")
                         ],
                         ["Final answer"],
+                    )
+                    error_ends = [
+                        event
+                        for event in events
+                        if isinstance(event, ToolResultEndEvent)
+                        and event.state == ToolResultState.ERROR
+                    ]
+                    self.assertEqual(
+                        [event.tool_call_id for event in error_ends],
+                        ["call-final-1", "call-final-2"],
+                    )
+
+    async def test_max_iters_finalization_keeps_extension_signatures(
+        self,
+    ) -> None:
+        """Legacy agent and middleware signatures keep working."""
+
+        class LegacyReasoningAgent(Agent):
+            async def _reasoning(self, tool_choice=None):
+                async for item in super()._reasoning(
+                    tool_choice=tool_choice,
+                ):
+                    yield item
+
+        class ForwardingMiddleware(MiddlewareBase):
+            async def on_reasoning(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                async def call_next(tool_choice=None):
+                    async for item in next_handler(tool_choice=tool_choice):
+                        yield item
+
+                async for item in call_next(**input_kwargs):
+                    yield item
+
+        async def run(
+            agent_cls: type[Agent],
+            middlewares: list[MiddlewareBase],
+            max_iters: int,
+        ) -> list[str]:
+            executed: list[str] = []
+            model = MockModel()
+            responses = [
+                self._streaming_tool_call_responses([f"call-{i}"])[-1]
+                for i in range(max_iters + 1)
+            ]
+            model.set_responses(responses)
+            agent = agent_cls(
+                name="Friday",
+                system_prompt="Use the tool.",
+                model=model,
+                toolkit=Toolkit(tools=[MockCountingTool(executed)]),
+                middlewares=middlewares,
+                injection_config=InjectionConfig(inject_runtime_state=False),
+                react_config=ReActConfig(max_iters=max_iters),
+            )
+            await agent.reply(UserMsg(name="user", content="Run the tool."))
+            return executed
+
+        for agent_cls, middlewares, label in (
+            (LegacyReasoningAgent, [], "agent"),
+            (Agent, [ForwardingMiddleware()], "middleware"),
+        ):
+            for max_iters in (0, 1):
+                with self.subTest(extension=label, max_iters=max_iters):
+                    self.assertEqual(
+                        await run(agent_cls, middlewares, max_iters),
+                        [f"call-{i}" for i in range(max_iters)],
                     )
 
     async def test_interrupted_reply_preserves_usage(self) -> None:
