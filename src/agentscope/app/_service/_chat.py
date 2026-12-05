@@ -100,6 +100,7 @@ from ._tts_model import (
     validate_tts_model_config,
 )
 from ._toolkit import get_toolkit
+from ._session import SessionService
 from ._session_projection import SessionProjection
 from ._sop import SOPService
 from ._projectors import SubagentHitlProjector
@@ -1765,6 +1766,12 @@ class ChatService:
 
                 agent_state = session_record.state
                 agent_state.session_id = session_id
+                # A previous run may have died mid-stream, persisting
+                # tool calls without matching results (#1888). Close
+                # them before the agent replays the history, or the
+                # provider rejects the unpaired calls and the session
+                # is bricked.
+                SessionService.repair_orphaned_tool_calls(agent_state)
                 chat_config = agent_record.data.chat_config
                 agent = self._agent_cls(
                     name=agent_record.data.name,
