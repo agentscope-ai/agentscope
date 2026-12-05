@@ -24,6 +24,7 @@ from ._vdb import (
     VectorSearchResult,
     QdrantStore,
     MongoDBStore,
+    ZvecStore,
 )
 from ._knowledge import KnowledgeBase, KnowledgeBaseBase
 from ._ragflow import (
@@ -55,4 +56,5 @@ __all__ = [
     "MongoDBStore",
     "RAGFlowConfig",
     "RAGFlowKnowledgeBase",
+    "ZvecStore",
 ]

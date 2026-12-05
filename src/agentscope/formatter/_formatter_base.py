@@ -1,17 +1,23 @@
 # -*- coding: utf-8 -*-
 """The formatter module."""
 import base64
+import hashlib
 import mimetypes
 import os
 import tempfile
 from abc import abstractmethod
+from contextlib import suppress
 from fnmatch import fnmatchcase
+from threading import Lock
 from typing import Any, AsyncGenerator, Awaitable, Callable, List
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+import requests
 from pydantic import BaseModel, Field
 
+from .._utils._common import _json_loads_with_repair
+from ..exception import ToolJSONDecodeError
 from ..message import (
     Msg,
     DataBlock,
@@ -19,6 +25,21 @@ from ..message import (
     TextBlock,
     URLSource,
 )
+
+
+_MEDIA_CACHE: dict[tuple[str, str, bytes], str] = {}
+_MEDIA_LOCK = Lock()
+
+
+def _reset_media_cache_after_fork() -> None:
+    """Start a child with its own cache and an unlocked mutex."""
+    global _MEDIA_LOCK
+    _MEDIA_LOCK = Lock()
+    _MEDIA_CACHE.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_media_cache_after_fork)
 
 
 # Pin audio extensions because host MIME tables vary.
@@ -41,6 +62,14 @@ def _normalize_media_type(media_type: str) -> str:
     """Lowercase the MIME type and subtype, preserving parameter values."""
     mime, separator, parameters = media_type.partition(";")
     return mime.lower() + separator + parameters
+
+
+def _parse_tool_call_dict(raw_input: str | None) -> dict[str, Any]:
+    """Parse tool-call JSON into a dict, degrading unrepairable input to {}."""
+    try:
+        return _json_loads_with_repair(raw_input or "{}")
+    except ToolJSONDecodeError:
+        return {}
 
 
 def _media_type_extension(media_type: str) -> str:
@@ -97,6 +126,45 @@ def file_url_to_path(url: str) -> str:
             )
         path = "//" + parsed.netloc + path
     return url2pathname(path)
+
+
+def _read_local_file_as_base64(path: str) -> str:
+    """Read a local file and return its base64 encoding.
+
+    Kept synchronous so callers can run it through :func:`asyncio.to_thread`
+    instead of blocking the event-loop thread on disk IO.
+
+    Args:
+        path (`str`):
+            The local filesystem path to read.
+
+    Returns:
+        `str`:
+            The base64-encoded file content.
+    """
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
+
+
+def _download_as_base64(url: str, timeout: float = 30) -> str:
+    """Download a remote URL and return its base64 encoding.
+
+    Kept synchronous so callers can run it through :func:`asyncio.to_thread`
+    instead of blocking the event-loop thread for up to ``timeout`` seconds.
+
+    Args:
+        url (`str`):
+            The remote URL to download.
+        timeout (`float`, defaults to ``30``):
+            The request timeout in seconds.
+
+    Returns:
+        `str`:
+            The base64-encoded response body.
+    """
+    response = requests.get(url, timeout=timeout)
+    response.raise_for_status()
+    return base64.b64encode(response.content).decode("utf-8")
 
 
 class FormatterBase(BaseModel):
@@ -189,17 +257,30 @@ class FormatterBase(BaseModel):
                 f"</system-reminder>"
             )
 
-        extension = _media_type_extension(block.source.media_type)
-        with tempfile.NamedTemporaryFile(
-            suffix=extension,
-            delete=False,
-        ) as temp_file:
-            decoded_data = base64.b64decode(block.source.data)
-            temp_file.write(decoded_data)
-            return (
-                f"<system-reminder>A(n) {main_type} file is returned and "
-                f"saved locally at: {temp_file.name}.</system-reminder>"
-            )
+        data = block.source.data
+        media_type = block.source.media_type
+        key = (block.id, media_type, hashlib.sha256(data.encode()).digest())
+        with _MEDIA_LOCK:
+            path = _MEDIA_CACHE.get(key)
+            if path is None or not os.path.isfile(path):
+                decoded = base64.b64decode(data)
+                temp_file = tempfile.NamedTemporaryFile(
+                    suffix=_media_type_extension(media_type),
+                    delete=False,
+                )
+                try:
+                    with temp_file:
+                        temp_file.write(decoded)
+                except OSError:
+                    with suppress(OSError):
+                        os.unlink(temp_file.name)
+                    raise
+                path = temp_file.name
+                _MEDIA_CACHE[key] = path
+        return (
+            f"<system-reminder>A(n) {main_type} file is returned and "
+            f"saved locally at: {path}.</system-reminder>"
+        )
 
     def convert_tool_result_to_string(
         self,
@@ -209,9 +290,10 @@ class FormatterBase(BaseModel):
         with the LLM API that doesn't support multimodal data in the tool
         result.
 
-        For URL-based images, the URL is included in the list. For
-        base64-encoded images, the local file path where the image is saved
-        is included in the returned list.
+        Unsupported media is represented by its URL or a local file path.
+        Within one process, replaying an unchanged Base64 block reuses
+        the file, including any edits. If it is missing, a new file is
+        created. Exported files survive process exit.
 
         Args:
             output (`str | List[TextBlock | DataBlock]`):

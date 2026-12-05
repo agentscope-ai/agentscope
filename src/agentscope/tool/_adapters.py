@@ -108,7 +108,10 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        self.input_schema = input_schema or _extract_input_schema(func)
+        self.input_schema = input_schema or _extract_input_schema(
+            func,
+            skip_state_injected=is_state_injected,
+        )
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
@@ -532,6 +535,9 @@ class MCPTool(ToolBase):
                         await call_task
                     except asyncio.CancelledError:
                         pass
+                elif not call_task.cancelled():
+                    # The stream may close at a progress yield after a failure.
+                    call_task.exception()
 
     @staticmethod
     def _convert_mcp_content_to_blocks(
@@ -563,6 +569,19 @@ class MCPTool(ToolBase):
                         TextBlock(
                             text=content.resource.model_dump_json(
                                 indent=2,
+                            ),
+                        ),
+                    )
+                elif isinstance(
+                    content.resource,
+                    mcp.types.BlobResourceContents,
+                ):
+                    blocks.append(
+                        DataBlock(
+                            source=Base64Source(
+                                media_type=content.resource.mime_type
+                                or "application/octet-stream",
+                                data=content.resource.blob,
                             ),
                         ),
                     )
