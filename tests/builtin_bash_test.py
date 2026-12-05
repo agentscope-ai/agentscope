@@ -699,6 +699,17 @@ class BashToolInjectionCheckTest(IsolatedAsyncioTestCase):
             "find . -fprintf results.txt '%p\\n'",
             "find . -ok rm {} \\;",
             "find . -okdir rm {} \\;",
+            'find . "-delete"',
+            "find . -delet''e",
+            r"find . -delet\e",
+            "find . $'-delete'",
+            "find . $'\\x2ddelete'",
+            'find . "-exec" touch pwned ";"',
+            "find . -ex'ec' rm {} +",
+            'find . "-fprint" out.txt',
+            'find . "-fprintf" out.txt %p',
+            "find . -daystart -delete",
+            "find . -name '*.py' -o -delete",
         ]
         for cmd in test_cases:
             with self.subTest(cmd=cmd):
@@ -720,6 +731,11 @@ class BashToolInjectionCheckTest(IsolatedAsyncioTestCase):
             "find . -name '-delete'",
             "find . -path './-fprint'",
             "find . -regex '.*-exec.*'",
+            "find . -name -delete",
+            "find . -printf '%p\\n'",
+            "find . -name '*.py' -o -name '*.txt'",
+            "ag foo",
+            "ack foo",
             "git status",
             "echo 'hello world'",
         ]
@@ -736,6 +752,24 @@ class BashToolInjectionCheckTest(IsolatedAsyncioTestCase):
                         "cannot be statically analyzed",
                         decision.message,
                     )
+
+    async def test_pager_search_commands_not_auto_allowed(self) -> None:
+        """Search tools must not auto-allow a command-executing pager."""
+        for cmd in (
+            "ag --pager=sh foo",
+            "ag --pager sh foo",
+            "ack --pager=sh foo",
+            "ack --pager sh foo",
+        ):
+            with self.subTest(cmd=cmd):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": cmd},
+                    self.context,
+                )
+                self.assertNotEqual(
+                    decision.behavior,
+                    PermissionBehavior.ALLOW,
+                )
 
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
