@@ -3,10 +3,13 @@
 VolcengineMultiAgentFormatter, with exact ground-truth comparisons.
 """
 
+from base64 import b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
+from urllib.parse import unquote
 
 from nturl2path import url2pathname as windows_url2pathname
 
@@ -936,7 +939,13 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         )
 
     async def test_local_audio_files(self) -> None:
-        """Native file URIs decode special characters exactly once."""
+        """Decode file URIs once and encode audio off the event loop."""
+        loop_thread = get_ident()
+
+        def encode(data: bytes) -> bytes:
+            self.assertNotEqual(get_ident(), loop_thread)
+            return b64encode(data)
+
         with TemporaryDirectory() as directory:
             for filename in (
                 "audio #1.wav",
@@ -961,9 +970,14 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                     VolcengineChatFormatter(),
                     VolcengineMultiAgentFormatter(),
                 ):
-                    with self.subTest(filename=filename):
+                    with (
+                        self.subTest(filename=filename),
+                        patch("base64.b64encode", side_effect=encode) as mock,
+                    ):
+                        result = await formatter.format([msg])
+                        mock.assert_called_once_with(b"audio")
                         self.assertEqual(
-                            await formatter.format([msg]),
+                            result,
                             [
                                 {
                                     "role": "user",
@@ -982,7 +996,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
 
     async def test_windows_file_uris(self) -> None:
         """Windows drive and UNC URIs use the native path converter."""
-        module = "agentscope.formatter._volcengine_formatter"
+        module = "agentscope.formatter._formatter_base"
         for uri, expected_path in (
             ("file:///C:/audio%20clip.wav", "C:\\audio clip.wav"),
             (
@@ -992,13 +1006,13 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(uri=uri),
+                patch(f"{module}.os.name", "nt"),
+                patch(f"{module}.url2pathname", windows_url2pathname),
                 patch(
-                    f"{module}.url2pathname",
-                    side_effect=windows_url2pathname,
-                ),
-                patch(f"{module}.Path") as mock_path,
+                    "builtins.open",
+                    mock_open(read_data=b"audio"),
+                ) as opened,
             ):
-                mock_path.return_value.read_bytes.return_value = b"audio"
                 result = await VolcengineChatFormatter().format(
                     [
                         UserMsg(
@@ -1014,7 +1028,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         ),
                     ],
                 )
-                mock_path.assert_called_once_with(expected_path)
+                opened.assert_called_once_with(expected_path, "rb")
                 self.assertEqual(
                     result,
                     [
@@ -1032,6 +1046,37 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         },
                     ],
                 )
+
+    async def test_remote_file_uri_rejected_on_posix(self) -> None:
+        """Reject remote authorities before reading a local decoy file."""
+        base_module = "agentscope.formatter._formatter_base"
+        msg = UserMsg(
+            name="user",
+            content=[
+                DataBlock(
+                    source=URLSource(
+                        url="file://server/share/audio.wav",
+                        media_type="audio/wav",
+                    ),
+                ),
+            ],
+        )
+        for formatter in (
+            VolcengineChatFormatter(),
+            VolcengineMultiAgentFormatter(),
+        ):
+            with (
+                self.subTest(formatter=type(formatter).__name__),
+                patch(f"{base_module}.os.name", "posix"),
+                patch(f"{base_module}.url2pathname", unquote),
+                patch(
+                    "builtins.open",
+                    mock_open(read_data=b"local-decoy"),
+                ) as opened,
+            ):
+                with self.assertRaisesRegex(ValueError, "Remote file URLs"):
+                    await formatter.format([msg])
+                opened.assert_not_called()
 
     async def test_hint_audio_and_text(self) -> None:
         """Hints remain standalone user messages with text and audio."""
@@ -1174,3 +1219,51 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
 
             with self.assertRaisesRegex(TypeError, "audio/ogg"):
                 await formatter_class(input_types=["audio/*"]).format([msg])
+
+    async def test_uppercase_media_types(self) -> None:
+        """Mixed-case MIME types are matched case-insensitively."""
+        fmt = VolcengineChatFormatter()
+        image_b64 = "ZmFrZSBpbWFnZSBkYXRh"
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data=image_b64,
+                            media_type="IMAGE/PNG",
+                        ),
+                    ),
+                    DataBlock(
+                        source=Base64Source(
+                            data="YXVkaW8=",
+                            media_type="AUDIO/WAV",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/png;base64,{image_b64}",
+                            },
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "format": "wav",
+                                "data": "YXVkaW8=",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )

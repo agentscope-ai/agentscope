@@ -9,21 +9,27 @@ import base64
 import io
 import json
 import os
+import warnings
 import zipfile
+from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
 from agentscope.message import DataBlock
 from agentscope.rag import (
+    Chunk,
     ImageParser,
     PDFParser,
     PPTParser,
+    Section,
     TextParser,
     WordParser,
     ExcelParser,
 )
+from agentscope.rag._parser._excel import _restore_native_excel_values
 from agentscope.rag._parser._utils import _guess_image_media_type
 
 
@@ -52,6 +58,14 @@ def _make_pdf(pages: list[str]) -> bytes:
         pdf.showPage()
     pdf.save()
     return buffer.getvalue()
+
+
+def _dump_pdf_text(item: Section | Chunk) -> dict[str, Any]:
+    """Allow one optional page-final newline across pypdf versions."""
+    result = item.model_dump()
+    content = result["content"]
+    content["text"] = content["text"].removesuffix("\n")
+    return result
 
 
 def _make_pptx_simple(slides: list[str]) -> bytes:
@@ -516,6 +530,39 @@ def _make_docx_with_text_box(
         # Each template ends with the run that anchors its text box.
         paragraph.append(etree.fromstring(xml)[-1])
     body.insert(len(body) - 1, paragraph)
+    document.add_paragraph("After")
+
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def _make_docx_with_table_text_box(
+    template: str,
+    more_text: str = "",
+) -> bytes:
+    """Build a DOCX table whose second cell anchors a text box.
+
+    *template* is one of the text-box paragraphs above; the box reads
+    "Callout". With *more_text*, a plain paragraph follows in the cell.
+    """
+    import docx
+    from lxml import etree
+
+    document = docx.Document()
+    box_paragraph = template.format(
+        ns=_DOCX_TEXT_BOX_NS,
+        before="Cell text",
+        inside="Callout",
+    ).strip()
+    more = f"<w:p><w:r><w:t>{more_text}</w:t></w:r></w:p>" if more_text else ""
+    table = etree.fromstring(
+        f"<w:tbl {_DOCX_TEXT_BOX_NS}><w:tblGrid><w:gridCol/><w:gridCol/>"
+        "</w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:tc>"
+        f"<w:tc>{box_paragraph}{more}</w:tc></w:tr></w:tbl>",
+    )
+    body = document.element.body
+    body.insert(len(body) - 1, table)
     document.add_paragraph("After")
 
     buffer = io.BytesIO()
@@ -996,12 +1043,12 @@ class PDFParserTest(IsolatedAsyncioTestCase):
         sections = await parser.parse(pdf_bytes, "demo.pdf")
 
         self.assertEqual(
-            [s.model_dump() for s in sections],
+            [_dump_pdf_text(section) for section in sections],
             [
                 {
                     "content": {
                         "type": "text",
-                        "text": "First page text\n",
+                        "text": "First page text",
                         "id": AnyString(),
                         "created_at": AnyString(),
                         "finished_at": None,
@@ -1012,7 +1059,7 @@ class PDFParserTest(IsolatedAsyncioTestCase):
                 {
                     "content": {
                         "type": "text",
-                        "text": "Second page text\n",
+                        "text": "Second page text",
                         "id": AnyString(),
                         "created_at": AnyString(),
                         "finished_at": None,
@@ -1105,7 +1152,6 @@ class PDFParserTest(IsolatedAsyncioTestCase):
 
     async def test_text_extraction_read_error_raises_value_error(self) -> None:
         """Read errors raised after page enumeration are wrapped as well."""
-        from unittest.mock import patch
         from pypdf import PageObject
         from pypdf.errors import PdfReadError
 
@@ -1125,7 +1171,6 @@ class PDFParserTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Other pypdf parsing failures honor the ValueError contract."""
-        from unittest.mock import patch
         from pypdf import PageObject, PdfWriter
         from pypdf.errors import LimitReachedError
 
@@ -1675,7 +1720,7 @@ class PPTParserTest(IsolatedAsyncioTestCase):
 
     async def test_image_media_type_falls_back_when_unavailable(self) -> None:
         """Missing or unreadable MIME information preserves readable images."""
-        from unittest.mock import PropertyMock, patch
+        from unittest.mock import PropertyMock
 
         from pptx.parts.image import Image
 
@@ -1727,7 +1772,7 @@ class PPTParserTest(IsolatedAsyncioTestCase):
 
     async def test_unreadable_image_is_skipped(self) -> None:
         """Unreadable picture objects or image bytes keep warning and skip."""
-        from unittest.mock import PropertyMock, patch
+        from unittest.mock import PropertyMock
 
         from pptx.parts.image import Image
         from pptx.shapes.picture import Picture
@@ -2153,6 +2198,96 @@ class PPTParserAlternateContentTest(IsolatedAsyncioTestCase):
                 self._text_section("After"),
             ],
         )
+
+
+class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
+    """Regression coverage for mixed native Excel scalar values."""
+
+    def test_unambiguous_values_skip_worksheet_scan(self) -> None:
+        """Text and numbers other than zero and one need no second read."""
+        import pandas as pd
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        values = [["Value", "Code"], [2, "001"], [3.5, "0"]]
+        df = pd.DataFrame(values, dtype=object)
+        with patch.object(sheet, "iter_rows", wraps=sheet.iter_rows) as scan:
+            _restore_native_excel_values(
+                df,
+                SimpleNamespace(book=book),
+                sheet.title,
+            )
+        scan.assert_not_called()
+        self.assertEqual(df.values.tolist(), values)
+        book.close()
+
+    def test_numbers_can_hide_booleans_without_missing_values(self) -> None:
+        """A numeric-first column can lose every boolean during parsing."""
+        import pandas as pd
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        for value in (1, True, 0, False):
+            sheet.append([value])
+        df = pd.DataFrame([1, 1, 0, 0], dtype=object)
+        _restore_native_excel_values(
+            df,
+            SimpleNamespace(book=book),
+            sheet.title,
+        )
+        self.assertEqual(
+            df.astype(str).values.tolist(),
+            [["1"], ["True"], ["0"], ["False"]],
+        )
+        book.close()
+
+    async def test_boolean_and_numeric_cells_keep_their_values(self) -> None:
+        """Equal boolean/numeric values must not overwrite one another."""
+        from openpyxl import Workbook
+
+        for values in ([True, 1, False, 0], [1, True, 0, False]):
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.append(["Value", "Other"])
+            for value in values:
+                sheet.append([value, None])
+            sheet.append([1.25, "00123"])
+            sheet.append([2.0, "#DIV/0!"])
+            sheet.append(["=1/0", "NA"])
+            payload = io.BytesIO()
+            workbook.save(payload)
+            workbook.close()
+            rows = [
+                ["Value", "Other"],
+                *[[str(value), ""] for value in values],
+                ["1.25", "00123"],
+                ["2", "#DIV/0!"],
+                ["", "NA"],
+            ]
+            for table_format in ("json", "markdown"):
+                with self.subTest(values=values, table_format=table_format):
+                    sections = await ExcelParser(
+                        table_format=table_format,
+                        include_sheet_names=False,
+                        include_image=False,
+                    ).parse(payload.getvalue(), "mixed.xlsx")
+                    text = sections[0].content.text
+                    if table_format == "json":
+                        self.assertEqual(
+                            [
+                                json.loads(line)
+                                for line in text.splitlines()[1:]
+                            ],
+                            rows,
+                        )
+                    else:
+                        expected = ["| Value | Other |", "| --- | --- |"]
+                        expected.extend(
+                            f"| {left} | {right} |" for left, right in rows[1:]
+                        )
+                        self.assertEqual(text.strip().splitlines(), expected)
 
 
 class ExcelParserTest(IsolatedAsyncioTestCase):
@@ -2822,6 +2957,32 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         """Unknown ``table_format`` raises :class:`ValueError`."""
         with self.assertRaises(ValueError):
             ExcelParser(table_format="csv")  # type: ignore[arg-type]
+
+
+class ExcelParserPandasCompatibilityTest(IsolatedAsyncioTestCase):
+    """Compatibility coverage for the pandas reader used by ExcelParser."""
+
+    async def test_reads_each_sheet_without_parse_deprecation(self) -> None:
+        """Read an open workbook with parse deprecations treated as errors."""
+        xlsx_bytes = _make_xlsx_simple(
+            {
+                "First": [["Name", "ID"], ["alpha", "0012"]],
+                "Second": [["Name", "ID"], ["NA", "0034"]],
+            },
+        )
+        parser = ExcelParser(separate_sheet=True)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error",
+                message=r"ExcelFile\.parse is deprecated\.",
+            )
+            sections = await parser.parse(xlsx_bytes, "probe.xlsx")
+        self.assertEqual(
+            [section.metadata["sheet"] for section in sections],
+            ["First", "Second"],
+        )
+        self.assertIn("| alpha | 0012 |", sections[0].content.text)
+        self.assertIn("| NA | 0034 |", sections[1].content.text)
 
 
 # pylint: disable-next=too-many-public-methods
@@ -3678,6 +3839,33 @@ class WordParserInlineSeparatorTest(IsolatedAsyncioTestCase):
                     _expected_word_sections(expected),
                 )
 
+    async def test_break_types_in_table_cells(self) -> None:
+        """Page and column breaks do not insert text line breaks."""
+        from docx import Document
+        from docx.enum.text import WD_BREAK
+
+        for kind, expected in (
+            (WD_BREAK.PAGE, "beforeafter"),
+            (WD_BREAK.COLUMN, "beforeafter"),
+            (WD_BREAK.LINE, "before\nafter"),
+        ):
+            with self.subTest(kind=kind):
+                document = Document()
+                para = (
+                    document.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0]
+                )
+                para.add_run("before").add_break(kind)
+                para.add_run("after")
+                buf = io.BytesIO()
+                document.save(buf)
+                sections = await WordParser(
+                    include_image=False,
+                    separate_table=True,
+                    table_format="json",
+                ).parse(buf.getvalue(), "sample.docx")
+                payload = sections[0].content.text.split("\n", 1)[1]
+                self.assertEqual(json.loads(payload), [[expected]])
+
     async def test_table_deleted_breaks_are_omitted(self) -> None:
         """Deleted breaks in a cell are omitted, like in paragraphs."""
         from docx import Document as DocxDocument
@@ -4377,6 +4565,136 @@ class WordTrackedMovesTest(IsolatedAsyncioTestCase):
 
                 self.assertEqual(len(sections), 1)
                 self.assertEqual(sections[0].content.text, text)
+
+
+class WordParserTableTextBoxTest(IsolatedAsyncioTestCase):
+    """Regression coverage for text boxes anchored in table cells."""
+
+    async def test_visible_box_preserves_cell_whitespace(self) -> None:
+        """Keep original whitespace on either side of the box separator."""
+        cell_text = "<w:t>{before}</w:t>"
+        box_text = "<w:t>{inside}</w:t>"
+        for cell_run, box_run, expected in (
+            (f"<w:tab/>{cell_text}", box_text, "\tCell text\nCallout"),
+            (f"{cell_text}<w:br/>", box_text, "Cell text\n\nCallout"),
+            (
+                cell_text,
+                '<w:t xml:space="preserve"> {inside} </w:t>',
+                "Cell text\n Callout ",
+            ),
+            ("<w:tab/>", box_text, "\t\nCallout"),
+        ):
+            with self.subTest(expected=expected):
+                template = _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+                    cell_text,
+                    cell_run,
+                ).replace(box_text, box_run)
+                sections = await WordParser(
+                    separate_table=True,
+                    table_format="json",
+                ).parse(
+                    _make_docx_with_table_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    json.loads(sections[0].content.text.split("\n", 1)[1]),
+                    [["Note", expected]],
+                )
+
+    async def test_removed_text_box_preserves_cell_whitespace(self) -> None:
+        """A removed box leaves the surrounding cell text untouched."""
+        for revision in ("del", "moveFrom"):
+            with self.subTest(revision=revision):
+                template = (
+                    _DOCX_MODERN_TEXT_BOX.replace(
+                        "<w:t>{before}</w:t>",
+                        "<w:tab/><w:t>{before}</w:t>",
+                    )
+                    .replace(
+                        "<w:r><w:drawing>",
+                        f'<w:{revision} w:id="1" w:author="Editor">'
+                        "<w:r><w:drawing>",
+                    )
+                    .replace(
+                        "</w:drawing></w:r>",
+                        f"</w:drawing></w:r></w:{revision}>",
+                    )
+                )
+                sections = await WordParser(
+                    separate_table=True,
+                    table_format="json",
+                ).parse(
+                    _make_docx_with_table_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    json.loads(sections[0].content.text.split("\n", 1)[1]),
+                    [["Note", "\tCell text"]],
+                )
+
+    async def test_hyphen_only_choice_beats_empty_fallback(self) -> None:
+        """A non-breaking hyphen makes a text-box choice readable."""
+        template = _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+            "<w:t>{inside}</w:t>",
+            "<w:noBreakHyphen/>",
+            1,
+        ).replace("<w:t>{inside}</w:t>", "<w:t/>")
+        sections = await WordParser(separate_table=True).parse(
+            _make_docx_with_table_text_box(template),
+            "demo.docx",
+        )
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            [
+                *_expected_word_sections(
+                    "| Note | Cell text<br>- |\n| --- | --- |\n",
+                ),
+                *_expected_word_sections("After"),
+            ],
+        )
+
+    async def test_text_box_in_table_cell_is_read_once(self) -> None:
+        """A cell reads a text box once, on its own line, like a body
+        paragraph, with or without the VML copy in ``mc:Fallback``."""
+        for name, template in (
+            ("drawing only", _DOCX_MODERN_TEXT_BOX),
+            ("with VML fallback", _DOCX_TEXT_BOX_WITH_VML_FALLBACK),
+        ):
+            with self.subTest(name):
+                sections = await WordParser(separate_table=True).parse(
+                    _make_docx_with_table_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    [
+                        *_expected_word_sections(
+                            "| Note | Cell text<br>Callout |\n"
+                            "| --- | --- |\n",
+                        ),
+                        *_expected_word_sections("After"),
+                    ],
+                )
+
+    async def test_table_cell_text_box_keeps_other_paragraphs(
+        self,
+    ) -> None:
+        """The cell's other paragraphs keep their place after the box."""
+        sections = await WordParser(
+            separate_table=True,
+            table_format="json",
+        ).parse(
+            _make_docx_with_table_text_box(
+                _DOCX_TEXT_BOX_WITH_VML_FALLBACK,
+                more_text="More text",
+            ),
+            "demo.docx",
+        )
+        self.assertEqual(
+            json.loads(sections[0].content.text.split("\n", 1)[1]),
+            [["Note", "Cell text\nCallout\nMore text"]],
+        )
+        self.assertEqual(sections[1].content.text, "After")
 
 
 class WordParserContentControlTest(IsolatedAsyncioTestCase):

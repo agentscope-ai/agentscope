@@ -26,6 +26,22 @@ if TYPE_CHECKING:
     from ..message import ToolResultBlock
 
 
+def _windows_name(
+    name: str,
+    *,
+    literal: bool = False,
+    intermediate: bool = False,
+) -> str:
+    """Match streams by their owning file and preserve verbatim names."""
+    owner = name.partition(":")[0]
+    if literal:
+        return owner
+    if intermediate:
+        # Only a single trailing period is removed before a separator.
+        return owner if owner.endswith("..") else owner.removesuffix(".")
+    return owner.rstrip(". ")
+
+
 class ParamsBase(BaseModel):
     """A base class for tool parameters that remove the title field from the
     exported JSON schema.
@@ -406,6 +422,7 @@ class ToolBase(ABC):
         self,
         file_path: str,
         context: PermissionContext,
+        base_dir: str | None = None,
     ) -> bool:
         """Check if a file path is within any allowed working directory.
 
@@ -424,17 +441,26 @@ class ToolBase(ABC):
                 The file path to check.
             context (`PermissionContext`):
                 The permission context containing the working directories.
+            base_dir (`str | None`, optional):
+                Directory a relative ``file_path`` is resolved against.
+                Defaults to the process's current directory, which is
+                what in-process tools such as Write and Edit use.
 
         Returns:
             `bool`:
                 True if ``file_path`` is within any allowed working
                 directory.
         """
-        current_dir = os.getcwd()
+        # A tool that runs in its own directory (e.g. Bash on a backend)
+        # works there, so that directory replaces the process cwd.
+        current_dir = base_dir if base_dir is not None else os.getcwd()
         additional_dirs = list(context.working_directories.keys())
         all_working_dirs = [current_dir] + additional_dirs
 
-        abs_file_path = os.path.realpath(os.path.expanduser(file_path))
+        expanded_path = os.path.expanduser(file_path)
+        if base_dir is not None and not os.path.isabs(expanded_path):
+            expanded_path = os.path.join(base_dir, expanded_path)
+        abs_file_path = os.path.realpath(expanded_path)
 
         for working_dir in all_working_dirs:
             abs_working_dir = os.path.realpath(
@@ -459,7 +485,11 @@ class ToolBase(ABC):
 
         return False
 
-    def _is_dangerous_path(self, file_path: str) -> bool:
+    def _is_dangerous_path(
+        self,
+        file_path: str,
+        base_dir: str | None = None,
+    ) -> bool:
         """Check if a file path is dangerous (sensitive file or directory).
 
         A path is considered dangerous if:
@@ -472,6 +502,9 @@ class ToolBase(ABC):
         Args:
             file_path (`str`):
                 The file path to check
+            base_dir (`str | None`, optional):
+                Directory a relative ``file_path`` is resolved against.
+                Defaults to the process's current directory.
 
         Returns:
             `bool`:
@@ -488,22 +521,50 @@ class ToolBase(ABC):
         """
 
         # Resolve symlinks so an alias is judged by its target
-        abs_path = os.path.realpath(os.path.expanduser(file_path))
+        expanded_path = os.path.expanduser(file_path)
+        if base_dir is not None and not os.path.isabs(expanded_path):
+            expanded_path = os.path.join(base_dir, expanded_path)
+        abs_path = os.path.realpath(expanded_path)
 
         # Split path into segments
         path_parts = Path(abs_path).parts
+        filename = os.path.basename(abs_path)
+        dangerous_files = self.dangerous_files
+        dangerous_directories = self.dangerous_directories
+        backend = getattr(self, "_backend", None)
+        if os.name == "nt" and getattr(backend, "os_name", "nt") == "nt":
+            # Missing names may retain aliases after realpath(). Preserve
+            # the anchor and distinguish directory segments from the leaf.
+            literal = expanded_path.startswith("\\\\?\\")
+            filename = _windows_name(filename, literal=literal)
+            parents = tuple(
+                _windows_name(part, literal=literal, intermediate=True)
+                for part in path_parts[1:-1]
+            )
+            path_parts = (*path_parts[:1], *parents, filename)
+
+            # Protect both the configured spelling and its ordinary alias.
+            dangerous_files = [
+                _windows_name(name, literal=verbatim)
+                for name in dangerous_files
+                for verbatim in (False, True)
+            ]
+            dangerous_directories = [
+                _windows_name(name, literal=verbatim, intermediate=True)
+                for name in dangerous_directories
+                for verbatim in (False, True)
+            ]
         path_parts_lower = [p.lower() for p in path_parts]
 
         # Check if filename matches dangerous files (case-insensitive)
-        filename = os.path.basename(abs_path)
         filename_lower = filename.lower()
-        for dangerous_file in self.dangerous_files:
+        for dangerous_file in dangerous_files:
             if filename_lower == dangerous_file.lower():
                 return True
 
         # Check if any path segment matches dangerous directories
         # (case-insensitive)
-        for dangerous_dir in self.dangerous_directories:
+        for dangerous_dir in dangerous_directories:
             dangerous_dir_lower = dangerous_dir.lower()
             if dangerous_dir_lower in path_parts_lower:
                 return True

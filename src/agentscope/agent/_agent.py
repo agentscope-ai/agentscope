@@ -22,6 +22,7 @@ from typing import (
     Type,
 )
 
+import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
@@ -77,6 +78,7 @@ from ..exception import (
     ContentBlockedError,
     ContentBlockedPhase,
 )
+from ..exception._classification import _classify_error
 from ..model import (
     ChatResponse,
     ChatUsage,
@@ -795,11 +797,20 @@ class Agent:
             )
 
         apply_task = asyncio.create_task(_apply_change())
-        try:
-            await asyncio.shield(apply_task)
-        except asyncio.CancelledError:
-            await apply_task
-            raise
+        cancellation: asyncio.CancelledError | None = None
+        with anyio.CancelScope() as scope:
+            while True:
+                try:
+                    await asyncio.shield(apply_task)
+                    break
+                except asyncio.CancelledError as error:
+                    if apply_task.cancelled():
+                        raise
+                    cancellation = error
+                    # An outer cancel scope would cancel every later await.
+                    scope.shield = True
+        if cancellation is not None:
+            raise cancellation
 
     async def _limit_context_images(self, cfg: ContextConfig) -> None:
         """Limit the number of images in the context according to
@@ -1059,6 +1070,7 @@ class Agent:
         """Core reply logic."""
 
         interrupted = False
+        reply_active = False
         try:
             # Dispatch the unified inputs by type into the legacy local
             # variables
@@ -1114,6 +1126,7 @@ class Agent:
             #  - update the reply state as a new reply process
             # ===================================================================
             if is_awaiting:
+                reply_active = True
                 async for evt in self._handle_incoming_event(event):
                     yield evt
                 # Count the round if this event completed its last tool call.
@@ -1129,11 +1142,13 @@ class Agent:
                     structured_output=None,
                 )
 
-                yield ReplyStartEvent(
+                start_event = ReplyStartEvent(
                     session_id=self.state.session_id,
                     reply_id=self.state.reply_id,
                     name=self.name,
                 )
+                reply_active = True
+                yield start_event
                 # A consumer may re-arm cancellation while registering or
                 # publishing REPLY_START. Receive it inside this cleanup scope
                 # even when subsequent model/tool awaits complete inline.
@@ -1293,6 +1308,16 @@ class Agent:
 
             if self.react_config.interruption_raise_cancelled_error:
                 raise
+
+        except Exception as exc:
+            if reply_active and not self._receive_reply_end:
+                yield ReplyEndEvent(
+                    session_id=self.state.session_id,
+                    reply_id=self.state.reply_id,
+                    finished_reason=ReplyFinishedReason.ERROR,
+                    error=_classify_error(exc),
+                )
+            raise
 
         finally:
             if interrupted:
