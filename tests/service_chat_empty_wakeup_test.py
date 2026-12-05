@@ -14,8 +14,9 @@ on the trigger kind, not on ``None`` alone.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import AsyncGenerator
+from typing import AsyncGenerator, AsyncIterator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -104,16 +105,17 @@ class _Access:
 class _WorkspaceManager:
     """Return a minimal workspace handle for agent assembly."""
 
-    async def get_workspace(
+    @asynccontextmanager
+    async def lease_workspace(
         self,
         user_id: str,
         agent_id: str,
         session_id: str,
-        workspace_id: str,
-    ) -> object:
-        """Return a stable working directory without external I/O."""
+        workspace_id: str | None = None,
+    ) -> AsyncIterator[object]:
+        """Yield a stable working directory without external I/O."""
         del user_id, agent_id, session_id, workspace_id
-        return SimpleNamespace(workdir="/tmp/agentscope-empty-wakeup-test")
+        yield SimpleNamespace(workdir="/tmp/agentscope-empty-wakeup-test")
 
 
 class _RunRecorder:
