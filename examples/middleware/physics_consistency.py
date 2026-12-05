@@ -28,6 +28,7 @@ requires ``middlewares=[PhysicsConsistencyMiddleware()]``).
 
 import asyncio
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable
@@ -55,14 +56,36 @@ PHYSICS_RULES = [
 ]
 
 
+def _coerce_number(value) -> "float | None":
+    """Normalize a value to a float if it is numeric (or a numeric string); None otherwise."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
 def evaluate_arguments(arguments: dict) -> tuple:
     """Return (fatal_violations, marginal_anomalies) for the given arguments."""
     fatal, marginal = [], []
     for arg_name, value in arguments.items():
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
+        num = _coerce_number(value)
+        if num is None:
+            continue  # non-numeric values are left to the tool's own validation
+        matched_rules = [r for r in PHYSICS_RULES if r[1] in arg_name.lower()]
+        if not matched_rules:
             continue
-        for rule_name, keyword, check, severity in PHYSICS_RULES:
-            if keyword in arg_name.lower() and not check(value):
+        if not math.isfinite(num):
+            # Non-finite values (inf/nan) are never physically meaningful.
+            fatal.append(f"non-finite-value: {arg_name}={value}")
+            continue
+        for rule_name, keyword, check, severity in matched_rules:
+            if not check(num):
                 (fatal if severity == "fatal" else marginal).append(
                     f"{rule_name}: {arg_name}={value}",
                 )
