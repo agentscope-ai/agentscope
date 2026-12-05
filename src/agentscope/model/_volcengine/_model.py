@@ -19,7 +19,7 @@ from ...credential import VolcengineCredential
 from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, VolcengineChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
