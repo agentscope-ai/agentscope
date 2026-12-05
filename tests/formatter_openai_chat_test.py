@@ -1552,3 +1552,78 @@ class TestOpenAIFormatter(  # pylint: disable=too-many-public-methods
             ],
             res,
         )
+
+    async def test_chat_formatter_split_tool_result_media_after_all_tools(
+        self,
+    ) -> None:
+        """Media promoted from a tool-result message must not be emitted
+        before the tool results that follow it in later messages."""
+
+        def _msgs() -> list[AssistantMsg]:
+            """Build a turn whose tool results live in separate messages."""
+            return [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ToolCallBlock(
+                            id="call_shot",
+                            name="screenshot",
+                            input="{}",
+                        ),
+                        ToolCallBlock(
+                            id="call_title",
+                            name="get_title",
+                            input="{}",
+                        ),
+                    ],
+                ),
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ToolResultBlock(
+                            id="call_shot",
+                            name="screenshot",
+                            output=[
+                                TextBlock(text="Screenshot taken."),
+                                DataBlock(
+                                    id=_FIXED_ID,
+                                    source=URLSource(
+                                        url="https://example.com/shot.png",
+                                        media_type="image/png",
+                                    ),
+                                ),
+                            ],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                ),
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ToolResultBlock(
+                            id="call_title",
+                            name="get_title",
+                            output=[TextBlock(text="Example Domain")],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                ),
+            ]
+
+        for fmt in (
+            OpenAIChatFormatter(),
+            OpenAIMultiAgentFormatter(),
+        ):
+            res = await fmt.format(_msgs())
+
+            self.assertListEqual(
+                ["assistant", "tool", "tool", "user"],
+                [msg["role"] for msg in res],
+            )
+            self.assertEqual("call_shot", res[1]["tool_call_id"])
+            self.assertEqual("call_title", res[2]["tool_call_id"])
+            self.assertEqual("user", res[3]["role"])
+            self.assertEqual(
+                "image_url",
+                res[3]["content"][2]["type"],
+            )
