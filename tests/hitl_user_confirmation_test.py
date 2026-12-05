@@ -22,6 +22,7 @@ from agentscope.permission import (
 from agentscope.message import (
     TextBlock,
     ToolCallBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.event import UserConfirmResultEvent, ConfirmResult
@@ -1895,6 +1896,61 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                             model_call.call_args.kwargs["tool_choice"].mode,
                             "none",
                         )
+
+    async def test_confirmation_resumption_skips_finalization_tool_call(
+        self,
+    ) -> None:
+        """A finalization tool call after HITL resumption never runs."""
+        self.agent.react_config.max_iters = 1
+        self.agent.toolkit = Toolkit(tools=[MockUserConfirmSequentialTool()])
+        first_call = ToolCallBlock(
+            id=self.tool_call_id_1,
+            name=self.sequential_tool_name,
+            input=self.tool_input_1,
+        )
+        final_call = ToolCallBlock(
+            id="final_call",
+            name=self.sequential_tool_name,
+            input=self.tool_input_1,
+        )
+        self.model.set_responses(
+            [
+                ChatResponse(content=[first_call], is_last=True),
+                ChatResponse(content=[final_call], is_last=True),
+            ],
+        )
+
+        parked = await self.agent.reply(
+            UserMsg(name="user", content=self.user_input_text),
+        )
+        self.assertEqual(
+            (parked.finished_reason, self.agent.state.cur_iter),
+            (None, 0),
+        )
+
+        final = await self.agent.reply(
+            UserConfirmResultEvent(
+                reply_id=self.agent.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        confirmed=True,
+                        tool_call=first_call,
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(final.finished_reason, "exceed_max_iters")
+        self.assertEqual(self.agent.state.cur_iter, 2)
+        self.assertEqual(self.model.cnt, 2)
+
+        results = {
+            result.id: result.state
+            for result in self.agent.state.context[-1].get_content_blocks(
+                "tool_result",
+            )
+        }
+        self.assertEqual(results[first_call.id], ToolResultState.SUCCESS)
+        self.assertEqual(results[final_call.id], ToolResultState.ERROR)
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
