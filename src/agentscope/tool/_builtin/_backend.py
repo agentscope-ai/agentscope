@@ -52,6 +52,41 @@ import aiofiles
 # turn into thousands of awaits, small enough to stay off the heap.
 DEFAULT_READ_CHUNK_SIZE = 1024 * 1024
 
+# Process-wide locks serializing read-check-then-write sequences per
+# file path. ``Write`` and ``Edit`` refuse to overwrite a file the
+# calling agent has not read at its current mtime, but the check and
+# the write are separated by several awaits: two agents writing the
+# same file concurrently would both pass the check before either had
+# written, and the later write would silently discard the earlier
+# one's change. Holding one lock per path across the whole
+# check-then-write section makes the second caller re-check after the
+# first one has written (and its mtime moved), so it is rejected
+# instead. Keyed by the exact path string the caller passed; different
+# spellings of the same file (symlinks, ``..``) get different locks.
+# The locks are intentionally never removed: a lock object is tiny,
+# and removing it while another coroutine is about to acquire it
+# would reopen the race.
+_PATH_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _path_lock(path: str) -> asyncio.Lock:
+    """Return the lock serializing writes to *path*.
+
+    Args:
+        path (`str`):
+            The file path the lock guards.
+
+    Returns:
+        `asyncio.Lock`:
+            The process-wide lock for *path*, created on first use.
+    """
+    lock = _PATH_LOCKS.get(path)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PATH_LOCKS[path] = lock
+    return lock
+
+
 # One NUL-terminated record per entry, for the shell-based ``scandir``
 # and ``stat``. The name goes last because it is the only field that
 # may itself contain a tab, so a bounded split keeps it whole.
