@@ -8,7 +8,12 @@ from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ReActConfig
 from agentscope.event import DataBlockStartEvent
-from agentscope.model import ChatResponse, ChatUsage, FinishedReason
+from agentscope.model import (
+    ChatResponse,
+    ChatUsage,
+    FinishedReason,
+    StructuredResponse,
+)
 from agentscope.event import (
     DataBlockDeltaEvent,
     ToolCallEndEvent,
@@ -20,6 +25,7 @@ from agentscope.tool import (
     ToolBase,
     Toolkit,
     ToolChunk,
+    ToolChoice,
 )
 from agentscope.permission import (
     PermissionDecision,
@@ -30,6 +36,7 @@ from agentscope.message import (
     AssistantMsg,
     Base64Source,
     DataBlock,
+    HintBlock,
     Msg,
     URLSource,
     TextBlock,
@@ -1451,14 +1458,122 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                         ["call-final-1", "call-final-2"],
                     )
 
+    async def test_max_iters_finalization_keeps_audio(self) -> None:
+        """Finalization retains audio without persisting it in context."""
+        for stream in (False, True):
+            for text in (None, "Final answer"):
+                for source in (
+                    Base64Source(data="YQ==", media_type="audio/wav"),
+                    URLSource(
+                        url="https://example.com/a.wav",
+                        media_type="audio/wav",
+                    ),
+                ):
+                    with self.subTest(
+                        stream=stream,
+                        text=text,
+                        source=source.type,
+                    ):
+                        audio = DataBlock(id="final-audio", source=source)
+                        responses = self._streaming_tool_call_responses(
+                            ["call-final"],
+                            text=text,
+                        )
+                        responses.insert(
+                            0,
+                            ChatResponse(content=[audio], is_last=False),
+                        )
+                        responses[-1].content.append(audio)
+                        model = MockModel()
+                        model.set_responses(
+                            [responses] if stream else [responses[-1]],
+                        )
+                        executed: list[str] = []
+                        agent = Agent(
+                            name="Friday",
+                            system_prompt="Return audio.",
+                            model=model,
+                            toolkit=Toolkit(tools=[MockCountingTool(executed)]),
+                            injection_config=InjectionConfig(
+                                inject_runtime_state=False,
+                            ),
+                            react_config=ReActConfig(max_iters=0),
+                        )
+                        items = [
+                            item
+                            async for item in agent.reply_stream(
+                                UserMsg(name="user", content="Return audio."),
+                                yield_final_msg=True,
+                            )
+                        ]
+                        msg = items[-1]
+                        self.assertEqual(executed, [])
+                        self.assertEqual(
+                            msg.finished_reason,
+                            ReplyFinishedReason.EXCEED_MAX_ITERS,
+                        )
+                        self.assertEqual(
+                            msg.get_content_blocks("data"),
+                            [audio],
+                        )
+                        self.assertEqual(
+                            [b.text for b in msg.get_content_blocks("text")],
+                            [] if text is None else [text],
+                        )
+                        self.assertEqual(
+                            [
+                                b
+                                for message in agent.state.context
+                                for b in message.get_content_blocks("data")
+                            ],
+                            [],
+                        )
+                        self.assertEqual(
+                            [
+                                (item.tool_call_id, item.state)
+                                for item in items
+                                if isinstance(item, ToolResultEndEvent)
+                            ],
+                            [("call-final", ToolResultState.ERROR)],
+                        )
+                        event_types = [
+                            item.type
+                            for item in items
+                            if not isinstance(item, Msg)
+                        ]
+                        self.assertEqual(
+                            event_types[event_types.index("MODEL_CALL_END") :],
+                            [
+                                "MODEL_CALL_END",
+                                "TOOL_RESULT_START",
+                                "TOOL_RESULT_TEXT_DELTA",
+                                "TOOL_RESULT_END",
+                                "EXCEED_MAX_ITERS",
+                                "REPLY_END",
+                            ],
+                        )
+
     async def test_max_iters_finalization_keeps_extension_signatures(
         self,
     ) -> None:
         """Legacy agent and middleware signatures keep working."""
 
         class LegacyReasoningAgent(Agent):
-            async def _reasoning(self, tool_choice=None):
+            async def _reasoning(
+                self,
+                tool_choice: ToolChoice | None = None,
+            ) -> AsyncGenerator:
                 async for item in super()._reasoning(
+                    tool_choice=tool_choice,
+                ):
+                    yield item
+
+        class LegacyReasoningImplAgent(Agent):
+            async def _reasoning_impl(
+                self,
+                tool_choice: ToolChoice | None = None,
+            ) -> AsyncGenerator:
+                async for item in super()._reasoning_impl(
                     tool_choice=tool_choice,
                 ):
                     yield item
@@ -1470,7 +1585,9 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 input_kwargs: dict,
                 next_handler: Callable[..., AsyncGenerator],
             ) -> AsyncGenerator:
-                async def call_next(tool_choice=None):
+                async def call_next(
+                    tool_choice: ToolChoice | None = None,
+                ) -> AsyncGenerator:
                     async for item in next_handler(tool_choice=tool_choice):
                         yield item
 
@@ -1502,7 +1619,8 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             return executed
 
         for agent_cls, middlewares, label in (
-            (LegacyReasoningAgent, [], "agent"),
+            (LegacyReasoningAgent, [], "reasoning"),
+            (LegacyReasoningImplAgent, [], "reasoning_impl"),
             (Agent, [ForwardingMiddleware()], "middleware"),
         ):
             for max_iters in (0, 1):
@@ -1510,6 +1628,109 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                     self.assertEqual(
                         await run(agent_cls, middlewares, max_iters),
                         [f"call-{i}" for i in range(max_iters)],
+                    )
+
+    async def test_max_iters_finalization_survives_context_compression(
+        self,
+    ) -> None:
+        """Compression during reasoning cannot hide finalization tool calls."""
+
+        class CompressingMiddleware(MiddlewareBase):
+            async def on_reasoning(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                tool_choice = input_kwargs.get("tool_choice")
+                if tool_choice is not None and tool_choice.mode == "none":
+                    agent.state.append_context(
+                        agent.name,
+                        [HintBlock(hint="Late steering input " * 2000)],
+                    )
+                    await agent.compress_context()
+                async for item in next_handler(**input_kwargs):
+                    yield item
+
+        for stream in (False, True):
+            for max_iters in (0, 1):
+                with self.subTest(stream=stream, max_iters=max_iters):
+                    executed: list[str] = []
+                    model = MockModel(
+                        context_size=2000,
+                        mock_structured_response=StructuredResponse(
+                            content={
+                                "task_overview": "Run the tool",
+                                "current_state": "Regular rounds complete",
+                                "important_discoveries": "None",
+                                "next_steps": "Return the final answer",
+                                "context_to_preserve": "None",
+                            },
+                        ),
+                    )
+                    responses = [
+                        self._streaming_tool_call_responses([f"call-{i}"])
+                        for i in range(max_iters)
+                    ]
+                    responses.append(
+                        self._streaming_tool_call_responses(
+                            ["call-final-1", "call-final-2"],
+                            text="Final answer",
+                        ),
+                    )
+                    model.set_responses(
+                        responses
+                        if stream
+                        else [response[-1] for response in responses],
+                    )
+                    agent = Agent(
+                        name="Friday",
+                        system_prompt="Use the tool.",
+                        model=model,
+                        toolkit=Toolkit(tools=[MockCountingTool(executed)]),
+                        middlewares=[CompressingMiddleware()],
+                        injection_config=InjectionConfig(
+                            inject_runtime_state=False,
+                        ),
+                        react_config=ReActConfig(max_iters=max_iters),
+                    )
+
+                    items = [
+                        item
+                        async for item in agent.reply_stream(
+                            UserMsg(name="user", content="Run the tool."),
+                            yield_final_msg=True,
+                        )
+                    ]
+                    msg = items[-1]
+                    self.assertTrue(agent.state.summary)
+                    self.assertEqual(
+                        executed,
+                        [f"call-{i}" for i in range(max_iters)],
+                    )
+                    self.assertEqual(
+                        msg.finished_reason,
+                        ReplyFinishedReason.EXCEED_MAX_ITERS,
+                    )
+                    self.assertEqual(
+                        [
+                            block.text
+                            for block in msg.get_content_blocks("text")
+                        ],
+                        ["Final answer"],
+                    )
+                    self.assertEqual(
+                        [
+                            item.tool_call_id
+                            for item in items
+                            if isinstance(item, ToolResultEndEvent)
+                            and item.state == ToolResultState.ERROR
+                        ],
+                        ["call-final-1", "call-final-2"],
+                    )
+                    self.assertEqual(
+                        agent.state.get_unfinished_tool_calls(agent.name),
+                        [],
                     )
 
     async def test_interrupted_reply_preserves_usage(self) -> None:

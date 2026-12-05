@@ -1225,10 +1225,13 @@ class Agent:
                         async for evt in self._inject_runtime_state():
                             yield evt
 
-                        reply_msg = self._get_last_msg()
-                        content_start = (
-                            len(reply_msg.content) if reply_msg else 0
-                        )
+                        previous_block_ids: set[str] = set()
+                        if finalization:
+                            reply_msg = self._get_last_msg()
+                            if reply_msg is not None:
+                                previous_block_ids = {
+                                    block.id for block in reply_msg.content
+                                }
 
                         # Perform reasoning
                         interrupted = False
@@ -1260,7 +1263,11 @@ class Agent:
                         if finalization:
                             reply_msg = self._get_last_msg()
                             finalization_blocks = (
-                                reply_msg.content[content_start:]
+                                [
+                                    block
+                                    for block in reply_msg.content
+                                    if block.id not in previous_block_ids
+                                ]
                                 if reply_msg is not None
                                 else []
                             )
@@ -1279,7 +1286,7 @@ class Agent:
                                 ):
                                     yield evt
 
-                            if finalization_tool_calls:
+                            if finalization_tool_calls and final_msg is None:
                                 final_blocks = [
                                     block
                                     for block in finalization_blocks
@@ -1905,20 +1912,30 @@ class Agent:
             for block in completed_response.content
         )
 
-        # If no tool call is generated, return the final message directly
+        final_blocks = list(completed_response.content)
+        if any(isinstance(block, ToolCallBlock) for block in final_blocks):
+            if (
+                self.state.cur_iter != self.react_config.max_iters
+                or self.state.reply_context.structured_schema is not None
+            ):
+                return
+            # Audio must come from the response because it is not persisted.
+            final_blocks = [
+                block
+                for block in final_blocks
+                if isinstance(block, (TextBlock, DataBlock))
+            ]
+            if not final_blocks:
+                return
+
         if (
             completed_response.finished_reason != FinishedReason.INTERRUPTED
-            and not any(
-                isinstance(_, ToolCallBlock)
-                for _ in completed_response.content
-            )
             and not has_only_thinking_blocks
         ):
             yield AssistantMsg(
                 id=self.state.reply_id,
                 name=self.name,
-                # Text only response message
-                content=list(completed_response.content),
+                content=final_blocks,
                 usage=self._get_reply_usage(),
                 # The INTERRUPTED case is excluded by the branch condition
                 finished_reason=ReplyFinishedReason.COMPLETED,
