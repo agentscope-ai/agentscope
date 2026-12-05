@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_DELETED_ROW_MARK = "w:trPr/w:del"
 _MC_ALTERNATE_CONTENT = (
     "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
     "AlternateContent"
@@ -242,7 +243,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
     for tr in _body_elements(table._element):
-        if tr.tag != qn("w:tr"):
+        if tr.tag != qn("w:tr") or tr.xpath(_DELETED_ROW_MARK):
             continue
         row_data: list[str] = []
         grid_before = tr.find(f"{qn('w:trPr')}/{qn('w:gridBefore')}")
@@ -253,8 +254,12 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                 continue
             paragraphs: list[str] = []
             # Include paragraphs of tables nested in this cell and those
-            # wrapped in content controls, but not text-box paragraphs.
-            for p_elem in tc.xpath(".//w:p[not(ancestor::w:p)]"):
+            # wrapped in content controls. Exclude text-box paragraphs and
+            # paragraphs inside deleted nested rows.
+            for p_elem in tc.xpath(
+                f".//w:p[not(ancestor::w:p or "
+                f"ancestor::w:tr[{_DELETED_ROW_MARK}])]",
+            ):
                 if p_elem.xpath(
                     ".//w:txbxContent[not(ancestor::w:del"
                     " or ancestor::w:moveFrom)]",
@@ -648,7 +653,8 @@ class WordParser(ParserBase):
                     # which are already covered by their outer paragraph.
                     for p_elem in element.xpath(
                         ".//w:p[not(ancestor::w:p or ancestor::w:del"
-                        " or ancestor::w:moveFrom)]",
+                        " or ancestor::w:moveFrom"
+                        f" or ancestor::w:tr[{_DELETED_ROW_MARK}])]",
                     ):
                         image_blocks.extend(
                             _extract_image_blocks(
