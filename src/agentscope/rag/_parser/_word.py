@@ -464,6 +464,47 @@ def _body_elements(body: Any) -> Iterator[Any]:
             yield element
 
 
+def _merge_deleted_paragraph_marks(elements: Iterator[Any]) -> Iterator[Any]:
+    """Join adjacent body paragraphs whose separating mark was deleted.
+
+    Move inline content into the following paragraph before extracting text
+    so that spaces at the former paragraph boundary are not stripped.
+    Keep the following paragraph's properties, and never join across tables
+    or other non-paragraph elements. The parsed XML is local to this parse.
+
+    Args:
+        elements (`Iterator[Any]`):
+            Body elements in document order.
+
+    Yields:
+        `Any`:
+            Body elements with joined paragraphs in place of deleted marks.
+    """
+    from docx.oxml import CT_P
+    from docx.oxml.ns import qn
+
+    pending = None
+    for element in elements:
+        if pending is not None:
+            if isinstance(element, CT_P):
+                # Insert before the next paragraph's runs, not its pPr.
+                index = int(element.pPr is not None)
+                for child in list(pending):
+                    if child.tag != qn("w:pPr"):
+                        element.insert(index, child)
+                        index += 1
+            else:
+                yield pending
+            pending = None
+
+        if isinstance(element, CT_P) and element.xpath("./w:pPr/w:rPr/w:del"):
+            pending = element
+        else:
+            yield element
+    if pending is not None:
+        yield pending
+
+
 class WordParser(ParserBase):
     """Parser for Word ``.docx`` files.
 
@@ -590,7 +631,9 @@ class WordParser(ParserBase):
             )
             text_buffer.clear()
 
-        for element in _body_elements(doc.element.body):
+        for element in _merge_deleted_paragraph_marks(
+            _body_elements(doc.element.body),
+        ):
             if isinstance(element, CT_P):
                 para = Paragraph(element, doc)
 

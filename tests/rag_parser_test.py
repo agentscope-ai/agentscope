@@ -3138,6 +3138,79 @@ class WordParserTest(IsolatedAsyncioTestCase):
                     [expected],
                 )
 
+    async def test_deleted_paragraph_marks_join_visible_text(self) -> None:
+        """A deleted paragraph mark joins the text without a line break."""
+        from docx import Document as DocxDocument
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        cases: tuple[tuple[list[str], list[int], str], ...] = (
+            (["foo", "bar"], [0], "foobar"),
+            (["foo", "bar"], [], "foo\nbar"),
+            (["foo ", "bar"], [0], "foo bar"),
+            (["foo", " bar"], [0], "foo bar"),
+            (["one", "two", "three", "four"], [0, 1], "onetwothree\nfour"),
+            (["one", "", "three"], [0], "one\nthree"),
+            (["one", "", "three"], [1], "one\nthree"),
+            (["one", "", "three"], [0, 1], "onethree"),
+        )
+        for texts, deleted, expected in cases:
+            with self.subTest(texts=texts, deleted=deleted):
+                doc = DocxDocument()
+                for index, text in enumerate(texts):
+                    paragraph = doc.add_paragraph(text)
+                    if index in deleted:
+                        # pylint: disable-next=protected-access
+                        paragraph._p.get_or_add_pPr().append(
+                            parse_xml(
+                                f'<w:rPr {nsdecls("w")}>'
+                                f'<w:del w:id="{index}" w:author="test"/>'
+                                "</w:rPr>",
+                            ),
+                        )
+                buffer = io.BytesIO()
+                doc.save(buffer)
+                sections = await WordParser(include_image=False).parse(
+                    buffer.getvalue(),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(expected),
+                )
+
+    async def test_deleted_paragraph_mark_does_not_join_across_table(
+        self,
+    ) -> None:
+        """A body-level table ends a pending paragraph join."""
+        from docx import Document as DocxDocument
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        doc = DocxDocument()
+        paragraph = doc.add_paragraph("Before")
+        # pylint: disable-next=protected-access
+        paragraph._p.get_or_add_pPr().append(
+            parse_xml(
+                f'<w:rPr {nsdecls("w")}>'
+                '<w:del w:id="1" w:author="test"/></w:rPr>',
+            ),
+        )
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "Cell"
+        doc.add_paragraph("After")
+        buffer = io.BytesIO()
+        doc.save(buffer)
+        sections = await WordParser(
+            include_image=False,
+            separate_table=True,
+        ).parse(buffer.getvalue(), "demo.docx")
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            _expected_word_sections("Before")
+            + _expected_word_sections("| Cell |\n| --- |\n")
+            + _expected_word_sections("After"),
+        )
+
     async def test_table_merges_by_default(self) -> None:
         """``separate_table=False`` merges the table into surrounding
         text."""
