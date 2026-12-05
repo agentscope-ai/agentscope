@@ -3393,6 +3393,52 @@ class WordParserTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_tracked_deleted_table_row_is_dropped(self) -> None:
+        """A row deleted with tracking is omitted, as Word renders it."""
+        # pylint: disable=protected-access
+        from docx import Document as DocxDocument
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        doc = DocxDocument()
+        table = doc.add_table(rows=3, cols=2)
+        for row, values in zip(
+            table.rows,
+            [("Item", "Status"), ("Retired", "Old"), ("Pilot", "Active")],
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        table.rows[1]._tr.get_or_add_trPr().append(
+            parse_xml(f'<w:del {nsdecls("w")} w:id="1" w:author="Test"/>'),
+        )
+        buffer = io.BytesIO()
+        doc.save(buffer)
+
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await WordParser(
+                    include_image=False,
+                    separate_table=True,
+                    table_format=table_format,
+                ).parse(buffer.getvalue(), "tracked.docx")
+
+                self.assertEqual(len(sections), 1)
+                text = sections[0].content.text
+                self.assertNotIn("Retired", text)
+                self.assertNotIn("Old", text)
+                if table_format == "markdown":
+                    self.assertEqual(
+                        text,
+                        "| Item | Status |\n"
+                        "| --- | --- |\n"
+                        "| Pilot | Active |\n",
+                    )
+                else:
+                    self.assertEqual(
+                        json.loads(text.split("\n", 1)[1]),
+                        [["Item", "Status"], ["Pilot", "Active"]],
+                    )
+
     async def test_image_emits_data_block(self) -> None:
         """Embedded images become DataBlock sections."""
         docx_bytes = _make_docx_with_image()

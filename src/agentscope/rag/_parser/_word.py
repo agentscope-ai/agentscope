@@ -219,7 +219,10 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     Horizontal merges (``w:gridSpan``) are expanded with empty strings so
     that every row has the same number of columns. Omitted leading and
     trailing cells (``w:gridBefore`` / ``w:gridAfter``) are also padded to
-    preserve their grid positions. Vertically merged
+    preserve their grid positions. A row whose deletion was tracked in
+    Word (``<w:del>`` directly under ``<w:trPr>``) is omitted: Word does
+    not show it, and its cell XML is only a record of the removed
+    content. Vertically merged
     continuation cells (``w:vMerge`` without ``val="restart"``) are kept
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
@@ -243,6 +246,11 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     # through them as ``_body_elements`` does for the document body.
     for tr in _body_elements(table._element):
         if tr.tag != qn("w:tr"):
+            continue
+        # ``<w:del>`` under ``<w:trPr>`` marks the whole row as a tracked
+        # deletion: Word hides it in the document view, and its cell
+        # contents survive in the XML only as a record of what was removed.
+        if tr.find(f"{qn('w:trPr')}/{deleted_tag}") is not None:
             continue
         row_data: list[str] = []
         grid_before = tr.find(f"{qn('w:trPr')}/{qn('w:gridBefore')}")
