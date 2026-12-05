@@ -58,6 +58,20 @@ def _filename_extension(filename: str) -> str:
     return f".{suffix}".lower() if dot and suffix else ""
 
 
+# Text and workbook formats that may be missing from the system MIME table.
+_EXTENSION_MEDIA_TYPES: dict[str, str] = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".rst": "text/x-rst",
+    ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+}
+
+
 def _build_parser_registry(
     parsers: "list[ParserBase] | dict[str, ParserBase]",
 ) -> "dict[str, ParserBase]":
@@ -221,9 +235,15 @@ class IndexWorker:
         self._lease_ttl = lease_ttl
         self._sem = asyncio.Semaphore(max_concurrency)
         self._parser_executor = parser_executor
-        # Renewal cadence: refresh while there is still half the lease
-        # left so a one-cycle missed renewal doesn't drop the lease.
-        self._renew_interval = max(lease_ttl / 2, timedelta(seconds=5))
+        # Renewal cadence: refresh while there is still half the
+        # lease left so a one-cycle missed renewal doesn't drop it.
+        # There is deliberately no floor on the interval: a floor
+        # pushes the renewal of a short lease to (or past) its
+        # expiry, and a sweeper that reaps the document in that
+        # window makes the live worker look dead.
+        if lease_ttl <= timedelta(0):
+            raise ValueError("lease_ttl must be positive.")
+        self._renew_interval = lease_ttl / 2
 
     async def process(
         self,
@@ -420,11 +440,11 @@ class IndexWorker:
             if parser is not None:
                 media_type = guessed_type
             else:
-                # Platform MIME tables may lack Office formats. Only
-                # infer a type from declarations when it is unambiguous.
+                # Prefer a unique parser declaration. Leave ties unresolved.
                 extension = _filename_extension(data.filename)
+                registry = self._parsers_by_media_type
                 matches = []
-                for known, candidate in self._parsers_by_media_type.items():
+                for known, candidate in registry.items():
                     extensions = getattr(
                         candidate,
                         "supported_extensions",
@@ -439,6 +459,10 @@ class IndexWorker:
                         matches.append((known, candidate))
                 if len(matches) == 1:
                     media_type, parser = matches[0]
+                elif not matches:
+                    mapped_type = _EXTENSION_MEDIA_TYPES.get(extension)
+                    if mapped_type is not None and mapped_type in registry:
+                        media_type, parser = mapped_type, registry[mapped_type]
         if not media_type:
             raise ValueError(
                 f"Cannot determine media type for {data.filename!r}.",
@@ -468,11 +492,13 @@ class IndexWorker:
             "chunking",
         )
         chunks = await chunker.chunk(sections)
-        if not chunks and media_type == "application/pdf":
-            raise ValueError(
-                "This PDF has no indexable text. If it is a scan, "
-                "apply OCR before uploading it.",
-            )
+        if not chunks:
+            if media_type == "application/pdf":
+                raise ValueError(
+                    "This PDF has no indexable text. If it is a scan, "
+                    "apply OCR before uploading it.",
+                )
+            raise ValueError("This document has no indexable content.")
 
         # ---- indexing ----
         await self._storage.update_knowledge_document_status(
@@ -530,6 +556,9 @@ class IndexWorker:
                 "size_bytes": data.size,
             },
         )
+
+        # Insertion can succeed while the vector index is unavailable.
+        await knowledge.ensure_collection()
 
         # ---- ready ----
         await self._storage.update_knowledge_document_status(

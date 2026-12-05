@@ -537,7 +537,7 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                         timeout=12345,
                     )
                     before = request_options.model_dump(exclude_none=True)
-                    with patch.dict(os.environ, env, clear=True):
+                    with patch.object(os, "environ", env.copy()):
                         model = GeminiChatModel(
                             credential=GeminiCredential(api_key="test"),
                             model="gemini-4-hydrogen"
@@ -1655,6 +1655,153 @@ class TestGeminiFormatTools(unittest.TestCase):
         self.assertEqual(fmt_tools, _FT_TOOLS_GEMINI)
         self.assertIsNone(fmt_choice)
 
+    def test_ref_constraints_fit_the_gemini_function_declaration(self) -> None:
+        """Preserve conjunctive constraints through the SDK entry point."""
+        fields = {name: {"type": "string"} for name in ("a", "b", "c")}
+        row = {"type": "object", "properties": fields}
+        union = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+        cases: list[tuple[dict, dict, dict]] = [
+            (
+                {"type": "integer", "exclusiveMinimum": 0},
+                {"maximum": 10},
+                {"type": "integer", "maximum": 10},
+            ),
+            (
+                {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                {"maxLength": 10},
+                {"type": "string", "maxLength": 10},
+            ),
+            (union, {"maxLength": 10}, {**union, "maxLength": 10}),
+            (
+                {**row, "additionalProperties": False},
+                {"maxProperties": 2},
+                {**row, "maxProperties": 2},
+            ),
+            (
+                {"type": "string", "minLength": 1},
+                {"maxLength": 10},
+                {"type": "string", "minLength": 1, "maxLength": 10},
+            ),
+            (
+                {"type": "string", "minLength": 1, "maxLength": 8},
+                {"type": "string", "minLength": 3, "maxLength": 10},
+                {"type": "string", "minLength": 3, "maxLength": 8},
+            ),
+            (
+                {"type": "string", "enum": ["a", "b"]},
+                {"enum": ["a"]},
+                {"type": "string", "enum": ["a"]},
+            ),
+            (
+                {**row, "required": ["a", "b"]},
+                {"required": ["b", "c"]},
+                {**row, "required": ["a", "b", "c"]},
+            ),
+        ]
+        for target, siblings, expected in cases:
+            with self.subTest(siblings=siblings):
+                parameters = {
+                    "$defs": {"T": target},
+                    "type": "object",
+                    "properties": {"x": {"$ref": "#/$defs/T", **siblings}},
+                }
+                function = {"name": "check", "parameters": parameters}
+                tools = [{"function": function}]
+                formatted, _ = self.model._format_tools(tools, None)
+                declaration = formatted[0]["function_declarations"][0]
+                FunctionDeclaration(**declaration)
+                self.assertEqual(
+                    declaration["parameters"],
+                    {"type": "object", "properties": {"x": expected}},
+                )
+
+    def test_unrepresentable_gemini_conjunctions_raise(self) -> None:
+        """Report the constraint instead of sending an invalid declaration."""
+        for left, right, keyword in (
+            ({"enum": ["a"]}, {"enum": ["b"]}, "enum"),
+            ({"pattern": "^a"}, {"pattern": "b$"}, "pattern"),
+            (
+                {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                {"anyOf": [{"type": "string"}, {"type": "boolean"}]},
+                "anyOf",
+            ),
+            (
+                {"additionalProperties": False},
+                {"properties": {"x": {}}},
+                "additionalProperties",
+            ),
+        ):
+            with self.subTest(keyword=keyword), self.assertRaisesRegex(
+                ValueError,
+                f"allOf.*{keyword}",
+            ):
+                _sanitize_schema_for_gemini({"allOf": [left, right]})
+
+    def test_nested_gemini_conjunction_preserves_input(self) -> None:
+        """Combine constraints at the item, even in a property named allOf."""
+        first = {
+            "type": "array",
+            "items": {"type": "string", "enum": ["a", "b"]},
+        }
+        second = {"items": {"const": "b"}}
+        schema = {
+            "type": "object",
+            "allOf": [
+                {"properties": {"allOf": first}},
+                {"properties": {"allOf": second}},
+            ],
+        }
+        original = copy.deepcopy(schema)
+        parameters = _sanitize_schema_for_gemini(schema)
+        FunctionDeclaration(name="check", parameters=parameters)
+        self.assertEqual(
+            parameters,
+            {
+                "type": "object",
+                "properties": {
+                    "allOf": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["b"]},
+                    },
+                },
+            },
+        )
+        self.assertEqual(schema, original)
+
+    def test_schema_keyword_in_gemini_conjunctions(self) -> None:
+        """Drop dialect markers while retaining a property named $schema."""
+        dialect = {"$schema": "https://json-schema.org/draft/2020-12/schema"}
+        text = {"type": "string", "minLength": 1}
+        fields = {"$schema": {"type": "string"}}
+        cases = [
+            (
+                {
+                    **dialect,
+                    "$defs": {"T": text},
+                    "$ref": "#/$defs/T",
+                    "maxLength": 10,
+                },
+                {**text, "maxLength": 10},
+            ),
+            (
+                {
+                    "type": "object",
+                    "allOf": [{**dialect, "properties": fields}],
+                },
+                {"type": "object", "properties": fields},
+            ),
+        ]
+        for schema, expected in cases:
+            with self.subTest(schema=schema):
+                function = {"name": "check", "parameters": schema}
+                formatted, _ = self.model._format_tools(
+                    [{"function": function}],
+                    None,
+                )
+                declaration = formatted[0]["function_declarations"][0]
+                FunctionDeclaration(**declaration)
+                self.assertEqual(declaration["parameters"], expected)
+
     def test_schema_keyword_removed_from_parameters(self) -> None:
         """The unsupported `$schema` keyword is removed before the call."""
         tools = [
@@ -1978,6 +2125,36 @@ class TestGeminiSchemaUtils(unittest.TestCase):
                         "properties": {"values": result},
                     },
                 )
+
+    def test_sanitize_removes_deprecated_and_pattern_properties(self) -> None:
+        """Keywords Gemini's Schema lacks are removed from tool parameters."""
+
+        class Args(BaseModel):
+            """Tool parameters using a deprecated field and a patterned map."""
+
+            old: int = Field(default=0, deprecated=True)
+            headers: dict[Annotated[str, Field(pattern=r"^x-")], str]
+
+        result = _sanitize_schema_for_gemini(
+            _flatten_json_schema(Args.model_json_schema()),
+        )
+        self.assertEqual(
+            result,
+            {
+                "title": "Args",
+                "description": (
+                    "Tool parameters using a deprecated field and a patterned "
+                    "map."
+                ),
+                "type": "object",
+                "properties": {
+                    "old": {"default": 0, "title": "Old", "type": "integer"},
+                    "headers": {"title": "Headers", "type": "object"},
+                },
+                "required": ["headers"],
+            },
+        )
+        FunctionDeclaration(name="args", parameters=result)
 
     def test_sanitize_converts_const_to_enum(self) -> None:
         """`const` is converted into a single-value `enum` for Gemini."""
@@ -2424,6 +2601,7 @@ class TestGeminiSchemaUtils(unittest.TestCase):
             ("default", data),
             ("const", data),
             ("enum", [{"$ref": "#/$defs/Value"}]),
+            ("example", {"nested": data, "$ref": "#/$defs/Value"}),
             ("examples", [{"nested": data}]),
         ):
             for with_ref in (False, True):
@@ -2446,6 +2624,36 @@ class TestGeminiSchemaUtils(unittest.TestCase):
                             },
                         },
                     )
+
+    def test_flatten_treats_example_as_annotation(self) -> None:
+        """An example sibling merges with the target instead of allOf."""
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {
+                        "Value": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                    "properties": {
+                        "value": {
+                            "$ref": "#/$defs/Value",
+                            "example": {"$ref": "#/$defs/Value"},
+                        },
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "value": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "example": {"$ref": "#/$defs/Value"},
+                    },
+                },
+            },
+        )
 
     def test_flatten_legacy_definitions_ref(self) -> None:
         """Legacy 'definitions' keyword is resolved like '$defs'."""
@@ -2470,3 +2678,391 @@ class TestGeminiSchemaUtils(unittest.TestCase):
         identity)."""
         schema = {"type": "object", "properties": {"x": {"type": "integer"}}}
         self.assertIs(_flatten_json_schema(schema), schema)
+
+
+class TestGeminiSchemaUtilsNestedDefs(unittest.TestCase):
+    """Local pointers that reach into a nested ``$defs`` block."""
+
+    def test_flatten_keeps_scope_sensitive_siblings_separate(self) -> None:
+        """Sibling properties must not reopen a closed referenced object."""
+        closed = {"type": "object", "additionalProperties": False}
+        schema = {
+            "$defs": {"Closed": closed},
+            "$ref": "#/$defs/Closed",
+            "properties": {"x": {"type": "string"}},
+        }
+        self.assertEqual(
+            _flatten_json_schema(schema),
+            {"properties": schema["properties"], "allOf": [closed]},
+        )
+
+    def test_flatten_resolves_pointer_into_a_nested_defs_block(self) -> None:
+        """A `$ref` below a property is inlined instead of left dangling.
+
+        The walk drops every `$defs` block it meets, so a pointer such as
+        `#/properties/conf/$defs/Entry` used to survive with its target gone.
+        """
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {"Root": {"type": "string"}},
+                    "properties": {
+                        "conf": {
+                            "$defs": {
+                                "Entry": {
+                                    "type": "object",
+                                    "properties": {"k": {"type": "string"}},
+                                },
+                            },
+                            "type": "object",
+                        },
+                        "e": {"$ref": "#/properties/conf/$defs/Entry"},
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "conf": {"type": "object"},
+                    "e": {
+                        "type": "object",
+                        "properties": {"k": {"type": "string"}},
+                    },
+                },
+            },
+        )
+
+    def test_flatten_nested_defs_without_a_root_block(self) -> None:
+        """A schema whose only definitions are nested is flattened too."""
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "properties": {
+                        "conf": {
+                            "$defs": {"Entry": {"minimum": 10}},
+                            "type": "object",
+                        },
+                        "e": {
+                            "$ref": "#/properties/conf/$defs/Entry",
+                            "minimum": 0,
+                        },
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "conf": {"type": "object"},
+                    "e": {"minimum": 0, "allOf": [{"minimum": 10}]},
+                },
+            },
+        )
+
+    def test_flatten_resolves_pointer_escapes_and_array_indexes(self) -> None:
+        """`~1` / `~0` escapes and numeric tokens resolve like any pointer."""
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {"a/ b": {"type": "string"}, "a/%20b": {}},
+                    "anyOf": [{"type": "null"}, {"$ref": "#/$defs/a~1%20b"}],
+                    "properties": {
+                        "x": {"$ref": "#/anyOf/1"},
+                        "invalid": {"$ref": "#/anyOf/01"},
+                    },
+                },
+            ),
+            {
+                "anyOf": [{"type": "null"}, {"type": "string"}],
+                "properties": {
+                    "x": {"type": "string"},
+                    "invalid": {"$ref": "#/anyOf/01"},
+                },
+            },
+        )
+
+    def test_flatten_leaves_an_unresolvable_pointer_alone(self) -> None:
+        """A pointer that does not resolve keeps the node as written."""
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {"Real": {"type": "string"}},
+                    "properties": {"x": {"$ref": "#/$defs/Missing"}},
+                },
+            ),
+            {"properties": {"x": {"$ref": "#/$defs/Missing"}}},
+        )
+
+    def test_flatten_removes_a_discriminator_nested_in_a_property(
+        self,
+    ) -> None:
+        """A mapping into a nested definition block goes with that block."""
+        ref = "#/properties/properties/$defs/Entry"
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "properties": {
+                        "properties": {
+                            "$defs": {"Entry": {"type": "object"}},
+                            "type": "object",
+                        },
+                        "e": {"$ref": ref},
+                    },
+                    "discriminator": {
+                        "propertyName": "kind",
+                        "mapping": {"a": ref},
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "properties": {"type": "object"},
+                    "e": {"type": "object"},
+                },
+            },
+        )
+
+    def test_flatten_keeps_a_mapping_into_a_property_named_definitions(
+        self,
+    ) -> None:
+        """A property called `definitions` is a name, not a removed block.
+
+        The root block makes the walk run; the property itself survives it, so
+        its mapping still resolves and the discriminator has to stay. Reading
+        the pointer token as a keyword used to delete it.
+        """
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {"Ring": {"type": "object"}},
+                    "properties": {
+                        "definitions": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                        },
+                        "r": {"$ref": "#/$defs/Ring"},
+                    },
+                    "discriminator": {
+                        "propertyName": "kind",
+                        "mapping": {
+                            "a": "#/properties/definitions/properties/a",
+                        },
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "definitions": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                    },
+                    "r": {"type": "object"},
+                },
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": {"a": "#/properties/definitions/properties/a"},
+                },
+            },
+        )
+
+    def test_flatten_keeps_a_mapping_into_a_surviving_node(self) -> None:
+        """The kept arm: a target the walk leaves alone keeps its mapping.
+
+        The root block makes the walk run; `#/properties/x` is outside any
+        block and survives, so the guard has to look at *where* the pointer
+        points, not just whether it resolves.
+        """
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {"Ring": {"type": "object"}},
+                    "properties": {
+                        "x": {"type": "string"},
+                        "r": {"$ref": "#/$defs/Ring"},
+                    },
+                    "discriminator": {
+                        "propertyName": "kind",
+                        "mapping": {"a": "#/properties/x"},
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "x": {"type": "string"},
+                    "r": {"type": "object"},
+                },
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": {"a": "#/properties/x"},
+                },
+            },
+        )
+
+    def test_definition_keywords_as_names_preserve_identity(self) -> None:
+        """Schema-map entry names do not themselves declare definitions."""
+        for name in ("definitions", "$defs"):
+            with self.subTest(name=name):
+                schema = {"properties": {name: {"type": "object"}}}
+                self.assertIs(_flatten_json_schema(schema), schema)
+
+    def test_named_resources_keep_their_definitions(self) -> None:
+        """Local references must still resolve against their own resource."""
+        cases: list[tuple[dict, dict, str]] = [
+            ({"$id": "urn:inner"}, {}, "#/$defs/A"),
+            ({}, {"$anchor": "entry"}, "#entry"),
+        ]
+        for metadata, target, ref in cases:
+            with self.subTest(ref=ref):
+                child = {
+                    **metadata,
+                    "$defs": {"A": target},
+                    "properties": {"value": {"$ref": ref}},
+                }
+                schema = {"properties": {"child": child}}
+                original = copy.deepcopy(schema)
+                self.assertEqual(_flatten_json_schema(schema), original)
+
+    def test_ref_siblings_do_not_change_other_uses_of_a_target(self) -> None:
+        """Inline each occurrence independently, including external targets."""
+        remote = {"$ref": "https://example.org/other"}
+        ref = {"$ref": "#/$defs/T"}
+        schema = {
+            "$defs": {"T": remote},
+            "anyOf": [{**ref, "minimum": 3}, ref],
+        }
+        expected = {"anyOf": [{**remote, "minimum": 3}, remote.copy()]}
+        self.assertEqual(_flatten_json_schema(schema), expected)
+
+    def test_same_name_in_different_definition_blocks(self) -> None:
+        """A cross-namespace reference with the same name is not a cycle."""
+        schema = {
+            "$defs": {"A": {"$ref": "#/definitions/A"}},
+            "definitions": {"A": {"type": "string"}},
+            "$ref": "#/$defs/A",
+        }
+        self.assertEqual(_flatten_json_schema(schema), {"type": "string"})
+
+
+class TestFlattenEscapedDiscriminators(unittest.TestCase):
+    """Test JSON Pointer decoding in discriminator mapping cleanup."""
+
+    def test_flatten_removes_discriminators_with_escaped_names(self) -> None:
+        """Decode local mapping tokens before checking removed definitions."""
+        branch = {"type": "object", "required": ["kind"]}
+        for keyword in ("$defs", "definitions"):
+            for name, token in (
+                ("Ring/Named", "Ring~1Named"),
+                ("Ring~Named", "Ring~0Named"),
+                ("Ring~1Named", "Ring~01Named"),
+            ):
+                with self.subTest(keyword=keyword, name=name):
+                    ref = f"#/{keyword}/{token}"
+                    schema = {
+                        keyword: {name: branch},
+                        "oneOf": [{"$ref": ref}],
+                        "discriminator": {
+                            "propertyName": "kind",
+                            "mapping": {"ring": ref},
+                        },
+                    }
+                    original = copy.deepcopy(schema)
+
+                    self.assertEqual(
+                        _flatten_json_schema(schema),
+                        {"oneOf": [branch]},
+                    )
+                    self.assertEqual(schema, original)
+
+    def test_flatten_keeps_unresolved_escaped_discriminators(self) -> None:
+        """An encoded token is not the literal name of its definition."""
+        for keyword in ("$defs", "definitions"):
+            with self.subTest(keyword=keyword):
+                discriminator = {
+                    "propertyName": "kind",
+                    "mapping": {"ring": f"#/{keyword}/Ring~1Named"},
+                }
+                self.assertEqual(
+                    _flatten_json_schema(
+                        {
+                            keyword: {"Ring~1Named": {"type": "object"}},
+                            "discriminator": discriminator,
+                        },
+                    ),
+                    {"discriminator": discriminator},
+                )
+
+    def test_flatten_matches_the_full_discriminator_reference(self) -> None:
+        """A matching final token alone does not identify a definition."""
+        for keyword, other in (
+            ("$defs", "definitions"),
+            ("definitions", "$defs"),
+        ):
+            for ref in (
+                f"#/{other}/Ring~1Named",
+                f"#/{keyword}/Missing/properties/Ring~1Named",
+            ):
+                with self.subTest(keyword=keyword, ref=ref):
+                    discriminator = {
+                        "propertyName": "kind",
+                        "mapping": {"ring": ref},
+                    }
+                    self.assertEqual(
+                        _flatten_json_schema(
+                            {
+                                keyword: {"Ring/Named": {"type": "object"}},
+                                other: {"Other": {"type": "object"}},
+                                "discriminator": discriminator,
+                            },
+                        ),
+                        {"discriminator": discriminator},
+                    )
+
+
+class _TrackingAsyncStream(_MockAsyncStream):
+    """Async stream that records whether the SDK cleanup ran."""
+
+    def __init__(self, chunks: list) -> None:
+        super().__init__(chunks)
+        self.aclose_count = 0
+
+    async def aclose(self) -> None:
+        """Record SDK stream cleanup."""
+        self.aclose_count += 1
+
+
+class TestGeminiStreamClosesSDKStream(IsolatedAsyncioTestCase):
+    """The parser must close its delegated SDK stream itself."""
+
+    def setUp(self) -> None:
+        self.model = _make_model(stream=True)
+        self.mock_client = MagicMock()
+        self.model.client = self.mock_client
+
+    def _install_stream(self) -> _TrackingAsyncStream:
+        """Install a tracking stream over two text chunks."""
+        chunks = [
+            _make_stream_chunk([_make_part(text="Hello")]),
+            _make_stream_chunk([_make_part(text=" world")]),
+        ]
+        stream = _TrackingAsyncStream(chunks)
+        self.mock_client.aio.models.generate_content_stream = AsyncMock(
+            return_value=stream,
+        )
+        return stream
+
+    async def test_completing_the_stream_closes_sdk_stream(self) -> None:
+        """Full consumption still closes the SDK stream."""
+        stream = self._install_stream()
+
+        gen = await self.model([])
+        _ = [r async for r in gen]
+
+        self.assertEqual(stream.aclose_count, 1)
+
+    async def test_abandoning_the_stream_closes_sdk_stream(self) -> None:
+        """A consumer that stops early must not leak the SDK stream."""
+        stream = self._install_stream()
+
+        gen = await self.model([])
+        iterator = aiter(gen)
+        await anext(iterator)
+        await gen.aclose()
+
+        self.assertEqual(stream.aclose_count, 1)

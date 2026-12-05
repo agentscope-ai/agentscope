@@ -100,6 +100,19 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             )
 
         if isinstance(event, ReplyEndEvent):
+            if event.finished_reason == ReplyFinishedReason.ERROR:
+                return AGUIRunErrorEvent(
+                    message=(
+                        event.error.message
+                        if event.error
+                        else "Agent reply failed"
+                    ),
+                    code=(
+                        event.error.type
+                        if event.error
+                        else "agent_reply_error"
+                    ),
+                )
             if event.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS:
                 return AGUIRunErrorEvent(
                     message="The agent exceeded the maximum reasoning-acting "
