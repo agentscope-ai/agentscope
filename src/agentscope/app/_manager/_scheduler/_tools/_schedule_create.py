@@ -66,15 +66,6 @@ class _ScheduleCreateParams(BaseModel):
         "context. If False, each execution gets a fresh session.",
     )
 
-    permission_mode: str = Field(
-        default=PermissionMode.DONT_ASK.value,
-        description=(
-            "Permission mode for the agent during scheduled execution. "
-            f"Allowed values: {[m.value for m in PermissionMode]}. "
-            "Defaults to 'dont_ask' since no user is present."
-        ),
-    )
-
 
 class ScheduleCreate(ToolBase):
     """The schedule create tool.
@@ -196,7 +187,9 @@ to complete the task independently.
             stateful (`bool`, optional):
                 Whether consecutive executions share the same session context.
             permission_mode (`str`, optional):
-                Permission mode value string.
+                Deprecated and ignored. Agent-created schedules always run in
+                ``DONT_ASK`` because no user is present to approve escalated
+                permissions.
             _agent_state (`AgentState | None`, optional):
                 Injected agent state; provides the source session ID.
 
@@ -205,16 +198,11 @@ to complete the task independently.
                 A chunk with the new schedule ID on success, or an error
                 description on failure.
         """
-        try:
-            perm_mode = PermissionMode(permission_mode)
-        except ValueError as exc:
-            # Falling back silently would run the schedule in the most
-            # restrictive mode, where every approval becomes a denial,
-            # without telling the caller its request was replaced.
-            raise ValueError(
-                f"Invalid permission_mode {permission_mode!r}; expected "
-                f"one of {[mode.value for mode in PermissionMode]}.",
-            ) from exc
+        # The model must not be able to escalate an unattended schedule to
+        # BYPASS or another mode that changes approval behavior. Keep the
+        # argument for direct-call compatibility, but never trust its value.
+        _ = permission_mode
+        perm_mode = PermissionMode.DONT_ASK
 
         source_session_id = (
             _agent_state.session_id if _agent_state is not None else ""
