@@ -16,6 +16,9 @@ from agentscope.message import (
     HintBlock,
     Msg,
     TextBlock,
+    ThinkingBlock,
+    ToolCallBlock,
+    ToolResultBlock,
     UserMsg,
 )
 from agentscope.middleware import RAGMiddleware
@@ -696,6 +699,86 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
         self.assertEqual(len(self.embedding_model.calls), 1)
         for item in self.embedding_model.calls[0]:
             self.assertNotIsInstance(item, DataBlock)
+
+    async def test_static_filters_non_query_blocks_from_input(self) -> None:
+        """Non-query blocks (thinking, hint, tool call/result) must not
+        leak into the embedding query."""
+        self.embedding_model.supports_multimodal = True
+        middleware = self._middleware(
+            mode="static",
+            top_k=1,
+            emit_hint_event=False,
+        )
+        agent = _make_agent()
+        seen_context: list[dict] = []
+        data_block = DataBlock(
+            source=Base64Source(data="aGk=", media_type="image/png"),
+        )
+
+        await self._run_with_inputs(
+            middleware,
+            agent,
+            Msg(
+                name="assistant",
+                role="assistant",
+                content=[
+                    ThinkingBlock(thinking="internal reasoning"),
+                    HintBlock(hint="system hint"),
+                    ToolCallBlock(
+                        id="call-1",
+                        name="lookup",
+                        input='{"q": "paris"}',
+                    ),
+                    ToolResultBlock(
+                        id="call-1",
+                        name="lookup",
+                        output=[TextBlock(text="tool output")],
+                    ),
+                    TextBlock(text="Where is Paris?"),
+                    data_block,
+                ],
+            ),
+            context_during_reasoning=seen_context,
+        )
+
+        self.assertEqual(len(self.embedding_model.calls), 1)
+        query = self.embedding_model.calls[0]
+        self.assertEqual(len(query), 2)
+        self.assertIsInstance(query[0], TextBlock)
+        self.assertEqual(query[0].text, "assistant: Where is Paris?")
+        self.assertEqual(query[1], data_block)
+        self.assertEqual(len(seen_context), 1)
+        self.assertEqual(seen_context[0]["content"][0]["type"], "hint")
+
+    async def test_static_skips_search_for_non_query_blocks_only(
+        self,
+    ) -> None:
+        """Messages containing only non-query blocks skip the search."""
+        middleware = self._middleware(mode="static", top_k=1)
+        agent = _make_agent()
+
+        events = await self._run_with_inputs(
+            middleware,
+            agent,
+            Msg(
+                name="assistant",
+                role="assistant",
+                content=[
+                    ThinkingBlock(thinking="only thought"),
+                    HintBlock(hint="only hint"),
+                    ToolCallBlock(id="call-1", name="lookup", input="{}"),
+                    ToolResultBlock(
+                        id="call-1",
+                        name="lookup",
+                        output="ok",
+                    ),
+                ],
+            ),
+        )
+
+        self.assertListEqual(events, ["reasoning-evt"])
+        self.assertListEqual(self.embedding_model.calls, [])
+        self.assertListEqual(agent.state.context, [])
 
     async def test_static_rerank_reorders_text_results(self) -> None:
         """Static mode injects the top_k chunks in reranked order."""
