@@ -15,7 +15,7 @@ Coverage
 * UserConfirmResultEvent (confirmed=False) → FINISHED state
 * ToolResultBlock text output : start / text-delta (×2) / end (SUCCESS)
 * RequireExternalExecutionEvent → SUBMITTED state
-* ExternalExecutionResultEvent  → ToolResultBlock appended directly
+* ExternalExecutionResultEvent  → ToolResultBlock appended, call finished
 * ToolResultBlock data output   : base-64 delta + URL delta / end (ERROR)
 * ModelCallEndEvent (×2) → usage initialized then accumulated
 * ReplyEndEvent → finished_at stamped
@@ -663,7 +663,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             execution_results=[_ext_result_block],
         )
         _s6b_prefix = _s6_prefix + [
-            _tcb(_TC_EXT, "run_code", "", "submitted", AnyString()),
+            _tcb(_TC_EXT, "run_code", "", "finished", AnyString()),
         ]
         gt_ext_result = _base(
             _s6b_prefix
