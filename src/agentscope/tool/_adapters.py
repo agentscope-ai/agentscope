@@ -616,4 +616,20 @@ class MCPTool(ToolBase):
                     "Unsupported content type: %s. Skipping this content.",
                     type(content),
                 )
-        return blocks
+
+        # Each MCP content item is complete on its own, e.g. one item per
+        # element of a list returned by the server, while the toolkit joins
+        # consecutive text blocks of a tool response as streamed fragments
+        # without a separator. Keep adjacent text items apart with a newline,
+        # so that ["a.txt", "b.txt"] doesn't reach the model as "a.txtb.txt".
+        joined: list[TextBlock | DataBlock] = []
+        for block in blocks:
+            if (
+                isinstance(block, TextBlock)
+                and joined
+                and isinstance(joined[-1], TextBlock)
+            ):
+                joined[-1].text += "\n" + block.text
+            else:
+                joined.append(block)
+        return joined
