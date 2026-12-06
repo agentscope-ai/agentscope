@@ -41,7 +41,11 @@ class ResetTools(ToolBase):
     )
     is_mcp: bool = False
     is_read_only: bool = False
-    is_concurrency_safe: bool = True
+    # ResetTools mutates the shared activated_groups list in place, so it
+    # must not run concurrently with other tool calls: a sibling call can
+    # otherwise check availability while the reset is mid-flight and be
+    # wrongly rejected with ToolGroupInactiveError.
+    is_concurrency_safe: bool = False
     is_external_tool: bool = False
     is_state_injected: bool = True
 

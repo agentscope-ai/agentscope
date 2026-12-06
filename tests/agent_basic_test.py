@@ -1,21 +1,26 @@
 # -*- coding: utf-8 -*-
 """The basic test of the agent class."""
+import asyncio
 import base64
-from typing import Any
+from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ReActConfig
 from agentscope.event import DataBlockStartEvent
+from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, ChatUsage, FinishedReason
 from agentscope.event import (
     DataBlockDeltaEvent,
     ToolCallEndEvent,
     ToolCallStartEvent,
+    ToolResultEndEvent,
+    ToolResultTextDeltaEvent,
 )
 from agentscope.tool import (
     ToolBase,
+    ToolGroup,
     Toolkit,
     ToolChunk,
 )
@@ -181,6 +186,155 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "role": "assistant",
             "usage": None,
         }
+
+    async def test_reset_tools_is_not_batched_concurrently(self) -> None:
+        """reset_tools mutates the shared activated_groups list in place,
+        so it must never share a concurrent batch with other tool calls:
+        a sibling call could otherwise check availability while the reset
+        is mid-flight and be wrongly rejected with
+        ToolGroupInactiveError."""
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=MockModel(),
+            toolkit=Toolkit(
+                tool_groups=[
+                    ToolGroup(
+                        name="extra",
+                        description="Extra tools",
+                        tools=[MockConcurrentTool()],
+                    ),
+                ],
+            ),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        self.assertFalse(
+            agent.toolkit.builtin_meta_tool.tool.is_concurrency_safe,
+        )
+        # pylint: disable-next=protected-access
+        batches = await agent._batch_tool_calls(
+            [
+                ToolCallBlock(
+                    id="1",
+                    name="reset_tools",
+                    input='{"extra": true}',
+                ),
+                ToolCallBlock(
+                    id="2",
+                    name="mock_concurrent_tool",
+                    input='{"input": "hi"}',
+                ),
+            ],
+        )
+        sequential = [batch for batch in batches if batch.type == "sequential"]
+        self.assertEqual(len(sequential), 1)
+        self.assertListEqual(
+            [call.name for call in sequential[0].tool_calls],
+            ["reset_tools"],
+        )
+        for batch in batches:
+            if batch.type == "concurrent":
+                self.assertNotIn(
+                    "reset_tools",
+                    [call.name for call in batch.tool_calls],
+                )
+
+    async def test_reset_tools_does_not_race_sibling_tool_calls(
+        self,
+    ) -> None:
+        """A sibling tool call in the same turn must not be rejected while
+        reset_tools is still mid-flight: reset_tools runs in its own
+        sequential batch, so its activation takes effect before the
+        sibling starts."""
+
+        class SlowResetMiddleware(MiddlewareBase):
+            """Yield the event loop while reset_tools is executing, which
+            makes the concurrent-batch race deterministic."""
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Delay reset_tools before forwarding to execution."""
+                if input_kwargs["tool_call"].name == "reset_tools":
+                    await asyncio.sleep(0.05)
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+
+        model = MockModel()
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=model,
+            toolkit=Toolkit(
+                tool_groups=[
+                    ToolGroup(
+                        name="extra",
+                        description="Extra tools",
+                        tools=[MockConcurrentTool()],
+                    ),
+                ],
+            ),
+            middlewares=[SlowResetMiddleware()],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="reset",
+                                name="reset_tools",
+                                input='{"extra": true}',
+                            ),
+                            ToolCallBlock(
+                                id="sibling",
+                                name="mock_concurrent_tool",
+                                input='{"input": "hi"}',
+                            ),
+                        ],
+                        is_last=True,
+                        usage=None,
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="done")],
+                        is_last=False,
+                    ),
+                    ChatResponse(
+                        content=[TextBlock(text="done")],
+                        is_last=True,
+                    ),
+                ],
+            ],
+        )
+
+        end_states: dict[str, str] = {}
+        result_texts: dict[str, str] = {}
+        async for event in agent.reply_stream(
+            UserMsg(name="user", content="Activate extra and use it"),
+        ):
+            if isinstance(event, ToolResultEndEvent):
+                end_states[event.tool_call_id] = event.state
+            elif isinstance(event, ToolResultTextDeltaEvent):
+                result_texts[event.tool_call_id] = (
+                    result_texts.get(event.tool_call_id, "") + event.delta
+                )
+
+        self.assertEqual(end_states.get("reset"), "success")
+        self.assertEqual(
+            end_states.get("sibling"),
+            "success",
+            "Sibling wrongly rejected: " f"{result_texts.get('sibling', '')}",
+        )
+        self.assertEqual(
+            result_texts.get("sibling"),
+            "Concurrent result: hi",
+        )
 
     async def test_default_configs_are_not_shared_between_agents(
         self,
