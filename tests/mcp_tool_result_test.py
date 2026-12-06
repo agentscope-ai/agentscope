@@ -8,7 +8,9 @@ from unittest.async_case import IsolatedAsyncioTestCase
 import mcp.types
 from utils import AnyString
 
-from agentscope.tool import MCPTool
+from agentscope.message import ToolCallBlock
+from agentscope.state import AgentState
+from agentscope.tool import MCPTool, Toolkit, ToolResponse
 
 
 _PNG_BASE64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
@@ -299,5 +301,48 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
                 "is_last": True,
                 "metadata": {},
                 "id": AnyString(),
+            },
+        )
+
+    async def test_text_items_stay_apart_in_the_tool_response(self) -> None:
+        """Each text item is a value of its own, e.g. one item per element
+        of a list returned by the server, so the toolkit must not glue the
+        items together when it accumulates the tool response."""
+        tool = _tool(
+            mcp.types.CallToolResult(
+                content=[
+                    mcp.types.TextContent(type="text", text="report.pdf"),
+                    mcp.types.TextContent(type="text", text="notes.md"),
+                    mcp.types.TextContent(type="text", text="data.csv"),
+                ],
+            ),
+        )
+        response = None
+        async for item in Toolkit(tools=[tool]).call_tool(
+            ToolCallBlock(
+                id="call_1",
+                name=tool.name,
+                input='{"city": "Paris"}',
+            ),
+            AgentState(),
+        ):
+            if isinstance(item, ToolResponse):
+                response = item
+
+        self.assertEqual(
+            response.model_dump(),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "report.pdf\nnotes.md\ndata.csv",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "state": "success",
+                "metadata": {},
+                "id": "call_1",
             },
         )
