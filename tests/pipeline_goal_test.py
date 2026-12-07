@@ -925,3 +925,104 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                         if index == 0
                         else (reply_id, 1, [], verdict),
                     )
+
+    async def test_partial_confirm_keeps_executor_parked_without_retry(
+        self,
+    ) -> None:
+        """A partial HITL continuation yields a parked Msg(finished_reason=None)
+        and must not trigger a structured-output retry before the rest arrive."""
+        two_calls = RequireUserConfirmEvent(
+            reply_id="executor-reply",
+            tool_calls=[
+                ToolCallBlock(id="call-1", name="a", input="{}"),
+                ToolCallBlock(id="call-2", name="b", input="{}"),
+            ],
+        )
+        parked_partial = Msg(
+            name="executor",
+            content=[],
+            role="assistant",
+            finished_reason=None,
+        )
+        final_report = _report("done after both")
+        executor = StubAgent(
+            "executor",
+            [[two_calls], [parked_partial], [final_report]],
+        )
+        verifier = StubAgent("verifier", [[_verdict("pass")]])
+        pipe = GoalPipeline(executor, verifier, max_retries=0)
+
+        first = await self._run(pipe, self.query)
+        self.assertEqual(first, [two_calls])
+
+        confirm_1 = UserConfirmResultEvent(
+            reply_id="executor-reply",
+            confirm_results=[
+                ConfirmResult(confirmed=True, tool_call=two_calls.tool_calls[0]),
+            ],
+        )
+        second = await self._run(pipe, confirm_1)
+        self.assertEqual(second, [parked_partial])
+        self.assertEqual(verifier.received, [])
+        self.assertEqual(len(executor.received), 2)
+
+        confirm_2 = UserConfirmResultEvent(
+            reply_id="executor-reply",
+            confirm_results=[
+                ConfirmResult(confirmed=True, tool_call=two_calls.tool_calls[1]),
+            ],
+        )
+        third = await self._run(pipe, confirm_2)
+        self.assertEqual(third, [final_report])
+        self.assertEqual(len(executor.received), 3)
+        self.assertEqual(len(verifier.received), 1)
+
+    async def test_partial_confirm_keeps_verifier_parked_without_retry(
+        self,
+    ) -> None:
+        """A partially confirmed verifier stays parked without spending a retry."""
+        two_calls = RequireUserConfirmEvent(
+            reply_id="verifier-reply",
+            tool_calls=[
+                ToolCallBlock(id="call-1", name="a", input="{}"),
+                ToolCallBlock(id="call-2", name="b", input="{}"),
+            ],
+        )
+        parked_partial = Msg(
+            name="verifier",
+            content=[],
+            role="assistant",
+            finished_reason=None,
+        )
+        report = _report("ready to verify")
+        executor = StubAgent("executor", [[report]])
+        verifier = StubAgent(
+            "verifier",
+            [[two_calls], [parked_partial], [_verdict("pass")]],
+        )
+        pipe = GoalPipeline(executor, verifier, max_retries=0)
+
+        first = await self._run(pipe, self.query)
+        self.assertEqual(first, [report, two_calls])
+
+        confirm_1 = UserConfirmResultEvent(
+            reply_id="verifier-reply",
+            confirm_results=[
+                ConfirmResult(confirmed=True, tool_call=two_calls.tool_calls[0]),
+            ],
+        )
+        second = await self._run(pipe, confirm_1)
+        self.assertEqual(second, [parked_partial])
+        self.assertEqual(len(executor.received), 1)
+        self.assertEqual(len(verifier.received), 2)
+
+        confirm_2 = UserConfirmResultEvent(
+            reply_id="verifier-reply",
+            confirm_results=[
+                ConfirmResult(confirmed=True, tool_call=two_calls.tool_calls[1]),
+            ],
+        )
+        third = await self._run(pipe, confirm_2)
+        self.assertEqual(third, [])
+        self.assertEqual(len(executor.received), 1)
+        self.assertEqual(len(verifier.received), 3)
