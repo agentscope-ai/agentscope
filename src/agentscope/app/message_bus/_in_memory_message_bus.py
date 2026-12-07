@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Callable, Self
+from weakref import WeakValueDictionary
 
 from ._base import (
     MessageBus,
@@ -83,7 +84,10 @@ class InMemoryMessageBus(
         ] = defaultdict(set)
 
         # Mode E — locks: key -> asyncio.Lock
-        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._locks: WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = WeakValueDictionary()
         # Track which key is currently held so is_locked() works.
         # key -> monotonic expiry deadline; ``acquire_lock`` has no
         # lease, so it stores infinity.
@@ -514,7 +518,8 @@ class InMemoryMessageBus(
         Yields:
             `None`: while the lock is held.
         """
-        lock = self._locks[key]
+        # Holders and waiters keep their lock alive until the last exit.
+        lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             self._lock_holders[key] = math.inf
             try:

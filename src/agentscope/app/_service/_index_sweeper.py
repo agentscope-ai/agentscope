@@ -24,7 +24,10 @@ from typing import TYPE_CHECKING
 from ..._logging import logger
 from .._bus_ops import enqueue_index_tasks, index_task_queue
 from ..message_bus import MessageBusKeys
-from ._knowledge_reindex import resume_knowledge_base_reindex
+from ._knowledge_reindex import (
+    resume_knowledge_base_reindex,
+    supports_rebuilds,
+)
 
 if TYPE_CHECKING:
     from ..message_bus import MessageBus
@@ -187,6 +190,7 @@ class IndexSweeper:
         if not (
             self._storage.supports_reindex_recovery
             and self._bus.supports_queue_deduplication
+            and supports_rebuilds(self._storage)
         ):
             return skip_pending
         try:
@@ -214,16 +218,14 @@ class IndexSweeper:
                         record.id,
                     )
                     if current is not None and current.data.reindex_pending:
-                        result = await resume_knowledge_base_reindex(
+                        await resume_knowledge_base_reindex(
                             self._storage,
                             self._bus,
                             current,
                         )
-                        if (
-                            result.data.reindex_id
-                            and not result.data.reindex_pending
-                        ):
-                            skip_pending.add((current.user_id, current.id))
+                        # Batch dispatch owns these pending rows even when a
+                        # document write defers the batch to the next sweep.
+                        skip_pending.add((current.user_id, current.id))
             except Exception:
                 logger.exception("Failed to resume KB reindex %s", record.id)
         return skip_pending

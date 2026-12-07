@@ -584,24 +584,41 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         """Recover B during startup and A on the first sweep after release."""
         async with _make_bus(self._redis) as redis_bus:
             for bus in (self._bus, redis_bus):
-                for rebuild in (False, True):
-                    with self.subTest(bus=type(bus).__name__, rebuild=rebuild):
-                        await self._check_busy_kb_recovery(bus, rebuild)
+                for rebuild, writing in (
+                    (False, False),
+                    (True, False),
+                    (True, True),
+                ):
+                    with self.subTest(
+                        bus=type(bus).__name__,
+                        rebuild=rebuild,
+                        writing=writing,
+                    ):
+                        await self._check_busy_kb_recovery(
+                            bus,
+                            rebuild,
+                            writing,
+                        )
 
     async def _check_busy_kb_recovery(
         self,
         bus: MessageBus,
         rebuild: bool,
+        writing: bool,
     ) -> None:
         owner, kb = "user-1", self._knowledge_base_id
         record = await self._storage.get_knowledge_base(owner, kb)
         other = record.model_copy(update={"id": "other"}, deep=True)
         await self._storage.upsert_knowledge_base(owner, other)
         doc = await self._store_document("a", "pending")
-        await self._storage.upsert_knowledge_document(
-            owner,
-            doc.model_copy(update={"id": "b", "knowledge_base_id": other.id}),
+        other_doc = doc.model_copy(
+            update={"id": "b", "knowledge_base_id": other.id},
         )
+        if writing:
+            other_doc.status = "indexing"
+            other_doc.processing_node = "expired-worker"
+            other_doc.lease_expires_at = datetime.now() - timedelta(seconds=1)
+        await self._storage.upsert_knowledge_document(owner, other_doc)
         if rebuild:
             record.data.reindex_id = "batch"
             record.data.reindex_pending = True
@@ -625,14 +642,22 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             return result
 
         sweep = IndexSweeper(self._storage, bus)
+        lock = MessageBusKeys.knowledge_base_mutation_lock(owner, kb)
+        if writing:
+            namespace = MessageBusKeys.knowledge_vector_writes(owner, kb)
+            await bus.registry_set(namespace, "worker-attempt", "new-upload")
+            lock = MessageBusKeys.knowledge_document_write_lock(
+                owner,
+                kb,
+                "new-upload",
+            )
         try:
-            async with bus.acquire_lock(
-                MessageBusKeys.knowledge_base_mutation_lock(owner, kb),
-            ):
+            async with bus.acquire_lock(lock):
                 await asyncio.wait_for(sweep.start(), 1)
                 self.assertEqual(await queued(), [(other.id, "b", None)])
                 pending = await self._storage.get_knowledge_base(owner, kb)
                 self.assertEqual(pending.data.reindex_pending, rebuild)
+            # A leftover marker alone must not defer the next sweep.
             await sweep._sweep_once()
             await sweep._sweep_once()
             self.assertCountEqual(
@@ -646,6 +671,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             self.assertFalse(current.data.reindex_pending)
         finally:
             await sweep.stop()
+            if writing:
+                await bus.registry_del(namespace, "worker-attempt")
             await bus.queue_drain(MessageBusKeys.index_tasks_queue())
             await bus.queue_drain(MessageBusKeys.configured_uploads_queue())
             await bus.queue_drain(MessageBusKeys.reindex_tasks_queue())

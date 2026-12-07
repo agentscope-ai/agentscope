@@ -4,7 +4,7 @@
 import asyncio
 import contextlib
 import inspect
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -37,6 +37,53 @@ async def finish_write(
         if not task.cancelled():
             task.exception()
         raise
+
+
+@contextlib.asynccontextmanager
+async def document_mutation_gate(
+    bus: "MessageBus",
+    user_id: str,
+    kb_id: str,
+    document_id: str,
+) -> AsyncIterator[str]:
+    """Hold the KB lock only once the document has no admitted writer."""
+    kb_lock = MessageBusKeys.knowledge_base_mutation_lock(user_id, kb_id)
+    doc_lock = MessageBusKeys.knowledge_document_write_lock(
+        user_id,
+        kb_id,
+        document_id,
+    )
+    while True:
+        async with bus.acquire_lock(kb_lock):
+            if not await bus.is_locked(doc_lock):
+                yield doc_lock
+                return
+        # Only a holder of the KB lock can admit a new writer. Waiters
+        # release this document lock before trying to enter the KB again.
+        async with bus.acquire_lock(doc_lock):
+            pass
+
+
+async def wait_for_document_writes(
+    bus: "MessageBus",
+    user_id: str,
+    kb_id: str,
+) -> set[str]:
+    """Wait for document locks and return the attempts seen at entry."""
+    writers = await bus.registry_getall(
+        MessageBusKeys.knowledge_vector_writes(user_id, kb_id),
+    )
+    for doc_id in set(writers.values()):
+        # Writers release the document lock without re-entering the KB.
+        async with bus.acquire_lock(
+            MessageBusKeys.knowledge_document_write_lock(
+                user_id,
+                kb_id,
+                doc_id,
+            ),
+        ):
+            pass
+    return set(writers)
 
 
 def status_update_keywords(storage: "StorageBase") -> set[str]:
@@ -79,20 +126,28 @@ async def resume_knowledge_base_reindex(
     storage: "StorageBase",
     message_bus: "MessageBus",
     record: "KnowledgeBaseRecord",
-) -> "KnowledgeBaseRecord":
+) -> None:
     """Resume dispatch while the caller holds the KB mutation lock.
 
     Persist the document resets before submitting the pending tasks together.
-    Keep the batch pending until both enqueue and wake succeed. On retry,
-    submit only documents still pending in this batch.
+    A busy writer defers this batch to the next sweep. Keep the batch pending
+    until enqueue and wake succeed; retry only its still-pending documents.
     """
     batch = record.data.pending_batch_id()
     if batch is None:
-        return record
-    if not (
-        message_bus.supports_queue_deduplication and supports_rebuilds(storage)
-    ):
-        return record
+        return
+    writers = await message_bus.registry_getall(
+        MessageBusKeys.knowledge_vector_writes(record.user_id, record.id),
+    )
+    # The KB lock prevents new write admissions until dispatch finishes.
+    for doc_id in set(writers.values()):
+        lock = MessageBusKeys.knowledge_document_write_lock(
+            record.user_id,
+            record.id,
+            doc_id,
+        )
+        if await message_bus.is_locked(lock):
+            return
     documents = await storage.list_knowledge_documents(
         record.user_id,
         record.id,
@@ -117,4 +172,4 @@ async def resume_knowledge_base_reindex(
         )
     record = record.model_copy(deep=True)
     record.data.reindex_pending = False
-    return await storage.upsert_knowledge_base(record.user_id, record)
+    await storage.upsert_knowledge_base(record.user_id, record)

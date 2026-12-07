@@ -13,6 +13,7 @@ Add new business keys here as needed. As legacy keys are migrated off
 ``MessageBus``, they should move into this class as well.
 """
 
+import json
 from typing import Final
 
 
@@ -197,6 +198,20 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
             uid=user_id,
             kbid=knowledge_base_id,
         )
+
+    @classmethod
+    def knowledge_document_write_lock(
+        cls,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+    ) -> str:
+        """Serialize replacements of one document across workers."""
+        scope = json.dumps(
+            [user_id, kb_id, document_id],
+            separators=(",", ":"),
+        )
+        return f"agentscope:knowledge_document:write_lock:{scope}"
 
     @classmethod
     def knowledge_vector_writes(cls, user_id: str, kb_id: str) -> str:

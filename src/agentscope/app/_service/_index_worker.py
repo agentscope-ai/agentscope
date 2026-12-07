@@ -17,7 +17,7 @@ lifecycle.  Given a ``document_id`` it:
 The worker is intentionally embeddable: a single instance can live
 inside the API process (embedded deployment) or inside a dedicated
 worker process (dedicated deployment).  Coordination across workers
-uses the storage lease and the shared knowledge-base mutation lock.
+uses storage leases and per-document write locks.
 """
 import asyncio
 import contextlib
@@ -41,6 +41,7 @@ from ...rag import (
 )
 from ..message_bus import MessageBusKeys
 from ._knowledge_reindex import (
+    document_mutation_gate,
     finish_write,
     status_update_keywords,
     supports_rebuilds,
@@ -675,31 +676,10 @@ class IndexWorker:
             knowledge_base_id,
             document_id,
             lease_token,
-        ):
-            # Deletion may have completed while parsing or waiting for
-            # the lock. Never recreate vectors for a removed document.
-            current = await self._storage.get_knowledge_document(
-                user_id,
-                knowledge_base_id,
-                document_id,
-            )
-            current_kb = await self._manager.get_knowledge_base(
-                user_id,
-                knowledge_base_id,
-            )
-            if (
-                current is None
-                or current.status in {"ready", "error"}
-                or current.data.reindex_id != data.reindex_id
-            ):
-                return
-            if (
-                current_kb is None
-                or (
-                    replacing and current_kb.data.reindex_id != data.reindex_id
-                )
-                or current_kb.data.deletion_pending
-            ):
+            data.reindex_id,
+            knowledge,
+        ) as admitted:
+            if not admitted:
                 return
             store = (
                 knowledge.vector_store
@@ -765,11 +745,14 @@ class IndexWorker:
         kb_id: str,
         document_id: str,
         lease_token: str,
-    ) -> AsyncIterator[None]:
-        """Advertise the writer before taking the expiring mutation lock."""
+        reindex_id: str | None,
+        knowledge: KnowledgeBase,
+    ) -> AsyncIterator[bool]:
+        """Admit under the KB lock and hold the document lock through write."""
         namespace = MessageBusKeys.knowledge_vector_writes(user_id, kb_id)
-        async with contextlib.AsyncExitStack() as stack:
+        async with contextlib.AsyncExitStack() as write:
             try:
+                # Advertise before admission so lock loss cannot hide a write.
                 await finish_write(
                     self._bus.registry_set(
                         namespace,
@@ -777,23 +760,50 @@ class IndexWorker:
                         document_id,
                     ),
                 )
-                await stack.enter_async_context(
-                    self._bus.acquire_lock(
-                        MessageBusKeys.knowledge_base_mutation_lock(
-                            user_id,
-                            kb_id,
-                        ),
-                    ),
-                )
-                yield
+                async with document_mutation_gate(
+                    self._bus,
+                    user_id,
+                    kb_id,
+                    document_id,
+                ) as doc_lock:
+                    await write.enter_async_context(
+                        self._bus.acquire_lock(doc_lock),
+                    )
+                    current = await self._storage.get_knowledge_document(
+                        user_id,
+                        kb_id,
+                        document_id,
+                    )
+                    kb = await self._manager.get_knowledge_base(user_id, kb_id)
+                    admitted = (
+                        current is not None
+                        and current.status not in {"ready", "error"}
+                        and current.data.reindex_id == reindex_id
+                        and kb is not None
+                        and not kb.data.deletion_pending
+                        and (
+                            reindex_id is None
+                            or kb.data.reindex_id == reindex_id
+                        )
+                    )
+                    if (
+                        admitted
+                        and isinstance(knowledge, KnowledgeBase)
+                        and current is not None
+                        and current.processing_node == lease_token
+                    ):
+                        # Serialize lazy creation across distinct KB handles.
+                        await finish_write(
+                            knowledge.ensure_document_collection(),
+                        )
+                yield admitted
             finally:
-                # Clear our own attempt before admitting a waiting DELETE.
+                # Clear our attempt before a waiting DELETE takes the doc lock.
                 try:
                     await finish_write(
                         self._bus.registry_del(namespace, lease_token),
                     )
                 except Exception:
-                    # DELETE ignores a marker once its document lease ends.
                     logger.warning(
                         "Failed to clear vector write marker for %s",
                         document_id,

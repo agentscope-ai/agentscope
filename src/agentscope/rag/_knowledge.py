@@ -196,6 +196,10 @@ class KnowledgeBase:
             dimensions=lambda: self._embedding_model.dimensions,
         )
 
+    async def ensure_document_collection(self) -> None:
+        """Prepare the document collection without waiting for search."""
+        await self._ensure_document_collection()
+
     async def _ensure_document_collection(self) -> None:
         """Prepare the backing collection for document reads and writes."""
         if _read_handle.get() is self:

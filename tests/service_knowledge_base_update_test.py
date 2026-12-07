@@ -902,45 +902,126 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     self.assertEqual(put.await_count, 0)
                 await self._assert_race_document_deleted(document)
 
-    async def test_deletion_waits_for_final_write(self) -> None:
-        """Deletion waits for an active insert, then removes its result."""
-        attempted = asyncio.Event()
-        acquire_lock = self._bus.acquire_lock
+    async def test_blocked_write_allows_another_document_to_finish(
+        self,
+    ) -> None:
+        """A waiting deletion of A must not prevent B's write or deletion."""
+        owner, kb = self._kb_key
+        a = await self._upload_text(kb, "a.txt", b"alpha")
+        b = await self._upload_text(kb, "b.txt", b"bravo")
+        store = self._manager._vector_store
+        insert = store.insert
+        entered, release, deleting = (asyncio.Event() for _ in range(3))
+        acquire = self._bus.acquire_lock
+
+        async def pause_a(
+            collection: str,
+            records: list[VectorRecord],
+        ) -> None:
+            if records[0].document_id == a.id:
+                entered.set()
+                await release.wait()
+            await insert(collection, records)
 
         @asynccontextmanager
-        async def observed_lock(
+        async def observe_delete(
             key: str,
             **kwargs: Any,
         ) -> AsyncIterator[None]:
-            """Observe deletion trying to acquire the shared lock."""
-            attempted.set()
-            async with acquire_lock(key, **kwargs):
+            if asyncio.current_task() is deletion:
+                deleting.set()
+            async with acquire(key, **kwargs):
                 yield
 
-        for delete_kb in (False, True):
-            with self.subTest(delete_kb=delete_kb):
-                attempted.clear()
-                async with self._paused_reindex(
-                    "insert",
-                    32 if delete_kb else 64,
-                ) as document:
-                    with patch.object(
-                        self._bus,
-                        "acquire_lock",
-                        side_effect=observed_lock,
-                    ):
-                        deletion = asyncio.create_task(
-                            self._service.delete_knowledge_base(*self._kb_key)
-                            if delete_kb
-                            else self._service.delete_document(
-                                *self._kb_key,
-                                document.id,
-                            ),
-                        )
-                        await asyncio.wait_for(attempted.wait(), timeout=5)
-                        self.assertEqual(deletion.done(), False)
-                await asyncio.wait_for(deletion, timeout=5)
-                await self._assert_race_document_deleted(document)
+        with patch.object(store, "insert", pause_a):
+            first = asyncio.create_task(
+                self.make_worker().process(owner, kb, a.id),
+            )
+            deletion = None
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                with patch.object(self._bus, "acquire_lock", observe_delete):
+                    deletion = asyncio.create_task(
+                        self._service.delete_document(owner, kb, a.id),
+                    )
+                    await asyncio.wait_for(deleting.wait(), 5)
+                    await asyncio.wait_for(
+                        self.make_worker(node_id="second").process(
+                            owner,
+                            kb,
+                            b.id,
+                        ),
+                        5,
+                    )
+                    row = await self._storage.get_knowledge_document(
+                        owner,
+                        kb,
+                        b.id,
+                    )
+                    chunks = await store.list_chunks("kb_collection", b.id)
+                    self.assertEqual(
+                        (
+                            row.status,
+                            [c.content.text for c in chunks],
+                            deletion.done(),
+                        ),
+                        ("ready", ["bravo"], False),
+                    )
+                    await asyncio.wait_for(
+                        self._service.delete_document(owner, kb, b.id),
+                        5,
+                    )
+            finally:
+                release.set()
+                await asyncio.wait_for(first, 5)
+                if deletion is not None:
+                    await asyncio.wait_for(deletion, 5)
+        await self._assert_race_document_deleted(a)
+        await self._assert_race_document_deleted(b)
+
+    async def test_kb_delete_drains_writes_and_excludes_late_worker(
+        self,
+    ) -> None:
+        """A worker arriving while DELETE drains A cannot recreate the KB."""
+        owner, kb = self._kb_key
+        later = await self._upload_text(kb, "later.txt", b"later")
+        worker = self.make_worker(node_id="late-worker")
+        await worker.process(owner, kb, later.id)
+        draining, advertised = asyncio.Event(), asyncio.Event()
+        acquire = self._bus.acquire_lock
+        register = self._bus.registry_set
+
+        @asynccontextmanager
+        async def observe_lock(key: str, **kwargs: Any) -> AsyncIterator[None]:
+            if key == MessageBusKeys.knowledge_document_write_lock(
+                owner,
+                kb,
+                first.id,
+            ):
+                draining.set()
+            async with acquire(key, **kwargs):
+                yield
+
+        async def observe_register(*args: Any) -> None:
+            await register(*args)
+            advertised.set()
+
+        async with self._paused_reindex("insert") as first:
+            with patch.object(self._bus, "acquire_lock", observe_lock):
+                deletion = asyncio.create_task(
+                    self._service.delete_knowledge_base(owner, kb),
+                )
+                await asyncio.wait_for(draining.wait(), 5)
+            with patch.object(self._bus, "registry_set", observe_register):
+                late = asyncio.create_task(worker.process(owner, kb, later.id))
+                await asyncio.wait_for(advertised.wait(), 5)
+            self.assertEqual((deletion.done(), late.done()), (False, False))
+        await asyncio.wait_for(asyncio.gather(deletion, late), 5)
+        for doc in (first, later):
+            await self._assert_race_document_deleted(doc)
+        self.assertFalse(
+            await self._manager._vector_store.has_collection("kb_collection"),
+        )
 
     async def test_delete_after_worker_exits_with_ready_write_marker(
         self,
@@ -982,11 +1063,10 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     await self._service.delete_document(owner, kb, doc.id)
                 await self._assert_race_document_deleted(doc)
 
-    async def test_lost_kb_lock_cannot_delete_during_vector_write(
+    async def test_lost_document_lock_cannot_delete_during_vector_write(
         self,
     ) -> None:
         """Another API must retry DELETE until the issued insert settles."""
-        key = MessageBusKeys.knowledge_base_mutation_lock(*self._kb_key)
         lost = asyncio.Event()
         evaluate = self._redis.eval
 
@@ -1011,7 +1091,12 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 ),
             ):
                 async with self._paused_reindex("insert") as document:
-                    await self._redis.delete(key)
+                    await self._redis.delete(
+                        MessageBusKeys.knowledge_document_write_lock(
+                            *self._kb_key,
+                            document.id,
+                        ),
+                    )
                     await asyncio.wait_for(lost.wait(), 2)
                     row = await self._storage.get_knowledge_document(
                         *self._kb_key,

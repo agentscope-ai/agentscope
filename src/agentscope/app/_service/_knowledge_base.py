@@ -55,9 +55,11 @@ from ._access import (
     ResourceAccessService,
 )
 from ._knowledge_reindex import (
+    document_mutation_gate,
     finish_write,
     supports_rebuilds,
     supports_reindex_leases,
+    wait_for_document_writes,
 )
 
 
@@ -656,11 +658,21 @@ class KnowledgeBaseService:
         knowledge_base_id: str,
     ) -> None:
         """Delete the KB while excluding configuration and upload writes."""
+        attempts = await wait_for_document_writes(
+            self._bus,
+            owner_id,
+            knowledge_base_id,
+        )
         documents = await self._storage.list_knowledge_documents(
             owner_id,
             knowledge_base_id,
         )
-        await self._check_vector_writes(owner_id, knowledge_base_id, documents)
+        # Later attempts still need this KB lock before they can write.
+        await self._check_vector_writes(
+            owner_id,
+            knowledge_base_id,
+            [doc for doc in documents if doc.processing_node in attempts],
+        )
         blob_uris = [doc.data.blob_uri for doc in documents]
         try:
             deleted = await self._manager.delete_hosted_knowledge_base(
@@ -1280,11 +1292,11 @@ class KnowledgeBaseService:
                 caller; ``403`` if visible but not editable.
         """
         owner_id = await self._require_edit(user_id, knowledge_base_id)
-        async with self._bus.acquire_lock(
-            MessageBusKeys.knowledge_base_mutation_lock(
-                owner_id,
-                knowledge_base_id,
-            ),
+        async with document_mutation_gate(
+            self._bus,
+            owner_id,
+            knowledge_base_id,
+            document_id,
         ):
             await finish_write(
                 self._delete_document_locked(
