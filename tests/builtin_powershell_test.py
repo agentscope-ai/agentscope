@@ -642,6 +642,53 @@ class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
                 [("running", value + "\n")],
             )
 
+    async def test_terminating_error_points_to_user_script(self) -> None:
+        """Keep the failing statement's location in stderr."""
+        command = "$ErrorActionPreference = 'Stop'\n[int]::Parse('bad')"
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                tool = PowerShell()
+                tool._executable = shell
+                result = await tool(command=command)
+                (chunk,) = [item async for item in result]
+                self.assertEqual(chunk.state, "error")
+                stderr = chunk.content[0].text.split("\nStderr:\n", 1)[1]
+                self.assertRegex(
+                    stderr,
+                    r"\b2\b[^\n]*(?:\n\+ *)?\[int\]::Parse\('bad'\)",
+                )
+
+    async def test_profile_matches_native_shell(self) -> None:
+        """Expose the same profile paths as a native -NoProfile session."""
+        command = (
+            "@([string]$PROFILE, $PROFILE.AllUsersAllHosts, "
+            "$PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, "
+            "$PROFILE.CurrentUserCurrentHost, (Test-Path $PROFILE)) "
+            "| ConvertTo-Json -Compress"
+        )
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                backend = LocalBackend()
+                native = await backend.exec_shell(
+                    [
+                        shell,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::OutputEncoding = "
+                        "[Text.UTF8Encoding]::new($false)\n" + command,
+                    ],
+                )
+                self.assertEqual(native.exit_code, 0)
+                tool = PowerShell(backend=backend)
+                tool._executable = shell
+                result = await tool(command=command)
+                (chunk,) = [item async for item in result]
+                self.assertEqual(
+                    (chunk.state, chunk.content[0].text.strip()),
+                    ("running", native.stdout.decode("utf-8").strip()),
+                )
+
 
 class PowerShellExecutableResolutionTest(IsolatedAsyncioTestCase):
     """Pick a shell that the probe proved it can actually start."""

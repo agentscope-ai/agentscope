@@ -38,6 +38,7 @@ $runspace = [RunspaceFactory]::CreateRunspace($Host)
 $runspace.ApartmentState = $Host.Runspace.ApartmentState
 $runspace.Open()
 $session = $runspace.SessionStateProxy
+$session.PSVariable.Set((Get-Variable PROFILE))
 $utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $session.SetVariable('OutputEncoding', $utf8)
 $session.SetVariable('ProgressPreference', 'SilentlyContinue')
@@ -55,6 +56,11 @@ try {
     [Console]::Error.WriteLine($diagnostic)
     exit 1
 } catch {
+    $record = $pipeline.PipelineStateInfo.Reason.ErrorRecord
+    if ($record) {
+        $Host.UI.WriteErrorLine(($record | Out-String).TrimEnd())
+        exit 1
+    }
     throw $_.Exception.InnerException
 }
 if (-not $session.GetVariable('?')) {
