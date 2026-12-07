@@ -85,6 +85,18 @@ class QdrantStore(VectorStoreBase):
                 Extra keyword arguments forwarded to
                 :class:`~qdrant_client.AsyncQdrantClient`.
         """
+        # Imported here so the failure names the extra to install. Without
+        # this, the first ``from qdrant_client import ...`` inside a method
+        # raises a bare ModuleNotFoundError from a call that did not ask for
+        # a package -- ``create_collection`` rather than the constructor.
+        try:
+            import qdrant_client  # noqa: F401
+        except ImportError as error:
+            raise ImportError(
+                "The 'qdrant-client' package is required for QdrantStore. "
+                "Install it with: pip install agentscope[vdb-qdrant]",
+            ) from error
+
         self._location = location
         self._url = url
         self._path = path

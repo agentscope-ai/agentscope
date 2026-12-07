@@ -108,6 +108,18 @@ class MongoDBStore(VectorStoreBase):
                 Extra keyword arguments forwarded to
                 :class:`~pymongo.AsyncMongoClient`.
         """
+        # Imported here so the failure names the extra to install. Without
+        # this, the first ``from pymongo import ...`` inside a method raises
+        # a bare ModuleNotFoundError from a call that did not ask for a
+        # package -- ``create_collection`` rather than the constructor.
+        try:
+            import pymongo  # noqa: F401
+        except ImportError as error:
+            raise ImportError(
+                "The 'pymongo' package is required for MongoDBStore. "
+                "Install it with: pip install agentscope[vdb-mongodb]",
+            ) from error
+
         self._uri = uri
         self._database_name = database
         self._distance = distance
