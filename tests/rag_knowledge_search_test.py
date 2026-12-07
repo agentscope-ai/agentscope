@@ -1,14 +1,21 @@
 # -*- coding: utf-8 -*-
 """Unit tests for concurrent KnowledgeBase searches."""
 import asyncio
+import pickle
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
+from agentscope.credential import DashScopeCredential
+from agentscope.embedding import (
+    DashScopeEmbeddingModel,
+    EmbeddingModelBase,
+    EmbeddingResponse,
+)
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
+    ElasticsearchStore,
     KnowledgeBase,
     VectorSearchResult,
     VectorStoreBase,
@@ -25,6 +32,138 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
         self.store = AsyncMock(spec=VectorStoreBase)
         self.store.has_collection.return_value = True
         self.knowledge = KnowledgeBase("kb", "test", model, self.store, "docs")
+
+    @staticmethod
+    def _offline_knowledge() -> KnowledgeBase:
+        """Build a serializable handle without opening a connection."""
+        model = DashScopeEmbeddingModel(
+            DashScopeCredential(name="test", api_key="test"),
+            "text-embedding-v3",
+            1024,
+        )
+        return KnowledgeBase(
+            "kb",
+            "test",
+            model,
+            ElasticsearchStore("http://localhost:9200"),
+            "docs",
+        )
+
+    async def test_supplied_model_survives_pickle(self) -> None:
+        """An offline handle retains its model and deferred dimensions."""
+        restored = pickle.loads(pickle.dumps(self._offline_knowledge()))
+        self.assertEqual(restored.embedding_model.dimensions, 1024)
+        with (
+            patch.object(restored.vector_store, "ensure_document_collection"),
+            patch.object(restored.vector_store, "ensure_search_index") as idx,
+        ):
+            await restored.ensure_collection()
+        self.assertEqual(idx.await_args.kwargs["dimensions"](), 1024)
+
+    async def test_first_use_after_loading_pre_loader_pickle(self) -> None:
+        """Old pickles contain the supplied model and no loader state."""
+        kb = self._offline_knowledge()
+        state = vars(kb).copy()
+        for field in ("_model_loader", "_stored_dimensions", "_model_lock"):
+            del state[field]
+        with patch.object(KnowledgeBase, "__getstate__", return_value=state):
+            saved = pickle.dumps(kb)
+
+        for operation in ("search", "ensure_collection"):
+            with self.subTest(operation=operation):
+                restored = pickle.loads(saved)
+                store = restored.vector_store
+                with (
+                    patch.object(store, "ensure_document_collection"),
+                    patch.object(store, "ensure_search_index") as index,
+                    patch.object(store, "search", return_value=[]),
+                    patch.object(
+                        DashScopeEmbeddingModel,
+                        "__call__",
+                        return_value=EmbeddingResponse(embeddings=[[1.0]]),
+                    ),
+                ):
+                    if operation == "search":
+                        self.assertEqual(await restored.search(["query"]), [])
+                    else:
+                        await restored.ensure_collection()
+                    self.assertEqual(
+                        index.await_args.kwargs["dimensions"](),
+                        1024,
+                    )
+
+    async def test_lazy_model_shared_by_search_and_insert(self) -> None:
+        """Document reads skip loading. Concurrent first users share it."""
+        model = self.knowledge.embedding_model
+        model.dimensions = 1
+        model.return_value = EmbeddingResponse(embeddings=[[1.0]])
+        self.store.search.return_value = []
+
+        async def load() -> EmbeddingModelBase:
+            await asyncio.sleep(0)
+            return model
+
+        loader = AsyncMock(side_effect=LookupError("missing"))
+        kb = KnowledgeBase(
+            "kb",
+            "test",
+            None,
+            self.store,
+            "docs",
+            model_loader=loader,
+            dimensions=1,
+        )
+        await kb.list_documents()
+        await kb.list_chunks("doc")
+        await kb.delete_document("doc")
+        loader.assert_not_awaited()
+        with self.assertRaisesRegex(RuntimeError, "get_embedding_model"):
+            _ = kb.embedding_model
+        with self.assertRaisesRegex(LookupError, "missing"):
+            await kb.search(["query"])
+
+        loader.side_effect = load
+        chunk = Chunk(
+            content=TextBlock(text="body"),
+            source="file.txt",
+            chunk_index=0,
+            total_chunks=1,
+        )
+        results = await asyncio.gather(
+            kb.search(["query"]),
+            kb.insert_document([chunk], document_id="doc"),
+        )
+        self.assertEqual(results, [[], "doc"])
+        self.assertEqual(loader.await_count, 2)
+        self.assertIs(kb.embedding_model, model)
+
+    async def test_dimension_mismatch_can_be_retried(self) -> None:
+        """Only cache a model that matches the collection dimensions."""
+        wrong = AsyncMock(spec=EmbeddingModelBase)
+        wrong.dimensions = 3
+        right = self.knowledge.embedding_model
+        right.dimensions = 2
+        right.return_value = EmbeddingResponse(embeddings=[[0.0, 1.0]])
+        self.store.search.return_value = []
+        loader = AsyncMock(side_effect=[wrong, right])
+        kb = KnowledgeBase(
+            "kb",
+            "test",
+            None,
+            self.store,
+            "docs",
+            model_loader=loader,
+            dimensions=2,
+        )
+
+        with self.assertRaisesRegex(ValueError, "expected 2, got 3"):
+            await kb.search(["query"])
+        self.assertEqual(self.store.mock_calls, [])
+        wrong.assert_not_awaited()
+
+        self.assertEqual(await kb.search(["retry"]), [])
+        self.assertIs(await kb.get_embedding_model(), right)
+        self.assertEqual(loader.await_count, 2)
 
     async def _start_blocked_search(
         self,
