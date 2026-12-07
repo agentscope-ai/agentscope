@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type { KnowledgeDocumentView } from '@/api';
@@ -24,13 +24,7 @@ interface PollingInput {
 	knowledgeBaseId: string | null;
 	/** Currently-listed server documents. */
 	documents: KnowledgeDocumentView[];
-}
-
-interface PollingResult {
-	/** Most-recent status views, keyed by document id. */
-	statuses: Record<string, KnowledgeDocumentView>;
-	/** True while the loop is actively scheduling refreshes. */
-	polling: boolean;
+	beginPoll: () => (items: KnowledgeDocumentView[]) => KnowledgeDocumentView[];
 }
 
 /**
@@ -44,10 +38,7 @@ interface PollingResult {
  * `applyServerStatuses`, so the in-flight upload cards reflect the
  * worker's progress without any extra wiring at the call site.
  */
-export function useDocumentStatusPolling({
-	knowledgeBaseId,
-	documents,
-}: PollingInput): PollingResult {
+export function useDocumentStatusPolling({ knowledgeBaseId, documents, beginPoll }: PollingInput) {
 	const { pollableDocumentIds, applyServerStatuses } = useUploadContext();
 
 	// Server-side non-terminal docs from the list (catches reload state).
@@ -76,35 +67,27 @@ export function useDocumentStatusPolling({
 		return Array.from(set).sort().join(',');
 	}, [docIds, knowledgeBaseId, pollableDocumentIds]);
 
-	const [statuses, setStatuses] = useState<Record<string, KnowledgeDocumentView>>({});
-
-	// Mutable refs keep the running interval alive across re-renders
-	// without forcing the effect to restart on every state change.
-	const inflightRef = useRef<AbortController | null>(null);
-
 	useEffect(() => {
 		if (!knowledgeBaseId) return;
 		const ids = watchIdsKey ? watchIdsKey.split(',') : [];
 		if (ids.length === 0) return;
 
-		let cancelled = false;
+		const controller = new AbortController();
+		let handle: number | undefined;
 
 		const tick = async () => {
-			if (cancelled) return;
-			inflightRef.current?.abort();
-			const controller = new AbortController();
-			inflightRef.current = controller;
 			try {
-				const { items } = await knowledgeBaseApi.getDocumentStatus(knowledgeBaseId, ids);
-				if (cancelled) return;
-				setStatuses((prev) => {
-					const next = { ...prev };
-					for (const item of items) next[item.id] = item;
-					return next;
-				});
+				const accept = beginPoll();
+				const { items } = await knowledgeBaseApi.getDocumentStatus(
+					knowledgeBaseId,
+					ids,
+					controller.signal,
+				);
+				if (controller.signal.aborted) return;
+				const accepted = accept(items);
 				applyServerStatuses(
 					knowledgeBaseId,
-					items.map((i) => ({
+					accepted.map((i) => ({
 						id: i.id,
 						status: i.status,
 						error: i.error,
@@ -116,21 +99,15 @@ export function useDocumentStatusPolling({
 				// shouldn't spam the user while indexing is in the
 				// background.
 			}
+			if (!controller.signal.aborted) handle = window.setTimeout(tick, POLL_INTERVAL_MS);
 		};
 
 		// Fire immediately so the first reading lands without waiting a
 		// full poll interval (important right after an upload).
 		void tick();
-		const handle = window.setInterval(tick, POLL_INTERVAL_MS);
 		return () => {
-			cancelled = true;
-			inflightRef.current?.abort();
-			window.clearInterval(handle);
+			controller.abort();
+			window.clearTimeout(handle);
 		};
-	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses]);
-
-	return {
-		statuses,
-		polling: watchIdsKey.length > 0,
-	};
+	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses, beginPoll]);
 }

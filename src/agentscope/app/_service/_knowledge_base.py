@@ -18,19 +18,30 @@ project's stance is that a knowledge base is managed end-to-end in one
 mode.
 """
 import asyncio
+import inspect
 import uuid
 from collections import Counter
+from collections.abc import Callable
+from datetime import datetime, timezone
+from functools import lru_cache
 from typing import IO, TYPE_CHECKING, AsyncIterator
 
 from fastapi import HTTPException, status
-from pydantic import ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict
+from pydantic import ValidationError, create_model
+from pydantic_core import PydanticUndefined
 
 from ..access import ResourceKind
+from ..message_bus import MessageBusKeys
+from ..rag.knowledge_base_manager._errors import (
+    KnowledgeDeletionUnconfirmedError,
+)
 from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
 )
 from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
+from ..storage._model._knowledge_base import KnowledgeBaseCleanup
 from ..storage import (
     ChunkerConfig,
     KnowledgeDocumentData,
@@ -44,6 +55,21 @@ from ._access import (
     KnowledgeBaseView,
     ResourceAccessService,
 )
+from ._knowledge_reindex import (
+    document_mutation_gate,
+    finish_write,
+    supports_rebuilds,
+    supports_reindex_leases,
+    wait_for_document_writes,
+)
+
+
+_IN_FLIGHT_DOCUMENT_STATUSES = {
+    "pending",
+    "parsing",
+    "chunking",
+    "indexing",
+}
 
 if TYPE_CHECKING:
     from ..rag.blob_store import BlobStoreBase
@@ -55,6 +81,48 @@ if TYPE_CHECKING:
         StorageBase,
     )
     from ...rag import ChunkerBase, VectorSearchResult
+
+
+@lru_cache
+def _request_parameters(schema: type[BaseModel]) -> type[BaseModel]:
+    """Forbid ignored top-level inputs without changing child schemas."""
+    if schema.model_config.get("extra") in {"allow", "forbid"}:
+        return schema
+    return create_model(
+        f"{schema.__name__}Request",
+        __base__=schema,
+        __config__=ConfigDict(extra="forbid"),
+    )
+
+
+def _chunker_input_paths(
+    schema: type[BaseModel],
+    name: str,
+) -> list[AliasPath]:
+    """Return accepted input paths in Pydantic validation order."""
+    alias = schema.model_fields[name].validation_alias
+    if alias is None or not schema.model_config.get("validate_by_alias", True):
+        return [AliasPath(name)]
+    aliases = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    if schema.model_config.get("validate_by_name") and name not in aliases:
+        aliases = [*aliases, name]
+    return [AliasPath(a) if isinstance(a, str) else a for a in aliases]
+
+
+def chunker_parameter_schema(schema: type[BaseModel]) -> dict:
+    """Expose ordered input paths for fields that accept nested input."""
+    result = schema.model_json_schema(
+        by_alias=schema.model_config.get("validate_by_alias", True),
+    )
+    properties = result.get("properties", {})
+    for name in schema.model_fields:
+        paths = _chunker_input_paths(schema, name)
+        if any(len(path.path) > 1 for path in paths):
+            # Pydantic labels the control with the first flat alias, if any.
+            key = next((p.path[0] for p in paths if len(p.path) == 1), name)
+            if key in properties:
+                properties[key]["x-input-paths"] = [p.path for p in paths]
+    return result
 
 
 class KnowledgeBaseService:
@@ -76,6 +144,8 @@ class KnowledgeBaseService:
         message_bus: "MessageBus",
         resource_access_service: "ResourceAccessService",
         chunkers: "list[type[ChunkerBase]] | None" = None,
+        *,
+        enable_chunker_updates: bool = False,
     ) -> None:
         """Initialize the service.
 
@@ -105,7 +175,10 @@ class KnowledgeBaseService:
                 The chunker classes users can choose from when creating
                 a knowledge base; used to validate ``chunker_config``.
                 Defaults to ``[ApproxTokenChunker]``.
+            enable_chunker_updates (`bool`):
+                Allow changing an existing KB's chunker after API cutover.
         """
+        self._enable_chunker_updates = enable_chunker_updates
         self._storage = storage
         self._manager = knowledge_base_manager
         self._blob_store = blob_store
@@ -154,26 +227,8 @@ class KnowledgeBaseService:
                 invalid.
         """
         if chunker_config is None:
-            chunker_config = ChunkerConfig(
-                type=next(iter(self._chunkers_by_type)),
-                parameters={},
-            )
-        chunker_cls = self._chunkers_by_type.get(chunker_config.type)
-        if chunker_cls is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
-                    f"Unknown chunker type: {chunker_config.type!r}, "
-                    f"available: {sorted(self._chunkers_by_type)}"
-                ),
-            )
-        try:
-            chunker_cls.Parameters(**chunker_config.parameters)
-        except (TypeError, ValueError, ValidationError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Invalid chunker parameters: {exc}",
-            ) from exc
+            chunker_config = self._default_chunker_config()
+        chunker_config = self._validate_chunker_config(chunker_config)
 
         try:
             return await self._manager.create_knowledge_base(
@@ -273,6 +328,11 @@ class KnowledgeBaseService:
 
         credential_names: dict[tuple[str, str], str | None] = {}
         for view in page_views:
+            view.editable_chunker_parameters = (
+                self.editable_chunker_parameters(
+                    view.chunker_config,
+                )
+            )
             documents = await self._storage.list_knowledge_documents(
                 view.owner_id,
                 view.id,
@@ -306,25 +366,267 @@ class KnowledgeBaseService:
         knowledge_base_id: str,
         name: str | None = None,
         description: str | None = None,
+        chunker_config: ChunkerConfig | None = None,
+        *,
+        on_reindex_accepted: Callable[[], None] | None = None,
     ) -> "KnowledgeBaseRecord":
-        """Update mutable fields on a knowledge base, raising 404 if absent.
+        """Update a knowledge base and rebuild changed chunking.
 
-        Only ``name`` and ``description`` are mutable.  The embedding
-        model configuration is pinned at creation time.
+        Persist a batch for background dispatch when documents need a
+        rebuild. Notify the caller after releasing the mutation lock.
+        An in-flight document blocks the configuration change.
         """
         owner_id = await self._require_edit(user_id, knowledge_base_id)
+        async with self._bus.acquire_lock(
+            MessageBusKeys.knowledge_base_mutation_lock(
+                owner_id,
+                knowledge_base_id,
+            ),
+        ):
+            record, accepted = await self._update_knowledge_base_locked(
+                owner_id=owner_id,
+                knowledge_base_id=knowledge_base_id,
+                name=name,
+                description=description,
+                chunker_config=chunker_config,
+            )
+
+        if accepted and on_reindex_accepted is not None:
+            on_reindex_accepted()
+        return record
+
+    async def _update_knowledge_base_locked(
+        self,
+        owner_id: str,
+        knowledge_base_id: str,
+        name: str | None,
+        description: str | None,
+        chunker_config: ChunkerConfig | None,
+    ) -> "tuple[KnowledgeBaseRecord, bool]":
+        """Return the updated record and whether this call accepted a batch."""
+        reindex_id = None
+        documents = None
+        current = await self._get_mutable_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
+        if chunker_config is not None:
+            chunker_config = self._validate_chunker_config(chunker_config)
+            chunker_changed = not self._chunker_configs_match(
+                current.data.chunker_config,
+                chunker_config,
+            )
+            if chunker_changed:
+                if not self._enable_chunker_updates:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        detail="Chunker updates are disabled.",
+                    )
+                self._require_protected_upload()
+                if current.data.reindex_pending:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            "The previous reindex is still being dispatched."
+                        ),
+                    )
+                documents = await self._storage.list_knowledge_documents(
+                    owner_id,
+                    knowledge_base_id,
+                )
+                in_flight = [
+                    document
+                    for document in documents
+                    if document.status in _IN_FLIGHT_DOCUMENT_STATUSES
+                ]
+                if in_flight:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            "Cannot change the chunker while "
+                            f"{len(in_flight)} document(s) are being indexed."
+                        ),
+                    )
+                if documents:
+                    self._require_recoverable_reindex()
+                reindex_id = uuid.uuid4().hex
+
+        options = {}
+        if chunker_config is not None:
+            options["chunker_config"] = chunker_config
+        if reindex_id is not None:
+            options["reindex_id"] = reindex_id
+            if not documents:
+                options["reindex_pending"] = False
+        if options:
+            try:
+                signature = inspect.signature(
+                    self._manager.update_knowledge_base,
+                )
+                signature.bind_partial(**options)
+                if reindex_id is not None and (
+                    name is not None or description is not None
+                ):
+                    # A legacy metadata writer may silently discard **kwargs.
+                    # Mixed patches need an explicit batch-write contract.
+                    keywords = {
+                        p.name
+                        for p in signature.parameters.values()
+                        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+                    }
+                    required = set(options)
+                    if name is not None:
+                        required.add("name")
+                    if description is not None:
+                        required.add("description")
+                    if not required <= keywords:
+                        raise TypeError("Missing explicit reindex parameters.")
+            except (TypeError, ValueError) as exc:
+                if reindex_id is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                        detail="This manager cannot update the chunker.",
+                    ) from exc
+                options.clear()
         record = await self._manager.update_knowledge_base(
             user_id=owner_id,
             knowledge_base_id=knowledge_base_id,
             name=name,
             description=description,
+            **options,
         )
         if record is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Knowledge base {knowledge_base_id!r} not found.",
             )
-        return record
+
+        if reindex_id is not None and (
+            record.data.reindex_id != reindex_id
+            or record.data.reindex_pending != bool(documents)
+            or record.data.chunker_config != chunker_config
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Manager did not save the requested reindex batch.",
+            )
+
+        return record, reindex_id is not None and record.data.reindex_pending
+
+    def _require_rebuild_worker(self) -> None:
+        """Reject a rebuild before any configuration or document changes."""
+        if not supports_rebuilds(self._storage):
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Storage cannot fence rebuild writes.",
+            )
+
+    def _require_recoverable_reindex(self) -> None:
+        """Check worker ownership and crash recovery before saving a batch."""
+        self._require_rebuild_worker()
+        if not self._storage.supports_reindex_recovery:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Storage cannot recover reindex batches.",
+            )
+
+    def _validate_chunker_config(
+        self,
+        chunker_config: ChunkerConfig,
+    ) -> ChunkerConfig:
+        """Validate the input while preserving the worker's wire format."""
+        chunker_cls = self._chunkers_by_type.get(chunker_config.type)
+        if chunker_cls is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Unknown chunker type: {chunker_config.type!r}, "
+                    f"available: {sorted(self._chunkers_by_type)}"
+                ),
+            )
+        try:
+            _request_parameters(chunker_cls.Parameters).model_validate(
+                chunker_config.parameters,
+            )
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid chunker parameters: {exc}",
+            ) from exc
+
+        return chunker_config
+
+    def editable_chunker_parameters(
+        self,
+        config: ChunkerConfig | None,
+    ) -> dict | None:
+        """Project saved input keys without serializing parsed field values."""
+        if config is None or config.type not in self._chunkers_by_type:
+            return None
+        schema = self._chunkers_by_type[config.type].Parameters
+        raw = config.parameters
+        extras = (
+            dict(raw) if schema.model_config.get("extra") == "allow" else {}
+        )
+        editable = {}
+        for name in schema.model_fields:
+            paths = _chunker_input_paths(schema, name)
+            for path in paths:
+                value = path.search_dict_for_path(raw)
+                if value is PydanticUndefined:
+                    continue
+                root = path.path[0]
+                extras.pop(root, None)
+                if any(len(p.path) > 1 for p in paths):
+                    # Keep the matched wire path, including shared siblings.
+                    editable[root] = raw[root]
+                else:
+                    editable[paths[0].path[0]] = value
+                break
+        return {**extras, **editable}
+
+    def _chunker_configs_match(
+        self,
+        current: ChunkerConfig | None,
+        requested: ChunkerConfig,
+    ) -> bool:
+        """Compare effective parameters, including schema defaults."""
+        if current is None:
+            current = ChunkerConfig(type=ApproxTokenChunker.chunker_type)
+        if current.type != requested.type:
+            return False
+        chunker_cls = self._chunkers_by_type.get(current.type)
+        if chunker_cls is None:
+            return False
+        try:
+            # Older APIs persisted raw inputs, including ignored fields.
+            # The incoming request has already passed strict validation.
+            schema = chunker_cls.Parameters
+            current_parameters = schema.model_validate(current.parameters)
+            requested_parameters = schema.model_validate(requested.parameters)
+        except (TypeError, ValueError, ValidationError):
+            return False
+        return current_parameters == requested_parameters
+
+    def _require_protected_upload(self) -> None:
+        """Require a claimable, recoverable route after a chunker change."""
+        if not supports_reindex_leases(self._storage):
+            raise HTTPException(
+                status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Storage cannot reserve uploads for this chunker.",
+            )
+        if not self._bus.supports_queue_deduplication:
+            raise HTTPException(
+                status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Message bus cannot deduplicate recovered index tasks.",
+            )
+
+    def _default_chunker_config(self) -> ChunkerConfig:
+        """Build the configured default chunker payload."""
+        return ChunkerConfig(
+            type=next(iter(self._chunkers_by_type)),
+            parameters={},
+        )
 
     async def delete_knowledge_base(
         self,
@@ -338,22 +640,92 @@ class KnowledgeBaseService:
         deletes the collection and record, so a failed deletion leaves
         the original files available for retry or recovery.
         """
-        owner_id = await self._require_edit(user_id, knowledge_base_id)
+        with self._storage.resolving_knowledge_cleanup(knowledge_base_id):
+            owner_id = await self._require_edit(user_id, knowledge_base_id)
+        async with self._bus.acquire_lock(
+            MessageBusKeys.knowledge_base_mutation_lock(
+                owner_id,
+                knowledge_base_id,
+            ),
+        ):
+            await self._delete_knowledge_base_locked(
+                owner_id,
+                knowledge_base_id,
+            )
+
+    async def _delete_knowledge_base_locked(
+        self,
+        owner_id: str,
+        knowledge_base_id: str,
+    ) -> None:
+        """Delete the KB while excluding configuration and upload writes."""
+        attempts = await wait_for_document_writes(
+            self._bus,
+            owner_id,
+            knowledge_base_id,
+        )
         documents = await self._storage.list_knowledge_documents(
             owner_id,
             knowledge_base_id,
         )
-        deleted = await self._manager.delete_knowledge_base(
+        # Later attempts still need this KB lock before they can write.
+        await self._check_vector_writes(
             owner_id,
             knowledge_base_id,
+            [doc for doc in documents if doc.processing_node in attempts],
         )
+        blob_uris = [doc.data.blob_uri for doc in documents]
+        try:
+            deleted = await self._manager.delete_hosted_knowledge_base(
+                owner_id,
+                knowledge_base_id,
+                blob_uris,
+            )
+        except KnowledgeDeletionUnconfirmedError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=(
+                    "Metadata was deleted, but manager completion is "
+                    "unconfirmed. Verify the manager's cleanup before "
+                    "continuing."
+                ),
+            ) from exc
         if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Knowledge base {knowledge_base_id!r} not found.",
             )
-        for document in documents:
-            await self._delete_blob_quietly(document.data.blob_uri)
+        if isinstance(deleted, KnowledgeBaseCleanup):
+            for uri in deleted.blob_uris:
+                try:
+                    await self._blob_store.delete(uri)
+                except Exception as exc:
+                    logger.exception("Failed to delete blob %s", uri)
+                    raise HTTPException(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="File cleanup failed. Retry DELETE.",
+                    ) from exc
+            await self._storage.finish_knowledge_cleanup(
+                owner_id,
+                knowledge_base_id,
+            )
+        else:
+            for uri in blob_uris:
+                await self._delete_blob_quietly(uri)
+        # Retire markers left by processes that exited during vector writes.
+        try:
+            await self._bus.registry_drop(
+                MessageBusKeys.knowledge_vector_writes(
+                    owner_id,
+                    knowledge_base_id,
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to clear vector write markers for deleted KB %s",
+                knowledge_base_id,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # Document management
@@ -423,30 +795,50 @@ class KnowledgeBaseService:
                 size=size,
                 content_type=content_type,
                 blob_uri=blob_uri,
+                pending_since=datetime.now(timezone.utc),
             ),
         )
+        write_started = False
         try:
-            stored = await self._storage.upsert_knowledge_document(
-                owner_id,
-                record,
-            )
+            async with self._bus.acquire_lock(
+                MessageBusKeys.knowledge_base_mutation_lock(
+                    owner_id,
+                    knowledge_base_id,
+                ),
+            ):
+                knowledge_base = await self._get_mutable_knowledge_base(
+                    owner_id,
+                    knowledge_base_id,
+                )
+                batch = knowledge_base.data.reindex_id
+                if batch is not None:
+                    self._require_protected_upload()
+                    record.data.requires_configured_chunker = True
+                if (
+                    batch
+                    and knowledge_base.data.reindex_pending
+                    and supports_rebuilds(self._storage)
+                ):
+                    # Recovery must not reset uploads made during dispatch.
+                    record.data.reindex_id = batch
+                write_started = True
+                stored = await finish_write(
+                    self._storage.upsert_knowledge_document(owner_id, record),
+                )
+                await enqueue_index_task(
+                    self._bus,
+                    user_id=owner_id,
+                    knowledge_base_id=knowledge_base_id,
+                    document_id=document_id,
+                    requires_new_worker=stored.data.requires_new_worker,
+                    reindex_id=stored.data.reindex_id,
+                    first_upload=True,
+                )
         except (Exception, asyncio.CancelledError):
-            # Storage write failed or cancelled — drop the blob only if
-            # the record was not persisted, keeping it if already committed.
-            await self._cleanup_unpersisted_blob(
-                owner_id,
-                knowledge_base_id,
-                document_id,
-                blob_uri,
-            )
+            # Once dispatched, a lost reply can precede the remote commit.
+            if not write_started:
+                await self._delete_blob_quietly(blob_uri)
             raise
-
-        await enqueue_index_task(
-            self._bus,
-            user_id=owner_id,
-            knowledge_base_id=knowledge_base_id,
-            document_id=document_id,
-        )
         return stored
 
     async def retry_document(
@@ -455,7 +847,7 @@ class KnowledgeBaseService:
         knowledge_base_id: str,
         document_id: str,
     ) -> KnowledgeDocumentRecord:
-        """Retry an unleased failed document without replacing its source.
+        """Retry a failed document with a free or expired lease.
 
         EDIT is required even for idempotent calls. Pending, processing and
         ready records are returned without dispatch. A held or partial lease
@@ -463,67 +855,107 @@ class KnowledgeBaseService:
         dispatch failures leave recoverable work for the existing sweeper.
         """
         owner_id = await self._require_edit(user_id, knowledge_base_id)
-        record = await self._storage.get_knowledge_document(
-            owner_id,
-            knowledge_base_id,
-            document_id,
-        )
-        if record is None:
-            raise HTTPException(status_code=404, detail="Document not found.")
-        if record.status != "error":
-            return record
-        if (
-            record.processing_node is not None
-            or record.lease_expires_at is not None
+        async with self._bus.acquire_lock(
+            MessageBusKeys.knowledge_base_mutation_lock(
+                owner_id,
+                knowledge_base_id,
+            ),
         ):
-            raise HTTPException(
-                status_code=409,
-                detail="Document lease is held.",
-            )
-        if not await self._blob_store.exists(record.data.blob_uri):
-            raise HTTPException(
-                status_code=409,
-                detail="Document source is missing.",
-            )
-        try:
-            changed = await self._storage.retry_knowledge_document(
+            record = await self._storage.get_knowledge_document(
                 owner_id,
                 knowledge_base_id,
                 document_id,
             )
-        except NotImplementedError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail="Storage does not support atomic retry.",
-            ) from exc
-        if changed:
-            try:
-                await enqueue_index_task(
-                    self._bus,
-                    user_id=owner_id,
-                    knowledge_base_id=knowledge_base_id,
-                    document_id=document_id,
+            if record is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Document not found.",
                 )
-            except Exception:
-                # Do not roll back: the push may already have succeeded, or a
-                # worker may already be running. The sweeper can redispatch.
-                logger.exception(
-                    "Retry dispatch failed for document %s",
-                    document_id,
+            if record.status != "error":
+                return record
+            if not await self._blob_store.exists(record.data.blob_uri):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document source is missing.",
                 )
-        current = await self._storage.get_knowledge_document(
-            owner_id,
-            knowledge_base_id,
-            document_id,
-        )
-        if current is None:
-            raise HTTPException(status_code=404, detail="Document not found.")
-        if not changed and current.status == "error":
-            raise HTTPException(
-                status_code=409,
-                detail="Document changed; retry again.",
+            kb = await self._get_mutable_knowledge_base(
+                owner_id,
+                knowledge_base_id,
             )
-        return current
+            batch = kb.data.pending_batch_id() or record.data.reindex_id
+            configured = kb.data.reindex_id is not None
+            if configured or record.data.requires_new_worker:
+                self._require_protected_upload()
+            if batch is not None:
+                self._require_rebuild_worker()
+            args = (owner_id, knowledge_base_id, document_id)
+            try:
+                retry = self._storage.retry_knowledge_document
+                if batch != record.data.reindex_id or (
+                    configured and not record.data.requires_new_worker
+                ):
+                    try:
+                        inspect.signature(retry).bind(
+                            *args,
+                            reindex_id=batch,
+                            requires_configured_chunker=configured,
+                        )
+                    except TypeError as exc:
+                        raise NotImplementedError(
+                            "Storage cannot reserve this retry.",
+                        ) from exc
+                    changed = await retry(
+                        *args,
+                        reindex_id=batch,
+                        requires_configured_chunker=configured,
+                    )
+                else:
+                    changed = await retry(*args)
+            except NotImplementedError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Storage does not support atomic retry.",
+                ) from exc
+            if changed:
+                try:
+                    await enqueue_index_task(
+                        self._bus,
+                        user_id=owner_id,
+                        knowledge_base_id=knowledge_base_id,
+                        document_id=document_id,
+                        requires_new_worker=(
+                            configured or record.data.requires_new_worker
+                        ),
+                        reindex_id=batch,
+                    )
+                except Exception:
+                    # The sweeper can redispatch the persisted retry.
+                    logger.exception(
+                        "Retry dispatch failed for document %s",
+                        document_id,
+                    )
+            current = await self._storage.get_knowledge_document(
+                owner_id,
+                knowledge_base_id,
+                document_id,
+            )
+            if current is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Document not found.",
+                )
+            if not changed and current.status == "error":
+                held = (
+                    current.processing_node is not None
+                    or current.lease_expires_at is not None
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document lease is held."
+                    if held
+                    else "Document changed; retry again.",
+                )
+            return current
 
     async def list_documents(
         self,
@@ -540,10 +972,8 @@ class KnowledgeBaseService:
     ) -> tuple[list[KnowledgeDocumentRecord], int]:
         """List documents of a knowledge base, filtered and paginated.
 
-        Service-mode source of truth: reads from storage, NOT the
-        vector store.  Documents in ``pending`` / ``parsing`` /
-        ``chunking`` / ``indexing`` / ``error`` show up here even
-        though they have no chunks in the vector store yet.
+        Read document status from storage. A failed rebuild may leave
+        the previous chunks or a partial replacement in the vector store.
 
         Args:
             user_id (`str`):
@@ -639,16 +1069,13 @@ class KnowledgeBaseService:
             user_id,
             knowledge_base_id,
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for document_id in document_ids:
-            record_doc = await self._storage.get_knowledge_document(
-                record.user_id,
-                knowledge_base_id,
-                document_id,
-            )
-            if record_doc is not None:
-                records.append(record_doc)
-        return records
+        rows = await self._storage.get_knowledge_documents(
+            record.user_id,
+            knowledge_base_id,
+            set(document_ids),
+        )
+        by_id = {row.id: row for row in rows}
+        return [by_id[key] for key in document_ids if key in by_id]
 
     async def get_document(
         self,
@@ -702,13 +1129,8 @@ class KnowledgeBaseService:
     ) -> tuple[list[Chunk], int]:
         """List one page of a document's chunks in ``chunk_index`` order.
 
-        ``page`` / ``page_size`` translate to the dense-``chunk_index``
-        slice ``[(page - 1) * page_size, page * page_size)`` — stable
-        under concurrent writes because chunk indices never move.  The
-        total comes from the document record's ``chunk_count`` rather
-        than a vector-store count, so a document that is still
-        indexing reports the chunks persisted so far with a total
-        of ``0`` until it turns ``ready``.
+        Return currently readable chunks and the last successful chunk
+        count. An in-place rebuild can temporarily change page contents.
 
         Args:
             user_id (`str`):
@@ -740,10 +1162,12 @@ class KnowledgeBaseService:
         )
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
         try:
-            chunks = await knowledge.list_chunks(
-                document_id,
-                offset=(page - 1) * page_size,
-                limit=page_size,
+            chunks = await knowledge.read_existing(
+                knowledge.list_chunks(
+                    document_id,
+                    offset=(page - 1) * page_size,
+                    limit=page_size,
+                ),
             )
         except NotImplementedError as exc:
             raise HTTPException(
@@ -753,6 +1177,12 @@ class KnowledgeBaseService:
                     "chunk listing."
                 ),
             ) from exc
+        if not chunks:
+            document = await self.get_document(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
         return chunks, document.data.chunk_count
 
     async def stream_document_content(
@@ -863,6 +1293,54 @@ class KnowledgeBaseService:
                 caller; ``403`` if visible but not editable.
         """
         owner_id = await self._require_edit(user_id, knowledge_base_id)
+        async with document_mutation_gate(
+            self._bus,
+            owner_id,
+            knowledge_base_id,
+            document_id,
+        ):
+            await finish_write(
+                self._delete_document_locked(
+                    owner_id,
+                    knowledge_base_id,
+                    document_id,
+                ),
+            )
+
+    async def _check_vector_writes(
+        self,
+        owner_id: str,
+        kb_id: str,
+        documents: list[KnowledgeDocumentRecord],
+    ) -> None:
+        """Reject deletion while an indexing lease has an admitted write."""
+        # The worker persists ready after its last vector write completes.
+        active = {
+            doc.processing_node: doc.id
+            for doc in documents
+            if doc.processing_node is not None and doc.status != "ready"
+        }
+        if active:
+            writers = await self._bus.registry_get_many(
+                MessageBusKeys.knowledge_vector_writes(owner_id, kb_id),
+                list(active),
+            )
+            if any(
+                writer == document_id
+                for writer, document_id in zip(writers, active.values())
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    detail="Vector write in progress. Retry DELETE.",
+                )
+
+    async def _delete_document_locked(
+        self,
+        owner_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> None:
+        """Delete a document while excluding reindex resets and writes."""
         record = await self._storage.get_knowledge_document(
             owner_id,
             knowledge_base_id,
@@ -873,8 +1351,27 @@ class KnowledgeBaseService:
             # document is already gone.
             return
 
-        knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        await knowledge.delete_document(document_id)
+        await self._check_vector_writes(owner_id, knowledge_base_id, [record])
+        await self._get_mutable_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
+        try:
+            knowledge = await _get_lazy_knowledge(
+                self._manager,
+                owner_id,
+                knowledge_base_id,
+            )
+        except KnowledgeBaseNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        store = knowledge.vector_store
+        if await store.has_collection(knowledge.collection):
+            await store.prepare_for_replacement(knowledge.collection)
+            await knowledge.delete_document(document_id)
+            await store.refresh_search(knowledge.collection)
         await self._storage.delete_knowledge_document(
             owner_id,
             knowledge_base_id,
@@ -916,16 +1413,43 @@ class KnowledgeBaseService:
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
         try:
-            return await knowledge.search(queries=[query], top_k=top_k)
+            hits = await knowledge.read_existing(
+                knowledge.search(queries=[query], top_k=top_k),
+            )
         except KnowledgeBaseNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
+        if not hits:
+            await self._access.resolve_knowledge_base(
+                user_id,
+                knowledge_base_id,
+            )
+        return hits
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    async def _get_mutable_knowledge_base(
+        self,
+        owner_id: str,
+        knowledge_base_id: str,
+    ) -> "KnowledgeBaseRecord":
+        """Check the KB under its mutation lock before accepting more work."""
+        record = await self._manager.get_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
+        if record is None:
+            raise HTTPException(404, detail="Knowledge base not found.")
+        if record.data.deletion_pending:
+            raise HTTPException(
+                409,
+                detail="Knowledge base deletion is pending.",
+            )
+        return record
 
     async def _require_edit(
         self,
@@ -974,46 +1498,6 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
-
-    async def _cleanup_unpersisted_blob(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-        blob_uri: str,
-    ) -> None:
-        """Clean up the blob only if storage persistence did not commit.
-
-        Preserve the source file if a persisted record references it.
-        If the lookup fails, log the error and keep the file.
-        """
-
-        async def _check_and_delete() -> None:
-            try:
-                persisted = await self._storage.get_knowledge_document(
-                    user_id,
-                    knowledge_base_id,
-                    document_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to verify document %s persistence; keeping blob "
-                    "%s",
-                    document_id,
-                    blob_uri,
-                )
-                return
-
-            if persisted is None:
-                try:
-                    await self._blob_store.delete(blob_uri)
-                except Exception:
-                    logger.exception(
-                        "Failed to delete blob %s",
-                        blob_uri,
-                    )
-
-        await asyncio.shield(_check_and_delete())
 
     async def _delete_blob_quietly(self, blob_uri: str) -> None:
         """Best-effort blob delete — swallow backend errors.

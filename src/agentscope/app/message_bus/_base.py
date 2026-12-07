@@ -42,6 +42,7 @@ responsibility.
 """
 import asyncio
 import json
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -151,6 +152,43 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 id). Useful for tracing; not required for normal
                 consumption.
         """
+
+    @property
+    def supports_queue_deduplication(self) -> bool:
+        """Whether recovery can check queue membership or append atomically."""
+        return (
+            type(self).queue_read is not MessageBus.queue_read
+            or type(self).queue_push_missing
+            is not MessageBus.queue_push_missing
+        )
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Append entries whose string identity fields are absent.
+
+        Serialize competing producers and check the live queue so a removed
+        entry can be submitted again. Write-only buses need a native
+        implementation to support deduplication.
+        """
+        async with self.acquire_lock(f"{key}:push_missing"):
+            entries = await self.queue_read(key, max_count=sys.maxsize)
+
+            def identity(payload: dict) -> str:
+                return json.dumps([payload.get(f) for f in identity_fields])
+
+            seen = {identity(entry) for _, entry in entries}
+            added = 0
+            for payload in payloads:
+                item = identity(payload)
+                if item not in seen:
+                    await self.queue_push(key, payload)
+                    seen.add(item)
+                    added += 1
+            return added
 
     @abstractmethod
     async def queue_drain(
@@ -514,6 +552,38 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                     self.acquire_lock(key, ttl_secs=ttl_secs),
                 )
             yield
+
+    # Allow custom network transports one bounded acquisition after probing.
+    _available_lock_timeout_secs = 2.0
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Yield whether a renewable lock was acquired for this context.
+
+        Skip held locks. Custom transports without an atomic attempt can
+        race another writer after the probe, so bound their acquisition.
+        """
+        async with AsyncExitStack() as stack:
+            acquired = False
+            if not await self.is_locked(key):
+                try:
+                    await stack.enter_async_context(
+                        self.acquire_lock_bounded(
+                            key,
+                            ttl_secs=ttl_secs,
+                            timeout_secs=self._available_lock_timeout_secs,
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                else:
+                    acquired = True
+            yield acquired
 
     @abstractmethod
     async def is_locked(self, key: str) -> bool:

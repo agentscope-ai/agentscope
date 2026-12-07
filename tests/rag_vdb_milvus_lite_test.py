@@ -786,7 +786,12 @@ class MilvusReadLoadsCollectionTest(IsolatedAsyncioTestCase):
             self.client.method_calls,
             [
                 call.load_collection(collection_name="kb_1"),
-                call.query_rows(self.client, "kb_1", None),
+                call.query_rows(
+                    self.client,
+                    "kb_1",
+                    "",
+                    ["id", "document_id", "chunk"],
+                ),
             ],
         )
 

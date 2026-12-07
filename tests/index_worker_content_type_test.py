@@ -19,6 +19,8 @@ from rag_parser_test import (
 from utils import AnyString
 
 from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app.message_bus import InMemoryMessageBus
+from agentscope.app.storage import KnowledgeDocumentData
 from agentscope.rag import (
     Chunk,
     ExcelParser,
@@ -68,7 +70,7 @@ class _Storage:
     ) -> None:
         self.record = SimpleNamespace(
             status="pending",
-            data=SimpleNamespace(
+            data=KnowledgeDocumentData(
                 content_type=content_type,
                 filename=filename,
                 blob_uri=f"blob://{filename}",
@@ -76,6 +78,11 @@ class _Storage:
             ),
         )
         self.statuses: list[str] = []
+
+    async def renew_knowledge_document_lease(self, **kwargs: object) -> bool:
+        """Keep this isolated pipeline's lease valid."""
+        del kwargs
+        return True
 
     async def get_knowledge_document(self, *args: str) -> object:
         """Return the document carrying the parameterised content type."""
@@ -117,10 +124,10 @@ class _Knowledge:
         document_id: str,
         document_metadata: dict[str, object],
     ) -> None:
-        """Record the chunks and metadata produced for the document."""
+        """Capture the chunks and metadata supplied by the upload worker."""
         del document_id
-        self.inserted_chunks = chunks
         self.inserted_metadata = document_metadata
+        self.inserted_chunks = chunks
 
 
 class _Manager:
@@ -134,7 +141,10 @@ class _Manager:
         del args
         return SimpleNamespace(
             id="kb-1",
-            data=SimpleNamespace(chunker_config=None),
+            data=SimpleNamespace(
+                chunker_config=None,
+                deletion_pending=False,
+            ),
         )
 
     async def get_knowledge(self, *args: str) -> _Knowledge:
@@ -150,7 +160,7 @@ class _TestIndexWorker(IndexWorker):
 
     async def run_pipeline(self) -> None:
         """Expose the pipeline entry point for the regression test."""
-        await self._run_pipeline("user-1", "kb-1", "doc-1")
+        await self._run_pipeline("user-1", "kb-1", "doc-1", "test-lease")
 
     async def _read_blob(self, blob_uri: str) -> bytes:
         """Return the in-memory payload used by the test."""
@@ -174,6 +184,7 @@ class IndexWorkerContentTypeTest(IsolatedAsyncioTestCase):
                 manager = _Manager()
                 parser = _Parser()
                 worker = _TestIndexWorker(
+                    message_bus=InMemoryMessageBus(),
                     storage=storage,  # type: ignore[arg-type]
                     blob_store=object(),  # type: ignore[arg-type]
                     knowledge_base_manager=manager,  # type: ignore[arg-type]
@@ -220,6 +231,7 @@ class IndexWorkerContentTypeTest(IsolatedAsyncioTestCase):
                 )
                 manager = _Manager()
                 worker = _TestIndexWorker(
+                    message_bus=InMemoryMessageBus(),
                     storage=storage,  # type: ignore[arg-type]
                     blob_store=object(),  # type: ignore[arg-type]
                     knowledge_base_manager=manager,  # type: ignore[arg-type]
@@ -305,6 +317,7 @@ def _worker(
     """Build a worker over the given storage and parser registry."""
     manager = _Manager()
     worker = _TestIndexWorker(
+        message_bus=InMemoryMessageBus(),
         storage=storage,  # type: ignore[arg-type]
         blob_store=object(),  # type: ignore[arg-type]
         knowledge_base_manager=manager,  # type: ignore[arg-type]
@@ -378,7 +391,7 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
                         release_knowledge_document_lease=AsyncMock(),
                         create=True,
                     ),
-                    patch.object(manager, "get_knowledge") as get_knowledge,
+                    patch.object(manager, "get_knowledge") as get_writer,
                 ):
                     await worker.process("user-1", "kb-1", "doc-1")
 
@@ -390,7 +403,7 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
                     "no indexable content",
                     update.await_args.kwargs["error"],
                 )
-                get_knowledge.assert_not_awaited()
+                get_writer.assert_not_awaited()
 
     async def test_index_status_reflects_searchable_pdf_content(self) -> None:
         """A scan needs OCR, while a mixed file indexes its text page."""

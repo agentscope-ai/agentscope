@@ -24,6 +24,20 @@ from pydantic import BaseModel, Field, model_validator
 from ._base import _RecordBase
 
 
+# Old workers accept any document whose public lease is free or expired.
+# Reserve that lease permanently and encode the real deadline and holder in
+# its token, so upgraded SQL and Redis workers can still recover atomically.
+REINDEX_LEASE = "reindex/"
+RESERVED_DEADLINE = datetime(9999, 1, 1)
+
+
+def reindex_holder(deadline: datetime, token: str) -> str:
+    """Prefix a holder with a lexically sortable lease deadline."""
+    return (
+        f"{REINDEX_LEASE}{deadline.isoformat(timespec='microseconds')}/{token}"
+    )
+
+
 KnowledgeDocumentStatus = Literal[
     "pending",
     "parsing",
@@ -98,6 +112,20 @@ class KnowledgeDocumentData(BaseModel):
     """The final chunk count, written by the worker when the document
     reaches ``ready``."""
 
+    reindex_id: str | None = None
+    """The chunker-change batch for which this document was reset."""
+
+    requires_configured_chunker: bool = False
+    """This upload requires a worker that strictly loads the KB chunker."""
+
+    @property
+    def requires_new_worker(self) -> bool:
+        """Whether only a reindex-capable worker may claim this task."""
+        return self.requires_configured_chunker or self.reindex_id is not None
+
+    pending_since: datetime | None = None
+    """Start of the current pending pass, in UTC; absent on legacy data."""
+
 
 class KnowledgeDocumentRecord(_RecordBase):
     """A persisted knowledge document record.
@@ -119,14 +147,14 @@ class KnowledgeDocumentRecord(_RecordBase):
     processing_node: str | None = Field(
         default=None,
         description=(
-            "Identifier of the worker process that currently holds the "
+            "Unique token of the processing attempt that holds the "
             "lease on this document.  ``None`` if no worker is "
             "processing it."
         ),
     )
-    """The current lease holder.  Promoted to the top level so the
-    storage backend can look up "documents owned by node X" or
-    "documents with no owner" without deserialising every payload."""
+    """The current lease token, unique per processing attempt. Kept at
+    the top level for atomic ownership checks. Legacy records may
+    contain a stable worker id until their next processing attempt."""
 
     status: KnowledgeDocumentStatus = Field(
         default="pending",
@@ -155,6 +183,56 @@ class KnowledgeDocumentRecord(_RecordBase):
     data: KnowledgeDocumentData
     """The mutable document payload (filename, size, blob_uri, error,
     chunk_count)."""
+
+    def can_start_retry(self, now: datetime) -> bool:
+        """Check the decoded lease using the backend's timezone-aware clock."""
+        if self.status != "error":
+            return False
+        deadline = self.lease_expires_at
+        if deadline is None:
+            return self.processing_node is None
+        if deadline.tzinfo is None:
+            now = now.replace(tzinfo=None)
+        return self.processing_node is not None and deadline <= now
+
+    def start_retry(
+        self,
+        now: datetime,
+        reindex_id: str | None,
+        requires_configured_chunker: bool,
+    ) -> None:
+        """Start a pending pass and retain the last count during a rebuild."""
+        self.status = "pending"
+        self.processing_node = None
+        self.lease_expires_at = None
+        self.data.error = None
+        self.data.reindex_id = reindex_id or self.data.reindex_id
+        if requires_configured_chunker:
+            self.data.requires_configured_chunker = True
+        if self.data.reindex_id is None:
+            self.data.chunk_count = 0
+        self.data.pending_since = None
+        self.retry_started_at = self.updated_at = now
+
+    def for_storage(self) -> "KnowledgeDocumentRecord":
+        """Reserve the public lease while preserving the real lease token."""
+        if not self.data.requires_new_worker:
+            return self
+        holder = REINDEX_LEASE
+        if self.processing_node is not None and self.lease_expires_at:
+            holder = reindex_holder(
+                self.lease_expires_at,
+                self.processing_node,
+            )
+        return self.model_copy(
+            update={
+                "processing_node": holder,
+                "lease_expires_at": RESERVED_DEADLINE,
+                "status": "indexing"
+                if self.status == "pending"
+                else self.status,
+            },
+        )
 
     @model_validator(mode="before")
     @classmethod
@@ -194,6 +272,24 @@ class KnowledgeDocumentRecord(_RecordBase):
         data = obj.get("data")
         if not isinstance(data, dict):
             return obj
+        holder = obj.get("processing_node") or ""
+        if (
+            (data.get("reindex_id") or data.get("requires_configured_chunker"))
+            and holder.startswith(REINDEX_LEASE)
+            and obj.get("lease_expires_at")
+            in (
+                RESERVED_DEADLINE,
+                RESERVED_DEADLINE.isoformat(),
+            )
+        ):
+            deadline, _, token = holder[len(REINDEX_LEASE) :].partition("/")
+            obj = {
+                **obj,
+                "processing_node": token or None,
+                "lease_expires_at": deadline or None,
+            }
+            if not token and obj.get("status") == "indexing":
+                obj["status"] = "pending"
         # Only lift when the top level does NOT already carry the
         # field — a caller passing both wins at the top level.
         lifted: dict = {}

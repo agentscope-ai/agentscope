@@ -24,6 +24,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from agentscope.app._service import IndexTaskConsumer
 from agentscope.app.message_bus import MessageBus, MessageBusKeys
@@ -217,8 +218,12 @@ class _RecordingWorker:
     narrow on purpose.
     """
 
+    supports_configured_uploads = True
+    supports_rebuilds = True
+
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.started = asyncio.Event()
         self.notify = asyncio.Event()
         self.fail_on_doc: str | None = None
         self.process_delay = 0.0
@@ -246,6 +251,7 @@ class _RecordingWorker:
                 When ``fail_on_doc`` matches ``document_id`` — used by
                 the consumer-resilience tests.
         """
+        self.started.set()
         if self.process_delay:
             await asyncio.sleep(self.process_delay)
         self.calls.append(
@@ -304,7 +310,7 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
         bus = _FakeBus()
         worker = _RecordingWorker()
         await bus.queue_push(
-            MessageBusKeys.index_tasks_queue(),
+            MessageBusKeys.reindex_tasks_queue(),
             {
                 "user_id": "u",
                 "knowledge_base_id": "kb",
@@ -398,6 +404,31 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
 class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
     """Tests covering the ``__aenter__`` / ``__aexit__`` ACM behaviour."""
 
+    async def test_exit_when_queue_drain_returns_after_cancel(self) -> None:
+        """A completed Redis command may return despite cancellation."""
+        bus = _FakeBus()
+        consumer = IndexTaskConsumer(bus, _RecordingWorker())
+        draining = asyncio.Event()
+
+        async def finish_drain(*_args: object, **_kwargs: object) -> list:
+            if not draining.is_set():
+                draining.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    pass
+            return []
+
+        async with asyncio.timeout(2):
+            async with consumer:
+                drain = self.enterContext(
+                    patch.object(bus, "queue_drain", side_effect=finish_drain),
+                )
+                await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+                await draining.wait()
+
+        self.assertEqual(drain.await_count, 1)
+
     async def test_exit_cancels_loop_cleanly(self) -> None:
         """``__aexit__`` cancels the consumer's loop task and returns
         without re-raising the cancellation."""
@@ -439,8 +470,7 @@ class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
             },
         )
         await bus.publish(MessageBusKeys.index_tasks_signal(), {})
-        # Give the loop a tick to start the worker task.
-        await asyncio.sleep(0)
+        await asyncio.wait_for(worker.started.wait(), timeout=2.0)
         self.assertGreaterEqual(len(consumer._inflight), 1)
 
         await consumer.__aexit__(None, None, None)

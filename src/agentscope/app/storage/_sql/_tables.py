@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -37,7 +38,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.dialects.mysql import DATETIME as _MySQLDateTime
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 # Every id column is sized uniformly
@@ -305,7 +306,37 @@ class KnowledgeBaseRow(_JsonRecordMixin):
         index=True,
     )
 
+    dispatch: Mapped["KnowledgeReindexRow | None"] = relationship(
+        lazy="joined",
+        viewonly=True,
+    )
+
     _indexed_fields = ("user_id",)
+
+
+class KnowledgeReindexRow(_Base):
+    """Dispatch state retained when old APIs replace the parent payload."""
+
+    __tablename__ = "knowledge_reindex_batches"
+    knowledge_base_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    batch_id: Mapped[str] = mapped_column(String(_ID_LEN))
+    pending: Mapped[bool] = mapped_column(Boolean, index=True)
+    chunker_config: Mapped[dict | None] = mapped_column(JSON)
+
+
+class KnowledgeCleanupRow(_Base):
+    """A deletion receipt which outlives the knowledge base row."""
+
+    __tablename__ = "knowledge_cleanup"
+    knowledge_base_id: Mapped[str] = mapped_column(
+        String(_ID_LEN),
+        primary_key=True,
+    )
+    user_id: Mapped[str] = mapped_column(String(_ID_LEN))
+    payload: Mapped[dict] = mapped_column(JSON)
 
 
 class KnowledgeDocumentRow(_JsonRecordMixin):

@@ -20,16 +20,133 @@ else:
     ConnectionPool = Any
     Redis = Any
 
-# Reads and removes a batch in one atomic step. Doing so in two
-# round-trips lets competing consumers on the same key both read an
-# entry before either deletes it, and each dispatch it (#1868).
-_QUEUE_DRAIN_LUA = """
+# A disposable hash indexes the stream by each requested identity schema.
+# A cursor tracks legacy XADDs, whose producers do not maintain the index.
+_QUEUE_INDEX_LUA = """
+local function member(schema, fields, row)
+  local values = {}
+  for i, field in ipairs(fields) do
+    values[i] = row[field] or cjson.null
+  end
+  return schema .. ':' .. cjson.encode(values)
+end
+local function payload(entry)
+  for i = 1, #entry[2], 2 do
+    if entry[2][i] == 'payload' then
+      local ok, row = pcall(cjson.decode, entry[2][i + 1])
+      if ok and type(row) == 'table' then return row end
+    end
+  end
+end
+local function schemas()
+  return cjson.decode(redis.call('HGET', KEYS[2], 'schemas') or '[]')
+end
+"""
+
+_QUEUE_PUSH_LUA = (
+    _QUEUE_INDEX_LUA
+    + """
+local tracked = schemas()
+local tail
+if #tracked > 0 then
+  local last = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
+  tail = last[1] and last[1][1] or '0-0'
+end
+local id = redis.call('XADD', KEYS[1], '*', 'payload', ARGV[1])
+for _, schema in ipairs(tracked) do
+  -- A gap belongs to an older producer. Backfill it before advancing.
+  if redis.call('HGET', KEYS[2], schema) == tail then
+    local key = member(schema, cjson.decode(schema), cjson.decode(ARGV[1]))
+    redis.call('HSET', KEYS[2], key, id, schema, id)
+  end
+end
+if ARGV[2] ~= '' then
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+  if redis.call('TTL', KEYS[2]) > tonumber(ARGV[2]) then
+    redis.call('EXPIRE', KEYS[2], ARGV[2])
+  end
+end
+return id
+"""
+)
+
+# Reads and removes a batch in one atomic step so competing consumers
+# receive disjoint entries.
+_QUEUE_DRAIN_LUA = (
+    _QUEUE_INDEX_LUA
+    + """
 local entries = redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', ARGV[1])
+local tracked = schemas()
 for _, entry in ipairs(entries) do
+  if #tracked > 0 then
+    local row = payload(entry)
+    if row then
+      for _, schema in ipairs(tracked) do
+        local key = member(schema, cjson.decode(schema), row)
+        if redis.call('HGET', KEYS[2], key) == entry[1] then
+          redis.call('HDEL', KEYS[2], key)
+        end
+      end
+    end
+  end
   redis.call('XDEL', KEYS[1], entry[1])
+end
+if #tracked > 0 and redis.call('XLEN', KEYS[1]) == 0 then
+  redis.call('UNLINK', KEYS[2])
 end
 return entries
 """
+)
+
+_QUEUE_PUSH_MISSING_LUA = (
+    _QUEUE_INDEX_LUA
+    + """
+local schema = ARGV[1]
+local fields = cjson.decode(schema)
+local cursor = redis.call('HGET', KEYS[2], schema)
+if not cursor then
+  local tracked = schemas()
+  table.insert(tracked, schema)
+  cursor = '0-0'
+  redis.call('HSET', KEYS[2], 'schemas', cjson.encode(tracked), schema, cursor)
+  -- Old consumers can XDEL without clearing hash fields. Bound their lifetime.
+  if redis.call('PTTL', KEYS[2]) < 0 then
+    local ttl = redis.call('PTTL', KEYS[1])
+    local lifetime = 86400000
+    if ttl >= 0 then lifetime = math.max(1, math.min(ttl, lifetime)) end
+    redis.call('PEXPIRE', KEYS[2], lifetime)
+  end
+end
+local page = redis.call('XRANGE', KEYS[1], '(' .. cursor, '+', 'COUNT', 256)
+for _, entry in ipairs(page) do
+  local row = payload(entry)
+  if row then
+    redis.call('HSET', KEYS[2], member(schema, fields, row), entry[1])
+  end
+  cursor = entry[1]
+end
+if #page == 256 then
+  redis.call('HSET', KEYS[2], schema, cursor)
+  return -1
+end
+local added = 0
+for i = 2, #ARGV do
+  local key = member(schema, fields, cjson.decode(ARGV[i]))
+  local id = redis.call('HGET', KEYS[2], key)
+  -- An old consumer may have removed this entry without touching the index.
+  local live = id and redis.call('XRANGE', KEYS[1], id, id)[1]
+  local row = live and payload(live)
+  if not row or member(schema, fields, row) ~= key then
+    cursor = redis.call('XADD', KEYS[1], '*', 'payload', ARGV[i])
+    redis.call('HSET', KEYS[2], key, cursor)
+    added = added + 1
+  end
+end
+redis.call('HSET', KEYS[2], schema, cursor)
+return added
+"""
+)
+
 
 # Return only the two IDs across the wire, never the previous audio payload.
 _LOG_APPEND_WITH_PREVIOUS_LUA = """
@@ -77,6 +194,7 @@ end
 for _, entry_id in ipairs(selected) do
   redis.call('XDEL', KEYS[1], entry_id)
 end
+redis.call('UNLINK', KEYS[2])
 return 1
 """
 
@@ -118,6 +236,14 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 """
+
+
+def _queue_index_key(key: str) -> str:
+    """Put the disposable index in the queue's Redis hash slot."""
+    tag = key.partition("{")[2].partition("}")
+    if tag[0] and tag[1]:
+        return f"agentscope:queue_index:{key}"
+    return f"agentscope:queue_index:{{{key}}}"
 
 
 class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
@@ -349,13 +475,52 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             `str`:
                 The Redis Stream entry id assigned by ``XADD``.
         """
-        entry_id = await self._client.xadd(
+        entry_id = await self._client.eval(
+            _QUEUE_PUSH_LUA,
+            2,
             key,
-            {"payload": json.dumps(payload, ensure_ascii=False)},
+            _queue_index_key(key),
+            json.dumps(payload, ensure_ascii=False),
+            "" if ttl_secs is None else ttl_secs,
         )
-        if ttl_secs is not None:
-            await self._client.expire(key, ttl_secs)
         return self._text(entry_id)
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Index legacy appends in bounded pages, then add missing tasks."""
+        added = 0
+        schema = json.dumps(identity_fields)
+        if len(payloads) > 256:
+            # Consumers may drain entries between two submission batches.
+            unique = {}
+            for payload in payloads:
+                identity = json.dumps(
+                    [payload.get(f) for f in identity_fields],
+                )
+                unique.setdefault(identity, payload)
+            payloads = list(unique.values())
+        for start in range(0, len(payloads), 256):
+            batch = [
+                json.dumps(p, ensure_ascii=False)
+                for p in payloads[start : start + 256]
+            ]
+            while True:
+                count = await self._client.eval(
+                    _QUEUE_PUSH_MISSING_LUA,
+                    2,
+                    key,
+                    _queue_index_key(key),
+                    schema,
+                    *batch,
+                )
+                if count >= 0:
+                    added += count
+                    break
+        return added
 
     async def queue_drain(
         self,
@@ -380,7 +545,13 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 ``(entry_id, payload)`` pairs in arrival order. Empty
                 list when the queue is empty or absent.
         """
-        entries = await self._client.eval(_QUEUE_DRAIN_LUA, 1, key, max_count)
+        entries = await self._client.eval(
+            _QUEUE_DRAIN_LUA,
+            2,
+            key,
+            _queue_index_key(key),
+            max_count,
+        )
 
         # Lua returns each field map as alternating names and values.
         return self._stream_entries(
@@ -427,13 +598,14 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """
         async with self._client.pipeline(transaction=True) as pipe:
             pipe.delete(key)
+            pipe.unlink(_queue_index_key(key))
             for payload in payloads:
                 pipe.xadd(
                     key,
                     {"payload": json.dumps(payload, ensure_ascii=False)},
                 )
             results = await pipe.execute()
-        return [self._text(entry_id) for entry_id in results[1:]]
+        return [self._text(entry_id) for entry_id in results[2:]]
 
     async def queue_remove_if(
         self,
@@ -445,8 +617,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             return True
         removed = await self._client.eval(
             _QUEUE_REMOVE_IF_LUA,
-            1,
+            2,
             key,
+            _queue_index_key(key),
             json.dumps(matches, ensure_ascii=False),
         )
         return bool(removed)
@@ -459,7 +632,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 Stream key for the drain queue. ``DEL`` is a no-op
                 when the key does not exist.
         """
-        await self._client.delete(key)
+        await self._client.unlink(key, _queue_index_key(key))
 
     # ------------------------------------------------------------------
     # Mode C — replay log
@@ -959,6 +1132,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
           seconds while the body runs, so a long-running holder
           does not lose the lease.
         - Renewal and release compare the ownership token atomically.
+          A failed renewal is retried within the last confirmed lease.
+          Losing ownership interrupts the holder and raises RuntimeError.
         - Acquisition cancellation resolves an outstanding SET and releases
           its token within the configured cleanup deadline. If Redis remains
           unavailable, cancelled client tasks are observed and TTL is the
@@ -973,9 +1148,33 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         Yields:
             `None`: while the lock is held.
         """
+        async with self._managed_lock(key, ttl_secs, wait=True):
+            yield
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Make one SET NX attempt and renew the lease if it succeeds."""
+        async with self._managed_lock(key, ttl_secs, wait=False) as acquired:
+            yield acquired
+
+    @asynccontextmanager
+    async def _managed_lock(
+        self,
+        key: str,
+        ttl_secs: int,
+        *,
+        wait: bool,
+    ) -> AsyncGenerator[bool, None]:
+        """Acquire, renew and release the same ownership token."""
         token = uuid.uuid4().hex
-        # Acquire (poll until success).
+        loop = asyncio.get_running_loop()
         while True:
+            started = loop.time()
             attempt = asyncio.create_task(
                 self._client.set(key, token, nx=True, ex=ttl_secs),
             )
@@ -986,27 +1185,60 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 raise
             if ok:
                 break
+            if not wait:
+                yield False
+                return
             await asyncio.sleep(self._LOCK_RETRY_DELAY_SECS)
 
-        # Heartbeat: renew TTL every ttl/2 seconds.
+        deadline = started + ttl_secs
+        lease = asyncio.timeout_at(deadline)
+
         async def _heartbeat() -> None:
+            nonlocal deadline
+            retry = self._LOCK_RETRY_DELAY_SECS
+            wake_at = started + ttl_secs / 2
             while True:
-                await asyncio.sleep(max(1.0, ttl_secs / 2))
-                await self._client.eval(
-                    _LOCK_RENEW_LUA,
-                    1,
-                    key,
-                    token,
-                    ttl_secs,
-                )
+                await asyncio.sleep(max(0.0, wake_at - loop.time()))
+                sent = loop.time()
+                try:
+                    renewed = await self._client.eval(
+                        _LOCK_RENEW_LUA,
+                        1,
+                        key,
+                        token,
+                        ttl_secs,
+                    )
+                except Exception:
+                    # The holder's last confirmed deadline bounds retries,
+                    # including a renewal whose reply never arrives.
+                    wake_at = loop.time() + retry
+                    retry = min(2 * retry, ttl_secs / 4)
+                    continue
+                if lease.expired():
+                    return
+                if not renewed or loop.time() >= deadline:
+                    lease.reschedule(loop.time())
+                    return
+                deadline = sent + ttl_secs
+                lease.reschedule(deadline)
+                retry = self._LOCK_RETRY_DELAY_SECS
+                wake_at = sent + ttl_secs / 2
 
         hb_task = asyncio.create_task(
             _heartbeat(),
             name=f"lock-heartbeat:{key}",
         )
-
         try:
-            yield
+            async with lease:
+                if loop.time() >= started + ttl_secs:
+                    raise RuntimeError(f"Lost Redis lock {key!r}.")
+                yield True
+            if lease.expired():
+                raise RuntimeError(f"Lost Redis lock {key!r}.")
+        except TimeoutError as exc:
+            if lease.expired():
+                raise RuntimeError(f"Lost Redis lock {key!r}.") from exc
+            raise
         finally:
             hb_task.cancel()
             try:

@@ -268,6 +268,31 @@ class VectorStoreBase(ABC):
                 :class:`Chunk` and its embedding vector).
         """
 
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Return the input chunk count for publication.
+
+        Stores that filter or add chunks can override this method to
+        report the count actually written for the document.
+        """
+        del collection, document_id, metadata_filter
+        return chunk_count
+
+    async def prepare_for_replacement(self, collection: str) -> None:
+        """Make earlier writes visible to deletion in this collection.
+
+        The target collection may not exist on its first use. Stores whose
+        deletions already see pending writes need no preparation.
+        """
+
+    async def refresh_search(self, collection: str) -> None:
+        """Flush deferred search updates on backends with explicit refresh."""
+
     @abstractmethod
     async def delete(
         self,

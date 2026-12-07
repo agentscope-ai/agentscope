@@ -34,6 +34,7 @@ interface UploadContextValue {
 	cancel: (taskId: string) => void;
 	/** Drop a terminal task from the list (UI dismissal). */
 	dismiss: (taskId: string) => void;
+	dismissDocument: (knowledgeBaseId: string, documentId: string) => void;
 	/** Drop every terminal task for a knowledge base. */
 	clearFinishedForKb: (knowledgeBaseId: string) => void;
 	/**
@@ -79,6 +80,7 @@ type Action =
 	| { type: 'UPLOAD_FAILED'; taskId: string; error: string }
 	| { type: 'CANCEL'; taskId: string }
 	| { type: 'REMOVE'; taskId: string }
+	| { type: 'REMOVE_DOCUMENT'; knowledgeBaseId: string; documentId: string }
 	| {
 			type: 'SERVER_STATUS';
 			knowledgeBaseId: string;
@@ -131,6 +133,12 @@ function reducer(state: UploadTask[], action: Action): UploadTask[] {
 			);
 		case 'REMOVE':
 			return state.filter((t) => t.taskId !== action.taskId);
+		case 'REMOVE_DOCUMENT':
+			return state.filter(
+				(t) =>
+					t.knowledgeBaseId !== action.knowledgeBaseId ||
+					t.documentId !== action.documentId,
+			);
 		case 'SERVER_STATUS': {
 			const byId = new Map(action.items.map((i) => [i.id, i]));
 			return state.map((t) => {
@@ -318,6 +326,10 @@ export function UploadProvider({ children }: UploadProviderProps) {
 		dispatch({ type: 'REMOVE', taskId });
 	}, []);
 
+	const dismissDocument = useCallback((knowledgeBaseId: string, documentId: string) => {
+		dispatch({ type: 'REMOVE_DOCUMENT', knowledgeBaseId, documentId });
+	}, []);
+
 	const clearFinishedForKb = useCallback((knowledgeBaseId: string) => {
 		dispatch({ type: 'CLEAR_FINISHED', knowledgeBaseId });
 	}, []);
@@ -392,6 +404,7 @@ export function UploadProvider({ children }: UploadProviderProps) {
 			enqueue,
 			cancel,
 			dismiss,
+			dismissDocument,
 			clearFinishedForKb,
 			tasksForKb,
 			applyServerStatuses,
@@ -402,6 +415,7 @@ export function UploadProvider({ children }: UploadProviderProps) {
 			enqueue,
 			cancel,
 			dismiss,
+			dismissDocument,
 			clearFinishedForKb,
 			tasksForKb,
 			applyServerStatuses,

@@ -352,19 +352,13 @@ class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
 
     manager_cls = CollectionPerKbManager
 
-    def test_missing_collection_needs_no_search_index(self) -> None:
-        """Prepare only the document collection for preview and deletion."""
+    def test_browse_and_delete_leave_missing_collection_absent(self) -> None:
+        """Preview and deletion leave a missing collection untouched."""
         store = self._vector_store
         collection = f"kb_{self._kb_id}"
         path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
         with (
             TestClient(self._app, headers={"X-User-ID": "user-1"}) as client,
-            patch.object(
-                store,
-                "ensure_document_collection",
-                side_effect=store.create_collection,
-            ) as prepare,
-            patch.object(store, "create_collection") as create,
             patch.object(store, "ensure_search_index") as index,
         ):
             removed = client.delete("/credential/cred-1")
@@ -373,13 +367,13 @@ class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
             page = client.get(f"{path}/chunks")
             self.assertEqual(page.status_code, 200)
             self.assertEqual(page.json()["chunks"], [])
-            prepare.assert_awaited_once_with(collection, dimensions=1)
-
-            prepare.reset_mock()
-            client.portal.call(store.delete_collection, collection)
+            self.assertFalse(
+                client.portal.call(store.has_collection, collection),
+            )
             self.assertEqual(client.delete(path).status_code, 204)
-            prepare.assert_awaited_once_with(collection, dimensions=1)
-            create.assert_not_awaited()
+            self.assertFalse(
+                client.portal.call(store.has_collection, collection),
+            )
             index.assert_not_awaited()
 
     def test_browse_and_delete_indexed_document(self) -> None:
@@ -478,11 +472,22 @@ class DocumentChunkBrowsingTest(_KnowledgeBaseDetailTestBase):
         """Pages come back chunk_index-ascending with a stable window."""
         headers = {"X-User-ID": "user-1"}
         with TestClient(self._app) as client:
-            first = client.get(
-                f"/knowledge_bases/{self._kb_id}/documents/doc-1/chunks",
-                params={"page": 1, "page_size": 2},
-                headers=headers,
-            )
+            storage = self._app.state.storage
+            with patch.object(
+                storage,
+                "get_knowledge_document",
+                wraps=storage.get_knowledge_document,
+            ) as one, patch.object(
+                storage,
+                "get_knowledge_documents",
+                wraps=storage.get_knowledge_documents,
+            ) as many:
+                first = client.get(
+                    f"/knowledge_bases/{self._kb_id}/documents/doc-1/chunks",
+                    params={"page": 1, "page_size": 2},
+                    headers=headers,
+                )
+            self.assertEqual((one.await_count, many.await_count), (1, 0))
             self.assertEqual(first.status_code, 200)
             body = first.json()
             self.assertEqual(body["total"], 5)
@@ -548,8 +553,14 @@ class DocumentDeletionTest(_KnowledgeBaseDetailTestBase):
 
     def test_incomplete_elasticsearch_delete_can_be_retried(self) -> None:
         """A version conflict preserves the record and the original file."""
+        collection = f"kb_{self._kb_id}"
         elasticsearch = SimpleNamespace(
-            indices=SimpleNamespace(exists=AsyncMock(return_value=True)),
+            indices=SimpleNamespace(
+                exists=AsyncMock(
+                    side_effect=lambda index: index == collection,
+                ),
+                refresh=AsyncMock(return_value={"_shards": {"failed": 0}}),
+            ),
             delete_by_query=AsyncMock(
                 side_effect=[
                     {"deleted": 4, "version_conflicts": 1},
@@ -563,7 +574,7 @@ class DocumentDeletionTest(_KnowledgeBaseDetailTestBase):
             description="",
             embedding_model=AsyncMock(spec=EmbeddingModelBase),
             vector_store=store,
-            collection=f"kb_{self._kb_id}",
+            collection=collection,
         )
         state = self._app.state
         path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
@@ -586,6 +597,7 @@ class DocumentDeletionTest(_KnowledgeBaseDetailTestBase):
 
             response = client.delete(path, headers=headers)
             self.assertEqual(response.status_code, 500)
+            self.assertEqual(elasticsearch.delete_by_query.await_count, 1)
             response = client.get(path, headers=headers)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.content, self._file_bytes)
@@ -1013,6 +1025,42 @@ class KnowledgeBaseListEnrichmentTest(_KnowledgeBaseDetailTestBase):
 
 class KnowledgeDocumentListFilterTest(_KnowledgeBaseDetailTestBase):
     """``GET .../documents`` filters and pagination."""
+
+    def test_status_poll_batches_and_preserves_request_order(self) -> None:
+        """Read 100 requested IDs together, keeping duplicate matches."""
+        owner, kb = "user-1", self._kb_id
+        with TestClient(self._app) as client:
+            storage = self._app.state.storage
+            first = client.portal.call(
+                storage.get_knowledge_document,
+                owner,
+                kb,
+                "doc-1",
+            )
+            second = first.model_copy(update={"id": "doc-2"})
+            client.portal.call(
+                storage.upsert_knowledge_document,
+                owner,
+                second,
+            )
+            ids = ["doc-2", *(f"missing-{i}" for i in range(97))]
+            ids.extend(["doc-1", "doc-2"])
+            keys = {storage._document_key(owner, kb, key) for key in ids}
+            with patch.object(self._fr, "mget", wraps=self._fr.mget) as reads:
+                response = client.get(
+                    f"/knowledge_bases/{kb}/documents/status",
+                    params={"ids": ",".join(ids)},
+                    headers={"X-User-ID": owner},
+                )
+            batches = [
+                set(args[0])
+                for args, _ in reads.call_args_list
+                if isinstance(args[0], list) and keys.intersection(args[0])
+            ]
+            self.assertEqual(
+                ([row["id"] for row in response.json()["items"]], batches),
+                (["doc-2", "doc-1", "doc-2"], [keys]),
+            )
 
     def test_filters_and_pagination(self) -> None:
         """Document filters, status validation and paging all work."""

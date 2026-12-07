@@ -5,6 +5,7 @@ import type {
 	DocumentDownloadTokenResponse,
 	KbMiddlewareParametersSchemaResponse,
 	KnowledgeBaseView,
+	KnowledgeDocumentView,
 	ListChunkersResponse,
 	ListDocumentChunksResponse,
 	ListKbEmbeddingModelsResponse,
@@ -156,8 +157,11 @@ function uploadDocumentXhr(
  * Client for the `/knowledge_bases` router.
  */
 export const knowledgeBaseApi = {
-	list: (params: ListKnowledgeBasesParams = {}) =>
-		client.get<ListKnowledgeBasesResponse>('/knowledge_bases/', toQuery({ ...params })),
+	list: (params: ListKnowledgeBasesParams = {}, signal?: AbortSignal) =>
+		client.get<ListKnowledgeBasesResponse>('/knowledge_bases/', toQuery({ ...params }), {
+			signal,
+			silent: !!signal,
+		}),
 
 	/**
 	 * Fetch every visible knowledge base across all pages — for views
@@ -192,7 +196,9 @@ export const knowledgeBaseApi = {
 		client.post<CreateKnowledgeBaseResponse>('/knowledge_bases/', body),
 
 	update: (knowledgeBaseId: string, body: UpdateKnowledgeBaseRequest) =>
-		client.patch<KnowledgeBaseView>(`/knowledge_bases/${knowledgeBaseId}`, body),
+		client.patch<KnowledgeBaseView>(`/knowledge_bases/${knowledgeBaseId}`, body, undefined, {
+			silent: true,
+		}),
 
 	delete: (knowledgeBaseId: string) => client.delete(`/knowledge_bases/${knowledgeBaseId}`),
 
@@ -280,20 +286,39 @@ export const knowledgeBaseApi = {
 	 * `items: []`, but skipping the round-trip is friendlier to the
 	 * polling loop.
 	 */
-	getDocumentStatus: (knowledgeBaseId: string, ids: string[]) => {
-		if (ids.length === 0) {
-			return Promise.resolve<ListKnowledgeDocumentStatusResponse>({
-				items: [],
-			});
+	getDocumentStatus: async (knowledgeBaseId: string, ids: string[], signal?: AbortSignal) => {
+		const path = `/knowledge_bases/${knowledgeBaseId}/documents/status`;
+		const items: KnowledgeDocumentView[] = [];
+		let batch = '';
+		const fetchBatch = async () => {
+			const page = await client.get<ListKnowledgeDocumentStatusResponse>(
+				path,
+				{ ids: batch },
+				{ signal, silent: true },
+			);
+			items.push(...page.items);
+		};
+		for (const id of ids) {
+			const next = batch ? `${batch},${id}` : id;
+			// Leave room for the path and proxy prefixes in an 8 KiB request line.
+			if (batch && new URLSearchParams({ ids: next }).toString().length > 4096) {
+				await fetchBatch();
+				batch = id;
+			} else {
+				batch = next;
+			}
 		}
-		return client.get<ListKnowledgeDocumentStatusResponse>(
-			`/knowledge_bases/${knowledgeBaseId}/documents/status`,
-			{ ids: ids.join(',') },
-		);
+		if (batch) await fetchBatch();
+		return { items };
 	},
 
 	uploadDocument: (knowledgeBaseId: string, file: File, options?: UploadDocumentOptions) =>
 		uploadDocumentXhr(knowledgeBaseId, file, options),
+
+	retryDocument: (knowledgeBaseId: string, documentId: string) =>
+		client.post<KnowledgeDocumentView>(
+			`/knowledge_bases/${knowledgeBaseId}/documents/${documentId}/retry`,
+		),
 
 	deleteDocument: (knowledgeBaseId: string, documentId: string) =>
 		client.delete(`/knowledge_bases/${knowledgeBaseId}/documents/${documentId}`),

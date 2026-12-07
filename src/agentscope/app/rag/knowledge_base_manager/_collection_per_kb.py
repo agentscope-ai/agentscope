@@ -47,10 +47,8 @@ async def _get_lazy_knowledge(
 class CollectionPerKbManager(KnowledgeBaseManagerBase):
     """One-collection-per-KB knowledge base manager.
 
-    Each knowledge base maps to one collection in the bound
-    :class:`~agentscope.rag.VectorStoreBase`.  The collection is
-    created at :meth:`create_knowledge_base` time and dropped at
-    :meth:`delete_knowledge_base` time.
+    Uploads and rebuilds share the KB collection. Deleting the KB drops
+    that collection.
     """
 
     async def get_dimension_policy(self) -> DimensionPolicy:
@@ -124,6 +122,14 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             await _rollback_collection(collection, rollback)
             raise
 
+    @property
+    def _metadata_delete_completes_manager(self) -> bool:
+        """A delete override may still have external cleanup after commit."""
+        return (
+            getattr(self.delete_knowledge_base, "__func__", None)
+            is CollectionPerKbManager.delete_knowledge_base
+        )
+
     async def delete_knowledge_base(
         self,
         user_id: str,
@@ -149,12 +155,19 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        if await self._vector_store.has_collection(
-            record.data.collection_name,
-        ):
-            await self._vector_store.delete_collection(
-                record.data.collection_name,
+        # A previous direct delete may have marked the KB without a manifest.
+        if not record.data.deletion_pending or not (
+            await self._storage.get_knowledge_cleanup(
+                user_id,
+                knowledge_base_id,
             )
+        ):
+            record.data.deletion_pending = True
+            record.data.reindex_pending = False
+            await self._storage.upsert_knowledge_base(user_id, record)
+        collection = record.data.collection_name
+        if collection and await self._vector_store.has_collection(collection):
+            await self._vector_store.delete_collection(collection)
         return await self._storage.delete_knowledge_base(
             user_id,
             knowledge_base_id,

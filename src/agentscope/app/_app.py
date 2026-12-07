@@ -126,6 +126,7 @@ def create_app(
     mcp_hubs: list[MCPHubBase] | None = None,
     skill_hubs: list[SkillHubBase] | None = None,
     *,
+    enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
     extra_credentials: list[Type[CredentialBase]] | None = None,
@@ -208,9 +209,10 @@ def create_app(
             ``knowledge_base_manager`` is set.
         knowledge_chunkers (`list[Type[ChunkerBase]] | None`, optional):
             The chunker classes users can choose from when creating a
-            knowledge base.  The chunker type and parameters are pinned
-            on the knowledge base record and reconstructed by the index
-            worker.  Defaults to ``[ApproxTokenChunker]`` when
+            knowledge base. The selected type and parameters are stored
+            on the knowledge base record, may be updated with a full
+            reindex, and are reconstructed by the index worker. Defaults
+            to ``[ApproxTokenChunker]`` when
             ``knowledge_base_manager`` is set.
         blob_store (`BlobStoreBase | None`, optional):
             Backend storing uploaded document bytes between the
@@ -219,6 +221,10 @@ def create_app(
             :class:`~agentscope.app.rag.blob_store.LocalBlobStore`
             rooted at ``./blobs``.  Its lifecycle (``__aenter__`` /
             ``__aexit__``) is managed by the app lifespan.
+        enable_chunker_updates (`bool`, defaults to ``False``):
+            Allow changing an existing knowledge base's chunker. Enable
+            after its indexing workers, read and write traffic, and chat
+            retrieval have moved to upgraded instances.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an
@@ -434,6 +440,7 @@ def create_app(
         app.state.knowledge_parsers = knowledge_parsers
         app.state.knowledge_chunkers = knowledge_chunkers
         app.state.blob_store = blob_store
+    app.state.enable_chunker_updates = enable_chunker_updates
     app.state.enable_index_worker = (
         enable_index_worker and knowledge_base_manager is not None
     )

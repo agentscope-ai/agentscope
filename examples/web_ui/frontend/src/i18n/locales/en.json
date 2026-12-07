@@ -501,7 +501,7 @@
 	},
 	"dialog-knowledge-base-edit": {
 		"title": "Edit knowledge base",
-		"description": "Update the knowledge base name and description.",
+		"description": "Update knowledge-base details and chunking.",
 		"name": {
 			"label": "Name",
 			"placeholder": "My knowledge base"
@@ -516,8 +516,15 @@
 		"chunker": {
 			"label": "Chunker"
 		},
+		"reindex": {
+			"title": "The knowledge base will be reindexed",
+			"description": "Saving reindexes all existing documents and may incur embedding charges. Search results may be incomplete while chunks are replaced. If replacement fails partway through, some or all of that document may remain missing from search results. Select Retry in the document list to reindex it.",
+			"submit": "Save and reindex"
+		},
 		"errors": {
-			"nameRequired": "Please give the knowledge base a name."
+			"nameRequired": "Please give the knowledge base a name.",
+			"chunkerRequired": "Please pick a chunking strategy.",
+			"chunkerNotSaved": "The server did not save the requested chunking settings. Your edits are still here."
 		}
 	},
 	"dialog-knowledge-base-delete": {
@@ -567,6 +574,7 @@
 			"deleteConfirmTitle": "Delete document",
 			"deleteConfirmDescription": "Delete \"{{name}}\"? This removes the document and every indexed chunk. This action cannot be undone.",
 			"deleteError": "Could not delete document.",
+			"indexFailureHint": "Some or all of this document may be missing from search results. An editor can select Retry to index it again.",
 			"dropHintIdle": "or drop files here",
 			"unsupportedExtension": "\"{{name}}\" was skipped — file type not supported.",
 			"status": {
@@ -584,6 +592,7 @@
 				"cancel": "Cancel",
 				"dismiss": "Dismiss",
 				"remove": "Remove",
+				"retry": "Retry",
 				"clearFinished": "Clear finished"
 			},
 			"title": "Documents"

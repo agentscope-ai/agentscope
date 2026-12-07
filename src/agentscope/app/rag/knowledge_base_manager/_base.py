@@ -22,7 +22,9 @@ The manager is created once at application startup and stored on
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Self
 
+from ...storage._model._knowledge_base import KnowledgeBaseCleanup
 from ._dimension_policy import DimensionPolicy
+from ._errors import KnowledgeDeletionUnconfirmedError
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -222,13 +224,16 @@ class KnowledgeBaseManagerBase(ABC):
         knowledge_base_id: str,
         name: str | None = None,
         description: str | None = None,
+        chunker_config: "ChunkerConfig | None" = None,
+        reindex_id: str | None = None,
+        reindex_pending: bool = True,
     ) -> "KnowledgeBaseRecord | None":
         """Update mutable fields on an existing knowledge base record.
 
-        Only ``name`` and ``description`` are mutable.  The embedding
-        model configuration and the underlying collection are pinned
-        for the lifetime of the record because changing either would
-        invalidate every previously inserted vector.
+        The embedding model configuration and the underlying collection
+        are pinned for the lifetime of the record because changing either
+        would invalidate every previously inserted vector. Reindex
+        orchestration for a changed chunker is owned by the service layer.
 
         Args:
             user_id (`str`):
@@ -240,6 +245,12 @@ class KnowledgeBaseManagerBase(ABC):
             description (`str | None`, optional):
                 New description; ``None`` leaves the description
                 unchanged.
+            chunker_config (`ChunkerConfig | None`, optional):
+                New chunker configuration; ``None`` leaves it unchanged.
+            reindex_id (`str | None`, optional):
+                ID of the configuration change to persist atomically.
+            reindex_pending (`bool`, defaults to `True`):
+                Whether this change has existing documents to dispatch.
 
         Returns:
             `KnowledgeBaseRecord | None`:
@@ -256,7 +267,75 @@ class KnowledgeBaseManagerBase(ABC):
             record.data.name = name
         if description is not None:
             record.data.description = description
+        if chunker_config is not None:
+            record.data.chunker_config = chunker_config
+        if reindex_id is not None:
+            record.data.reindex_id = reindex_id
+            record.data.reindex_pending = reindex_pending
         return await self._storage.upsert_knowledge_base(user_id, record)
+
+    @property
+    def _metadata_delete_completes_manager(self) -> bool:
+        """Whether the metadata transaction is the manager's final action."""
+        return False
+
+    async def delete_hosted_knowledge_base(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        blob_uris: list[str],
+    ) -> bool | KnowledgeBaseCleanup:
+        """Retain the source file URIs until hosted deletion finishes."""
+        record = await self.get_knowledge_base(user_id, knowledge_base_id)
+        if record is None or record.data.deletion_pending:
+            receipt = await self._storage.get_knowledge_cleanup(
+                user_id,
+                knowledge_base_id,
+            )
+            if receipt and receipt.vector_cleanup_pending:
+                if not self._metadata_delete_completes_manager:
+                    raise KnowledgeDeletionUnconfirmedError
+                # The metadata transaction will commit the completed receipt.
+                receipt.vector_cleanup_pending = False
+                receipt.manager_completed = True
+                with self._storage.resolving_knowledge_cleanup(
+                    knowledge_base_id,
+                ):
+                    return await self._delete_with_receipt(receipt)
+            if record is None:
+                if receipt and not receipt.manager_completed:
+                    raise KnowledgeDeletionUnconfirmedError
+                return receipt or False
+        # An empty KB can still own a collection that needs a delete retry.
+        needs_receipt = (
+            bool(blob_uris) or self._metadata_delete_completes_manager
+        )
+        if not needs_receipt or not self._storage.supports_knowledge_cleanup:
+            return await self.delete_knowledge_base(user_id, knowledge_base_id)
+
+        receipt = KnowledgeBaseCleanup(
+            record=record,
+            blob_uris=blob_uris,
+            manager_completed=self._metadata_delete_completes_manager,
+        )
+        return await self._delete_with_receipt(receipt)
+
+    async def _delete_with_receipt(
+        self,
+        receipt: KnowledgeBaseCleanup,
+    ) -> bool | KnowledgeBaseCleanup:
+        """Commit the manifest with metadata, then confirm manager success."""
+        with self._storage.retain_knowledge_cleanup(receipt):
+            if not await self.delete_knowledge_base(
+                receipt.record.user_id,
+                receipt.record.id,
+            ):
+                return False
+        if not receipt.manager_completed:
+            receipt.manager_completed = True
+            if not await self._storage.update_knowledge_cleanup(receipt):
+                raise KnowledgeDeletionUnconfirmedError
+        return receipt
 
     @abstractmethod
     async def delete_knowledge_base(
@@ -269,8 +348,7 @@ class KnowledgeBaseManagerBase(ABC):
         Implementations must:
 
         1. authorise the call by looking the record up first;
-        2. drop the vector store collection (or scope) the strategy
-           uses;
+        2. remove the KB's scope from its managed vector storage;
         3. remove the :class:`KnowledgeBaseRecord` from storage.
 
         Args:

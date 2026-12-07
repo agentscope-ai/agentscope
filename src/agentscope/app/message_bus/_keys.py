@@ -13,6 +13,7 @@ Add new business keys here as needed. As legacy keys are migrated off
 ``MessageBus``, they should move into this class as well.
 """
 
+import json
 from typing import Final
 
 
@@ -177,6 +178,45 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     def session_config_lock(cls, session_id: str) -> str:
         """Serialize partial updates to the same session configuration."""
         return f"agentscope:session:config:lock:{session_id}"
+
+    # ------------------------------------------------------------------
+    # Knowledge-base mutation lock
+    # ------------------------------------------------------------------
+
+    _KNOWLEDGE_BASE_MUTATION_LOCK = (
+        "agentscope:knowledge_base:mutation_lock:{uid}:{kbid}"
+    )
+
+    @classmethod
+    def knowledge_base_mutation_lock(
+        cls,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> str:
+        """Per-knowledge-base lock for configuration and documents."""
+        return cls._KNOWLEDGE_BASE_MUTATION_LOCK.format(
+            uid=user_id,
+            kbid=knowledge_base_id,
+        )
+
+    @classmethod
+    def knowledge_document_write_lock(
+        cls,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+    ) -> str:
+        """Serialize replacements of one document across workers."""
+        scope = json.dumps(
+            [user_id, kb_id, document_id],
+            separators=(",", ":"),
+        )
+        return f"agentscope:knowledge_document:write_lock:{scope}"
+
+    @classmethod
+    def knowledge_vector_writes(cls, user_id: str, kb_id: str) -> str:
+        """Map active processing leases to documents entering vector writes."""
+        return f"{cls.knowledge_base_mutation_lock(user_id, kb_id)}:writes"
 
     # ------------------------------------------------------------------
     # SOP run lock
@@ -538,6 +578,16 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         are picked up immediately.
         """
         return cls._INDEX_TASKS_QUEUE
+
+    @classmethod
+    def configured_uploads_queue(cls) -> str:
+        """Uploads that require a worker with configured-chunker leases."""
+        return "agentscope:index:configured_uploads"
+
+    @classmethod
+    def reindex_tasks_queue(cls) -> str:
+        """Rebuilds requiring fenced writes and strict chunker resolution."""
+        return "agentscope:index:rebuilds"
 
     @classmethod
     def index_tasks_signal(cls) -> str:

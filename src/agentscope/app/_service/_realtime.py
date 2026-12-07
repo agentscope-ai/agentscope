@@ -357,6 +357,7 @@ class RealtimeService:
             middlewares.append(
                 RAGMiddleware(
                     knowledge_bases=knowledges,
+                    existing_collections_only=True,
                     parameters=RAGMiddleware.Parameters(
                         **(config.parameters or {}),
                     ),
