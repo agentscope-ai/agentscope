@@ -5,6 +5,8 @@
 import asyncio
 import warnings
 from datetime import datetime, timedelta
+from random import uniform
+from time import monotonic
 from typing import Any, TYPE_CHECKING, Self
 
 from pydantic import BaseModel
@@ -42,30 +44,6 @@ if TYPE_CHECKING:
 else:
     ConnectionPool = Any
     Redis = Any
-
-
-# The candidate position was read on the client. Verify its id in Redis
-# so concurrent appends and in-place updates do not invalidate the write.
-_UPSERT_INDEXED_MESSAGE_LUA = """
-local list, ids = KEYS[1], KEYS[2]
-local id, payload, pos, ttl = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
-if redis.call('SISMEMBER', ids, id) == 1 then
-  local entry = redis.call('LINDEX', list, pos)
-  if not entry or cjson.decode(entry).id ~= id then return 0 end
-  redis.call('LSET', list, pos, payload)
-else
-  if redis.call('EXISTS', ids) == 0 and redis.call('EXISTS', list) == 1 then
-    return 0
-  end
-  redis.call('RPUSH', list, payload)
-  redis.call('SADD', ids, id)
-end
-if ttl ~= '' then
-  redis.call('EXPIRE', list, ttl)
-  redis.call('EXPIRE', ids, ttl)
-end
-return 1
-"""
 
 
 def _watch_error() -> type[BaseException]:
@@ -1502,50 +1480,38 @@ class RedisStorage(StorageBase):
     ) -> None:
         """Persist a message to the session's message list.
 
-        Indexed messages are written atomically by id. Repairing an index
-        uses a watched transaction with up to four attempts. Connection
-        failures propagate because Redis may already have applied the write.
+        Read-modify-write under ``WATCH`` on the list and id-index keys
+        so two concurrent writers persisting the *same* message id
+        cannot both take the insert path and store it twice. Conflicts use
+        jittered backoff with a one-second window for starting retries.
+        Connection failures propagate because the write may have committed.
         """
         key = self._message_key(user_id, session_id)
         index_key = self._message_index_key(user_id, session_id)
         payload = msg.model_dump_json()
-        max_attempts = 4
+        deadline = monotonic() + 1.0
+        backoff = 0.01
 
         async with self._client.pipeline(transaction=True) as pipe:
-            for attempt in range(max_attempts):
+            while True:
                 await pipe.watch(key, index_key)
+                index_exists = await pipe.exists(index_key)
+                message_exists = await pipe.sismember(index_key, msg.id)
+                backfill_ids: set[str] = set()
+                if not index_exists:
+                    # Legacy list without an id index: rebuild it.
+                    raw_messages = await pipe.lrange(key, 0, -1)
+                    backfill_ids = {
+                        Msg.model_validate_json(raw).id for raw in raw_messages
+                    }
+                    message_exists = msg.id in backfill_ids
                 index = None
-                if await pipe.sismember(index_key, msg.id):
+                if message_exists:
                     index = await self._find_message_index(
                         key,
                         msg.id,
                         client=pipe,
                     )
-                # EVAL before MULTI runs immediately, even if another writer
-                # dirtied the watch. The watched connection also prevents
-                # redis-py from replaying a write after a lost reply.
-                if await pipe.eval(
-                    _UPSERT_INDEXED_MESSAGE_LUA,
-                    2,
-                    key,
-                    index_key,
-                    msg.id,
-                    payload,
-                    index if index is not None else -1,
-                    self.key_ttl if self.key_ttl is not None else "",
-                ):
-                    return
-
-                # A missing or stale index needs repair. WATCH ensures the
-                # list positions and ids still describe the snapshot at EXEC.
-                backfill_ids: set[str] = set()
-                if not await pipe.exists(index_key):
-                    raw_messages = await pipe.lrange(key, 0, -1)
-                    for pos, raw in enumerate(raw_messages):
-                        stored_id = Msg.model_validate_json(raw).id
-                        backfill_ids.add(stored_id)
-                        if stored_id == msg.id:
-                            index = pos
                 pipe.multi()
                 if backfill_ids:
                     pipe.sadd(index_key, *backfill_ids)
@@ -1563,16 +1529,18 @@ class RedisStorage(StorageBase):
                 except _watch_error() as exc:
                     # redis-py chains transport errors when EXEC loses its
                     # reply. A watched-key conflict has no underlying error.
-                    if (
-                        exc.__cause__ is not None
-                        or (
-                            exc.__context__ is not None
-                            and not exc.__suppress_context__
-                        )
-                        or attempt + 1 == max_attempts
+                    if exc.__cause__ is not None or (
+                        exc.__context__ is not None
+                        and not exc.__suppress_context__
                     ):
                         raise
-                await asyncio.sleep(0.01 * 2**attempt)
+                    delay = uniform(0, backoff)
+                    if monotonic() + delay >= deadline:
+                        raise
+                    await asyncio.sleep(delay)
+                    if monotonic() >= deadline:
+                        raise
+                    backoff = min(backoff * 2, 0.1)
 
     async def delete_message(
         self,

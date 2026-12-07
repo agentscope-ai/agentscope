@@ -11,6 +11,7 @@ from unittest.mock import patch
 import fakeredis.aioredis
 from redis.asyncio.client import Pipeline
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import NoPermissionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.exceptions import WatchError
 
@@ -2300,6 +2301,33 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
         self.storage = make_storage()
         self.addAsyncCleanup(self.storage._client.aclose)
 
+    async def test_upsert_without_scripting_permission(self) -> None:
+        """A transaction-only writer can insert and replace a message."""
+        client = self.storage._client
+        await client.execute_command(
+            "ACL",
+            "SETUSER",
+            "default",
+            "-@all",
+            "+@transaction",
+            "+@list",
+            "+@set",
+            "+exists",
+            "+expire",
+        )
+        with self.assertRaises(NoPermissionError):
+            await client.eval("return 1", 0)
+
+        self.storage.key_ttl = 60
+        msg = UserMsg(name="alice", content="first")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        for version in (msg, updated):
+            await self.storage.upsert_message("u1", "s1", version)
+            self.assertEqual(
+                await self.storage.list_messages("u1", "s1"),
+                ([version], False),
+            )
+
     async def test_concurrent_distinct_ids_all_persist(self) -> None:
         """All concurrent appends and replacements reach the list and index."""
         storage = self.storage
@@ -2322,7 +2350,13 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
                 for n in range(count)
             ]
 
-            with patch.object(Pipeline, "watch", watch_together):
+            with (
+                patch.object(Pipeline, "watch", watch_together),
+                patch(
+                    "agentscope.app.storage._redis_storage.uniform",
+                    return_value=0,
+                ),
+            ):
                 async with asyncio.timeout(5):
                     await asyncio.gather(
                         *(
@@ -2346,17 +2380,17 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
         storage = self.storage
         msg = UserMsg(name="alice", content="hello", id="m-1")
         updated = UserMsg(name="alice", content="updated", id=msg.id)
-        eval_script = Pipeline.eval
+        execute = Pipeline.execute
         first_write = True
 
-        async def race(pipe: Pipeline, *args: Any) -> int:
+        async def race(pipe: Pipeline) -> list:
             nonlocal first_write
             if first_write:
                 first_write = False
                 await storage.upsert_message("u1", "s1", msg)
-            return await eval_script(pipe, *args)
+            return await execute(pipe)
 
-        with patch.object(Pipeline, "eval", race):
+        with patch.object(Pipeline, "execute", race):
             await storage.upsert_message("u1", "s1", updated)
 
         self.assertEqual(
@@ -2378,13 +2412,17 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
         for msg in (first, target, last):
             await self.storage.upsert_message("u1", "s1", msg)
         updated = UserMsg(name="alice", content="updated", id=target.id)
-        eval_script = Pipeline.eval
+        execute = Pipeline.execute
+        first_write = True
 
-        async def delete_before_write(pipe: Pipeline, *args: Any) -> int:
-            await self.storage.delete_message("u1", "s1", first.id)
-            return await eval_script(pipe, *args)
+        async def delete_before_write(pipe: Pipeline) -> list:
+            nonlocal first_write
+            if first_write:
+                first_write = False
+                await self.storage.delete_message("u1", "s1", first.id)
+            return await execute(pipe)
 
-        with patch.object(Pipeline, "eval", delete_before_write):
+        with patch.object(Pipeline, "execute", delete_before_write):
             await self.storage.upsert_message("u1", "s1", updated)
         self.assertEqual(
             await self.storage.list_messages("u1", "s1"),
@@ -2393,7 +2431,7 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
 
     async def test_connection_failure_is_not_retried(self) -> None:
         """Surface lost replies before and after the write without replay."""
-        for command in ("SISMEMBER", "EVAL", "EXEC"):
+        for command in ("SISMEMBER", "EXEC"):
             for error_type in (RedisConnectionError, RedisTimeoutError):
                 with self.subTest(command=command, error=error_type):
                     await self._check_lost_reply(
@@ -2451,16 +2489,22 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
         )
 
     async def test_repeated_conflicts_raise_last_error(self) -> None:
-        """Stop after four conflicts while backfilling a legacy list."""
+        """Stop retrying when the contention budget expires."""
         legacy = UserMsg(name="alice", content="legacy")
         key = self.storage._message_key("u1", "s1")
         await self.storage._client.rpush(key, legacy.model_dump_json())
-        conflicts = [WatchError("Watched variable changed.") for _ in range(4)]
-        with patch.object(
-            Pipeline,
-            "_execute_transaction",
-            side_effect=[*conflicts, AssertionError("Unexpected fifth EXEC")],
-        ) as execute:
+        conflicts = [WatchError("Watched variable changed.") for _ in range(2)]
+        with (
+            patch.object(
+                Pipeline,
+                "_execute_transaction",
+                side_effect=conflicts,
+            ) as execute,
+            patch(
+                "agentscope.app.storage._redis_storage.monotonic",
+                side_effect=[0.0, 0.1, 0.5, 1.1],
+            ),
+        ):
             with self.assertRaises(WatchError) as caught:
                 await self.storage.upsert_message(
                     "u1",
@@ -2468,7 +2512,7 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
                     UserMsg(name="alice", content="hello"),
                 )
         self.assertIs(caught.exception, conflicts[-1])
-        self.assertEqual(execute.await_count, 4)
+        self.assertEqual(execute.await_count, 2)
         self.assertEqual(
             await self.storage.list_messages("u1", "s1"),
             ([legacy], False),
