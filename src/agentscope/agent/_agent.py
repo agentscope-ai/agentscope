@@ -1777,7 +1777,7 @@ class Agent:
         )
 
         block_ids: dict = {
-            "text": None,
+            "text": {},
             "thinking": None,
             "tools": [],
             "data": [],
@@ -1817,10 +1817,10 @@ class Agent:
                 yield evt
 
         # Send the ended events for the remaining active blocks
-        if block_ids["text"] is not None:
+        for text_id in block_ids["text"].values():
             yield TextBlockEndEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["text"],
+                block_id=text_id,
             )
         if block_ids["thinking"] is not None:
             yield ThinkingBlockEndEvent(
@@ -4087,10 +4087,7 @@ class Agent:
             return
 
         # Handle the thinking stream: continue/open or close.
-        # We only auto-close when the chunk also carries no data blocks;
-        # a data-only chunk (e.g. an omni-style audio PCM delta) must keep
-        # both text and thinking streams alive so the frontend doesn't
-        # fragment one logical stream into many separate bubbles.
+        # A data-only chunk can arrive between deltas of the same thought.
         if thinking_blocks:
             # Generate a new thinking block id and start event
             if not block_ids.get("thinking"):
@@ -4113,28 +4110,21 @@ class Agent:
             )
             block_ids["thinking"] = None
 
-        # Handle the text stream: continue/open or close.  Placed after
-        # thinking so that a chunk carrying both ThinkingBlock and TextBlock
-        # emits thinking events first.
-        if text_blocks:
-            if not block_ids.get("text"):
-                block_ids["text"] = _generate_id()
+        # Deltas for a source block can arrive in separate frames.
+        # Scope event IDs to this call in case a provider reuses its IDs.
+        for block in text_blocks:
+            if block.id not in block_ids["text"]:
+                block_ids["text"][block.id] = _generate_id()
                 yield TextBlockStartEvent(
                     reply_id=self.state.reply_id,
-                    block_id=block_ids["text"],
-                    continues_text=text_blocks[0].continues_text,
+                    block_id=block_ids["text"][block.id],
+                    continues_text=block.continues_text,
                 )
             yield TextBlockDeltaEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["text"],
-                delta="".join([_.text for _ in text_blocks]),
+                block_id=block_ids["text"][block.id],
+                delta=block.text,
             )
-        elif block_ids.get("text") and not data_blocks:
-            yield TextBlockEndEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["text"],
-            )
-            block_ids["text"] = None
 
         # Handle the tool calls that exist in the current chunk
         for tool_call in tool_call_blocks:

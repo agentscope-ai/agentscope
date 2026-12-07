@@ -34,6 +34,7 @@ from agentscope.model import (
     ChatResponse,
     DeepSeekChatModel,
     FinishedReason,
+    OllamaChatModel,
     OpenAIChatModel,
 )
 from agentscope.permission import PermissionBehavior, PermissionDecision
@@ -42,6 +43,94 @@ from agentscope.tool import FunctionTool, Toolkit
 
 class ContinuationTest(IsolatedAsyncioTestCase):
     """Exercise each provider's real SDK using a local HTTP transport."""
+
+    async def test_replay_preserves_independent_text_blocks(self) -> None:
+        """Continue B with C and keep neighboring source blocks distinct."""
+        for mode in ("complete", "stream", "interleaved"):
+            with self.subTest(mode=mode):
+                stream = mode != "complete"
+                model = MockModel(stream=stream)
+                model.max_continuations = 1
+                first = ChatResponse(
+                    content=[TextBlock(text="A"), TextBlock(text="B")],
+                    finished_reason=FinishedReason.LENGTH,
+                    is_last=not stream,
+                )
+                second = ChatResponse(
+                    content=[TextBlock(text="C"), TextBlock(text="D")],
+                    is_last=not stream,
+                )
+                frames = [first]
+                expected = ["A", "BC", "D"]
+                if mode == "interleaved":
+                    first.finished_reason = FinishedReason.COMPLETED
+                    frames.append(
+                        ChatResponse(
+                            content=[
+                                TextBlock(id=first.content[0].id, text="!"),
+                            ],
+                            finished_reason=FinishedReason.LENGTH,
+                            is_last=False,
+                        ),
+                    )
+                    expected[0] = "A!"
+                model.set_responses(
+                    [frames, [second]] if stream else [first, second],
+                )
+                agent = Agent(name="writer", system_prompt="Go.", model=model)
+                events = [
+                    e
+                    async for e in agent.reply_stream(
+                        UserMsg("user", "Write."),
+                        yield_final_msg=True,
+                    )
+                ]
+                final = events.pop()
+                replay = AssistantMsg("writer", [], id=final.id)
+                for event in events:
+                    replay.append_event(event)
+                for msg in (final, replay):
+                    self.assertEqual(
+                        [b.text for b in msg.get_content_blocks("text")],
+                        expected,
+                    )
+
+    async def test_ollama_next_turn_after_continuation(self) -> None:
+        """Send the previous answer verbatim in the next Ollama request."""
+        histories = []
+        replies = [
+            ({"content": "HTTP"}, "length"),
+            ({"thinking": "R", "content": "Client"}, "stop"),
+            ({"content": "OK"}, "stop"),
+        ]
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            message, reason = replies[len(histories)]
+            histories.append(json.loads(request.content)["messages"])
+            return httpx.Response(
+                200,
+                json={
+                    "model": "mock",
+                    "message": {"role": "assistant", **message},
+                    "done": True,
+                    "done_reason": reason,
+                },
+            )
+
+        model = OllamaChatModel(
+            model="mock",
+            stream=False,
+            max_continuations=1,
+            client_kwargs={"transport": httpx.MockTransport(respond)},
+        )
+        agent = Agent(name="writer", system_prompt="Write.", model=model)
+        first = await agent.reply(UserMsg("user", "Go."))
+        self.assertEqual(first.get_text_content(), "HTTPClient")
+        await agent.reply(UserMsg("user", "Next."))
+        self.assertEqual(
+            [m for m in histories[2] if m["role"] == "assistant"],
+            [{"role": "assistant", "content": "HTTPClient"}],
+        )
 
     async def test_text_boundary_across_thinking(self) -> None:
         """Preserve whitespace and block order through event replay."""
