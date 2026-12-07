@@ -28,9 +28,12 @@ from ...permission import (
 
 _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
 
+# PowerShell also accepts curly single quotes as string delimiters.
+_SINGLE_QUOTES = str.maketrans(
+    {quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"},
+)
 _POWERSHELL_WRAPPER = """\
-$command = [Text.Encoding]::Unicode.GetString(
-    [Convert]::FromBase64String('__COMMAND_BASE64__'))
+$command = '__COMMAND__'
 $runspace = [RunspaceFactory]::CreateRunspace($Host)
 $runspace.ApartmentState = $Host.Runspace.ApartmentState
 $runspace.Open()
@@ -45,7 +48,11 @@ $pipeline.Commands.Add('Out-Default')
 try {
     $null = $pipeline.Invoke()
 } catch [System.Management.Automation.ParseException] {
-    [Console]::Error.WriteLine($_.Exception.Message)
+    $diagnostic = $_.Exception.Message
+    # The pipeline can drop source extents for incomplete input.
+    try { [void][ScriptBlock]::Create($command) }
+    catch { $diagnostic = $_.Exception.InnerException.Message }
+    [Console]::Error.WriteLine($diagnostic)
     exit 1
 } catch {
     throw $_.Exception.InnerException
@@ -329,12 +336,9 @@ are easier for the user to review and authorize:
             return
 
         timeout_ms = min(timeout, 600000)
-        encoded_user_command = base64.b64encode(
-            command.encode("utf-16-le"),
-        ).decode("ascii")
         powershell_script = _POWERSHELL_WRAPPER.replace(
-            "__COMMAND_BASE64__",
-            encoded_user_command,
+            "__COMMAND__",
+            command.translate(_SINGLE_QUOTES),
         )
         encoded_command = base64.b64encode(
             powershell_script.encode("utf-16-le"),

@@ -4,6 +4,7 @@
 
 import base64
 import shutil
+import subprocess
 import sys
 import unittest
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -67,13 +68,9 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
             ExecResult(0, b"ok\r\n", b""),
         ]
         tool = PowerShell(cwd="workspace", backend=backend)
-
-        chunks = [
-            chunk
-            async for chunk in await tool(
-                command="Get-Location",
-            )
-        ]
+        tail = "\nGet-Location"
+        command = "#".ljust(4400 - len(tail), "'") + tail
+        chunks = [chunk async for chunk in await tool(command=command)]
 
         argv = backend.exec_shell.await_args_list[1].args[0]
         self.assertEqual(
@@ -86,15 +83,11 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
                 "-EncodedCommand",
             ],
         )
-        decoded_command = base64.b64decode(argv[-1]).decode("utf-16-le")
-        encoded_user_command = base64.b64encode(
-            "Get-Location".encode("utf-16-le"),
-        ).decode("ascii")
-        self.assertIn("[Console]::OutputEncoding", decoded_command)
-        self.assertIn(
-            f"FromBase64String('{encoded_user_command}')",
-            decoded_command,
-        )
+        wrapper = base64.b64decode(argv[-1]).decode("utf-16-le")
+        self.assertIn("[Console]::OutputEncoding", wrapper)
+        self.assertIn(tail, wrapper)
+        command_line = subprocess.list2cmdline(argv) + "\0"
+        self.assertLessEqual(len(command_line.encode("utf-16-le")) // 2, 32767)
         self.assertEqual(
             backend.exec_shell.await_args_list[1].kwargs,
             {"cwd": "workspace", "timeout": 120.0},
@@ -594,6 +587,10 @@ class PowerShellWindowsIntegrationTest(IsolatedAsyncioTestCase):
 class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
     """Exercise installed shells."""
 
+    shells = [
+        shell for shell in ("pwsh", "powershell.exe") if shutil.which(shell)
+    ]
+
     async def test_failed_last_statement_is_an_error(self) -> None:
         """Match native ``-Command`` semantics."""
         native_failure = f'& "{sys.executable}" -c "import sys; sys.exit(3)"'
@@ -610,13 +607,7 @@ class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
             (f"{native_failure}\nWrite-Output done", "running"),
             ("end { Write-Output done }", "running"),
         ]
-        shells = [
-            shell
-            for shell in ("pwsh", "powershell.exe")
-            if shutil.which(shell)
-        ]
-
-        for shell in shells:
+        for shell in self.shells:
             tool = PowerShell()
             tool._executable = shell
             for command, state in cases:
@@ -627,12 +618,29 @@ class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
                         [state],
                     )
 
-            chunks = [chunk async for chunk in await tool(command="if (")]
-            self.assertEqual([chunk.state for chunk in chunks], ["error"])
-            diagnostic = chunks[0].content[0].text
-            self.assertIn("if (", diagnostic.split("\nStderr:\n", 1)[1])
-            self.assertNotIn("& $AgentScopeBlock", diagnostic)
-            self.assertNotIn("$pipeline", diagnostic)
+            command = "Write-Output before\n$a ="
+            result = await tool(command=command)
+            (chunk,) = [item async for item in result]
+            self.assertEqual(chunk.state, "error")
+            stderr = chunk.content[0].text.split("\nStderr:\n", 1)[1]
+            self.assertIn("$a =", stderr)
+            self.assertRegex(stderr, r"\b2[^\d\r\n]+5\b")
+            self.assertNotIn("& $AgentScopeBlock", stderr)
+            self.assertNotIn("$pipeline", stderr)
+
+    async def test_long_quoted_script(self) -> None:
+        """Preserve literal text in a 4,400-character script."""
+        value = "O'Brien ‘left’ ‚low‛ `$ __COMMAND__"
+        tail = "\r\nWrite-Output @'\r\n" + value + "\r\n'@"
+        command = "#".ljust(4400 - len(tail), "'") + tail
+        for shell in self.shells:
+            tool = PowerShell()
+            tool._executable = shell
+            result = await tool(command=command)
+            self.assertEqual(
+                [(c.state, c.content[0].text) async for c in result],
+                [("running", value + "\n")],
+            )
 
 
 class PowerShellExecutableResolutionTest(IsolatedAsyncioTestCase):
