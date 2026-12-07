@@ -415,6 +415,11 @@ class ToolResultDataDeltaEvent(EventBase):
             )
         return self
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat data delta events from older pickles as unnamed."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("name", None)
+
 
 class ToolResultEndEvent(EventBase):
     """Tool result end event."""
