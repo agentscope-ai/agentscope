@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from utils import AnyString, MockModel
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, ToolDiscoveryConfig
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBus,
@@ -31,7 +31,13 @@ from agentscope.permission import (
     PermissionDecision,
     PermissionBehavior,
 )
-from agentscope.tool import ToolBase, ToolChunk, Toolkit, ToolResponse
+from agentscope.tool import (
+    FunctionTool,
+    ToolBase,
+    ToolChunk,
+    Toolkit,
+    ToolResponse,
+)
 
 
 class _SlowToolParams(BaseModel):
@@ -173,6 +179,7 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self,
         toolkit: Toolkit,
         timeout_secs: float,
+        discovery: bool = False,
     ) -> tuple[Agent, ToolOffloadMiddleware]:
         """Create an agent with ToolOffloadMiddleware attached.
 
@@ -205,6 +212,7 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
             model=self.mock_model,
             toolkit=toolkit,
             middlewares=[middleware],
+            tool_discovery_config=ToolDiscoveryConfig(enabled=discovery),
         )
         return agent, middleware
 
@@ -387,6 +395,55 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         text = results[1].content[0].text  # type: ignore[union-attr]
         self.assertIn("background", text)
         self.assertIn("id=", text)
+
+    async def test_discovered_tools_offload_by_real_identity(self) -> None:
+        """Offload an ordinary tool once; protect a state-injected one."""
+        gate = asyncio.Event()
+        completed = asyncio.Event()
+        calls = []
+
+        async def wait() -> str:
+            calls.append("wait")
+            await gate.wait()
+            completed.set()
+            return "complete"
+
+        def inspect_state(_agent_state: Any) -> str:
+            calls.append(_agent_state.session_id)
+            return "foreground"
+
+        toolkit = Toolkit(
+            tools=[
+                FunctionTool(wait, is_read_only=True),
+                FunctionTool(
+                    inspect_state,
+                    is_state_injected=True,
+                    is_read_only=True,
+                ),
+            ],
+        )
+        agent, _ = self._make_agent(toolkit, timeout_secs=0, discovery=True)
+        try:
+            for name in ("wait", "inspect_state"):
+                source = ToolCallBlock(
+                    id=name,
+                    name="call_tool",
+                    input=json.dumps({"name": name, "arguments_json": "{}"}),
+                )
+                agent.state.append_context(agent.name, [source])
+                async for _ in agent._execute_tool_call(source):
+                    pass
+            results = agent.state.get_reply_message().get_content_blocks(
+                "tool_result",
+            )
+            self.assertEqual([r.name for r in results], ["call_tool"] * 2)
+            self.assertEqual(results[0].metadata["tool_name"], "wait")
+            self.assertEqual(results[1].output[0].text, "foreground")
+            self.assertEqual(len(self.bg_manager.tasks), 1)
+        finally:
+            gate.set()
+        await asyncio.wait_for(completed.wait(), timeout=2)
+        self.assertCountEqual(calls, ["wait", agent.state.session_id])
 
     async def test_execution_start_is_captured_before_offload(self) -> None:
         """Capture execution start before the handler changes the clock."""

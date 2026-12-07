@@ -65,6 +65,7 @@ class FunctionTool(ToolBase):
         is_state_injected: bool = False,
         middlewares: list[ToolMiddlewareBase] | None = None,
         permission: PermissionDecision | None = None,
+        approval_version: str | None = None,
     ) -> None:
         """Initialize the FunctionTool.
 
@@ -95,6 +96,9 @@ class FunctionTool(ToolBase):
             permission (`PermissionDecision | None`, optional):
                 The permission decision of this tool. If not provided, the
                 user will be asked to confirm the tool call.
+            approval_version (`str | None`, optional):
+                Stable revision covering the function, captured values and
+                policy for approval recovery with a rebuilt toolkit.
         """
         super().__init__(middlewares=middlewares)
         self.name = name or _get_callable_name(func)
@@ -119,6 +123,8 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        if approval_version is not None:
+            self.approval_version = approval_version
 
         # Track positional-only parameters since the model uses named inputs.
         try:

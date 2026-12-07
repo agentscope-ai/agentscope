@@ -8,6 +8,8 @@ from opentelemetry.semconv._incubating.attributes import (
 class SpanAttributes:
     """The span attributes."""
 
+    AGENTSCOPE_TOOL_WIRE_NAME = "agentscope.tool.wire_name"
+
     # GenAI Common Attributes
     GEN_AI_CONVERSATION_ID = GenAIAttributes.GEN_AI_CONVERSATION_ID
     """The gen ai conversation ID."""

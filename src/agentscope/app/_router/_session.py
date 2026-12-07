@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 from collections import OrderedDict
+from contextlib import nullcontext
 from typing import AsyncGenerator, Awaitable, Callable
 from uuid import uuid4
 
@@ -62,7 +63,8 @@ from ..storage import (
     StorageBase,
     TeamRecord,
 )
-from ...message import ToolCallState
+from ...message import Msg, ToolCallBlock, ToolCallState
+from ...state import AgentState
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...event import CustomEvent
 from ..workspace_manager import WorkspaceManagerBase
@@ -707,6 +709,26 @@ async def _patch_session_config(
 # ----------------------------------------------------------------------
 
 
+def _message_for_display(msg: Msg, state: AgentState) -> Msg:
+    """Expose pending execution targets on a copy of the current reply."""
+    if (
+        msg.id != state.reply_id
+        or msg.role != "assistant"
+        or not state.tool_context.call_bindings.get(msg.id)
+    ):
+        return msg
+    pending = {tc.id: tc for tc in state.get_awaiting_tool_calls(msg.name)}
+    if not pending:
+        return msg
+    content = [
+        pending.get(block.id, block)
+        if isinstance(block, ToolCallBlock)
+        else block
+        for block in msg.content
+    ]
+    return msg.model_copy(update={"content": content})
+
+
 @session_router.get(
     "/{session_id}/messages",
     response_model=ListMessagesResponse,
@@ -758,20 +780,32 @@ async def list_messages(
         Messages, their replay cursor, running status, and whether more
         pages exist.
     """
-    existing = await storage.get_session(user_id, agent_id, session_id)
-    if existing is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session '{session_id}' not found.",
-        )
-
     # Forward deprecated offset via kwargs so storage can warn.
     extra: dict = {}
     if offset is not None:
         extra["offset"] = offset
 
     event_cursor = None
-    if before is not None or offset is not None:
+    latest = before is None and offset is None
+    async with (
+        message_bus.acquire_lock(
+            MessageBusKeys.session_event_checkpoint_lock(session_id),
+            ttl_secs=MessageBusKeys.SESSION_EVENT_CHECKPOINT_LOCK_TTL_SECS,
+        )
+        if latest
+        else nullcontext()
+    ):
+        existing = await storage.get_session(user_id, agent_id, session_id)
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session '{session_id}' not found.",
+            )
+        if latest:
+            event_cursor = await message_bus.registry_get(
+                MessageBusKeys.session_event_checkpoint(session_id),
+                MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+            )
         messages, has_more = await storage.list_messages(
             user_id,
             session_id,
@@ -779,25 +813,10 @@ async def list_messages(
             before=before,
             **extra,
         )
-    else:
-        checkpoint_key = MessageBusKeys.session_event_checkpoint(session_id)
-        async with message_bus.acquire_lock(
-            MessageBusKeys.session_event_checkpoint_lock(session_id),
-            ttl_secs=(MessageBusKeys.SESSION_EVENT_CHECKPOINT_LOCK_TTL_SECS),
-        ):
-            event_cursor = await message_bus.registry_get(
-                checkpoint_key,
-                MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
-            )
-            messages, has_more = await storage.list_messages(
-                user_id,
-                session_id,
-                limit=limit,
-                before=before,
-                **extra,
-            )
     return ListMessagesResponse(
-        messages=messages,
+        messages=[
+            _message_for_display(msg, existing.state) for msg in messages
+        ],
         event_cursor=event_cursor,
         is_running=await message_bus.is_locked(
             MessageBusKeys.session_lock(session_id),

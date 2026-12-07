@@ -16,6 +16,7 @@ Verifies the assembly rules:
 - caller-supplied ``extra_factory`` results land at the end.
 """
 from typing import Any
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
 from utils import FakeWorkspaceManager
@@ -28,6 +29,8 @@ from agentscope.app._client_external_tool import (
     ClientExternalToolDefinition,
 )
 from agentscope.app._service import ResourceAccessService, get_toolkit
+from agentscope.app._service._toolkit import get_channel_tools
+from agentscope.app.channel import FeishuChannel
 from agentscope.app.access import DenyAllResourceAccessPolicy
 from agentscope.app.storage import (
     AgentData,
@@ -37,6 +40,7 @@ from agentscope.app.storage import (
     SessionRecord,
 )
 from agentscope.tool import AskUser, ToolBase
+from agentscope.workspace import LocalWorkspace
 
 
 class _FakeWorkspace:
@@ -523,3 +527,26 @@ class TestGetToolkitExtraFactory(IsolatedAsyncioTestCase):
             resource_access_service=_make_access(_NoOpStorage()),
         )
         self.assertIn("my-extra", _tool_names(toolkit))
+        self.assertIsNone(extra_tool.approval_version)
+
+    async def test_channel_approval_tracks_account_and_caller(self) -> None:
+        """Keep versions stable until the channel record or actor changes."""
+        channel = FeishuChannel(
+            "channel",
+            FeishuChannel.Credentials(app_id="bot", app_secret="key"),
+            FeishuChannel.Config(),
+        )
+        with TemporaryDirectory() as root:
+            workspace = LocalWorkspace(workdir=root, workspace_id="ws")
+
+            async def versions(user: str) -> dict:
+                tools = await get_channel_tools(channel, workspace, user)
+                return {tool.name: tool.approval_version for tool in tools}
+
+            channel.tool_config_revision = "first"
+            initial = await versions("alice")
+            self.assertTrue(initial and all(initial.values()))
+            self.assertEqual(await versions("alice"), initial)
+            self.assertNotEqual(await versions("bob"), initial)
+            channel.tool_config_revision = "second"
+            self.assertNotEqual(await versions("alice"), initial)
