@@ -33,21 +33,25 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
         self.store.has_collection.return_value = True
         self.knowledge = KnowledgeBase("kb", "test", model, self.store, "docs")
 
-    async def test_supplied_model_survives_pickle(self) -> None:
-        """An offline handle retains its model and deferred dimensions."""
+    @staticmethod
+    def _offline_knowledge() -> KnowledgeBase:
+        """Build a serializable handle without opening a connection."""
         model = DashScopeEmbeddingModel(
             DashScopeCredential(name="test", api_key="test"),
             "text-embedding-v3",
             1024,
         )
-        kb = KnowledgeBase(
+        return KnowledgeBase(
             "kb",
             "test",
             model,
             ElasticsearchStore("http://localhost:9200"),
             "docs",
         )
-        restored = pickle.loads(pickle.dumps(kb))
+
+    async def test_supplied_model_survives_pickle(self) -> None:
+        """An offline handle retains its model and deferred dimensions."""
+        restored = pickle.loads(pickle.dumps(self._offline_knowledge()))
         self.assertEqual(restored.embedding_model.dimensions, 1024)
         with (
             patch.object(restored.vector_store, "ensure_document_collection"),
@@ -55,6 +59,38 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
         ):
             await restored.ensure_collection()
         self.assertEqual(idx.await_args.kwargs["dimensions"](), 1024)
+
+    async def test_first_use_after_loading_pre_loader_pickle(self) -> None:
+        """Old pickles contain the supplied model and no loader state."""
+        kb = self._offline_knowledge()
+        state = vars(kb).copy()
+        for field in ("_model_loader", "_stored_dimensions", "_model_lock"):
+            del state[field]
+        with patch.object(KnowledgeBase, "__getstate__", return_value=state):
+            saved = pickle.dumps(kb)
+
+        for operation in ("search", "ensure_collection"):
+            with self.subTest(operation=operation):
+                restored = pickle.loads(saved)
+                store = restored.vector_store
+                with (
+                    patch.object(store, "ensure_document_collection"),
+                    patch.object(store, "ensure_search_index") as index,
+                    patch.object(store, "search", return_value=[]),
+                    patch.object(
+                        DashScopeEmbeddingModel,
+                        "__call__",
+                        return_value=EmbeddingResponse(embeddings=[[1.0]]),
+                    ),
+                ):
+                    if operation == "search":
+                        self.assertEqual(await restored.search(["query"]), [])
+                    else:
+                        await restored.ensure_collection()
+                    self.assertEqual(
+                        index.await_args.kwargs["dimensions"](),
+                        1024,
+                    )
 
     async def test_lazy_model_shared_by_search_and_insert(self) -> None:
         """Document reads skip loading. Concurrent first users share it."""

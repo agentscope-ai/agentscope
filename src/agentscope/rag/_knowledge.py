@@ -147,6 +147,21 @@ class KnowledgeBase:
         self._index_submission_attempted = False
         self._collection_lock = asyncio.Lock()
 
+    def __setstate__(
+        self,
+        state: dict | tuple[dict, dict],
+    ) -> None:
+        """Restore handles saved with or without lazy model loading."""
+        # Pickle supplies a second mapping for subclasses with slots.
+        attrs, slots = state if isinstance(state, tuple) else (state, {})
+        self.__dict__.update(attrs)
+        if "_model_loader" not in attrs:
+            self._model_loader = None
+            self._stored_dimensions = None
+            self._model_lock = asyncio.Lock()
+        for name, value in slots.items():
+            setattr(self, name, value)
+
     # ------------------------------------------------------------------
     # Read-only accessors
     # ------------------------------------------------------------------
