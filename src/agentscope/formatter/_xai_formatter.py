@@ -188,7 +188,7 @@ class XAIChatFormatter(FormatterBase):
             tool_calls.clear()
 
         for msg in msgs:
-            blocks = msg.get_content_blocks()
+            blocks = self._merge_continued_text(msg).get_content_blocks()
 
             text_blocks = [b for b in blocks if isinstance(b, TextBlock)]
 
@@ -458,7 +458,7 @@ class XAIMultiAgentFormatter(FormatterBase):
             parts: list[str] = []
             if msg.name:
                 parts.append(f"{msg.name}:")
-            for block in msg.get_content_blocks():
+            for block in self._merge_continued_text(msg).get_content_blocks():
                 if isinstance(block, TextBlock):
                     parts.append(block.text)
             if parts:

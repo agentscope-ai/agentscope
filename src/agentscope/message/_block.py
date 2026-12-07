@@ -15,6 +15,8 @@ class TextBlock(BaseModel):
     """The type of the text block, which is always 'text'."""
     text: str
     """The text content of the block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Join to the previous text without inserting a separator."""
     id: str = Field(default_factory=_generate_id)
     """The unique identifier of the block."""
     created_at: str = Field(default_factory=_generate_timestamp)

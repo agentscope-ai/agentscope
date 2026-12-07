@@ -743,9 +743,8 @@ class ChatService:
     ) -> None:
         """Tell a worker's team leader that the worker stopped early.
 
-        A member reports through ``TeamSay``; a member that failed or
-        was interrupted never got there, so without this the leader
-        waits forever for an answer that is not coming. Delivered as a
+        Members report through ``TeamSay``. An error, interruption, or
+        output limit can stop a worker before its final report. Delivered as a
         system reminder in the leader's inbox — not as a team message,
         because the member did not say this, the framework did — waking
         the leader when it is idle.
@@ -787,6 +786,12 @@ class ChatService:
                 f"what should happen to the task, or ask the member how "
                 f"far it got. Left unresolved, the member is stranded with "
                 f"work nobody is tracking."
+            )
+        elif finished_reason == ReplyFinishedReason.LENGTH:
+            reminder = (
+                f"Team member {worker_name!r} stopped at the model's output "
+                "limit. Check any earlier reports and follow up with the "
+                "member for the remaining work."
             )
         else:
             reminder = (
@@ -2256,8 +2261,8 @@ class ChatService:
                                     active_reply_id,
                                 )
                         finally:
-                            # A worker whose turn died never reached
-                            # ``TeamSay``. Sent from inside the shielded
+                            # A worker can stop before its final report.
+                            # Send the notification from inside the shielded
                             # write so an interrupt cannot drop it, and from
                             # a ``finally`` so a storage failure cannot
                             # either — the leader has to learn about the
@@ -2269,6 +2274,7 @@ class ChatService:
                                 if msg.finished_reason in (
                                     ReplyFinishedReason.ERROR,
                                     ReplyFinishedReason.INTERRUPTED,
+                                    ReplyFinishedReason.LENGTH,
                                 ):
                                     await self._notify_leader_of_failure(
                                         user_id,

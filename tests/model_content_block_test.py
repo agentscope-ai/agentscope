@@ -31,10 +31,12 @@ from agentscope.model import (
     GeminiChatModel,
     MiniMaxChatModel,
     MoonshotChatModel,
+    OllamaChatModel,
     OpenAIChatModel,
     OpenAIResponseModel,
     StructuredResponse,
     VolcengineChatModel,
+    XAIChatModel,
 )
 
 
@@ -85,6 +87,129 @@ def _model_with_filters(model_class: type) -> Any:
 
 class ContentBlockCompatibilityTest(IsolatedAsyncioTestCase):
     """Verify opt-in filtering and backward-compatible default behavior."""
+
+    async def test_native_streams_require_a_terminal_signal(self) -> None:
+        """Reject premature EOF while preserving emitted arguments."""
+        now = datetime.now()
+        anthropic = [
+            SimpleNamespace(
+                type="content_block_start",
+                index=0,
+                content_block=SimpleNamespace(type="text"),
+            ),
+            SimpleNamespace(
+                type="content_block_delta",
+                index=0,
+                delta=SimpleNamespace(type="text_delta", text="A"),
+            ),
+        ]
+        streams = {
+            model_type: _model_with_filters(
+                model_type,
+            )._parse_anthropic_stream_completion_response(
+                now,
+                _Stream(anthropic),
+            )
+            for model_type in (AnthropicChatModel, MiniMaxChatModel)
+        }
+        part = SimpleNamespace(text="A", thought=False, function_call=None)
+        candidate = SimpleNamespace(
+            content=SimpleNamespace(parts=[part]),
+            finish_reason=None,
+        )
+        arguments = '{"value":"Par'
+        function = SimpleNamespace(name="record", arguments=arguments)
+        item = SimpleNamespace(
+            type="function_call",
+            id="item",
+            call_id="t",
+            name="record",
+            arguments=arguments,
+        )
+        for model_type, chunk in (
+            (
+                GeminiChatModel,
+                SimpleNamespace(candidates=[candidate], usage_metadata=None),
+            ),
+            (
+                OllamaChatModel,
+                SimpleNamespace(
+                    message=SimpleNamespace(content="A", tool_calls=[]),
+                    done=False,
+                ),
+            ),
+            (
+                OpenAIResponseModel,
+                SimpleNamespace(type="response.output_item.added", item=item),
+            ),
+        ):
+            streams[model_type] = _model_with_filters(
+                model_type,
+            )._parse_stream_response(now, _Stream([chunk]))
+        xai_chunk = (
+            SimpleNamespace(
+                finish_reason="REASON_INVALID",
+                tool_calls=[SimpleNamespace(id="t", function=function)],
+            ),
+            SimpleNamespace(content="", reasoning_content=""),
+        )
+        streams[XAIChatModel] = _model_with_filters(
+            XAIChatModel,
+        )._parse_stream_response(
+            now,
+            SimpleNamespace(stream=lambda: _Stream([xai_chunk])),
+            SimpleNamespace(close=AsyncMock()),
+        )
+        for model_type, stream in streams.items():
+            with self.subTest(model=model_type):
+                observed = []
+                with self.assertRaises(EOFError):
+                    async for delta in stream:
+                        observed.extend(
+                            b.text if b.type == "text" else b.input
+                            for b in delta.content
+                        )
+                self.assertEqual(
+                    observed,
+                    [arguments]
+                    if model_type in (OpenAIResponseModel, XAIChatModel)
+                    else ["A"],
+                )
+
+    def test_filtered_completion_discards_tool_calls(self) -> None:
+        """Remove unconfirmed tools from a filtered response."""
+        call = SimpleNamespace(
+            id="t",
+            function=SimpleNamespace(name="record", arguments='{"value":"Par'),
+        )
+        text = SimpleNamespace(
+            content="prefix",
+            tool_calls=[call],
+            refusal=None,
+        )
+        choice = SimpleNamespace(finish_reason="content_filter", message=text)
+        response = SimpleNamespace(id="r", choices=[choice], usage=None)
+        for model_type in (
+            OpenAIChatModel,
+            DashScopeChatModel,
+            DeepSeekChatModel,
+            MoonshotChatModel,
+            VolcengineChatModel,
+        ):
+            with self.subTest(model=model_type):
+                model = _model_with_filters(model_type)
+                model.raise_on_content_filter = False
+                result = model._parse_completion_response(
+                    datetime.now(),
+                    response,
+                )
+                self.assertEqual(
+                    (
+                        [(b.type, b.text) for b in result.content],
+                        result.finished_reason,
+                    ),
+                    ([("text", "prefix")], "content_filter"),
+                )
 
     def test_sdk_normalization_switch_and_provider_fields(self) -> None:
         """Known provider payloads normalize only with explicit opt-in."""
@@ -311,7 +436,7 @@ class ContentBlockCompatibilityTest(IsolatedAsyncioTestCase):
                             )
 
     async def test_disabled_gemini_filter_skips_inspection(self) -> None:
-        """The disabled switch avoids inspecting filter signals entirely."""
+        """Require a terminal signal even with filter exceptions disabled."""
         model = _model_with_filters(GeminiChatModel)
         model.raise_on_content_filter = False
         response = SimpleNamespace(
@@ -323,14 +448,13 @@ class ContentBlockCompatibilityTest(IsolatedAsyncioTestCase):
             "agentscope.model._gemini._model._gemini_content_block_error",
         ) as inspect_block:
             parsed = model._parse_completion_response(datetime.now(), response)
-            chunks = [
-                chunk
-                async for chunk in model._parse_stream_response(
+            with self.assertRaises(EOFError):
+                async for _ in model._parse_stream_response(
                     datetime.now(),
                     _Stream([response]),
-                )
-            ]
-        self.assertEqual((parsed.content, chunks), ([], []))
+                ):
+                    pass
+        self.assertEqual(parsed.content, [])
         inspect_block.assert_not_called()
 
     async def test_default_gemini_and_responses_filters_are_not_errors(
@@ -349,8 +473,15 @@ class ContentBlockCompatibilityTest(IsolatedAsyncioTestCase):
             with self.subTest(reason=reason):
                 response = SimpleNamespace(
                     response_id="gemini-filter",
-                    prompt_feedback=SimpleNamespace(block_reason=reason),
-                    candidates=[],
+                    # SPII is a candidate finish reason, not a prompt block.
+                    prompt_feedback=None
+                    if reason == "SPII"
+                    else SimpleNamespace(block_reason=reason),
+                    candidates=[
+                        SimpleNamespace(finish_reason=reason, content=None),
+                    ]
+                    if reason == "SPII"
+                    else [],
                     usage_metadata=None,
                 )
                 parsed = model._parse_completion_response(
@@ -365,7 +496,13 @@ class ContentBlockCompatibilityTest(IsolatedAsyncioTestCase):
                         _Stream([response]),
                     )
                 ]
-                self.assertEqual(chunks, [])
+                self.assertEqual(
+                    [
+                        (chunk.content, chunk.finished_reason)
+                        for chunk in chunks
+                    ],
+                    [([], "content_filter")],
+                )
 
         model = _model_with_filters(OpenAIResponseModel)
         model.raise_on_content_filter = False
@@ -737,12 +874,12 @@ class ModelContentBlockTest(IsolatedAsyncioTestCase):
                     usage=None,
                     choices=[
                         SimpleNamespace(
-                            finish_reason=None,
+                            finish_reason=reason,
                             delta=SimpleNamespace(refusal=fragment),
                         ),
                     ],
                 )
-                for fragment in ("Cannot ", "help.")
+                for fragment, reason in (("Cannot ", None), ("help.", "stop"))
             ],
         )
 

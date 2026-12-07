@@ -81,7 +81,7 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
             tool_calls = []
             pending_media: list[dict[str, Any]] = []
 
-            for block in msg.get_content_blocks():
+            for block in self._merge_continued_text(msg).get_content_blocks():
                 if pending_media and not isinstance(block, ToolResultBlock):
                     messages.extend(pending_media)
                     pending_media = []

@@ -12,6 +12,7 @@ from copy import deepcopy
 from contextlib import aclosing
 from fnmatch import fnmatch
 from datetime import datetime
+from itertools import groupby
 from typing import (
     Any,
     AsyncGenerator,
@@ -1019,26 +1020,10 @@ class Agent:
                     pending.pop(block.id, None)
 
         for call in pending.values():
-            # Running and externally submitted calls already emitted START.
-            if call.state not in (
-                ToolCallState.ALLOWED,
-                ToolCallState.SUBMITTED,
-            ):
-                yield ToolResultStartEvent(
-                    reply_id=state.reply_id,
-                    tool_call_id=call.id,
-                    tool_call_name=call.name,
-                )
-            call.state = ToolCallState.FINISHED
-            yield ToolResultTextDeltaEvent(
-                reply_id=state.reply_id,
-                tool_call_id=call.id,
-                delta=interruption_message,
-            )
-            yield ToolResultEndEvent(
-                reply_id=state.reply_id,
-                tool_call_id=call.id,
-                state=ToolResultState.INTERRUPTED,
+            yield from Agent._interrupted_tool_events(
+                state.reply_id,
+                call,
+                interruption_message,
             )
             state.append_context(
                 name,
@@ -1055,6 +1040,35 @@ class Agent:
             session_id=state.session_id,
             reply_id=state.reply_id,
             finished_reason=ReplyFinishedReason.INTERRUPTED,
+        )
+
+    @staticmethod
+    def _interrupted_tool_events(
+        reply_id: str,
+        call: ToolCallBlock,
+        interruption_message: str,
+    ) -> Iterator[AgentEvent]:
+        """Close a tool call in the event stream without executing it."""
+        # Running and externally submitted calls already emitted START.
+        if call.state not in (
+            ToolCallState.ALLOWED,
+            ToolCallState.SUBMITTED,
+        ):
+            yield ToolResultStartEvent(
+                reply_id=reply_id,
+                tool_call_id=call.id,
+                tool_call_name=call.name,
+            )
+        call.state = ToolCallState.FINISHED
+        yield ToolResultTextDeltaEvent(
+            reply_id=reply_id,
+            tool_call_id=call.id,
+            delta=interruption_message,
+        )
+        yield ToolResultEndEvent(
+            reply_id=reply_id,
+            tool_call_id=call.id,
+            state=ToolResultState.INTERRUPTED,
         )
 
     async def _reply_impl(  # pylint: disable=too-many-branches
@@ -1763,27 +1777,36 @@ class Agent:
         )
 
         block_ids: dict = {
-            "text": None,
+            "text": {},
             "thinking": None,
             "tools": [],
             "data": [],
         }
         completed_response: ChatResponse | None = None
 
-        # Check if res is an async generator (streaming response)
+        started_tools: dict[str, str] = {}
+        stream_error: Exception | None = None
         if inspect.isasyncgen(res):
-            async for chunk in res:
-                # Save the last chunk with completed response
-                if chunk.is_last:
-                    completed_response = chunk
+            try:
+                async for chunk in res:
+                    # Save the last chunk with completed response
+                    if chunk.is_last:
+                        completed_response = chunk
 
-                else:
-                    # Convert the chunk into events
-                    async for evt in self._convert_chat_response_to_event(
-                        block_ids,
-                        chunk,
-                    ):
-                        yield evt
+                    else:
+                        # Convert the chunk into events
+                        async for evt in self._convert_chat_response_to_event(
+                            block_ids,
+                            chunk,
+                        ):
+                            if isinstance(evt, ToolCallStartEvent):
+                                started_tools[
+                                    evt.tool_call_id
+                                ] = evt.tool_call_name
+                            yield evt
+            except Exception as exc:
+                # Close emitted blocks before propagating the model error.
+                stream_error = exc
 
         elif isinstance(res, ChatResponse):
             completed_response = res
@@ -1794,10 +1817,10 @@ class Agent:
                 yield evt
 
         # Send the ended events for the remaining active blocks
-        if block_ids["text"] is not None:
+        for text_id in block_ids["text"].values():
             yield TextBlockEndEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["text"],
+                block_id=text_id,
             )
         if block_ids["thinking"] is not None:
             yield ThinkingBlockEndEvent(
@@ -1815,7 +1838,29 @@ class Agent:
                 block_id=data_block_id,
             )
 
-        # Guard against empty or interrupted streaming responses.
+        filtered = (
+            completed_response is not None
+            and completed_response.finished_reason
+            == FinishedReason.CONTENT_FILTER
+        )
+        if filtered or stream_error is not None or completed_response is None:
+            detail = (
+                "Tool call interrupted by content filtering."
+                if filtered
+                else "Model stream failed."
+            )
+            for call_id, name in started_tools.items():
+                call = ToolCallBlock(id=call_id, name=name, input="")
+                for event in self._interrupted_tool_events(
+                    self.state.reply_id,
+                    call,
+                    detail,
+                ):
+                    if filtered and isinstance(event, ToolResultEndEvent):
+                        event.metadata["content_filter"] = True
+                    yield event
+        if stream_error is not None:
+            raise stream_error
         if completed_response is None:
             raise RuntimeError(
                 "Model returned an empty streaming response: no is_last=True"
@@ -1837,10 +1882,50 @@ class Agent:
             finished_reason=completed_response.finished_reason,
         )
 
-        self._save_to_context(
-            list(completed_response.content),
-            completed_response.usage,
-        )
+        if completed_response.finished_reason == FinishedReason.LENGTH:
+            content = [
+                b
+                for b in completed_response.content
+                if not isinstance(b, ToolCallBlock)
+            ]
+            calls = [
+                b
+                for b in completed_response.content
+                if isinstance(b, ToolCallBlock)
+            ]
+            self._save_to_context(content, usage)
+            metadata = {}
+            if calls:
+                # Even a tool-only response without usage needs diagnostics.
+                self.state.append_context(self.name, [])
+                reply = self.state.get_reply_message(self.name)
+                assert reply is not None
+                diagnostics = [
+                    call.model_dump(include={"id", "name", "input"})
+                    for call in calls
+                ]
+                reply.metadata.setdefault("truncated_tool_calls", []).extend(
+                    diagnostics,
+                )
+                metadata["truncated_tool_calls"] = diagnostics
+                for call in calls:
+                    for event in self._interrupted_tool_events(
+                        self.state.reply_id,
+                        call,
+                        "Tool call truncated at the model output limit.",
+                    ):
+                        yield event
+            yield AssistantMsg(
+                id=self.state.reply_id,
+                name=self.name,
+                content=content,
+                metadata=metadata,
+                usage=self._get_reply_usage(),
+                finished_reason=ReplyFinishedReason.LENGTH,
+            )
+            return
+
+        self._save_to_context(list(completed_response.content), usage)
 
         # A thinking-only response is an intermediate reasoning step rather
         # than a user-visible final answer. Keep the ReAct loop running so the
@@ -1857,7 +1942,11 @@ class Agent:
                 isinstance(_, ToolCallBlock)
                 for _ in completed_response.content
             )
-            and not has_only_thinking_blocks
+            and (
+                not has_only_thinking_blocks
+                or completed_response.finished_reason
+                == FinishedReason.CONTENT_FILTER
+            )
         ):
             yield AssistantMsg(
                 id=self.state.reply_id,
@@ -3425,6 +3514,16 @@ class Agent:
                 non-streaming models, or an async generator yielding
                 `ChatResponse` chunks for streaming models.
         """
+
+        def continuation_options(model: ChatModelBase) -> dict[str, bool]:
+            # Structured replies use the agent's tool-based retry budget.
+            if (
+                self.state.reply_context.structured_schema is not None
+                and model.max_continuations
+            ):
+                return {"_skip_text_continuation": True}
+            return {}
+
         models = [self.model]
 
         # Fallback to the secondary model if the primary model fails after
@@ -3451,6 +3550,7 @@ class Agent:
                             messages=messages,
                             tools=tools,
                             tool_choice=tool_choice,
+                            **continuation_options(model),
                         )
                     else:
                         # pylint: disable=cell-var-from-loop
@@ -3467,6 +3567,7 @@ class Agent:
                                     messages=messages,
                                     tools=tools,
                                     tool_choice=tool_choice,
+                                    **continuation_options(current_model),
                                 )
                             else:
                                 mw = self._model_call_middlewares[index]
@@ -3673,6 +3774,22 @@ class Agent:
     ) -> Reasoning | Acting | Exit:
         """Decide the next action from the current state. Read-only: all
         side effects are performed by the caller ``_reply_impl``."""
+
+        if (
+            final_msg is not None
+            and final_msg.finished_reason == ReplyFinishedReason.LENGTH
+            and self.state.reply_context.structured_schema is None
+        ):
+            return Exit(
+                exit_msg=final_msg,
+                exit_events=[
+                    ReplyEndEvent(
+                        session_id=self.state.session_id,
+                        reply_id=self.state.reply_id,
+                        finished_reason=ReplyFinishedReason.LENGTH,
+                    ),
+                ],
+            )
 
         # ===========================================================
         # Step 1: Check executable and awaiting tool calls
@@ -3958,11 +4075,19 @@ class Agent:
             elif isinstance(block, DataBlock):
                 data_blocks.append(block)
 
+        # A continued reply can alternate text and thinking in one frame.
+        if thinking_blocks and any(b.continues_text for b in text_blocks):
+            for _, group in groupby(chunk.content, key=type):
+                part = ChatResponse(content=list(group), is_last=False)
+                async for event in self._convert_chat_response_to_event(
+                    block_ids,
+                    part,
+                ):
+                    yield event
+            return
+
         # Handle the thinking stream: continue/open or close.
-        # We only auto-close when the chunk also carries no data blocks;
-        # a data-only chunk (e.g. an omni-style audio PCM delta) must keep
-        # both text and thinking streams alive so the frontend doesn't
-        # fragment one logical stream into many separate bubbles.
+        # A data-only chunk can arrive between deltas of the same thought.
         if thinking_blocks:
             # Generate a new thinking block id and start event
             if not block_ids.get("thinking"):
@@ -3985,27 +4110,21 @@ class Agent:
             )
             block_ids["thinking"] = None
 
-        # Handle the text stream: continue/open or close.  Placed after
-        # thinking so that a chunk carrying both ThinkingBlock and TextBlock
-        # emits thinking events first.
-        if text_blocks:
-            if not block_ids.get("text"):
-                block_ids["text"] = _generate_id()
+        # Deltas for a source block can arrive in separate frames.
+        # Scope event IDs to this call in case a provider reuses its IDs.
+        for block in text_blocks:
+            if block.id not in block_ids["text"]:
+                block_ids["text"][block.id] = _generate_id()
                 yield TextBlockStartEvent(
                     reply_id=self.state.reply_id,
-                    block_id=block_ids["text"],
+                    block_id=block_ids["text"][block.id],
+                    continues_text=block.continues_text,
                 )
             yield TextBlockDeltaEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["text"],
-                delta="".join([_.text for _ in text_blocks]),
+                block_id=block_ids["text"][block.id],
+                delta=block.text,
             )
-        elif block_ids.get("text") and not data_blocks:
-            yield TextBlockEndEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["text"],
-            )
-            block_ids["text"] = None
 
         # Handle the tool calls that exist in the current chunk
         for tool_call in tool_call_blocks:

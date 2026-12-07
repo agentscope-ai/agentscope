@@ -348,6 +348,26 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_truncated_worker_turn_reaches_the_leader(self) -> None:
+        """Notify the leader of an unfinished worker reply."""
+        delivered = await self._run(
+            self.worker_session,
+            self.worker_agent.id,
+            self._events(ReplyFinishedReason.LENGTH),
+        )
+        self.assertEqual(
+            [(entry["type"], entry["hint"]) for entry in delivered],
+            [
+                (
+                    "hint",
+                    "<system-reminder>Team member 'worker' stopped at the "
+                    "model's output limit. Check any earlier reports and "
+                    "follow up with the member for the remaining work."
+                    "</system-reminder>",
+                ),
+            ],
+        )
+
     async def test_completed_worker_turn_is_silent(self) -> None:
         """A COMPLETED ending already implies a successful TeamSay."""
         delivered = await self._run(
