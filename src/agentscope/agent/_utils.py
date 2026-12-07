@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """The utility classes used in building the agent class."""
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, AsyncGenerator, Callable, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
@@ -56,3 +57,41 @@ def _resolve_timezone(name: str) -> tzinfo:
             repr(name),
         )
         return timezone.utc
+
+
+async def _stream_through_middleware(
+    hook: Callable[[Callable[..., AsyncGenerator]], AsyncGenerator],
+    run_next: Callable[..., AsyncGenerator],
+    input_kwargs: dict[str, Any],
+) -> AsyncGenerator:
+    """Run one middleware layer and close every stream it opens.
+
+    A middleware reaches the rest of the chain through ``next_handler`` and
+    usually drains it with a bare ``async for``. When its own stream is closed
+    early, that loop is abandoned and the delegated generator stays suspended,
+    so the ``finally`` blocks of the inner middleware never run. The handler
+    handed to the middleware therefore registers each generator it returns,
+    and they are closed innermost first, before the middleware itself.
+
+    Args:
+        hook (`Callable[[Callable[..., AsyncGenerator]], AsyncGenerator]`):
+            Calls the middleware hook with the given ``next_handler``.
+        run_next (`Callable[..., AsyncGenerator]`):
+            Starts the rest of the chain with the merged input kwargs.
+        input_kwargs (`dict[str, Any]`):
+            The kwargs of this layer, overridden by those the middleware
+            passes to ``next_handler``.
+
+    Yields:
+        The items produced by the middleware.
+    """
+    async with AsyncExitStack() as stack:
+
+        def next_handler(**kwargs: Any) -> AsyncGenerator:
+            stream = run_next(**{**input_kwargs, **kwargs})
+            stack.push_async_exit(aclosing(stream))
+            return stream
+
+        own = await stack.enter_async_context(aclosing(hook(next_handler)))
+        async for item in own:
+            yield item
