@@ -24,6 +24,11 @@ class TextBlock(BaseModel):
     finished_at: str | None = None
     """The finished time of the block"""
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat text blocks from older pickles as independent blocks."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
+
 
 class ThinkingBlock(BaseModel):
     """The thinking block.
