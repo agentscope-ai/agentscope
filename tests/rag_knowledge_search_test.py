@@ -1,14 +1,21 @@
 # -*- coding: utf-8 -*-
 """Unit tests for concurrent KnowledgeBase searches."""
 import asyncio
+import pickle
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
+from agentscope.credential import DashScopeCredential
+from agentscope.embedding import (
+    DashScopeEmbeddingModel,
+    EmbeddingModelBase,
+    EmbeddingResponse,
+)
 from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
+    ElasticsearchStore,
     KnowledgeBase,
     VectorSearchResult,
     VectorStoreBase,
@@ -25,6 +32,29 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
         self.store = AsyncMock(spec=VectorStoreBase)
         self.store.has_collection.return_value = True
         self.knowledge = KnowledgeBase("kb", "test", model, self.store, "docs")
+
+    async def test_supplied_model_survives_pickle(self) -> None:
+        """An offline handle retains its model and deferred dimensions."""
+        model = DashScopeEmbeddingModel(
+            DashScopeCredential(name="test", api_key="test"),
+            "text-embedding-v3",
+            1024,
+        )
+        kb = KnowledgeBase(
+            "kb",
+            "test",
+            model,
+            ElasticsearchStore("http://localhost:9200"),
+            "docs",
+        )
+        restored = pickle.loads(pickle.dumps(kb))
+        self.assertEqual(restored.embedding_model.dimensions, 1024)
+        with (
+            patch.object(restored.vector_store, "ensure_document_collection"),
+            patch.object(restored.vector_store, "ensure_search_index") as idx,
+        ):
+            await restored.ensure_collection()
+        self.assertEqual(idx.await_args.kwargs["dimensions"](), 1024)
 
     async def test_lazy_model_shared_by_search_and_insert(self) -> None:
         """Document reads skip loading. Concurrent first users share it."""

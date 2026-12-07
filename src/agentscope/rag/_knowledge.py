@@ -130,13 +130,11 @@ class KnowledgeBase:
         """
         if (embedding_model is None) == (model_loader is None):
             raise ValueError("Provide one embedding model or model loader.")
-        self._dimensions: int | Callable[[], int]
-        if embedding_model is not None:
-            self._dimensions = lambda: embedding_model.dimensions
-        elif dimensions is not None:
-            self._dimensions = dimensions
-        else:
+        if model_loader is not None and dimensions is None:
             raise ValueError("A model loader requires stored dimensions.")
+        self._stored_dimensions = (
+            dimensions if model_loader is not None else None
+        )
         self.name = name
         self.description = description
         self._embedding_model = embedding_model
@@ -191,6 +189,17 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def _get_model_dimensions(self) -> int:
+        """Read the model dimensions when the store needs them."""
+        return self.embedding_model.dimensions
+
+    @property
+    def _dimensions(self) -> int | Callable[[], int]:
+        """Use the configured size or defer reading it from the model."""
+        if self._stored_dimensions is not None:
+            return self._stored_dimensions
+        return self._get_model_dimensions
 
     async def ensure_collection(self) -> None:
         """Prepare the collection and vector index for search."""
