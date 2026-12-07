@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import json
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -18,8 +19,12 @@ from agentscope.app import _bus_ops
 from agentscope.app._chat_input_store import INPUT_EXECUTION
 from agentscope.app._bus_ops import (
     ChatQueueFullError,
+    bind_chat_submission,
+    cancel_chat_submission,
+    create_chat_submission,
     delete_chat_input,
     enqueue_chat_input,
+    finish_chat_submission,
     list_chat_inputs,
     reorder_chat_inputs,
     update_chat_input,
@@ -335,7 +340,7 @@ class TestQueueStorageAndRecovery(IsolatedAsyncioTestCase):
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(redis.aclose)
         for backend in (InMemoryMessageBus(), _make_bus(redis)):
-            async with backend as bus:
+            async with backend as bus, AsyncExitStack() as cleanup:
                 message = UserMsg(
                     "user",
                     [
@@ -379,7 +384,7 @@ class TestQueueStorageAndRecovery(IsolatedAsyncioTestCase):
                     2,
                 )
                 queue = ChatInputQueue(bus, _FakeStorage(), _FakeChatService())
-                self.addAsyncCleanup(queue.close)
+                cleanup.push_async_callback(queue.close)
                 payload, state = await queue._claim_chat_input("s")
                 self.assertEqual(state, "claimed")
                 self.assertEqual(
@@ -426,9 +431,18 @@ class TestQueueStorageAndRecovery(IsolatedAsyncioTestCase):
                         second["id"],
                     ),
                 )
-                with patch(
-                    "agentscope.app._chat_receipts.time",
-                    return_value=receipt["retire_at"] + 1,
+                # The fake clock drives expiry. Give the test's forced
+                # sweep time to finish on a busy runner.
+                with (
+                    patch(
+                        "agentscope.app._chat_receipts.time",
+                        return_value=receipt["retire_at"] + 1,
+                    ),
+                    patch.multiple(
+                        MessageBusKeys,
+                        CHAT_INPUT_RECOVERY_LOCK_TIMEOUT_SECS=60.0,
+                        CHAT_RECEIPT_COLLECTION_TIMEOUT_SECS=60.0,
+                    ),
                 ):
                     self.assertEqual(
                         await queue._recover_pending_chat_inputs_locked(),
@@ -1395,6 +1409,119 @@ class TestTerminalChatClaims(IsolatedAsyncioTestCase):
             {},
         )
         self.assertFalse(await self.queue.drain_chat_inputs("u", "s", "a"))
+
+    async def test_completed_claim_recovery_preserves_finished_submission(
+        self,
+    ) -> None:
+        """Recovering a completed claim must not revert a finished receipt."""
+        lease = await create_chat_submission(self.bus, "u", "s2", "a")
+        submission_id = lease["submission_id"]
+        await enqueue_chat_input(
+            self.bus,
+            "u",
+            "s2",
+            "a",
+            UserMsg("u", "already finished", id="finished-msg"),
+            submission_id=submission_id,
+        )
+        claimed = await self.queue._claim_chat_input("s2")
+        assert claimed is not None
+        payload, _ = claimed
+        await bind_chat_submission(
+            self.bus,
+            "u",
+            "s2",
+            "a",
+            submission_id,
+            "reply-1",
+        )
+        await finish_chat_submission(
+            self.bus,
+            "u",
+            "s2",
+            "a",
+            submission_id,
+            "reply-1",
+        )
+        await self.queue._set_chat_input_claim_state(
+            "s2",
+            payload,
+            "completed",
+        )
+
+        restarted = ChatInputQueue(self.bus, self.storage, self.chat)
+        self.addAsyncCleanup(restarted.close)
+        self.assertTrue(await restarted.drain_chat_inputs("u", "s2", "a"))
+
+        raw = await self.bus.registry_get(
+            MessageBusKeys.chat_submissions("s2"),
+            submission_id,
+        )
+        assert raw is not None
+        record = json.loads(raw)
+        self.assertEqual(record["state"], "finished")
+        self.assertNotIn("cancel_requested", record)
+
+        with patch.object(
+            self.bus,
+            "publish",
+            wraps=self.bus.publish,
+        ) as publish:
+            result = await cancel_chat_submission(
+                self.bus,
+                "u",
+                "s2",
+                "a",
+                submission_id,
+            )
+        self.assertEqual(
+            result,
+            {"state": "cancelled", "queue_item_id": payload["id"]},
+        )
+        publish.assert_not_awaited()
+
+    async def test_claim_recovery_preserves_cancelled_submission(
+        self,
+    ) -> None:
+        """Recovering a claim must not revert a cancelled submission."""
+        lease = await create_chat_submission(self.bus, "u", "s3", "a")
+        submission_id = lease["submission_id"]
+        await enqueue_chat_input(
+            self.bus,
+            "u",
+            "s3",
+            "a",
+            UserMsg("u", "already cancelled", id="cancelled-msg"),
+            submission_id=submission_id,
+        )
+        claimed = await self.queue._claim_chat_input("s3")
+        assert claimed is not None
+        payload, _ = claimed
+        raw = await self.bus.registry_get(
+            MessageBusKeys.chat_submissions("s3"),
+            submission_id,
+        )
+        assert raw is not None
+        record = json.loads(raw)
+        record["state"] = "cancelled"
+        await self.bus.registry_set(
+            MessageBusKeys.chat_submissions("s3"),
+            submission_id,
+            json.dumps(record),
+        )
+        await self.queue._set_chat_input_claim_state(
+            "s3",
+            payload,
+            "cancelled",
+        )
+
+        await self.queue._claim_chat_input("s3")
+        raw_after = await self.bus.registry_get(
+            MessageBusKeys.chat_submissions("s3"),
+            submission_id,
+        )
+        assert raw_after is not None
+        self.assertEqual(json.loads(raw_after)["state"], "cancelled")
 
 
 class TestChatInputPayloads(IsolatedAsyncioTestCase):

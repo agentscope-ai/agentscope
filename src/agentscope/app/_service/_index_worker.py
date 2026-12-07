@@ -40,6 +40,7 @@ from ...rag import (
     ZvecStore,
 )
 from ..message_bus import MessageBusKeys
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ._knowledge_reindex import (
     document_mutation_gate,
     finish_write,
@@ -629,7 +630,8 @@ class IndexWorker:
             "indexing",
             **status_options,
         )
-        knowledge = await self._manager.get_knowledge(
+        knowledge = await _get_ready_knowledge(
+            self._manager,
             user_id,
             knowledge_base_id,
         )

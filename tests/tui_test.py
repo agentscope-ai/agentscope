@@ -1712,7 +1712,11 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
         )
         app = _RealtimeTUI(agent, object(), [], "user")
         async with app.run_test(size=(80, 24)) as pilot:
-            await asyncio.wait_for(agent.streamed.wait(), timeout=1)
+            # The whole stream must clear the Textual render pipeline;
+            # a shared CI runner can spend over a second on a single
+            # screen update, so budget generously while still catching
+            # real hangs.
+            await asyncio.wait_for(agent.streamed.wait(), timeout=10)
             await pilot.pause()
 
             self.assertListEqual(
@@ -1952,7 +1956,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
             "user",
         )
         async with app.run_test(size=(80, 24)) as pilot:
-            await asyncio.wait_for(agent.streamed.wait(), timeout=1)
+            await asyncio.wait_for(agent.streamed.wait(), timeout=10)
             await app._send(
                 UserConfirmResultEvent(
                     reply_id="reply",

@@ -43,6 +43,7 @@ from .._chat_input_store import (
     is_input_cancelled,
 )
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..channel import ChatKind
 from ..channel._approval import (
     prune_session_approvals,
@@ -1620,8 +1621,8 @@ class ChatService:
                                     kb_id,
                                 )
                             )
-                            kb_manager = self._knowledge_base_manager
-                            knowledge = await kb_manager.get_knowledge(
+                            knowledge = await _get_ready_knowledge(
+                                self._knowledge_base_manager,
                                 kb_record.user_id,
                                 kb_id,
                             )
