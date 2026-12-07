@@ -168,6 +168,11 @@ class TextBlockStartEvent(EventBase):
     continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
     """Whether this block resumes the preceding text verbatim."""
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat start events from older pickles as independent text."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
+
 
 class TextBlockDeltaEvent(EventBase):
     """Text block delta event."""

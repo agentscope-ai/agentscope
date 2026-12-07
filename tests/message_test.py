@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """A template test case."""
 import json
+import pickle
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from pydantic import ValidationError
 from utils import AnyString
 
+from agentscope.event import TextBlockStartEvent
+from agentscope.formatter import DeepSeekChatFormatter
 from agentscope.message import (
     UserMsg,
     TextBlock,
@@ -27,6 +30,60 @@ from agentscope.types import ReplyFinishedReason
 
 class MessageTest(IsolatedAsyncioTestCase):
     """The template test case."""
+
+    async def test_legacy_text_block_pickle(self) -> None:
+        """Text blocks saved before continuation support stay independent."""
+        message = UserMsg("user", [TextBlock(text="A"), TextBlock(text="B")])
+        expected = Msg.model_validate_json(message.model_dump_json())
+        for block in message.content:
+            del block.__dict__["continues_text"]
+
+        restored = pickle.loads(pickle.dumps(message))
+        self.assertEqual(restored.get_text_content(), "A\nB")
+        self.assertEqual(restored, expected)
+        self.assertEqual(
+            await DeepSeekChatFormatter().format([restored]),
+            [{"role": "user", "content": "A\nB"}],
+        )
+
+    def test_legacy_text_start_event_pickle(self) -> None:
+        """Replay a start event saved before continuation support."""
+        message = AssistantMsg("agent", [])
+        event = TextBlockStartEvent(reply_id=message.id, block_id="block")
+        del event.__dict__["continues_text"]
+
+        message.append_event(pickle.loads(pickle.dumps(event)))
+        self.assertEqual(
+            message.content,
+            [TextBlock(id="block", text="", created_at=event.created_at)],
+        )
+
+    def test_explicit_continuation_survives_pickle(self) -> None:
+        """Preserve continuation flags on both blocks and start events."""
+        message = AssistantMsg(
+            "agent",
+            [
+                TextBlock(text="HTTP"),
+                TextBlock(text="Client", continues_text=True),
+            ],
+        )
+        event = TextBlockStartEvent(
+            reply_id=message.id,
+            block_id="tail",
+            continues_text=True,
+        )
+        restored, start = pickle.loads(pickle.dumps((message, event)))
+        self.assertEqual(restored.get_text_content(), "HTTPClient")
+        restored.append_event(start)
+        self.assertEqual(
+            restored.content[-1],
+            TextBlock(
+                id="tail",
+                text="",
+                created_at=event.created_at,
+                continues_text=True,
+            ),
+        )
 
     def test_mixed_assistant_content_survives_json_round_trip(self) -> None:
         """Restore concrete block types, nested data and provider fields."""
