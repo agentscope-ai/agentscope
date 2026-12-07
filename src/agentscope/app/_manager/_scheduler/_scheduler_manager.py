@@ -250,6 +250,34 @@ class SchedulerManager:
                             record.data.name,
                             session.id,
                         )
+                        # An edited schedule may have a new
+                        # permission_mode; sync it onto the reused
+                        # session so later fires honour the change.
+                        if (
+                            session.state.permission_context.mode
+                            != record.data.permission_mode
+                        ):
+                            updated_ctx = (
+                                session.state.permission_context.model_copy(
+                                    update={
+                                        "mode": record.data.permission_mode,
+                                    },
+                                )
+                            )
+                            updated_state = session.state.model_copy(
+                                update={
+                                    "permission_context": updated_ctx,
+                                },
+                            )
+                            await storage.update_session_state(
+                                user_id=record.user_id,
+                                agent_id=record.agent_id,
+                                session_id=session.id,
+                                state=updated_state,
+                            )
+                            session = session.model_copy(
+                                update={"state": updated_state},
+                            )
                 else:
                     logger.info(
                         "[Schedule:%s(%s)] Non-stateful mode, "

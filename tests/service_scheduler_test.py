@@ -87,6 +87,7 @@ def _make_record(
     enabled: bool = True,
     stateful: bool = False,
     description: str = "run nightly summary",
+    permission_mode: PermissionMode = PermissionMode.DONT_ASK,
 ) -> ScheduleRecord:
     """Build a minimal :class:`ScheduleRecord` for the trigger test."""
     return ScheduleRecord(
@@ -105,7 +106,7 @@ def _make_record(
                 parameters={},
             ),
             stateful=stateful,
-            permission_mode=PermissionMode.DONT_ASK,
+            permission_mode=permission_mode,
         ),
     )
 
@@ -253,6 +254,56 @@ class TestSchedulerFireStatefulMode(_SchedulerFireTestBase):
                 },
             ],
         )
+
+    async def test_stateful_reuse_syncs_updated_permission_mode(
+        self,
+    ) -> None:
+        """Reusing a stateful session picks up an edited permission_mode."""
+        first = _make_record(
+            stateful=True,
+            permission_mode=PermissionMode.BYPASS,
+        )
+        await self.manager._build_trigger(first)()
+
+        session_id = f"{first.id}_stateful"
+        session = await self.storage.get_session(
+            first.user_id,
+            first.agent_id,
+            session_id,
+        )
+        self.assertIsNotNone(session)
+        self.assertEqual(
+            session.state.permission_context.mode,
+            PermissionMode.BYPASS,
+        )
+
+        updated = _make_record(
+            stateful=True,
+            permission_mode=PermissionMode.DEFAULT,
+        )
+        # Keep the same schedule id so the stateful session is reused.
+        updated.id = first.id
+        updated.updated_at = datetime(2025, 1, 2)
+        await self.manager._build_trigger(updated)()
+
+        session = await self.storage.get_session(
+            first.user_id,
+            first.agent_id,
+            session_id,
+        )
+        self.assertIsNotNone(session)
+        self.assertEqual(
+            session.state.permission_context.mode,
+            PermissionMode.DEFAULT,
+        )
+
+        # Still a single reused session.
+        sessions = await self.storage.list_sessions(
+            first.user_id,
+            first.agent_id,
+        )
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].id, session_id)
 
 
 class TestSchedulerFireNonStatefulMode(_SchedulerFireTestBase):
