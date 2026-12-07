@@ -20,6 +20,7 @@ from ..message import (
     DataBlock,
     HintBlock,
     TextBlock,
+    ThinkingBlock,
     URLSource,
 )
 
@@ -197,6 +198,33 @@ class FormatterBase(BaseModel):
                 raise TypeError(
                     f"Expected Msg object, got {type(msg)} instead.",
                 )
+
+    @staticmethod
+    def _merge_continued_text(msg: Msg) -> Msg:
+        """Join marked text for formats that serialize prose as a string.
+
+        Reasoning can separate two parts of one word. Tools, media and
+        hints delimit separate segments. Only the formatting copy is edited.
+        """
+        if not any(
+            isinstance(b, TextBlock) and b.continues_text for b in msg.content
+        ):
+            return msg
+
+        blocks = []
+        previous = None
+        for block in msg.content:
+            if isinstance(block, TextBlock):
+                if block.continues_text and previous is not None:
+                    previous.text += block.text
+                    continue
+                previous = block.model_copy()
+                blocks.append(previous)
+            else:
+                if not isinstance(block, ThinkingBlock):
+                    previous = None
+                blocks.append(block)
+        return msg.model_copy(update={"content": blocks})
 
     def _get_supported_tool_result_block(
         self,
@@ -473,7 +501,10 @@ class FormatterBase(BaseModel):
                 )
                 continue
 
-            formatted_history = await format_agent_message(segment, is_first)
+            formatted_history = await format_agent_message(
+                [self._merge_continued_text(msg) for msg in segment],
+                is_first,
+            )
             formatted_messages.extend(formatted_history)
             if formatted_history and (
                 not prompt_requires_text

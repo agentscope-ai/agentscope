@@ -214,6 +214,35 @@ class TestXAINonStream(IsolatedAsyncioTestCase):
         self.model = _make_model(stream=False)
 
     @patch("xai_sdk.AsyncClient")
+    async def test_next_turn_after_continuation(
+        self,
+        client: MagicMock,
+    ) -> None:
+        """Send the continued assistant word intact to the next SDK chat."""
+        first = _mock_completion(text="HTTP")
+        first.finish_reason = "REASON_MAX_LEN"
+        chats = [
+            _MockChatStream(sample_response=response)
+            for response in (
+                first,
+                _mock_completion(text="Client", reasoning="R"),
+                _mock_completion(text="OK"),
+            )
+        ]
+        client.return_value.chat.create.side_effect = chats
+        client.return_value.close = AsyncMock()
+        self.model.max_continuations = 1
+        agent = Agent(name="writer", system_prompt="Write.", model=self.model)
+        reply = await agent.reply(UserMsg("user", "Go."))
+        self.assertEqual(reply.get_text_content(), "HTTPClient")
+        with patch("xai_sdk.chat.assistant", side_effect=lambda text: text):
+            await agent.reply(UserMsg("user", "Next."))
+        self.assertEqual(
+            [m for m in chats[-1]._appended if isinstance(m, str)],
+            ["HTTPClient"],
+        )
+
+    @patch("xai_sdk.AsyncClient")
     async def test_thinking_enable_nullable(
         self,
         mock_client_cls: MagicMock,
