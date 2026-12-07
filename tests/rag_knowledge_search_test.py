@@ -4,7 +4,7 @@ import asyncio
 import pickle
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 from agentscope.credential import DashScopeCredential
 from agentscope.embedding import (
@@ -17,6 +17,7 @@ from agentscope.rag import (
     Chunk,
     ElasticsearchStore,
     KnowledgeBase,
+    VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
 )
@@ -91,6 +92,66 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
                         index.await_args.kwargs["dimensions"](),
                         1024,
                     )
+
+    async def test_insert_after_restoring_v2_0_12_state(self) -> None:
+        """The first insert submits the index and writes the embedded chunk."""
+        kb = self._offline_knowledge()
+        fields = (
+            "name",
+            "description",
+            "_embedding_model",
+            "_vector_store",
+            "_collection",
+            "_metadata_filter",
+            "_collection_ready",
+            "_collection_lock",
+        )
+        state = {name: getattr(kb, name) for name in fields}
+        with patch.object(KnowledgeBase, "__getstate__", return_value=state):
+            kb = pickle.loads(pickle.dumps(kb))
+        store = kb.vector_store
+        vector = [1.0] * 1024
+        chunk = Chunk(
+            content=TextBlock(text="body"),
+            source="test.txt",
+            chunk_index=0,
+            total_chunks=1,
+        )
+        with (
+            patch.object(store, "ensure_document_collection"),
+            patch.object(store, "ensure_search_index") as index,
+            patch.object(store, "insert") as insert,
+            patch.object(
+                DashScopeEmbeddingModel,
+                "__call__",
+                return_value=EmbeddingResponse(embeddings=[vector]),
+            ),
+        ):
+            doc_id = await kb.insert_document([chunk], document_id="doc")
+
+        self.assertEqual(doc_id, "doc")
+        index.assert_awaited_once_with("docs", dimensions=ANY, wait=False)
+        self.assertEqual(index.await_args.kwargs["dimensions"](), 1024)
+        insert.assert_awaited_once_with(
+            "docs",
+            [VectorRecord(vector=vector, document_id="doc", chunk=chunk)],
+        )
+        restored = pickle.loads(pickle.dumps(kb))
+        with (
+            patch.object(restored.vector_store, "ensure_search_index") as idx,
+            patch.object(restored.vector_store, "insert") as write,
+            patch.object(
+                DashScopeEmbeddingModel,
+                "__call__",
+                return_value=EmbeddingResponse(embeddings=[vector]),
+            ),
+        ):
+            await restored.insert_document([chunk], document_id="next")
+        idx.assert_not_awaited()
+        write.assert_awaited_once_with(
+            "docs",
+            [VectorRecord(vector=vector, document_id="next", chunk=chunk)],
+        )
 
     async def test_lazy_model_shared_by_search_and_insert(self) -> None:
         """Document reads skip loading. Concurrent first users share it."""

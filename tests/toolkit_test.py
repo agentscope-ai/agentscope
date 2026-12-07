@@ -4,8 +4,10 @@
 import base64
 import json
 import operator
+import pickle
 from collections import Counter
 from functools import partial
+from textwrap import dedent
 from typing import Any, AsyncGenerator, Awaitable, Generator, Literal
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -23,6 +25,7 @@ from agentscope.message import (
     AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultState,
     DataBlock,
     Base64Source,
     URLSource,
@@ -1496,6 +1499,30 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
                 "id": "test_state_injection",
             },
         )
+
+    async def test_call_after_restoring_legacy_state(self) -> None:
+        """Named inputs retain their meaning for all three signatures."""
+        for func, kwargs, expected in (
+            (dedent, {"text": "    body"}, "body"),
+            (operator.mul, {"a": 6, "b": 7}, "42"),
+            (Counter, {"iterable": 2}, '{"iterable": 2}'),
+        ):
+            with self.subTest(func=func):
+                tool = FunctionTool(func, input_schema={"type": "object"})
+                state = vars(tool).copy()
+                del state["_positional_only_params"]
+                del state["_accepts_extra_keywords"]
+                with patch.object(
+                    FunctionTool,
+                    "__getstate__",
+                    return_value=state,
+                ):
+                    restored = pickle.loads(pickle.dumps(tool))
+                result = await restored.call(**kwargs)
+                self.assertEqual(
+                    (result.state, [block.text for block in result.content]),
+                    (ToolResultState.RUNNING, [expected]),
+                )
 
     async def test_positional_only_parameters(self) -> None:
         """Positional-only parameters are exposed by name in the schema, so

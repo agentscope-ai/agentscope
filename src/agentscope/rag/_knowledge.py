@@ -156,6 +156,7 @@ class KnowledgeBase:
         # Pickle supplies a second mapping for subclasses with slots.
         attrs, slots = state if isinstance(state, tuple) else (state, {})
         self.__dict__.update(attrs)
+        self.__dict__.setdefault("_index_submission_attempted", False)
         if "_model_loader" not in attrs:
             self._model_loader = None
             self._stored_dimensions = None

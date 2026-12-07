@@ -119,10 +119,24 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
 
-        # Track positional-only parameters since the model uses named inputs.
+    def __setstate__(self, state: dict | tuple[dict, dict]) -> None:
+        """Restore saved tools, including subclasses with slots."""
+        attrs, slots = state if isinstance(state, tuple) else (state, {})
+        self.__dict__.update(attrs)
+        for name, value in slots.items():
+            setattr(self, name, value)
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(func).parameters.values()
+            parameters = inspect.signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [
