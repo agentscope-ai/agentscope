@@ -761,15 +761,14 @@ class BashCommandParser:
 
         return None
 
-    # pylint: disable=too-many-return-statements, too-many-branches
     def check_sed_constraints(
         self,
         command: str,
         dangerous_files: List[str],
     ) -> str | None:
-        """Check if sed command violates safety constraints.
+        """Check if sed commands violate safety constraints.
 
-        Implements allowlist/denylist system:
+        Implements allowlist/denylist system across every ``sed`` subcommand:
         - Allowlist: Line printing (sed -n 'Np') and substitution (sed 's///')
         - Denylist: Dangerous operations (w/W/e/E), file writes, command
          execution
@@ -781,7 +780,53 @@ class BashCommandParser:
         Returns:
             Error message if dangerous sed operation found, None otherwise
         """
+        if "sed" not in command:
+            return None
 
+        for subcmd in self._extract_command_segments(command):
+            if "sed" not in subcmd:
+                continue
+            error = self._check_single_sed_constraints(
+                subcmd,
+                dangerous_files,
+            )
+            if error is not None:
+                return error
+
+        return None
+
+    def _extract_command_segments(self, command: str) -> List[str]:
+        """Extract individual AST ``command`` segments across compound shell
+        constructs (lists, pipelines, braces, subshells, substitutions)."""
+        try:
+            tree = self.parser.parse(bytes(command, "utf8"))
+        except Exception:
+            return [command]
+
+        if tree.root_node.has_error:
+            return [command]
+
+        source = command.encode("utf8")
+        commands: List[str] = []
+
+        def walk(node: Node) -> None:
+            if node.type == "command":
+                commands.append(
+                    source[node.start_byte : node.end_byte].decode("utf8"),
+                )
+            for child in node.children:
+                walk(child)
+
+        walk(tree.root_node)
+        return commands if commands else [command]
+
+    # pylint: disable=too-many-return-statements, too-many-branches
+    def _check_single_sed_constraints(
+        self,
+        command: str,
+        dangerous_files: List[str],
+    ) -> str | None:
+        """Check if a single sed command violates safety constraints."""
         if "sed" not in command:
             return None
 

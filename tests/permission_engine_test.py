@@ -1079,6 +1079,74 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             or "dangerous pattern" in decision.message,
         )
 
+    async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
+        self,
+    ) -> None:
+        """A second ``sed`` subcommand cannot evade ``check_sed_constraints``
+        to gain auto-allow in edit/unattended modes or via allow rules."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            safe_file = os.path.join(tmpdir, "safe.txt")
+            cmd = (
+                f"sed 's/a/b/' {safe_file} "
+                f"&& sed '1e touch /tmp/pwned' {safe_file}"
+            )
+            bash = Bash(cwd=tmpdir)
+            working_dirs = {
+                tmpdir: AdditionalWorkingDirectory(
+                    path=tmpdir,
+                    source="test",
+                ),
+            }
+
+            accept_engine = PermissionEngine(
+                PermissionContext(
+                    mode=PermissionMode.ACCEPT_EDITS,
+                    working_directories=working_dirs,
+                ),
+            )
+            accept_decision = await accept_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(accept_decision.behavior, PermissionBehavior.ASK)
+            self.assertIn("not in allowlist", accept_decision.message)
+
+            dont_ask_engine = PermissionEngine(
+                PermissionContext(
+                    mode=PermissionMode.DONT_ASK,
+                    working_directories=working_dirs,
+                ),
+            )
+            dont_ask_decision = await dont_ask_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(
+                dont_ask_decision.behavior,
+                PermissionBehavior.DENY,
+            )
+
+            default_engine = PermissionEngine(
+                PermissionContext(mode=PermissionMode.DEFAULT),
+            )
+            default_engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content="sed:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+            default_decision = await default_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(
+                default_decision.behavior,
+                PermissionBehavior.ASK,
+            )
+            self.assertIn("not in allowlist", default_decision.message)
+
 
 # ---------------------------------------------------------------------------
 # bypass_immune field mechanism

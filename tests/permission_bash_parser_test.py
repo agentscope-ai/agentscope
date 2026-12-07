@@ -1838,3 +1838,80 @@ class BashParserReadOnlyOptionTest(unittest.TestCase):
                     self.parser.is_read_only_command(cmd),
                     read_only,
                 )
+
+
+class BashParserCompoundSedTest(unittest.TestCase):
+    """Compound ``sed`` checks exercise only the parser, so they run on
+    Windows as well as POSIX."""
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+        self.dangerous_files = [".env", "config.json", "secrets.yaml"]
+
+    def test_compound_commands_check_every_sed_invocation(self) -> None:
+        """Compound commands must validate every ``sed`` subcommand."""
+        rejected_cases = [
+            (
+                "sed 's/a/b/' safe.txt && sed '1e touch /tmp/pwned' safe.txt",
+                "sed expression '1e touch /tmp/pwned' not in allowlist",
+            ),
+            (
+                "sed 's/a/b/' safe.txt && sed 's/x/y/w /tmp/out' safe.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's/a/b/' safe.txt || sed 's/x/y/e' safe.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed 's/a/b/' safe.txt; sed 's/x/y/e' safe.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "cat safe.txt | sed 's/a/b/' | sed '1e id'",
+                "sed expression '1e id' not in allowlist",
+            ),
+            (
+                "sed 's/a/b/' safe.txt\nsed '1e id' safe.txt",
+                "sed expression '1e id' not in allowlist",
+            ),
+            (
+                "{ sed 's/a/b/' safe.txt; sed '1e id' safe.txt; }",
+                "sed expression '1e id' not in allowlist",
+            ),
+            (
+                "echo sed 's/a/b/' && sed 's/x/y/e' safe.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed -n '5p' safe.txt && sed '10p' safe.txt",
+                "sed expression '10p' not in allowlist",
+            ),
+            (
+                "sed 's/a/b/' safe.txt && sed -i 's/c/d/' .env",
+                "sed -i modifying dangerous file: .env",
+            ),
+        ]
+        for cmd, expected in rejected_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+        allowed_cases = [
+            "sed 's/a/b/' safe.txt && sed 's/c/d/g' other.txt",
+            "sed -n '1,5p' a.txt && sed 's/foo/bar/g' b.txt",
+            "cat a.txt | sed 's/a/b/' | sed -n '1p'",
+        ]
+        for cmd in allowed_cases:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                )
