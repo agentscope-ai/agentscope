@@ -75,11 +75,12 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # One tool response batch can span multiple messages.
+        pending_media: list[dict[str, Any]] = []
         for msg in msgs:
             content_blocks: list = []
             reasoning_content_blocks: list = []
             tool_calls = []
-            pending_media: list[dict[str, Any]] = []
 
             for block in self._merge_continued_text(msg).get_content_blocks():
                 if pending_media and not isinstance(block, ToolResultBlock):
@@ -229,8 +230,6 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                         type(block),
                     )
 
-            messages.extend(pending_media)
-
             content_msg = self._content_from_blocks(content_blocks)
 
             msg_zhipu: dict[str, Any] = {
@@ -251,6 +250,7 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
             ):
                 messages.append(msg_zhipu)
 
+        messages.extend(pending_media)
         return messages
 
 
