@@ -175,6 +175,19 @@ class _Storage:
         )
         return record.id
 
+    async def update_channel(
+        self,
+        record: ChannelRecord,
+        platform_bot_id: str,  # pylint: disable=unused-argument
+    ) -> bool:
+        """Update the stored channel if it still exists."""
+        if self.record is None or self.record.id != record.id:
+            return False
+        self.record = ChannelRecord.model_validate_json(
+            record.model_dump_json(),
+        )
+        return True
+
 
 def _record(bot_id: str = "bot-1", enabled: bool = True) -> ChannelRecord:
     """Build a minimal enabled channel record for the fake platform."""
@@ -712,8 +725,8 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
         self.write = self.enterContext(
             patch.object(
                 self.storage,
-                "upsert_channel",
-                wraps=self.storage.upsert_channel,
+                "update_channel",
+                wraps=self.storage.update_channel,
             ),
         )
         self.publish = self.enterContext(patch.object(bus, "publish"))

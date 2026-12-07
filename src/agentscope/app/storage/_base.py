@@ -381,6 +381,8 @@ class StorageBase(ABC):
         source_chat_id: str | None = None,
         source_chat_name: str | None = None,
         source_channel_id: str | None = None,
+        *,
+        create_if_missing: bool = True,
     ) -> SessionRecord:
         """Create or update a session for a (user, agent) pair.
 
@@ -403,9 +405,20 @@ class StorageBase(ABC):
                 the flat shape ``origin`` replaced. Passing any of them
                 still builds the matching origin, so callers written
                 against the old signature keep working.
+            create_if_missing (`bool`, optional): When ``False``, only update
+                an existing session identified by ``session_id`` and raise
+                ``KeyError`` if it does not exist (preventing an overlapping
+                update from recreating a deleted session). Defaults to
+                ``True``.
 
         Returns:
             `SessionRecord`: The created or updated record.
+
+        Raises:
+            `ValueError`: If ``create_if_missing`` is ``False`` and
+                ``session_id`` is not provided.
+            `KeyError`: If ``create_if_missing`` is ``False`` and the
+                session does not exist.
         """
 
     @abstractmethod
@@ -586,6 +599,33 @@ class StorageBase(ABC):
             `str`: The id of the stored record.
         """
 
+    async def update_schedule(
+        self,
+        user_id: str,
+        record: ScheduleRecord,
+    ) -> bool:
+        """Atomically update an existing schedule without recreating it.
+
+        Unlike :meth:`upsert_schedule`, this method never creates a missing
+        record and never re-adds index entries, so an update overlapping a
+        concurrent delete cannot resurrect the deleted schedule.
+
+        The default raises ``NotImplementedError`` so third-party backends
+        remain instantiable without silently providing a non-atomic
+        implementation.
+
+        Args:
+            user_id (`str`): The owner user id.
+            record (`ScheduleRecord`): The updated record to persist.
+
+        Returns:
+            `bool`: ``True`` if the schedule existed and was updated,
+            ``False`` if it no longer exists.
+        """
+        raise NotImplementedError(
+            "Conditional schedule update is not supported.",
+        )
+
     @abstractmethod
     async def get_schedule(
         self,
@@ -672,6 +712,29 @@ class StorageBase(ABC):
 
         Returns:
             `str`: The id of the stored record.
+        """
+        raise NotImplementedError(
+            "This storage backend has no channel support.",
+        )
+
+    async def update_channel(
+        self,
+        record: ChannelRecord,
+        platform_bot_id: str,
+    ) -> bool:
+        """Atomically update an existing channel without recreating it.
+
+        Unlike :meth:`upsert_channel`, this method never creates a missing
+        record and never re-adds index entries, so an update overlapping a
+        concurrent delete cannot resurrect the deleted channel.
+
+        Args:
+            record (`ChannelRecord`): The updated channel record to persist.
+            platform_bot_id (`str`): The platform-side bot identifier.
+
+        Returns:
+            `bool`: ``True`` if the channel existed and was updated,
+            ``False`` if it no longer exists.
         """
         raise NotImplementedError(
             "This storage backend has no channel support.",

@@ -897,12 +897,22 @@ class RedisStorage(StorageBase):
         source_chat_id: str | None = None,
         source_chat_name: str | None = None,
         source_channel_id: str | None = None,
+        *,
+        create_if_missing: bool = True,
     ) -> SessionRecord:
         """Create or update a session for a (user, agent) pair.
 
         When *session_id* is provided the existing session is updated.
         When *session_id* is ``None`` a new session is always created.
+        When *create_if_missing* is ``False``, only an existing session
+        is updated (using Redis ``SET ... XX``) and ``KeyError`` is raised
+        if the session no longer exists.
         """
+        if not create_if_missing and not session_id:
+            raise ValueError(
+                "session_id is required when create_if_missing is False.",
+            )
+
         if session_id:
             key = self._key(
                 self.key_config.session,
@@ -916,8 +926,20 @@ class RedisStorage(StorageBase):
                 if state is not None:
                     record.state = state
                 record.updated_at = datetime.now()
-                await self._set_with_ttl(key, record.model_dump_json())
+                if create_if_missing:
+                    await self._set_with_ttl(key, record.model_dump_json())
+                    return record
+                updated = await self._client.set(
+                    key,
+                    record.model_dump_json(),
+                    ex=self.key_ttl,
+                    xx=True,
+                )
+                if not updated:
+                    raise KeyError(f"Session {session_id!r} not found.")
                 return record
+            if not create_if_missing:
+                raise KeyError(f"Session {session_id!r} not found.")
 
         # Use the caller-provided ``session_id`` when given so a
         # "create-if-missing under this id" call (e.g. scheduler's
@@ -992,7 +1014,14 @@ class RedisStorage(StorageBase):
         record = SessionRecord.model_validate_json(raw)
         record.state = state
         record.updated_at = datetime.now()
-        await self._set_with_ttl(key, record.model_dump_json())
+        updated = await self._client.set(
+            key,
+            record.model_dump_json(),
+            ex=self.key_ttl,
+            xx=True,
+        )
+        if not updated:
+            raise KeyError(f"Session {session_id!r} not found.")
 
     async def list_sessions(
         self,
@@ -1230,6 +1259,26 @@ class RedisStorage(StorageBase):
         )
         return record.id
 
+    async def update_schedule(
+        self,
+        user_id: str,
+        record: ScheduleRecord,
+    ) -> bool:
+        """Atomically update an existing schedule without touching indexes."""
+        key = self._key(
+            self.key_config.schedule,
+            user_id=user_id,
+            schedule_id=record.id,
+        )
+        return bool(
+            await self._client.set(
+                key,
+                record.model_dump_json(),
+                ex=self.key_ttl,
+                xx=True,
+            ),
+        )
+
     async def get_schedule(
         self,
         user_id: str,
@@ -1358,6 +1407,29 @@ class RedisStorage(StorageBase):
         await self._client.sadd(self.key_config.channel_all_index, record.id)
         await self._set_with_ttl(botid_key, record.id)
         return record.id
+
+    async def update_channel(
+        self,
+        record: ChannelRecord,
+        platform_bot_id: str,
+    ) -> bool:
+        """Atomically update an existing channel without recreating indexes."""
+        key = self._key(self.key_config.channel, channel_id=record.id)
+        updated = bool(
+            await self._client.set(
+                key,
+                record.model_dump_json(),
+                ex=self.key_ttl,
+                xx=True,
+            ),
+        )
+        if updated and self.key_ttl is not None:
+            botid_key = self._key(
+                self.key_config.channel_botid_index,
+                platform_bot_id=platform_bot_id,
+            )
+            await self._client.expire(botid_key, self.key_ttl)
+        return updated
 
     async def get_channel(
         self,
