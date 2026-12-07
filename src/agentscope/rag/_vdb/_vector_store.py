@@ -275,22 +275,13 @@ class VectorStoreBase(ABC):
         metadata_filter: dict | None,
         chunk_count: int,
     ) -> int:
-        """Return the count to publish after a custom native upload."""
-        try:
-            summaries = await self.list_documents(
-                collection,
-                metadata_filter=metadata_filter,
-            )
-        except NotImplementedError:
-            return chunk_count
-        return next(
-            (
-                item.chunk_count
-                for item in summaries
-                if item.document_id == document_id
-            ),
-            0,
-        )
+        """Return the input chunk count for publication.
+
+        Stores that filter or add chunks can override this method to
+        report the count actually written for the document.
+        """
+        del collection, document_id, metadata_filter
+        return chunk_count
 
     async def prepare_for_replacement(self, collection: str) -> None:
         """Make earlier writes visible to deletion in this collection.

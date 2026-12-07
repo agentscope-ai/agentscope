@@ -348,7 +348,10 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
     async def test_upload_drives_document_to_ready(self) -> None:
         """Upload a small text file and observe the lifecycle."""
         headers = {"X-User-ID": "user-1"}
-        with TestClient(self._app) as client:
+        with (
+            patch.object(self._vector_store, "list_documents") as scan,
+            TestClient(self._app) as client,
+        ):
             files = {
                 "file": (
                     "hello.txt",
@@ -389,6 +392,7 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 await asyncio.sleep(poll)
                 elapsed += poll
             self.assertEqual(final_status, "ready", items)
+            scan.assert_not_awaited()
 
             # Listing shows the document with the same ``ready`` state.
             resp = client.get(
@@ -400,7 +404,7 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             self.assertEqual(len(documents), 1)
             self.assertEqual(documents[0]["id"], document_id)
             self.assertEqual(documents[0]["status"], "ready")
-            self.assertGreaterEqual(documents[0]["chunk_count"], 1)
+            self.assertEqual(documents[0]["chunk_count"], 1)
 
             retry = (
                 f"/knowledge_bases/{self._kb_id}/documents/{document_id}/retry"
