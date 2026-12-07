@@ -121,18 +121,6 @@ class FunctionTool(ToolBase):
         self._permission = permission
         self._cache_call_parameters()
 
-    def __setstate__(self, state: dict | tuple[dict, dict]) -> None:
-        """Restore saved tools, including subclasses with slots."""
-        attrs, slots = state if isinstance(state, tuple) else (state, {})
-        self.__dict__.update(attrs)
-        for name, value in slots.items():
-            setattr(self, name, value)
-        if not (
-            hasattr(self, "_positional_only_params")
-            and hasattr(self, "_accepts_extra_keywords")
-        ):
-            self._cache_call_parameters()
-
     def _cache_call_parameters(self) -> None:
         """Track how named tool inputs bind to the wrapped callable."""
         try:
@@ -179,6 +167,13 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.

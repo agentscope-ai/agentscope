@@ -1524,6 +1524,21 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
                     (ToolResultState.RUNNING, [expected]),
                 )
 
+    async def test_call_after_restoring_cyclic_partial(self) -> None:
+        """A partial's bound arguments are restored after its tool."""
+        func = partial(operator.add, "prefix:")
+        func.tool = FunctionTool(func, name="prefix")
+        state = vars(func.tool)
+        del state["_positional_only_params"]
+        del state["_accepts_extra_keywords"]
+
+        restored = pickle.loads(pickle.dumps(func))
+        result = await restored.tool.call(b="body")
+        self.assertEqual(
+            [block.text for block in result.content],
+            ["prefix:body"],
+        )
+
     async def test_positional_only_parameters(self) -> None:
         """Positional-only parameters are exposed by name in the schema, so
         their named arguments must be passed by position."""
