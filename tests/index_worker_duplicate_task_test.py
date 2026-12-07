@@ -78,7 +78,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             vector_store=self.vectors,
             collection="kb-1",
         )
-        manager = SimpleNamespace(
+        self.manager = SimpleNamespace(
             get_knowledge_base=AsyncMock(
                 return_value=SimpleNamespace(
                     id="kb-1",
@@ -90,7 +90,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
         self.worker = IndexWorker(
             storage=self.storage,
             blob_store=object(),
-            knowledge_base_manager=manager,
+            knowledge_base_manager=self.manager,
             parsers=[TextParser()],
             node_id="test-node",
         )
@@ -152,14 +152,18 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(self._snapshot(), before)
 
-    async def test_loader_failure_preserves_previous_chunks(self) -> None:
-        """A retry must resolve the model before clearing stored vectors."""
-        with patch.object(
-            KnowledgeBase,
-            "get_embedding_model",
-            side_effect=LookupError("missing credential"),
-        ):
-            await self.worker.process("owner", "kb-1", "doc-1")
+    async def test_dimension_mismatch_preserves_previous_chunks(self) -> None:
+        """A retry must validate the model before clearing stored vectors."""
+        self.manager.get_knowledge.return_value = KnowledgeBase(
+            "kb-1",
+            "Test knowledge base",
+            None,
+            self.vectors,
+            "kb-1",
+            model_loader=AsyncMock(return_value=self.embedding),
+            dimensions=2,
+        )
+        await self.worker.process("owner", "kb-1", "doc-1")
 
         self.assertEqual(self.storage.record.status, "error")
         self.vectors.delete.assert_not_awaited()

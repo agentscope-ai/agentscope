@@ -101,7 +101,8 @@ class KnowledgeBase:
                 indexing time and at retrieval time, otherwise vectors
                 will not be comparable. Pass ``None`` with a loader.
             model_loader (`Callable`, optional):
-                Async factory used on the first search or insertion.
+                Async factory used on the first search or insertion. Its
+                model must match the stored vector dimensions.
             dimensions (`int`, optional):
                 Stored vector size, required with a model loader.
             vector_store (`VectorStoreBase`):
@@ -182,7 +183,14 @@ class KnowledgeBase:
         if self._model_loader is not None:
             async with self._model_lock:
                 if self._model_loader is not None:
-                    self._embedding_model = await self._model_loader()
+                    model = await self._model_loader()
+                    if model.dimensions != self._stored_dimensions:
+                        raise ValueError(
+                            "Embedding model dimension mismatch: "
+                            f"expected {self._stored_dimensions}, "
+                            f"got {model.dimensions}.",
+                        )
+                    self._embedding_model = model
                     self._model_loader = None
         return self.embedding_model
 

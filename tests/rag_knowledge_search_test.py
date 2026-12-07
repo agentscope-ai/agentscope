@@ -95,6 +95,7 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
     async def test_lazy_model_shared_by_search_and_insert(self) -> None:
         """Document reads skip loading. Concurrent first users share it."""
         model = self.knowledge.embedding_model
+        model.dimensions = 1
         model.return_value = EmbeddingResponse(embeddings=[[1.0]])
         self.store.search.return_value = []
 
@@ -135,6 +136,34 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
         self.assertEqual(results, [[], "doc"])
         self.assertEqual(loader.await_count, 2)
         self.assertIs(kb.embedding_model, model)
+
+    async def test_dimension_mismatch_can_be_retried(self) -> None:
+        """Only cache a model that matches the collection dimensions."""
+        wrong = AsyncMock(spec=EmbeddingModelBase)
+        wrong.dimensions = 3
+        right = self.knowledge.embedding_model
+        right.dimensions = 2
+        right.return_value = EmbeddingResponse(embeddings=[[0.0, 1.0]])
+        self.store.search.return_value = []
+        loader = AsyncMock(side_effect=[wrong, right])
+        kb = KnowledgeBase(
+            "kb",
+            "test",
+            None,
+            self.store,
+            "docs",
+            model_loader=loader,
+            dimensions=2,
+        )
+
+        with self.assertRaisesRegex(ValueError, "expected 2, got 3"):
+            await kb.search(["query"])
+        self.assertEqual(self.store.mock_calls, [])
+        wrong.assert_not_awaited()
+
+        self.assertEqual(await kb.search(["retry"]), [])
+        self.assertIs(await kb.get_embedding_model(), right)
+        self.assertEqual(loader.await_count, 2)
 
     async def _start_blocked_search(
         self,
