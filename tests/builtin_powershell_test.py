@@ -363,26 +363,31 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
         self.assertEqual(output, "x" * 30000)
 
     async def test_success_includes_stderr(self) -> None:
-        """Preserve stderr even when the command exits successfully."""
+        """Keep native stderr and omit PowerShell progress records."""
         backend = AsyncMock()
-        backend.exec_shell.return_value = ExecResult(
-            0,
-            b"output",
-            b"warning",
-        )
         tool = PowerShell(backend=backend)
-
-        chunks = [
-            chunk
-            async for chunk in await tool(
-                command="native-command",
-            )
-        ]
-
-        self.assertEqual(
-            chunks[0].content[0].text,
-            "output\nwarning",
+        progress = (
+            b'#< CLIXML\r\n<Objs Version="1.1.0.1" '
+            b'xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            b'<Obj S="progress" RefId="0"><MS><PR N="Record">'
+            b"<AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>"
         )
+        for stderr, expected in (
+            (b"warning", "output\nwarning"),
+            (progress, "output"),
+            (b"warning\r\n" + progress, "output\nwarning\n"),
+        ):
+            with self.subTest(stderr=stderr):
+                backend.exec_shell.return_value = ExecResult(
+                    0,
+                    b"output",
+                    stderr,
+                )
+                result = await tool(command="native-command")
+                self.assertEqual(
+                    [(c.state, c.content[0].text) async for c in result],
+                    [("running", expected)],
+                )
 
     async def test_error_output_is_truncated(self) -> None:
         """Apply the output limit to failed commands as well."""

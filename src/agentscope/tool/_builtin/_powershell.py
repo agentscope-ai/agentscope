@@ -33,6 +33,7 @@ _SINGLE_QUOTES = str.maketrans(
     {quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"},
 )
 _POWERSHELL_WRAPPER = """\
+$ProgressPreference = 'SilentlyContinue'
 $command = '__COMMAND__'
 $runspace = [RunspaceFactory]::CreateRunspace($Host)
 $runspace.ApartmentState = $Host.Runspace.ApartmentState
@@ -41,7 +42,7 @@ $session = $runspace.SessionStateProxy
 $session.PSVariable.Set((Get-Variable PROFILE))
 $utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $session.SetVariable('OutputEncoding', $utf8)
-$session.SetVariable('ProgressPreference', 'SilentlyContinue')
+$session.SetVariable('ProgressPreference', $ProgressPreference)
 # History preserves $? after Invoke().
 $pipeline = $runspace.CreatePipeline($command, $true)
 $pipeline.Commands[0].MergeMyResults('Error', 'Output')
@@ -140,7 +141,7 @@ def _decode_clixml(data: bytes) -> str:
         parts.append(_ANSI_ESCAPE.sub("", value))
         if stream != "error" and not value.endswith(("\n", "\r")):
             parts.append("\n")
-    if not parts:
+    if len(root) == 0:
         return text
     return text[: header.start()] + text[header.end() : start] + "".join(parts)
 
