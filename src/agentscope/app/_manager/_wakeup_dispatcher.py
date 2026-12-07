@@ -288,6 +288,12 @@ class WakeupDispatcher:
                 logger.exception(
                     "WakeupDispatcher loop crashed; resubscribing.",
                 )
+                if not self._serving:
+                    # Startup has not observed a live subscription yet, so
+                    # there is nothing to resubscribe on behalf of: let the
+                    # subscription's own error abort startup instead of
+                    # replacing it with a generic RuntimeError.
+                    raise
             else:
                 logger.warning(
                     "WakeupDispatcher subscription ended; resubscribing.",
