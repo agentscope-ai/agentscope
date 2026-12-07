@@ -38,7 +38,7 @@ $session = $runspace.SessionStateProxy
 $utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $session.SetVariable('OutputEncoding', $utf8)
 $session.SetVariable('ProgressPreference', 'SilentlyContinue')
-# History-enabled pipelines retain the last command's $? in their runspace.
+# Enable history to retain the command's $?.
 $pipeline = $runspace.CreatePipeline($command, $true)
 $pipeline.Commands[0].MergeMyResults('Error', 'Output')
 $pipeline.Commands.Add('Out-Default')
@@ -51,7 +51,7 @@ try {
     throw $_.Exception.InnerException
 }
 if (-not $session.GetVariable('?')) {
-    # Set the host's $? without overriding an explicit exit code.
+    # Preserve explicit exit codes.
     Write-Error 'Command failed' -ErrorAction Ignore
 }
 """
