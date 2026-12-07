@@ -592,10 +592,10 @@ class PowerShellWindowsIntegrationTest(IsolatedAsyncioTestCase):
     "PowerShell is required",
 )
 class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
-    """Check exit status across installed shells."""
+    """Exercise installed shells."""
 
     async def test_failed_last_statement_is_an_error(self) -> None:
-        """Match PowerShell's ``-Command`` status."""
+        """Match native ``-Command`` semantics."""
         native_failure = f'& "{sys.executable}" -c "import sys; sys.exit(3)"'
         cases = [
             (native_failure, "error"),

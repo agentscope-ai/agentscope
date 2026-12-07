@@ -38,7 +38,7 @@ $session = $runspace.SessionStateProxy
 $utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $session.SetVariable('OutputEncoding', $utf8)
 $session.SetVariable('ProgressPreference', 'SilentlyContinue')
-# Enable history to retain the command's $?.
+# History preserves $? after Invoke().
 $pipeline = $runspace.CreatePipeline($command, $true)
 $pipeline.Commands[0].MergeMyResults('Error', 'Output')
 $pipeline.Commands.Add('Out-Default')
@@ -51,7 +51,6 @@ try {
     throw $_.Exception.InnerException
 }
 if (-not $session.GetVariable('?')) {
-    # Preserve explicit exit codes.
     Write-Error 'Command failed' -ErrorAction Ignore
 }
 """
