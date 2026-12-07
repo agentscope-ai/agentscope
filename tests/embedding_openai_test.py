@@ -431,3 +431,73 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                         self.assertEqual(result.source, source)
 
         self.assertEqual(len(requests), 2)
+
+    @patch("openai.AsyncClient")
+    async def test_base64_embedding_decoded(
+        self,
+        mock_client_cls: Any,
+    ) -> None:
+        """``encoding_format="base64"`` responses are decoded to floats."""
+        import base64
+
+        import numpy as np
+
+        vector = [0.5, -0.25]
+        encoded = base64.b64encode(
+            np.array(vector, dtype="<f4").tobytes(),
+        ).decode("ascii")
+        mock_client = mock_client_cls.return_value
+        mock_client.embeddings.create = AsyncMock(
+            return_value=_make_response([encoded], 1),
+        )
+        model = OpenAIEmbeddingModel(
+            credential=OpenAICredential(api_key="k"),
+            model="text-embedding-3-small",
+            dimensions=2,
+        )
+
+        result = await model(["hello"], encoding_format="base64")
+
+        mock_client.embeddings.create.assert_awaited_once_with(
+            input=["hello"],
+            model="text-embedding-3-small",
+            encoding_format="base64",
+            dimensions=2,
+        )
+        self.assertEqual(result.embeddings, [vector])
+
+    @patch("openai.AsyncClient")
+    async def test_base64_embedding_cached_as_floats(
+        self,
+        mock_client_cls: Any,
+    ) -> None:
+        """Base64 embeddings are decoded before reaching the cache."""
+        import base64
+
+        import numpy as np
+
+        vector = [0.5, -0.25]
+        encoded = base64.b64encode(
+            np.array(vector, dtype="<f4").tobytes(),
+        ).decode("ascii")
+        mock_client = mock_client_cls.return_value
+        mock_client.embeddings.create = AsyncMock(
+            return_value=_make_response([encoded], 1),
+        )
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            model = OpenAIEmbeddingModel(
+                credential=OpenAICredential(api_key="k"),
+                model="text-embedding-3-small",
+                dimensions=2,
+                embedding_cache=cache,
+            )
+
+            first = await model(["hello"], encoding_format="base64")
+            second = await model(["hello"], encoding_format="base64")
+
+        self.assertEqual(first.embeddings, [vector])
+        self.assertEqual(first.source, "api")
+        self.assertEqual(second.embeddings, [vector])
+        self.assertEqual(second.source, "cache")
+        self.assertEqual(mock_client.embeddings.create.await_count, 1)

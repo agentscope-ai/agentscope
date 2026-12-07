@@ -13,6 +13,24 @@ from ...credential import CredentialBase
 from ...message import TextBlock
 
 
+def _decode_base64_embedding(value: Any) -> Any:
+    """Decode a base64-encoded embedding back to a float vector.
+
+    With ``encoding_format="base64"``, OpenAI-compatible endpoints return
+    each embedding as a base64-encoded little-endian float32 blob instead
+    of a ``list[float]``.  Decode such values so the embedding model always
+    yields numeric vectors; already-numeric values are returned unchanged.
+    """
+    if isinstance(value, (str, bytes)):
+        import base64
+
+        import numpy as np
+
+        raw = value.encode("ascii") if isinstance(value, str) else value
+        return np.frombuffer(base64.b64decode(raw), dtype="<f4").tolist()
+    return value
+
+
 class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
     """OpenAI text embedding model.
 
@@ -159,16 +177,20 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         time = (datetime.now() - start_time).total_seconds()
 
         embeddings: list[Any] = [None] * len(inputs)
+        encoding_format = api_kwargs.get("encoding_format", "float")
         for pos, item in enumerate(response.data):
             index = getattr(item, "index", pos)
             if not isinstance(index, int):
                 index = pos
             if 0 <= index < len(inputs):
-                embeddings[index] = item.embedding or getattr(
+                value = item.embedding or getattr(
                     item,
                     "dense_embedding",
                     None,
                 )
+                if encoding_format == "base64":
+                    value = _decode_base64_embedding(value)
+                embeddings[index] = value
 
         if self.embedding_cache:
             await self.embedding_cache.store(
