@@ -1489,6 +1489,9 @@ class RedisStorage(StorageBase):
         key = self._message_key(user_id, session_id)
         index_key = self._message_index_key(user_id, session_id)
         payload = msg.model_dump_json()
+        index = None
+        if await self._client.sismember(index_key, msg.id):
+            index = await self._find_message_index(key, msg.id)
         deadline = monotonic() + 1.0
         backoff = 0.01
 
@@ -1505,8 +1508,18 @@ class RedisStorage(StorageBase):
                         Msg.model_validate_json(raw).id for raw in raw_messages
                     }
                     message_exists = msg.id in backfill_ids
-                index = None
-                if message_exists:
+                if not message_exists:
+                    index = None
+                elif index is not None:
+                    # Appends and replacements preserve positions. A delete
+                    # can shift them, so verify the hint under WATCH.
+                    entry = await pipe.lrange(key, index, index)
+                    if (
+                        not entry
+                        or Msg.model_validate_json(entry[0]).id != msg.id
+                    ):
+                        index = None
+                if message_exists and index is None:
                     index = await self._find_message_index(
                         key,
                         msg.id,

@@ -2352,6 +2352,11 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
 
             with (
                 patch.object(Pipeline, "watch", watch_together),
+                patch.object(
+                    storage,
+                    "_find_message_index",
+                    wraps=storage._find_message_index,
+                ) as scan,
                 patch(
                     "agentscope.app.storage._redis_storage.uniform",
                     return_value=0,
@@ -2366,6 +2371,10 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
                     )
 
             rows, more = await storage.list_messages("u1", "s1")
+            self.assertCountEqual(
+                [call.args[1] for call in scan.await_args_list],
+                [m.id for m in messages] if content == "updated" else [],
+            )
             self.assertEqual(sorted(rows, key=lambda m: m.id), messages)
             self.assertFalse(more)
             self.assertEqual(
