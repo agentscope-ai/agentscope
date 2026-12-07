@@ -28,6 +28,34 @@ from ...permission import (
 
 _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
 
+_POWERSHELL_WRAPPER = """\
+$command = [Text.Encoding]::Unicode.GetString(
+    [Convert]::FromBase64String('__COMMAND_BASE64__'))
+$runspace = [RunspaceFactory]::CreateRunspace($Host)
+$runspace.ApartmentState = $Host.Runspace.ApartmentState
+$runspace.Open()
+$session = $runspace.SessionStateProxy
+$utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$session.SetVariable('OutputEncoding', $utf8)
+$session.SetVariable('ProgressPreference', 'SilentlyContinue')
+# History-enabled pipelines retain the last command's $? in their runspace.
+$pipeline = $runspace.CreatePipeline($command, $true)
+$pipeline.Commands[0].MergeMyResults('Error', 'Output')
+$pipeline.Commands.Add('Out-Default')
+try {
+    $null = $pipeline.Invoke()
+} catch [System.Management.Automation.ParseException] {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+} catch {
+    throw $_.Exception.InnerException
+}
+if (-not $session.GetVariable('?')) {
+    # Set the host's $? without overriding an explicit exit code.
+    Write-Error 'Command failed' -ErrorAction Ignore
+}
+"""
+
 # PowerShell serializes its own error stream as CLIXML when the host runs a
 # command through ``-EncodedCommand``; native commands keep plain stderr.
 _CLIXML_HEADER = re.compile(r"^#< CLIXML\r?\n", re.MULTILINE)
@@ -305,27 +333,9 @@ are easier for the user to review and authorize:
         encoded_user_command = base64.b64encode(
             command.encode("utf-16-le"),
         ).decode("ascii")
-        # ``$?`` is always true once ``&`` returns, so the exit status
-        # would no longer say whether the command's last statement
-        # failed. Check it inside the block, as ``-Command`` would. A
-        # script with named begin/process/end blocks takes no trailing
-        # statement and runs as written.
-        powershell_script = (
-            "$ProgressPreference = "
-            "[System.Management.Automation.ActionPreference]::"
-            "SilentlyContinue\n"
-            "$OutputEncoding = [Console]::OutputEncoding = "
-            "[System.Text.UTF8Encoding]::new($false)\n"
-            "$AgentScopeCommand = [System.Text.Encoding]::Unicode.GetString("
-            "[System.Convert]::FromBase64String("
-            f"'{encoded_user_command}'))\n"
-            "$AgentScopeBlock = [ScriptBlock]::Create($AgentScopeCommand)\n"
-            "if ($AgentScopeBlock.Ast.EndBlock.Unnamed) {\n"
-            "    $AgentScopeBlock = [ScriptBlock]::Create(\n"
-            "        $AgentScopeCommand + \"`n\" + 'if (-not $?) { exit 1 }'\n"
-            "    )\n"
-            "}\n"
-            "& $AgentScopeBlock"
+        powershell_script = _POWERSHELL_WRAPPER.replace(
+            "__COMMAND_BASE64__",
+            encoded_user_command,
         )
         encoded_command = base64.b64encode(
             powershell_script.encode("utf-16-le"),

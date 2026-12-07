@@ -95,7 +95,6 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
             f"FromBase64String('{encoded_user_command}')",
             decoded_command,
         )
-        self.assertIn("[ScriptBlock]::Create", decoded_command)
         self.assertEqual(
             backend.exec_shell.await_args_list[1].kwargs,
             {"cwd": "workspace", "timeout": 120.0},
@@ -602,6 +601,12 @@ class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
             (native_failure, "error"),
             ("Get-Item ./agentscope-missing-path", "error"),
             (f"param()\n{native_failure}", "error"),
+            (f"return {native_failure}", "error"),
+            ("return Get-Item ./agentscope-missing-path", "error"),
+            (f"end {{ {native_failure} }}", "error"),
+            (f"{native_failure}\nexit 0", "running"),
+            ("exit 3", "error"),
+            ("return 'done'", "running"),
             (f"{native_failure}\nWrite-Output done", "running"),
             ("end { Write-Output done }", "running"),
         ]
@@ -614,15 +619,20 @@ class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
         for shell in shells:
             tool = PowerShell()
             tool._executable = shell
-            states = []
-            for command, _ in cases:
-                chunks = [chunk async for chunk in await tool(command=command)]
-                states.append((command, [chunk.state for chunk in chunks]))
+            for command, state in cases:
+                with self.subTest(shell=shell, command=command):
+                    result = await tool(command=command)
+                    self.assertEqual(
+                        [chunk.state async for chunk in result],
+                        [state],
+                    )
 
-            self.assertEqual(
-                (shell, states),
-                (shell, [(command, [state]) for command, state in cases]),
-            )
+            chunks = [chunk async for chunk in await tool(command="if (")]
+            self.assertEqual([chunk.state for chunk in chunks], ["error"])
+            diagnostic = chunks[0].content[0].text
+            self.assertIn("if (", diagnostic.split("\nStderr:\n", 1)[1])
+            self.assertNotIn("& $AgentScopeBlock", diagnostic)
+            self.assertNotIn("$pipeline", diagnostic)
 
 
 class PowerShellExecutableResolutionTest(IsolatedAsyncioTestCase):
