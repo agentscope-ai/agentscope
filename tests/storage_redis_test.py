@@ -2357,6 +2357,11 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
                     "_find_message_index",
                     wraps=storage._find_message_index,
                 ) as scan,
+                # Exercise every conflict wave within the retry window.
+                patch(
+                    "agentscope.app.storage._redis_storage.monotonic",
+                    return_value=0.0,
+                ),
                 patch(
                     "agentscope.app.storage._redis_storage.uniform",
                     return_value=0,
