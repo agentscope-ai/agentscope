@@ -2412,6 +2412,61 @@ class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
             {"m-1"},
         )
 
+    async def test_resume_after_concurrent_legacy_backfill(self) -> None:
+        """A competing backfill can finish after the initial retry window."""
+        for session in ("append", "replace"):
+            with self.subTest(session=session):
+                await self._check_concurrent_legacy_backfill(session)
+
+    async def _check_concurrent_legacy_backfill(self, session: str) -> None:
+        """Commit a competing write just before the legacy transaction."""
+        storage = self.storage
+        legacy = UserMsg(name="alice", content="old")
+        winner = UserMsg(name="alice", content="other write")
+        execute = Pipeline.execute
+        key = storage._message_key("u1", session)
+        await storage._client.rpush(key, legacy.model_dump_json())
+        msg = UserMsg(
+            name="alice",
+            content="new",
+            id=legacy.id if session == "replace" else "new-id",
+        )
+        with patch(
+            "agentscope.app.storage._redis_storage.monotonic",
+            return_value=0.0,
+        ) as clock:
+
+            async def finish_backfill(pipe: Pipeline) -> list:
+                if clock.return_value == 0.0:
+                    clock.return_value = 2.0
+                    await storage.upsert_message("u1", session, winner)
+                return await execute(pipe)
+
+            with (
+                patch.object(Pipeline, "execute", finish_backfill),
+                patch.object(
+                    storage,
+                    "_find_message_index",
+                    wraps=storage._find_message_index,
+                ) as scan,
+            ):
+                await storage.upsert_message("u1", session, msg)
+                scan.assert_not_awaited()
+
+        expected = (
+            [msg, winner] if session == "replace" else [legacy, winner, msg]
+        )
+        self.assertEqual(
+            await storage.list_messages("u1", session),
+            (expected, False),
+        )
+        self.assertEqual(
+            await storage._client.smembers(
+                storage._message_index_key("u1", session),
+            ),
+            {m.id for m in expected},
+        )
+
     async def test_update_rechecks_position_after_delete(self) -> None:
         """Deleting a preceding entry cannot redirect an in-place update."""
         first, target, last = [

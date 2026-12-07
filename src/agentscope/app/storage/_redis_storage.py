@@ -1484,6 +1484,7 @@ class RedisStorage(StorageBase):
         so two concurrent writers persisting the *same* message id
         cannot both take the insert path and store it twice. Conflicts use
         jittered backoff with a one-second window for starting retries.
+        The window restarts once if another writer builds a missing index.
         Connection failures propagate because the write may have committed.
         """
         key = self._message_key(user_id, session_id)
@@ -1494,6 +1495,7 @@ class RedisStorage(StorageBase):
             index = await self._find_message_index(key, msg.id)
         deadline = monotonic() + 1.0
         backoff = 0.01
+        resumed_after_backfill = False
 
         async with self._client.pipeline(transaction=True) as pipe:
             while True:
@@ -1502,13 +1504,15 @@ class RedisStorage(StorageBase):
                 message_exists = await pipe.sismember(index_key, msg.id)
                 backfill_ids: set[str] = set()
                 if not index_exists:
-                    # Legacy list without an id index: rebuild it.
+                    # Locate the last matching entry while rebuilding the set.
+                    index = None
                     raw_messages = await pipe.lrange(key, 0, -1)
-                    backfill_ids = {
-                        Msg.model_validate_json(raw).id for raw in raw_messages
-                    }
-                    message_exists = msg.id in backfill_ids
-                if not message_exists:
+                    for pos, raw in enumerate(raw_messages):
+                        stored_id = Msg.model_validate_json(raw).id
+                        backfill_ids.add(stored_id)
+                        if stored_id == msg.id:
+                            index = pos
+                elif not message_exists:
                     index = None
                 elif index is not None:
                     # Appends and replacements preserve positions. A delete
@@ -1519,7 +1523,7 @@ class RedisStorage(StorageBase):
                         or Msg.model_validate_json(entry[0]).id != msg.id
                     ):
                         index = None
-                if message_exists and index is None:
+                if index_exists and message_exists and index is None:
                     index = await self._find_message_index(
                         key,
                         msg.id,
@@ -1547,6 +1551,17 @@ class RedisStorage(StorageBase):
                         and not exc.__suppress_context__
                     ):
                         raise
+                    # Another writer may have completed the migration while
+                    # we scanned. Give the indexed write its usual window.
+                    if (
+                        backfill_ids
+                        and not resumed_after_backfill
+                        and await self._client.exists(index_key)
+                    ):
+                        resumed_after_backfill = True
+                        deadline = monotonic() + 1.0
+                        backoff = 0.01
+                        continue
                     delay = uniform(0, backoff)
                     if monotonic() + delay >= deadline:
                         raise
