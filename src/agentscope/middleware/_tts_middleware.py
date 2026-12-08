@@ -30,6 +30,7 @@ class _SpeechQueue:
     def __init__(self) -> None:
         self.fragments: dict[str, list[str]] = {}
         self.ended: set[str] = set()
+        self.started: set[str] = set()
 
     def operations(
         self,
@@ -45,14 +46,27 @@ class _SpeechQueue:
 
         while (first := next(iter(self.fragments), None)) is not None:
             parts = self.fragments[first]
-            if realtime and parts:
-                text = "".join(parts)
-                parts.clear()
-                yield text, True
-            if first not in self.ended:
-                break
-            self.ended.remove(first)
-            yield "".join(self.fragments.pop(first)), False
+            if realtime:
+                if parts and (
+                    first in self.started
+                    or any(part.strip() for part in parts)
+                ):
+                    text = "".join(parts)
+                    parts.clear()
+                    self.started.add(first)
+                    yield text, True
+                if first not in self.ended:
+                    break
+                self.ended.remove(first)
+                self.fragments.pop(first)
+                if first in self.started:
+                    self.started.remove(first)
+                    yield "", False
+            else:
+                if first not in self.ended:
+                    break
+                self.ended.remove(first)
+                yield "".join(self.fragments.pop(first)), False
 
 
 class TTSMiddleware(MiddlewareBase):
