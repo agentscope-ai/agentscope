@@ -958,13 +958,12 @@ class RAGMiddleware(MiddlewareBase):
             # embedding API only does one vector per block for now.
             blocks: list[TextBlock | DataBlock] = []
             for msg in deepcopy(msgs):
-                # Blank text is not a query.  Dropping it — instead of
-                # labelling it — keeps an image-only message a pure
-                # multimodal query rather than a "{name}:" text search.
+                # Handoffs can include blocks that embedding models reject.
                 content = [
                     b
                     for b in msg.content
-                    if not isinstance(b, TextBlock) or b.text.strip()
+                    if (isinstance(b, TextBlock) and b.text.strip())
+                    or isinstance(b, DataBlock)
                 ]
                 first_text = next(
                     (b for b in content if isinstance(b, TextBlock)),
