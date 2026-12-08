@@ -186,10 +186,10 @@ class GeminiMultimodalParametersTest(IsolatedAsyncioTestCase):
             audio_track_extraction=False,
         )
         before = parameters.model_dump()
-        with TemporaryDirectory() as cache_dir, patch.dict(
-            os.environ,
+        with TemporaryDirectory() as cache_dir, patch.object(
+            os,
+            "environ",
             {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
-            clear=True,
         ):
             model = GeminiEmbeddingModel(
                 credential=GeminiCredential(api_key="test"),
