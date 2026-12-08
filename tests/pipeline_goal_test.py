@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -18,6 +19,7 @@ from agentscope.event import (
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
+    UserInterruptEvent,
 )
 from agentscope.message import (
     Base64Source,
@@ -169,6 +171,54 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
     async def _run(self, pipe: GoalPipeline, inputs: Any) -> list:
         """Drain one pipeline run into what it yielded."""
         return [chunk async for chunk in pipe.reply_stream(inputs)]
+
+    async def test_close_awaits_active_participant_cleanup(self) -> None:
+        """Explicit close drains executor, verifier, and interrupt streams."""
+        for path in ("executor", "verifier", "interrupt"):
+            with self.subTest(path=path):
+                executor = StubAgent("executor", [[_report()]])
+                verifier = StubAgent("verifier", [[_verdict("pass")]])
+                participant = verifier if path == "verifier" else executor
+                inputs = (
+                    UserInterruptEvent(reply_id=participant.state.reply_id)
+                    if path == "interrupt"
+                    else self.query
+                )
+                cleanup_finished = asyncio.Event()
+                marker = ReplyStartEvent(
+                    session_id="session",
+                    reply_id=participant.state.reply_id,
+                    name=participant.name,
+                )
+
+                async def _participant_stream(
+                    event: ReplyStartEvent = marker,
+                    finished: asyncio.Event = cleanup_finished,
+                ) -> AsyncGenerator[ReplyStartEvent, None]:
+                    try:
+                        yield event
+                    finally:
+                        await asyncio.sleep(0)
+                        finished.set()
+
+                inner = _participant_stream()
+                outer = GoalPipeline(executor, verifier).reply_stream(inputs)
+                try:
+                    with patch.object(
+                        participant,
+                        "reply_stream",
+                        return_value=inner,
+                    ):
+                        async for event in outer:
+                            if event is marker:
+                                break
+                        else:
+                            self.fail("Participant event was not forwarded")
+                        await outer.aclose()
+                        self.assertTrue(cleanup_finished.is_set())
+                finally:
+                    await outer.aclose()
+                    await inner.aclose()
 
     async def test_passes_on_first_round(self) -> None:
         """A passing verdict ends the run, and the verifier is told both
