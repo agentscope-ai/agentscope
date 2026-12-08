@@ -242,6 +242,23 @@ class ListSessionsResponse(BaseModel):
     total: int = Field(description="Total number of sessions.")
 
 
+class MessageSearchMatch(BaseModel):
+    """A literal match and its surrounding text in a saved message."""
+
+    message_id: str
+    prefix: str
+    match: str
+    suffix: str
+
+
+class SessionSearchResult(BaseModel):
+    """One matching session and its newest body match, when present."""
+
+    session_id: str
+    name: str
+    message: MessageSearchMatch | None
+
+
 class ListMessagesResponse(BaseModel):
     """Response body for listing messages in a session."""
 

@@ -119,6 +119,8 @@ from ._session import (
     UpdateSessionRequest,
     ListSessionsResponse,
     ListMessagesResponse,
+    MessageSearchMatch,
+    SessionSearchResult,
     SessionStatus,
     SessionStatusResponse,
     SessionView,
@@ -257,6 +259,8 @@ __all__ = [
     "SessionStatus",
     "SessionStatusResponse",
     "SessionView",
+    "MessageSearchMatch",
+    "SessionSearchResult",
     "TeamDetailResponse",
     "TeamMemberView",
     # Voice Profile

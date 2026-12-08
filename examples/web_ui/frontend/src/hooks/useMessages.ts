@@ -165,6 +165,7 @@ export function useMessages(
 	sessionId: string | null,
 	options?: {
 		sessionName?: string | null;
+		onSendAccepted?: () => void;
 		/** Route playback, including deferred ownership or a pending block end. */
 		onVoiceEvent?: (event: AgentEvent) => VoicePlayback;
 		onStreamClosed?: () => void;
@@ -201,6 +202,7 @@ export function useMessages(
 ) {
 	const { t } = useTranslation();
 	const sessionName = options?.sessionName || sessionId;
+	const onSendAccepted = options?.onSendAccepted;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const pendingChatPosts = useRef(
@@ -229,6 +231,7 @@ export function useMessages(
 	// is still `false` for one frame — long enough to paint the empty
 	// state over a session that does have messages.
 	const [loadedKey, setLoadedKey] = useState<string | null>(null);
+	const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
 	const [phase, setPhase] = useState<ReplyPhase>('idle');
 	const [streamConnected, setStreamConnected] = useState(false);
 	const [startingInputId, setStartingInputId] = useState<string | null>(null);
@@ -575,6 +578,7 @@ export function useMessages(
 	// ── Lifecycle: fetch history + open SSE stream ──────────────────
 	useEffect(() => {
 		setLoadedKey(null);
+		setHasEarlierMessages(false);
 		setStreamConnected(false);
 		setStartingInputId(null);
 		msgsRef.current = [];
@@ -597,6 +601,7 @@ export function useMessages(
 		let retryDelay = 1000;
 		let oldestVisible: string | null | undefined;
 		let savedHistory: Msg[] = [];
+		let savedHasEarlier = false;
 		let savedCursor: string | null = null;
 		let waitingForCheckpoint: string | null | undefined;
 
@@ -630,6 +635,7 @@ export function useMessages(
 					const { is_running } = latest;
 					const pages = [latest.messages];
 					let page = latest;
+					let hasEarlier = latest.has_more;
 					while (
 						oldestVisible !== undefined &&
 						page.has_more &&
@@ -647,6 +653,7 @@ export function useMessages(
 								const visible = new Set(msgsRef.current);
 								if (prefix.every((msg) => visible.has(msg))) {
 									pages.push(prefix);
+									hasEarlier = savedHasEarlier;
 									break;
 								}
 							}
@@ -662,6 +669,7 @@ export function useMessages(
 						);
 						if (controller.signal.aborted) return;
 						const floor = page.messages.findIndex((msg) => msg.id === oldestVisible);
+						hasEarlier = page.has_more || floor > 0;
 						pages.push(floor < 0 ? page.messages : page.messages.slice(floor));
 					}
 					const messages = pages.reverse().flat();
@@ -680,6 +688,8 @@ export function useMessages(
 					waitingForCheckpoint = undefined;
 					restoreHistory = () => {
 						savedHistory = messages;
+						savedHasEarlier = hasEarlier;
+						setHasEarlierMessages(hasEarlier);
 						savedCursor = eventCursor;
 						const tail = messages.at(-1);
 						if (reconnecting) {
@@ -907,6 +917,7 @@ export function useMessages(
 					return;
 				if (queueId) confirmQueue(queueId);
 				observer?.accepted(queueId);
+				if (activeSessionRef.current === session) onSendAccepted?.();
 			} catch (e) {
 				if (activeSessionRef.current !== session) {
 					if (!observer) {
@@ -952,6 +963,7 @@ export function useMessages(
 			addOptimistic,
 			acceptOptimistic,
 			rollbackOptimistic,
+			onSendAccepted,
 			sessionName,
 			t,
 		],
@@ -1271,6 +1283,7 @@ export function useMessages(
 
 	return {
 		msgs: ownsConversation ? msgs : [],
+		hasEarlierMessages: ownsConversation && hasEarlierMessages,
 		loading,
 		streamConnected: ownsConversation && streamConnected,
 		queuedItems: ownsConversation ? queuedItems : [],
