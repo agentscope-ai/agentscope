@@ -478,16 +478,31 @@ class Msg(BaseModel):
                 elif event.type == EventType.TOOL_RESULT_TEXT_DELTA:
                     assert isinstance(block, ToolResultBlock)
                     if isinstance(block.output, str):
-                        block.output = [TextBlock(text=block.output)]
+                        block.output = [
+                            TextBlock(
+                                text=block.output,
+                                created_at=block.created_at,
+                            ),
+                        ]
                     # Append the text
                     if not block.output or block.output[-1].type != "text":
-                        block.output.append(TextBlock(text=event.delta))
+                        block.output.append(
+                            TextBlock(
+                                text=event.delta,
+                                created_at=event.created_at,
+                            ),
+                        )
                     else:
                         block.output[-1].text += event.delta
                 elif event.type == EventType.TOOL_RESULT_DATA_DELTA:
                     assert isinstance(block, ToolResultBlock)
                     if isinstance(block.output, str):
-                        block.output = [TextBlock(text=block.output)]
+                        block.output = [
+                            TextBlock(
+                                text=block.output,
+                                created_at=block.created_at,
+                            ),
+                        ]
                     src = (
                         Base64Source(
                             data=event.data,
@@ -531,6 +546,7 @@ class Msg(BaseModel):
                                 id=event.block_id,
                                 source=src,
                                 name=event.name,
+                                created_at=event.created_at,
                             ),
                         )
                 else:

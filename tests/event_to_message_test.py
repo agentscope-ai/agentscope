@@ -1436,3 +1436,221 @@ class BlockReplayTimestampTest(TestCase):
                     block = msg.content[0]
                     self.assertEqual(block.type, block_type)
                     self.assertDictEqual(block.model_dump(), expected)
+
+    def test_replay_preserves_tool_result_output_block_timestamps(
+        self,
+    ) -> None:
+        """Tool result text and data blocks keep their delta timestamps."""
+        events: list[Any] = [
+            ToolResultStartEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                tool_call_name="inspect",
+                created_at="2026-01-01T00:00:00+00:00",
+            ),
+            ToolResultTextDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                delta="Found:",
+                created_at="2026-01-01T00:00:01+00:00",
+            ),
+            ToolResultTextDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                delta=" 2 items",
+                created_at="2026-01-01T00:00:02+00:00",
+            ),
+            ToolResultDataDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                block_id="audio-1",
+                media_type="audio/wav",
+                data=base64.b64encode(b"hello").decode("ascii"),
+                created_at="2026-01-01T00:00:03+00:00",
+            ),
+            ToolResultDataDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                block_id="audio-1",
+                media_type="audio/wav",
+                data=base64.b64encode(b"world").decode("ascii"),
+                created_at="2026-01-01T00:00:04+00:00",
+            ),
+            ToolResultDataDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                block_id="img-1",
+                media_type="image/png",
+                url="https://example.com/a.png",
+                name="a.png",
+                created_at="2026-01-01T00:00:05+00:00",
+            ),
+            ToolResultTextDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                delta="Done.",
+                created_at="2026-01-01T00:00:06+00:00",
+            ),
+            ToolResultEndEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                state=ToolResultState.SUCCESS,
+                created_at="2026-01-01T00:00:07+00:00",
+            ),
+        ]
+        playback_time = "2026-01-02T00:00:00+00:00"
+
+        with patch(
+            "agentscope._utils._common._timestamp_factory",
+            return_value=playback_time,
+        ):
+            msg = AssistantMsg(name="assistant", content=[], id="reply")
+            for event in events:
+                msg.append_event(event)
+
+        self.assertDictEqual(
+            msg.content[0].model_dump(),
+            {
+                "type": "tool_result",
+                "id": "tc-1",
+                "name": "inspect",
+                "output": [
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "Found: 2 items",
+                        "created_at": "2026-01-01T00:00:01+00:00",
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "data",
+                        "id": "audio-1",
+                        "source": {
+                            "type": "base64",
+                            "data": "aGVsbG93b3JsZA==",
+                            "media_type": "audio/wav",
+                        },
+                        "name": None,
+                        "created_at": "2026-01-01T00:00:03+00:00",
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "data",
+                        "id": "img-1",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/a.png",
+                            "media_type": "image/png",
+                        },
+                        "name": "a.png",
+                        "created_at": "2026-01-01T00:00:05+00:00",
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "Done.",
+                        "created_at": "2026-01-01T00:00:06+00:00",
+                        "finished_at": None,
+                    },
+                ],
+                "state": "success",
+                "metadata": {},
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:00:07+00:00",
+            },
+        )
+
+    def test_replay_preserves_string_tool_result_timestamp_on_delta(
+        self,
+    ) -> None:
+        """Promoting a string tool output to blocks keeps its timestamp."""
+        delta_time = "2026-01-01T00:00:01+00:00"
+        playback_time = "2026-01-02T00:00:00+00:00"
+        cases: list[tuple[str, Any, list[dict]]] = [
+            (
+                "text_delta",
+                ToolResultTextDeltaEvent(
+                    reply_id="reply",
+                    tool_call_id="tc-1",
+                    delta=" more",
+                    created_at=delta_time,
+                ),
+                [
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "initial more",
+                        "created_at": self._START,
+                        "finished_at": None,
+                    },
+                ],
+            ),
+            (
+                "data_delta",
+                ToolResultDataDeltaEvent(
+                    reply_id="reply",
+                    tool_call_id="tc-1",
+                    block_id="img-1",
+                    media_type="image/png",
+                    url="https://example.com/a.png",
+                    created_at=delta_time,
+                ),
+                [
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "initial",
+                        "created_at": self._START,
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "data",
+                        "id": "img-1",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/a.png",
+                            "media_type": "image/png",
+                        },
+                        "name": None,
+                        "created_at": delta_time,
+                        "finished_at": None,
+                    },
+                ],
+            ),
+        ]
+
+        with patch(
+            "agentscope._utils._common._timestamp_factory",
+            return_value=playback_time,
+        ):
+            for label, delta_event, expected_output in cases:
+                with self.subTest(case=label):
+                    msg = AssistantMsg(
+                        name="assistant",
+                        content=[
+                            ToolResultBlock(
+                                id="tc-1",
+                                name="inspect",
+                                output="initial",
+                                state=ToolResultState.RUNNING,
+                                created_at=self._START,
+                            ),
+                        ],
+                        id="reply",
+                    )
+                    msg.append_event(delta_event)
+
+                    self.assertDictEqual(
+                        msg.content[0].model_dump(),
+                        {
+                            "type": "tool_result",
+                            "id": "tc-1",
+                            "name": "inspect",
+                            "output": expected_output,
+                            "state": "running",
+                            "metadata": {},
+                            "created_at": self._START,
+                            "finished_at": None,
+                        },
+                    )
