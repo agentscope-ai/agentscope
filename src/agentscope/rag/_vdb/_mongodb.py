@@ -108,18 +108,6 @@ class MongoDBStore(VectorStoreBase):
                 Extra keyword arguments forwarded to
                 :class:`~pymongo.AsyncMongoClient`.
         """
-        # Imported here so the failure names the extra to install. Without
-        # this, the first ``from pymongo import ...`` inside a method raises
-        # a bare ModuleNotFoundError from a call that did not ask for a
-        # package -- ``create_collection`` rather than the constructor.
-        try:
-            import pymongo  # noqa: F401
-        except ImportError as error:
-            raise ImportError(
-                "The 'pymongo' package is required for MongoDBStore. "
-                "Install it with: pip install agentscope[vdb-mongodb]",
-            ) from error
-
         self._uri = uri
         self._database_name = database
         self._distance = distance
@@ -136,7 +124,13 @@ class MongoDBStore(VectorStoreBase):
                 The shared async client instance.
         """
         if self._client is None:
-            from pymongo import AsyncMongoClient
+            try:
+                from pymongo import AsyncMongoClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "MongoDBStore requires pymongo. "
+                    'Install it with: pip install "agentscope[vdb-mongodb]"',
+                ) from error
 
             self._client = AsyncMongoClient(
                 self._uri,
@@ -184,9 +178,9 @@ class MongoDBStore(VectorStoreBase):
         dimensions: int | Callable[[], int],
     ) -> None:
         """Ensure the MongoDB collection exists for document operations."""
-        from pymongo.errors import OperationFailure
-
         if not await self.has_collection(name):
+            from pymongo.errors import OperationFailure
+
             try:
                 await self._db().create_collection(name, check_exists=False)
             except OperationFailure as exc:
@@ -249,12 +243,12 @@ class MongoDBStore(VectorStoreBase):
         If the build fails, repair the index in MongoDB and retry.
         Existing definitions are managed by the index owner.
         """
-        from pymongo.errors import OperationFailure
-        from pymongo.operations import SearchIndexModel
-
         col = self._col(name)
         index = await self._get_vector_index(col)
         if index is None:
+            from pymongo.errors import OperationFailure
+            from pymongo.operations import SearchIndexModel
+
             model = SearchIndexModel(
                 definition=self._vector_index_definition(dimensions),
                 name=self._index_name,
@@ -393,9 +387,9 @@ class MongoDBStore(VectorStoreBase):
         if not records:
             return
 
+        col = self._col(collection)
         from pymongo import ReplaceOne
 
-        col = self._col(collection)
         operations = [
             ReplaceOne(
                 {"_id": f"{record.document_id}_{record.chunk.chunk_index}"},

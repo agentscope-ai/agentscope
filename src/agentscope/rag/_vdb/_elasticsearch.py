@@ -59,20 +59,6 @@ class ElasticsearchStore(VectorStoreBase):
         """
         if num_candidates <= 0 or num_candidates > 10_000:
             raise ValueError("num_candidates must be between 1 and 10000")
-
-        # Imported here so the failure names the extra to install. Without
-        # this, the first ``from elasticsearch import ...`` inside a method
-        # raises a bare ModuleNotFoundError from a call that did not ask for
-        # a package -- ``create_collection`` rather than the constructor.
-        try:
-            import elasticsearch  # noqa: F401
-        except ImportError as error:
-            raise ImportError(
-                "The 'elasticsearch' package is required for "
-                "ElasticsearchStore. Install it with: "
-                "pip install agentscope[vdb-elasticsearch]",
-            ) from error
-
         self._hosts = hosts
         self._num_candidates = num_candidates
         self._refresh = refresh
@@ -82,7 +68,13 @@ class ElasticsearchStore(VectorStoreBase):
     def get_client(self) -> "AsyncElasticsearch":
         """Lazily create and cache the shared async client."""
         if self._client is None:
-            from elasticsearch import AsyncElasticsearch
+            try:
+                from elasticsearch import AsyncElasticsearch
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "ElasticsearchStore requires elasticsearch. Install it "
+                    'with: pip install "agentscope[vdb-elasticsearch]"',
+                ) from error
 
             self._client = AsyncElasticsearch(
                 self._hosts,

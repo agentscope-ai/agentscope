@@ -74,18 +74,6 @@ class MilvusLiteStore(VectorStoreBase):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive.")
 
-        # Imported here so the failure names the extra to install. Without
-        # this, the first ``from pymilvus import ...`` inside a method raises
-        # a bare ModuleNotFoundError from a call that did not ask for a
-        # package -- ``create_collection`` rather than the constructor.
-        try:
-            import pymilvus  # noqa: F401
-        except ImportError as error:
-            raise ImportError(
-                "The 'pymilvus' package is required for MilvusLiteStore. "
-                "Install it with: pip install agentscope[vdb-milvus]",
-            ) from error
-
         self._uri = uri
         self._metric_type = metric_type
         self._index_type = index_type
@@ -97,7 +85,13 @@ class MilvusLiteStore(VectorStoreBase):
     def get_client(self) -> "MilvusClient":
         """Lazily create and cache the Milvus client."""
         if self._client is None:
-            from pymilvus import MilvusClient
+            try:
+                from pymilvus import MilvusClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "MilvusLiteStore requires pymilvus. "
+                    'Install it with: pip install "agentscope[vdb-milvus]"',
+                ) from error
 
             self._client = MilvusClient(uri=self._uri, **self._client_kwargs)
         return self._client
