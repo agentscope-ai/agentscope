@@ -47,6 +47,22 @@ if os.getenv("AMAP_API_KEY"):
         ),
     )
 
+if os.getenv("FLOO_KEY"):
+    default_mcps.append(
+        MCPClient(
+            name="floo",
+            mcp_config=HttpMCPConfig(
+                url="https://api.getfloo.com/mcp",
+                headers={
+                    "Authorization": (
+                        f"Bearer {os.environ['FLOO_KEY']}"
+                    ),
+                },
+            ),
+            is_stateful=False,
+        ),
+    )
+
 storage = RedisStorage(
     host="localhost",
     port=6379,
