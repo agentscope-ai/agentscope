@@ -161,6 +161,10 @@ class GoalPipeline:
     ) -> AsyncGenerator:
         """Run the goal pipeline.
 
+        An interrupted executor or verifier ends this call without spending
+        a retry or starting another participant. Its interruption events are
+        still streamed to the caller.
+
         Args:
             inputs (`Msg | list[Msg] | UserConfirmResultEvent | \
             UserInterruptEvent | ExternalExecutionResultEvent`):
@@ -251,6 +255,10 @@ class GoalPipeline:
                                 RequireExternalExecutionEvent,
                                 RequireUserConfirmEvent,
                             ),
+                        ) or (
+                            isinstance(_, Msg)
+                            and _.finished_reason
+                            == ReplyFinishedReason.INTERRUPTED
                         ):
                             break_loop = True
                         elif (
@@ -264,7 +272,7 @@ class GoalPipeline:
                             )
 
                     if break_loop:
-                        # Break the loop for hitl events
+                        # Drain a parked or interrupted reply, then stop.
                         break
 
                     if execution_report is None:
