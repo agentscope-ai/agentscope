@@ -426,8 +426,9 @@ class ToolBase(ABC):
     ) -> bool:
         """Check if a file path is within any allowed working directory.
 
-        A "working directory" is the process's current directory plus any
-        entries in :attr:`PermissionContext.working_directories`. Paths
+        A "working directory" is ``base_dir`` (defaulting to the process's
+        current directory) plus any entries in
+        :attr:`PermissionContext.working_directories`. Paths
         are compared via :func:`os.path.realpath` so that aliases like
         macOS's ``/tmp`` → ``/private/tmp`` and symlinked working
         directories compare equal on both sides.
@@ -442,9 +443,9 @@ class ToolBase(ABC):
             context (`PermissionContext`):
                 The permission context containing the working directories.
             base_dir (`str | None`, optional):
-                Directory a relative ``file_path`` is resolved against.
-                Defaults to the process's current directory, which is
-                what in-process tools such as Write and Edit use.
+                Directory used as the tool's working directory and as the
+                base for resolving a relative ``file_path``. Defaults to the
+                process's current directory when omitted.
 
         Returns:
             `bool`:
