@@ -20,6 +20,7 @@ Public functions:
 
 import hashlib
 import importlib.resources as _res
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -151,7 +152,8 @@ def prepare_build_context(
 
     Writes Dockerfile, ``requirements.txt`` and helper scripts into a
     fresh temp dir. The caller is responsible for removing the directory
-    after the build completes.
+    after the build completes. If a write fails, the directory is removed
+    before the error propagates.
 
     Returns:
         ``(ctx_dir, tag, copy_files)`` — ``ctx_dir`` holds the
@@ -185,10 +187,14 @@ def prepare_build_context(
     tag = compute_image_tag(dockerfile_text, copy_files)
 
     ctx_dir = Path(tempfile.mkdtemp(prefix="as-ws-build-"))
-    (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
-    (ctx_dir / "requirements.txt").write_bytes(
-        copy_files["requirements.txt"],
-    )
-    (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+    try:
+        (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+        (ctx_dir / "requirements.txt").write_bytes(
+            copy_files["requirements.txt"],
+        )
+        (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+    except BaseException:
+        shutil.rmtree(ctx_dir, ignore_errors=True)
+        raise
 
     return ctx_dir, tag, copy_files
