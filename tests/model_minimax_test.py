@@ -21,6 +21,23 @@ from agentscope.model import MiniMaxChatModel
 class MiniMaxTest(IsolatedAsyncioTestCase):
     """Tests for the MiniMax-specific behavior."""
 
+    def test_no_thinking_fallback(self) -> None:
+        """Only offer the fallback when the model can disable thinking."""
+        for name, expected in (
+            ("MiniMax-M3", {"thinking": {"type": "disabled"}}),
+            ("MiniMax-M4", {}),
+        ):
+            with self.subTest(model=name):
+                model = MiniMaxChatModel(
+                    credential=MiniMaxCredential(api_key="test"),
+                    model=name,
+                )
+                self.assertEqual(
+                    # pylint: disable-next=protected-access
+                    model._get_disable_thinking_kwargs(),
+                    expected,
+                )
+
     async def test_thinking_enable_nullable(self) -> None:
         """Null omits thinking, while booleans send explicit modes."""
         self.assertIsNone(MiniMaxChatModel.Parameters().thinking_enable)
@@ -288,6 +305,23 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
                         "image/webp",
                         "video/mp4",
                         "video/x-msvideo",
+                        "video/x-matroska",
+                    ],
+                },
+                {
+                    "name": "MiniMax-M4",
+                    "context_size": 1000000,
+                    "output_size": 262144,
+                    "input_types": [
+                        "text/plain",
+                        "application/x-thinking",
+                        "image/jpeg",
+                        "image/png",
+                        "image/gif",
+                        "image/webp",
+                        "video/mp4",
+                        "video/x-msvideo",
+                        "video/quicktime",
                         "video/x-matroska",
                     ],
                 },

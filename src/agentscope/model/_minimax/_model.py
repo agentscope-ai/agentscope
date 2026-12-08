@@ -117,3 +117,9 @@ class MiniMaxChatModel(AnthropicChatModel):
     def _build_output_config(self) -> None:
         """MiniMax does not support Anthropic's output configuration."""
         return None
+
+    def _get_disable_thinking_kwargs(self) -> dict:
+        """Skip the no-thinking fallback for M4, which rejects it."""
+        if self.model == "MiniMax-M4":
+            return {}
+        return super()._get_disable_thinking_kwargs()

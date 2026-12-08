@@ -276,6 +276,7 @@ class ModelCardTest(TestCase):
         expected = {
             "glm-4.6": {"thinking_enable"},
             "glm-5.3": {"reasoning_effort"},
+            "glm-5.4": {"reasoning_effort"},
         }
         thinking_parameters = {"thinking_enable", "reasoning_effort"}
         self.assertEqual(
@@ -311,6 +312,35 @@ class ModelCardTest(TestCase):
                     },
                     expected,
                 )
+
+    def test_gpt_6_2_responses_controls(self) -> None:
+        """Advertise supported effort levels on the Responses endpoint."""
+        names = ("gpt-6.2-astra", "gpt-6.2-sol")
+        levels = [
+            {
+                "enum": ["low", "medium", "high", "xhigh", "max"],
+                "type": "string",
+            },
+            {"type": "null"},
+        ]
+        actual = {}
+        for card in OpenAICredential.list_models():
+            if card.name in names:
+                fields = card.parameter_schema["properties"]
+                actual[card.model_class, card.name] = (
+                    sorted(fields),
+                    fields["reasoning_effort"]["anyOf"],
+                )
+        self.assertEqual(
+            actual,
+            {
+                ("openai_response", name): (
+                    ["max_continuations", "max_tokens", "reasoning_effort"],
+                    levels,
+                )
+                for name in names
+            },
+        )
 
     def test_effort_edit_metadata_survives_card_filtering(self) -> None:
         """Cards preserve edit rules declared by each adapter."""

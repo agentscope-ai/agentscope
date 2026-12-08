@@ -675,4 +675,6 @@ class DashScopeChatModel(ChatModelBase):
 
     def _get_disable_thinking_kwargs(self) -> dict:
         """DashScope uses ``enable_thinking=False`` in extra_body."""
+        if self.model == "glm-5.4":
+            return {}
         return {"extra_body": {"enable_thinking": False}}

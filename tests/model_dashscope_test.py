@@ -460,6 +460,19 @@ class TestDashScopeNonStream(IsolatedAsyncioTestCase):
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
 
+    def test_no_thinking_fallback(self) -> None:
+        """GLM-5.4 must skip the strategy that disables thinking."""
+        for name, expected in (
+            ("qwen4-35b-a3b", {"extra_body": {"enable_thinking": False}}),
+            ("glm-5.4", {}),
+        ):
+            with self.subTest(model=name):
+                self.model.model = name
+                self.assertEqual(
+                    self.model._get_disable_thinking_kwargs(),
+                    expected,
+                )
+
     async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
         mock_create = AsyncMock(
