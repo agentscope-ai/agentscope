@@ -580,8 +580,8 @@ def _format_results(
 ) -> list[TextBlock | DataBlock]:
     """Render search results as a numbered, cited list of blocks.
 
-    Every result becomes a numbered source citation, including the page
-    number when available, followed by its chunk content (text inlined,
+    Every result becomes a numbered source citation, including the page or
+    slide number when available, followed by its chunk content (text inlined,
     multimodal blocks kept as standalone
     :class:`DataBlock` entries).  Adjacent text fragments are merged
     into a single :class:`TextBlock` so downstream consumers see one
@@ -600,9 +600,11 @@ def _format_results(
     last = len(results)
     for index, result in enumerate(results, start=1):
         source = result.chunk.source
-        page = result.chunk.metadata.get("page")
-        if type(page) is int and page > 0:
-            source = f"{source}, page: {page}"
+        for location in ("page", "slide"):
+            number = result.chunk.metadata.get(location)
+            if type(number) is int and number > 0:
+                source = f"{source}, {location}: {number}"
+                break
         prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):

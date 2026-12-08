@@ -2,6 +2,7 @@
 """Unit tests for the :class:`RAGMiddleware` class."""
 import asyncio
 from contextlib import AsyncExitStack, aclosing
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -25,8 +26,10 @@ from agentscope.middleware import RAGMiddleware
 from agentscope.middleware._rag import _format_results, _search_across
 from agentscope.model import StructuredResponse
 from agentscope.rag import (
+    ApproxTokenChunker,
     Chunk,
     KnowledgeBase,
+    PPTParser,
     QdrantStore,
     VectorRecord,
     VectorSearchResult,
@@ -1173,6 +1176,34 @@ class CitationFormattingTest(IsolatedAsyncioTestCase):
             blocks[0].text,
             "[1] (source: lab.pdf, page: 1)\nExperiment step 1\n\n"
             "[2] (source: lab.pdf, page: 2)\nExperiment step 2",
+        )
+
+    async def test_powerpoint_hits_include_slide_numbers(self) -> None:
+        """Keep the slide location attached to parsed PowerPoint chunks."""
+        from pptx import Presentation
+
+        presentation = Presentation()
+        for title in ("Introduction", "Results"):
+            slide = presentation.slides.add_slide(
+                presentation.slide_layouts[5],
+            )
+            slide.shapes.title.text = title
+        buffer = BytesIO()
+        presentation.save(buffer)
+        parser = PPTParser(slide_prefix=None, slide_suffix=None)
+        sections = await parser.parse(buffer.getvalue(), "lab.pptx")
+        chunks = await ApproxTokenChunker().chunk(sections)
+        hits = [
+            VectorSearchResult(score=1.0, document_id="lab", chunk=chunk)
+            for chunk in chunks
+        ]
+
+        blocks = _format_results(hits)
+
+        self.assertEqual(
+            blocks[0].text,
+            "[1] (source: lab.pptx, slide: 1)\nIntroduction\n\n"
+            "[2] (source: lab.pptx, slide: 2)\nResults",
         )
 
 
