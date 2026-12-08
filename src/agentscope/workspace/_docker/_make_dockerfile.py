@@ -21,6 +21,7 @@ Public functions:
 
 import hashlib
 import importlib.resources as _res
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -189,11 +190,19 @@ def prepare_build_context(
     tag = compute_image_tag(dockerfile_text, copy_files)
 
     ctx_dir = Path(tempfile.mkdtemp(prefix="as-ws-build-"))
-    (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
-    (ctx_dir / "requirements.txt").write_bytes(
-        copy_files["requirements.txt"],
-    )
-    (ctx_dir / "_mcp_gateway_app.py").write_bytes(gateway_script_bytes)
-    (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+    completed = False
+    try:
+        (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+        (ctx_dir / "requirements.txt").write_bytes(
+            copy_files["requirements.txt"],
+        )
+        (ctx_dir / "_mcp_gateway_app.py").write_bytes(gateway_script_bytes)
+        (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+        completed = True
+    finally:
+        # Ownership only transfers on return: once a write fails the caller
+        # never receives ctx_dir, so the partial context has to go here.
+        if not completed:
+            shutil.rmtree(ctx_dir, ignore_errors=True)
 
     return ctx_dir, tag, copy_files

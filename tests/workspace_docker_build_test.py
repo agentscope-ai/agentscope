@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Tests for the Docker build context, which needs no Docker daemon."""
+import errno
 import shutil
+import tempfile
 import unittest
 from collections.abc import AsyncIterator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agentscope.workspace._utils import UV_VERSION
@@ -106,3 +109,28 @@ class DockerBuildCompatibilityTest(unittest.IsolatedAsyncioTestCase):
         workspace._client.images.inspect = AsyncMock()
         await workspace._build_or_reuse_image()
         workspace._client.images.build.assert_not_called()
+
+
+class DockerBuildContextCleanupTest(unittest.TestCase):
+    """A failed write must not leave the temporary context behind."""
+
+    def _assert_context_removed(self, error: BaseException) -> None:
+        with tempfile.TemporaryDirectory() as temp_root:
+            with patch.object(tempfile, "tempdir", temp_root):
+                with patch.object(Path, "write_bytes", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        prepare_build_context()
+            self.assertEqual(
+                list(Path(temp_root).iterdir()),
+                [],
+                "a build context that never reached the caller must be "
+                "removed",
+            )
+
+    def test_write_error_removes_context(self) -> None:
+        """ENOSPC/EFBIG on a context file leaves no orphaned directory."""
+        self._assert_context_removed(OSError(errno.EFBIG, "File too large"))
+
+    def test_interrupt_removes_context(self) -> None:
+        """An interrupt during the writes also cleans the context up."""
+        self._assert_context_removed(KeyboardInterrupt())
