@@ -7,10 +7,22 @@ from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString
 
+from agentscope.exception import ToolGroupInactiveError
+from agentscope.message import ToolCallBlock, ToolResultState
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionDecision,
+)
 from agentscope.skill import SkillLoaderBase, Skill
-from agentscope.tool import Toolkit, ToolChunk, ToolResponse, ToolGroup
-from agentscope.message import ToolCallBlock
 from agentscope.state import AgentState
+from agentscope.tool import (
+    ToolBase,
+    ToolChunk,
+    ToolGroup,
+    Toolkit,
+    ToolResponse,
+)
 
 
 def _make_skill(
@@ -414,3 +426,200 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
             chunks[0].content[0].text,
             "# Repair Skill\nUse this for repair tasks.",
         )
+
+    async def test_inactive_single_skill_group_reports_actual_group(
+        self,
+    ) -> None:
+        """Calling or checking Skill before its group is active names the
+        real skill group so reset_tools can activate it."""
+        skill = _make_skill("repair_skill")
+        skill.markdown = "# Repair Skill\nUse this for repair tasks."
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup(
+                    name="repair",
+                    description="Repair tools",
+                    skills_or_loaders=[MockSkillLoader([skill])],
+                ),
+            ],
+        )
+
+        with self.assertRaises(ToolGroupInactiveError) as ctx:
+            await toolkit.check_tool_available("Skill", [])
+        check_error = str(ctx.exception)
+        self.assertIn("repair", check_error)
+        self.assertIn("reset_tools", check_error)
+        self.assertNotIn("'basic'", check_error)
+
+        state = AgentState()
+        chunks: list[ToolChunk] = []
+        response: ToolResponse | None = None
+        async for result in toolkit.call_tool(
+            ToolCallBlock(
+                id="call_inactive_skill",
+                name="Skill",
+                input=json.dumps({"skill": "repair_skill"}),
+            ),
+            state,
+        ):
+            if isinstance(result, ToolChunk):
+                chunks.append(result)
+            elif isinstance(result, ToolResponse):
+                response = result
+
+        self.assertIsNotNone(response)
+        assert response is not None
+        self.assertEqual(response.state, ToolResultState.ERROR)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].state, ToolResultState.ERROR)
+        call_error = chunks[0].content[0].text
+        self.assertIn("repair", call_error)
+        self.assertIn("reset_tools", call_error)
+        self.assertNotIn("'basic'", call_error)
+
+        # Follow the recovery hint via reset_tools, then call Skill again.
+        reset_response: ToolResponse | None = None
+        async for result in toolkit.call_tool(
+            ToolCallBlock(
+                id="call_reset_tools",
+                name="reset_tools",
+                input=json.dumps({"repair": True}),
+            ),
+            state,
+        ):
+            if isinstance(result, ToolResponse):
+                reset_response = result
+
+        self.assertIsNotNone(reset_response)
+        assert reset_response is not None
+        self.assertEqual(reset_response.state, ToolResultState.SUCCESS)
+
+        skill_chunks: list[ToolChunk] = []
+        async for result in toolkit.call_tool(
+            ToolCallBlock(
+                id="call_active_skill",
+                name="Skill",
+                input=json.dumps({"skill": "repair_skill"}),
+            ),
+            state,
+        ):
+            if isinstance(result, ToolChunk):
+                skill_chunks.append(result)
+
+        self.assertEqual(len(skill_chunks), 1)
+        self.assertEqual(
+            skill_chunks[0].content[0].text,
+            "# Repair Skill\nUse this for repair tasks.",
+        )
+
+    async def test_inactive_multiple_skill_groups_lists_only_skill_groups(
+        self,
+    ) -> None:
+        """Multiple inactive skill groups are listed while unrelated groups
+        without skills are excluded."""
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup(
+                    name="repair",
+                    description="Repair tools",
+                    skills_or_loaders=[
+                        MockSkillLoader([_make_skill("repair_skill")]),
+                    ],
+                ),
+                ToolGroup(
+                    name="billing",
+                    description="Billing tools without skills",
+                ),
+                ToolGroup(
+                    name="analytics",
+                    description="Analytics tools",
+                    skills_or_loaders=[
+                        MockSkillLoader([_make_skill("analytics_skill")]),
+                    ],
+                ),
+            ],
+        )
+
+        with self.assertRaises(ToolGroupInactiveError) as ctx:
+            await toolkit.check_tool_available("Skill", [])
+        check_error = str(ctx.exception)
+        self.assertIn("'repair'", check_error)
+        self.assertIn("'analytics'", check_error)
+        self.assertIn("reset_tools", check_error)
+        self.assertNotIn("'billing'", check_error)
+        self.assertNotIn("'basic'", check_error)
+
+        state = AgentState()
+        response: ToolResponse | None = None
+        async for result in toolkit.call_tool(
+            ToolCallBlock(
+                id="call_multi_inactive",
+                name="Skill",
+                input=json.dumps({"skill": "repair_skill"}),
+            ),
+            state,
+        ):
+            if isinstance(result, ToolResponse):
+                response = result
+
+        self.assertIsNotNone(response)
+        assert response is not None
+        self.assertEqual(response.state, ToolResultState.ERROR)
+        call_error = response.content[0].text
+        self.assertIn("'repair'", call_error)
+        self.assertIn("'analytics'", call_error)
+        self.assertIn("reset_tools", call_error)
+        self.assertNotIn("'billing'", call_error)
+        self.assertNotIn("'basic'", call_error)
+
+    async def test_custom_skill_tool_in_inactive_group_reports_its_own_group(
+        self,
+    ) -> None:
+        """A custom tool named Skill in an inactive group reports its own
+        group rather than builtin skill groups."""
+
+        class _CustomSkillTool(ToolBase):
+            name = "Skill"
+            description = "Custom Skill tool"
+            input_schema = {"type": "object", "properties": {}}
+            is_concurrency_safe = True
+            is_read_only = True
+
+            async def check_permissions(
+                self,
+                tool_input: dict,
+                context: PermissionContext,
+            ) -> PermissionDecision:
+                """Allow custom tool."""
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ALLOW,
+                    message="allowed",
+                )
+
+            async def call(self) -> ToolChunk:
+                """Return placeholder."""
+                return ToolChunk(content=[])
+
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup(
+                    name="repair",
+                    description="Repair tools",
+                    skills_or_loaders=[
+                        MockSkillLoader([_make_skill("repair_skill")]),
+                    ],
+                ),
+                ToolGroup(
+                    name="custom_tools",
+                    description="Custom tools",
+                    tools=[_CustomSkillTool()],
+                ),
+            ],
+        )
+
+        with self.assertRaises(ToolGroupInactiveError) as ctx:
+            await toolkit.check_tool_available("Skill", [])
+        error = str(ctx.exception)
+        self.assertIn("'custom_tools'", error)
+        self.assertNotIn("'repair'", error)
+        self.assertNotIn("'basic'", error)

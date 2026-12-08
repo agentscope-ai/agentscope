@@ -257,24 +257,22 @@ class Toolkit:
             )
             # Not activate
             if tool_call.name in all_tools:
-                group_name = all_tools[tool_call.name].group
-                chunk = ToolChunk(
-                    content=[
-                        TextBlock(
-                            text=(
-                                "ToolGroupInactiveError: The tool "
-                                f"'{tool_call.name}' in group '{group_name}' "
-                                "is currently inactive. You should first "
-                                "activate the group by calling the "
-                                f"'{self.builtin_meta_tool.tool.name}' tool."
-                            ),
-                        ),
-                    ],
-                    state=ToolResultState.ERROR,
+                error_msg = await self._format_inactive_tool_error(
+                    tool_call.name,
+                    all_tools[tool_call.name],
                 )
-                yield chunk
-                yield tool_response.append_chunk(chunk)
-                return
+                if error_msg is not None:
+                    chunk = ToolChunk(
+                        content=[
+                            TextBlock(
+                                text=error_msg,
+                            ),
+                        ],
+                        state=ToolResultState.ERROR,
+                    )
+                    yield chunk
+                    yield tool_response.append_chunk(chunk)
+                    return
 
             # Not exist
             chunk = ToolChunk(
@@ -562,6 +560,49 @@ class Toolkit:
 
         return available_tools
 
+    async def _get_skill_group_names(self) -> list[str]:
+        """Return non-basic tool group names that currently have skills."""
+        skill_groups: list[str] = []
+        for group in self.tool_groups:
+            if group.name == "basic":
+                continue
+            if await group.list_skills():
+                skill_groups.append(group.name)
+        return skill_groups
+
+    async def _format_inactive_tool_error(
+        self,
+        tool_name: str,
+        registered_tool: RegisteredTool,
+    ) -> str | None:
+        """Format the inactive-group error message for a registered tool."""
+        meta_tool_name = self.builtin_meta_tool.tool.name
+        if registered_tool is self.builtin_skill_viewer:
+            skill_groups = await self._get_skill_group_names()
+            if not skill_groups:
+                return None
+            if len(skill_groups) == 1:
+                group_name = skill_groups[0]
+                return (
+                    f"ToolGroupInactiveError: The tool '{tool_name}' in "
+                    f"group '{group_name}' is currently inactive. You should "
+                    f"first activate the group by calling the "
+                    f"'{meta_tool_name}' tool."
+                )
+            groups_str = ", ".join(f"'{name}'" for name in skill_groups)
+            return (
+                f"ToolGroupInactiveError: The tool '{tool_name}' requires "
+                f"skills from inactive groups ({groups_str}). You should "
+                f"first activate one of these groups by calling the "
+                f"'{meta_tool_name}' tool."
+            )
+
+        return (
+            f"ToolGroupInactiveError: The tool '{tool_name}' in group "
+            f"'{registered_tool.group}' is currently inactive. You should "
+            f"first activate the group by calling the '{meta_tool_name}' tool."
+        )
+
     async def check_tool_available(
         self,
         tool_name: str,
@@ -594,13 +635,12 @@ class Toolkit:
                 [_.name for _ in self.tool_groups],
             )
             if tool_name in all_tools:
-                raise ToolGroupInactiveError(
-                    f"ToolGroupInactiveError: The tool '{tool_name}' in "
-                    f"group '{all_tools[tool_name].group}' is currently "
-                    f"inactive. You should first activate the group by "
-                    f"calling the "
-                    f"'{self.builtin_meta_tool.tool.name}' tool.",
+                error_msg = await self._format_inactive_tool_error(
+                    tool_name,
+                    all_tools[tool_name],
                 )
+                if error_msg is not None:
+                    raise ToolGroupInactiveError(error_msg)
             raise ToolNotFoundError(
                 f"ToolNotFoundError: The tool named '{tool_name}' doesn't "
                 f"exist.",
