@@ -5,9 +5,10 @@
 import io
 import tempfile
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import AsyncIterator, IO, cast
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, create_autospec, patch
 
@@ -30,7 +31,11 @@ from agentscope.app.access import (
 )
 from agentscope.app.deps import get_current_user_id, get_knowledge_base_service
 from agentscope.app.message_bus import MessageBusKeys
-from agentscope.app.rag.blob_store import LocalBlobStore
+from agentscope.app.rag.blob_store import (
+    AsyncReadable,
+    BlobStoreBase,
+    LocalBlobStore,
+)
 from agentscope.app.rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from agentscope.app.storage import (
     AsyncSQLAlchemyStorage,
@@ -41,6 +46,55 @@ from agentscope.app.storage import (
 from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
 from agentscope.rag import KnowledgeBase, TextParser
 from agentscope.rag._vdb._vector_store import VectorStoreBase
+
+
+class _LegacyBucketBlobStore(BlobStoreBase):
+    """Test double simulating post-migration S3 ``size()`` vs ``exists()``.
+
+    ``size()`` reads the bucket embedded in ``s3://{bucket}/{key}`` (matching
+    ``S3BlobStore.size`` after a bucket migration), while ``exists()`` refuses
+    buckets other than the active one with ``ValueError`` (matching
+    ``S3BlobStore.exists``).
+    """
+
+    def __init__(self, current_bucket: str, objects: dict[str, int]) -> None:
+        self._current_bucket = current_bucket
+        self._objects = objects
+
+    async def write_stream(self, key: str, stream: IO[bytes]) -> str:
+        """Not exercised in retry tests."""
+        del key, stream
+        raise NotImplementedError
+
+    @asynccontextmanager
+    async def open(  # type: ignore[override]
+        self,
+        uri: str,
+    ) -> AsyncIterator[AsyncReadable]:
+        """Not exercised in retry tests."""
+        del uri
+        raise NotImplementedError
+        yield  # pragma: no cover  # pylint: disable=unreachable
+
+    async def delete(self, uri: str) -> None:
+        """Not exercised in retry tests."""
+        del uri
+        raise NotImplementedError
+
+    async def size(self, uri: str) -> int | None:
+        """Return stored byte length for any readable bucket, else None."""
+        if not uri.startswith("s3://"):
+            raise ValueError(f"Not an S3 blob URI: {uri!r}")
+        return self._objects.get(uri)
+
+    async def exists(self, uri: str) -> bool:
+        """Reject non-active buckets like ``S3BlobStore.exists``."""
+        if not uri.startswith(f"s3://{self._current_bucket}/"):
+            raise ValueError(
+                f"Bucket in URI {uri!r} does not match "
+                f"configured bucket {self._current_bucket!r}.",
+            )
+        return uri in self._objects
 
 
 class _KBPolicy(ResourceAccessPolicyBase):
@@ -406,3 +460,86 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503, response.text)
         saved = await self.storage.get_knowledge_document("owner", "kb", "doc")
         self.assertEqual(saved, self.doc)
+
+    async def test_foreign_or_malformed_blob_uri_returns_409(self) -> None:
+        """Foreign-scheme or malformed blob URIs yield 409 instead of 500."""
+        url = "/knowledge_bases/kb/documents/doc/retry"
+        for bad_uri in ("s3://other-bucket/kb/doc", ""):
+            with self.subTest(blob_uri=bad_uri):
+                self.doc.data.blob_uri = bad_uri
+                await self.storage.upsert_knowledge_document("owner", self.doc)
+                response = await self.client.post(url)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(
+                    response.json()["detail"],
+                    "Document source is missing.",
+                )
+                stored = await self.storage.get_knowledge_document(
+                    "owner",
+                    "kb",
+                    "doc",
+                )
+                self.assertEqual(stored, self.doc)
+                self.assertEqual(
+                    await self.bus.queue_drain(
+                        MessageBusKeys.index_tasks_queue(),
+                        max_count=10,
+                    ),
+                    [],
+                )
+
+    async def test_migrated_bucket_blob_uses_size_probe_before_exists(
+        self,
+    ) -> None:
+        """Legacy-bucket blobs retry via ``size()`` before ``exists()``."""
+        legacy_uri = "s3://legacy-bucket/kb/doc"
+        objects = {legacy_uri: 5}
+        self.service._blob_store = _LegacyBucketBlobStore(
+            current_bucket="new-bucket",
+            objects=objects,
+        )
+        self.doc.data.blob_uri = legacy_uri
+        await self.storage.upsert_knowledge_document("owner", self.doc)
+
+        url = "/knowledge_bases/kb/documents/doc/retry"
+        response = await self.client.post(url)
+        self.assertEqual(response.status_code, 202, response.text)
+        await self._assert_pending()
+        queued = await self.bus.queue_drain(
+            MessageBusKeys.index_tasks_queue(),
+            max_count=10,
+        )
+        self.assertEqual(
+            [item[1] for item in queued],
+            [
+                {
+                    "user_id": "owner",
+                    "knowledge_base_id": "kb",
+                    "document_id": "doc",
+                },
+            ],
+        )
+
+        # When the legacy blob is gone, size() returns None and exists() raises
+        # ValueError for the legacy bucket, which must map to 409.
+        objects.clear()
+        await self.storage.upsert_knowledge_document("owner", self.doc)
+        missing = await self.client.post(url)
+        self.assertEqual(missing.status_code, 409, missing.text)
+        self.assertEqual(
+            missing.json()["detail"],
+            "Document source is missing.",
+        )
+        stored = await self.storage.get_knowledge_document(
+            "owner",
+            "kb",
+            "doc",
+        )
+        self.assertEqual(stored, self.doc)
+        self.assertEqual(
+            await self.bus.queue_drain(
+                MessageBusKeys.index_tasks_queue(),
+                max_count=10,
+            ),
+            [],
+        )

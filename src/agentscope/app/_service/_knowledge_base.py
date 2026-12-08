@@ -480,7 +480,8 @@ class KnowledgeBaseService:
                 status_code=409,
                 detail="Document lease is held.",
             )
-        if not await self._blob_store.exists(record.data.blob_uri):
+        _, available = await self._probe_blob(record.data.blob_uri)
+        if not available:
             raise HTTPException(
                 status_code=409,
                 detail="Document source is missing.",
@@ -799,18 +800,7 @@ class KnowledgeBaseService:
             document_id,
         )
         blob_uri = document.data.blob_uri
-        try:
-            # A measured size doubles as proof the blob is there, so the
-            # extra existence check only runs for backends that cannot
-            # measure.
-            size = await self._blob_store.size(blob_uri)
-            available = size is not None or await self._blob_store.exists(
-                blob_uri,
-            )
-        except ValueError:
-            # URI scheme unknown to this backend (e.g. records written
-            # by a local:// deployment now running on s3://).
-            size, available = None, False
+        size, available = await self._probe_blob(blob_uri)
         if not available:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -974,6 +964,26 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
+
+    async def _probe_blob(self, blob_uri: str) -> tuple[int | None, bool]:
+        """Probe whether ``blob_uri`` is readable on the active blob store.
+
+        A measured size doubles as proof the blob is readable (including
+        legacy-bucket S3 URIs that ``open()`` can read), so ``exists()``
+        only runs when ``size()`` returns ``None``. ``ValueError`` (for
+        example, a URI scheme from another backend or a malformed URI) is
+        treated as unavailable rather than surfacing as HTTP 500.
+        """
+        try:
+            size = await self._blob_store.size(blob_uri)
+            available = size is not None or await self._blob_store.exists(
+                blob_uri,
+            )
+        except ValueError:
+            # URI scheme or bucket unknown to this backend (e.g. records
+            # written by a local:// deployment now running on s3://).
+            return None, False
+        return size, available
 
     async def _cleanup_unpersisted_blob(
         self,
