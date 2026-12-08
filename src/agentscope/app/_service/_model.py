@@ -92,6 +92,11 @@ async def get_model(
         else {}
     )
     merged_parameters = {**card_defaults, **config.parameters}
+    continuation = {}
+    if "max_continuations" in merged_parameters:
+        continuation["max_continuations"] = merged_parameters.pop(
+            "max_continuations",
+        )
     parameters = (
         model_cls.Parameters(**merged_parameters)
         if merged_parameters
@@ -101,6 +106,7 @@ async def get_model(
         credential=credential,
         model=config.model,
         parameters=parameters,
+        **continuation,
     )
 
     # Override the context size and the formatter's input types with the

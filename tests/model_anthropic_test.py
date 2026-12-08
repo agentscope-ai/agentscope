@@ -20,7 +20,7 @@ from anthropic import types as anthropic_types
 
 from utils import AnyString
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, InjectionConfig
 from agentscope.message import (
     AssistantMsg,
     TextBlock,
@@ -219,6 +219,30 @@ class _MockAsyncEventStream:
 
 class TestAnthropicNonStream(IsolatedAsyncioTestCase):
     """Tests for AnthropicChatModel in non-streaming mode."""
+
+    async def test_max_tokens_finish_reason(self) -> None:
+        """Propagate the token limit in both response modes."""
+        response = _mock_completion()
+        response.stop_reason = "max_tokens"
+        create = AsyncMock(return_value=response)
+        self.mock_client.messages.create = create
+        complete = await self.model([])
+        self.model.stream = True
+        create.return_value = _MockAsyncEventStream(
+            [
+                _make_event(
+                    "message_delta",
+                    delta=MagicMock(stop_reason="max_tokens"),
+                    usage=None,
+                ),
+            ],
+        )
+        stream = await self.model([])
+        self.assertEqual(
+            [complete.finished_reason]
+            + [c.finished_reason async for c in stream],
+            ["length", "length"],
+        )
 
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
@@ -438,6 +462,142 @@ class TestAnthropicNonStream(IsolatedAsyncioTestCase):
 
 class TestAnthropicAgentReply(IsolatedAsyncioTestCase):
     """Regression tests for Anthropic responses consumed by an agent."""
+
+    async def test_next_request_after_truncated_tool_input(self) -> None:
+        """Send the next turn without replaying malformed arguments."""
+        requests = []
+        backend = (
+            httpx2
+            if issubclass(DefaultAsyncHttpxClient, httpx2.AsyncClient)
+            else httpx
+        )
+
+        def respond(
+            request: httpx.Request | httpx2.Request,
+        ) -> httpx.Response | httpx2.Response:
+            requests.append(json.loads(request.content)["messages"])
+            first = len(requests) == 1
+            content: list[dict] = [
+                {"type": "text", "text": "Checking." if first else "OK"},
+            ]
+            if first:
+                content.append(
+                    {
+                        "type": "tool_use",
+                        "id": "t",
+                        "name": "look",
+                        "input": {},
+                    },
+                )
+            completion = anthropic_types.Message.model_validate(
+                {
+                    "id": "msg-1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-opus-4-5",
+                    "content": content,
+                    "stop_reason": "max_tokens" if first else "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+            frames = []
+            for event in _completion_events(completion):
+                data = event.model_dump(exclude_unset=True)
+                if data.get("delta", {}).get("type") == "input_json_delta":
+                    data["delta"]["partial_json"] = "["
+                frames.append(
+                    f"event: {event.type}\ndata: {json.dumps(data)}\n\n",
+                )
+            return backend.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content="".join(frames),
+            )
+
+        async with DefaultAsyncHttpxClient(
+            transport=backend.MockTransport(respond),
+        ) as client:
+            model = AnthropicChatModel(
+                credential=AnthropicCredential(api_key="test"),
+                model="claude-opus-4-5",
+                stream=True,
+                max_continuations=2,
+                client_kwargs={"http_client": client},
+            )
+            agent = Agent(
+                name="writer",
+                system_prompt="Write.",
+                model=model,
+                injection_config=InjectionConfig(inject_runtime_state=False),
+            )
+            first = await agent.reply(UserMsg("user", "Look."))
+            saved = agent.state.context[-1]
+            second = await agent.reply(UserMsg("user", "Next."))
+
+        self.assertEqual(
+            (first.finished_reason, second.get_text_content(), saved.metadata),
+            (
+                "length",
+                "OK",
+                {
+                    "truncated_tool_calls": [
+                        {"id": "t", "name": "look", "input": "["},
+                    ],
+                },
+            ),
+        )
+        initial = [
+            {"role": "user", "content": [{"type": "text", "text": "Look."}]},
+        ]
+        self.assertEqual(first.metadata, saved.metadata)
+        self.assertEqual(
+            requests,
+            [
+                initial,
+                [
+                    *initial,
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Checking."}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Next."}],
+                    },
+                ],
+            ],
+        )
+
+    async def test_continuation_is_private_to_the_model_call(self) -> None:
+        """Keep synthetic follow-up turns out of the conversation."""
+        model = AnthropicChatModel(
+            credential=AnthropicCredential(api_key="test"),
+            model="claude-opus-4-5",
+            max_continuations=2,
+            stream=False,
+        )
+        first = _mock_completion(text="ABC")
+        first.stop_reason = "max_tokens"
+        second = _mock_completion(text="DEF")
+        model.client.messages.create = AsyncMock(side_effect=[first, second])
+        agent = Agent(name="writer", system_prompt="Write.", model=model)
+        await agent.reply(UserMsg("user", "Go."))
+        calls = model.client.messages.create.await_args_list
+        history = calls[0].kwargs["messages"]
+        continued = calls[1].kwargs["messages"]
+        self.assertEqual(continued[:-2], history)
+        self.assertEqual(
+            [m["role"] for m in continued[-2:]],
+            ["assistant", "user"],
+        )
+        self.assertEqual(
+            [(m.role, m.get_text_content()) for m in agent.state.context],
+            [("user", "Go."), ("assistant", "ABCDEF")],
+        )
+        self.assertEqual(
+            agent.state.context[-1].usage,
+            Usage(input_tokens=20, output_tokens=10),
+        )
 
     async def test_stream_with_null_input_tokens(self) -> None:
         """Save the reply when a compatible endpoint reports null input."""
@@ -902,6 +1062,7 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
             _make_event("content_block_delta", index=0, delta=delta2),
             _make_event(
                 "message_delta",
+                delta=MagicMock(stop_reason="end_turn"),
                 usage=msg_delta_usage,
             ),
         ]
@@ -1098,7 +1259,11 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                 content_block=text_start,
             ),
             _make_event("content_block_delta", index=0, delta=text_delta),
-            _make_event("message_delta", usage=delta_usage),
+            _make_event(
+                "message_delta",
+                delta=MagicMock(stop_reason="end_turn"),
+                usage=delta_usage,
+            ),
         ]
         self.mock_client.messages.create = AsyncMock(
             return_value=_MockAsyncEventStream(events),
@@ -1200,6 +1365,11 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                 content_block=text_start,
             ),
             _make_event("content_block_delta", index=1, delta=text_delta),
+            _make_event(
+                "message_delta",
+                delta=MagicMock(stop_reason="end_turn"),
+                usage=None,
+            ),
         ]
         stream = _MockAsyncEventStream(events)
         mock_create = AsyncMock(return_value=stream)
@@ -1391,6 +1561,11 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                 index=1,
                 delta=text_delta,
             ),
+            _make_event(
+                "message_delta",
+                delta=MagicMock(stop_reason="end_turn"),
+                usage=None,
+            ),
         ]
         mock_create = AsyncMock(
             return_value=_MockAsyncEventStream(events),
@@ -1478,6 +1653,11 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
             ),
             _make_event("content_block_delta", index=0, delta=json_delta1),
             _make_event("content_block_delta", index=0, delta=json_delta2),
+            _make_event(
+                "message_delta",
+                delta=MagicMock(stop_reason="tool_use"),
+                usage=None,
+            ),
         ]
         mock_create = AsyncMock(
             return_value=_MockAsyncEventStream(events),

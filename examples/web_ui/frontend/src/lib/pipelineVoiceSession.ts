@@ -476,7 +476,8 @@ export class PipelineVoiceSession {
 				this.completeSubmission();
 				this.replyEnded = true;
 				this.waitingForConfirmation = false;
-				if (event.finished_reason !== ReplyFinishedReason.COMPLETED) {
+				// The backend also emits 'length', which SDK 0.0.15 omits.
+				if (![ReplyFinishedReason.COMPLETED, 'length'].includes(event.finished_reason)) {
 					this.fail(new Error(event.error?.message ?? 'The reply was interrupted.'));
 					break;
 				}

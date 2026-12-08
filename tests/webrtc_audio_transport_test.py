@@ -6,7 +6,7 @@ import asyncio
 import json
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from fractions import Fraction
 from itertools import count
 from types import SimpleNamespace
@@ -2139,6 +2139,8 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         """Owning the run lock does not make unfinished startup drainable."""
         entered = asyncio.Event()
         cancelled = asyncio.Event()
+        released = asyncio.Event()
+        lease = AsyncExitStack()
         transport = _FakeTransport()
         peer_connection = _FakePeerConnection()
         message_bus = _FakeMessageBus()
@@ -2146,6 +2148,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         closed_sessions: list[WebRTCSession] = []
 
         async def _create_agent() -> _FakeAgent:
+            lease.callback(released.set)
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -2153,7 +2156,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
             raise AssertionError("The blocked factory must be cancelled.")
 
-        session = _make_session(
+        session = WebRTCSession(
+            user_id="user-1",
+            agent_id="agent-1",
+            session_id="session-1",
+            workspace_lease=lease,
             transport=transport,
             peer_connection=peer_connection,
             agent_factory=_create_agent,
@@ -2169,6 +2176,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             close_task = asyncio.create_task(session.close())
             await asyncio.wait_for(asyncio.shield(close_task), timeout=1)
             self.assertTrue(cancelled.is_set())
+            self.assertTrue(released.is_set())
             self.assertTrue(transport.closed)
             self.assertTrue(peer_connection.closed)
             self.assertFalse(message_bus.held_locks)

@@ -17,10 +17,12 @@ from agentscope.credential import OpenAICredential
 from agentscope.embedding import EmbeddingModelCard
 from agentscope.model import (
     AnthropicChatModel,
+    DeepSeekChatModel,
     ModelCard,
     OpenAIChatModel,
     OpenAIResponseModel,
     XAIChatModel,
+    ZhipuChatModel,
 )
 from agentscope.realtime import RealtimeModelCard
 from agentscope.tts import TTSModelCard
@@ -58,6 +60,40 @@ def _write_yaml(content: str) -> str:
 
 class ModelCardTest(TestCase):
     """Verify model card loading, serialization, and parameter filtering."""
+
+    def test_continuation_setting_on_model_cards(self) -> None:
+        """Native and conversational continuations share model card rules."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.yaml"
+            for override, expected in [
+                ({}, 0),
+                ({"default": 2}, 2),
+                ({"hidden": True}, None),
+                (None, None),
+            ]:
+                with self.subTest(override=override):
+                    path.write_text(
+                        yaml.safe_dump(
+                            {
+                                "name": "test",
+                                "label": "Test",
+                                "context_size": 1024,
+                                "output_size": 256,
+                                "parameter_overrides": {
+                                    "max_continuations": override,
+                                },
+                            },
+                        ),
+                        encoding="utf-8",
+                    )
+                    for adapter in (DeepSeekChatModel, OpenAIChatModel):
+                        (card,) = adapter.list_models(directory)
+                        fields = card.parameter_schema["properties"]
+                        field = fields.get("max_continuations")
+                        self.assertEqual(
+                            field["default"] if field is not None else None,
+                            expected,
+                        )
 
     def test_speech_cards_reject_boolean_overrides(self) -> None:
         """A false boolean is an invalid override mapping."""
@@ -233,6 +269,24 @@ class ModelCardTest(TestCase):
                 ("openai_chat", "GPT-4o"),
                 ("openai_response", "GPT-4o (Responses API)"),
             ],
+        )
+
+    def test_zhipu_thinking_parameters(self) -> None:
+        """Expose only the supported thinking controls for each model."""
+        expected = {
+            "glm-4.6": {"thinking_enable"},
+            "glm-5.3": {"reasoning_effort"},
+        }
+        thinking_parameters = {"thinking_enable", "reasoning_effort"}
+        self.assertEqual(
+            {
+                card.name: thinking_parameters.intersection(
+                    card.parameter_schema["properties"],
+                )
+                for card in ZhipuChatModel.list_models()
+                if card.name in expected
+            },
+            expected,
         )
 
     def test_openai_effort_visible_without_thinking_toggle(self) -> None:

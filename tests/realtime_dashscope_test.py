@@ -872,6 +872,76 @@ class DashScopeAudioTextInputTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_history_replay_skips_running_result_snapshots(self) -> None:
+        """Only terminal outputs are replayed for a completed tool call."""
+        model = DashScopeAudioRealtimeModel(
+            "qwen-audio-3.0-realtime-plus",
+            CRED,
+        )
+        model._send = AsyncMock()
+        for final_state in ("success", "error", "denied", "interrupted"):
+            with self.subTest(final_state=final_state):
+                model._send.reset_mock()
+                await model.replay_history(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call-1",
+                                    name="weather",
+                                    input="{}",
+                                ),
+                                ToolResultBlock(
+                                    id="call-1",
+                                    name="weather",
+                                    output="Checking the forecast...",
+                                    state="running",
+                                ),
+                            ],
+                        ),
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolResultBlock(
+                                    id="call-1",
+                                    name="weather",
+                                    output="Final result",
+                                    state=final_state,
+                                ),
+                                TextBlock(text="Done."),
+                            ],
+                        ),
+                    ],
+                )
+                items = [
+                    entry.args[0]["item"]
+                    for entry in model._send.await_args_list
+                ]
+                self.assertListEqual(
+                    items,
+                    [
+                        {
+                            "type": "function_call",
+                            "call_id": "call-1",
+                            "name": "weather",
+                            "arguments": "{}",
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call-1",
+                            "output": "Final result",
+                        },
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {"type": "output_text", "text": "Done."},
+                            ],
+                        },
+                    ],
+                )
+
     async def test_history_replay_preserves_roles_and_tool_order(self) -> None:
         """History items are inserted silently and incomplete tools drop."""
         model = DashScopeAudioRealtimeModel(
@@ -1233,3 +1303,34 @@ class DashScopeDisconnectTest(IsolatedAsyncioTestCase):
                 "websocket": None,
             },
         )
+
+
+class DashScopeConnectCancellationTest(IsolatedAsyncioTestCase):
+    """A cancelled setup releases what it opened."""
+
+    async def test_cancel_during_setup_releases_the_socket(self) -> None:
+        """The socket and the reader do not outlive a cancelled setup."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-plus-realtime", CRED)
+        socket = AsyncMock()
+        started = asyncio.Event()
+
+        async def keep_reading(*_args: object, **_kwargs: object) -> None:
+            """Hold the reader open until it is cancelled."""
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch(
+            "websockets.connect",
+            new=AsyncMock(return_value=socket),
+        ), patch.object(model, "_read", keep_reading):
+            task = asyncio.create_task(model.connect(instructions="test"))
+            await started.wait()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            self.assertIsNotNone(model._ws)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        socket.close.assert_awaited_once_with()
+        self.assertIsNone(model._ws)

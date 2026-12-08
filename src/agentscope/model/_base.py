@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 from abc import abstractmethod
+from contextlib import aclosing
 from copy import deepcopy
 from pathlib import Path
 from typing import Type, Any, AsyncGenerator
@@ -11,6 +12,12 @@ from typing import Type, Any, AsyncGenerator
 import jsonschema
 from pydantic import BaseModel, ValidationError as PydanticValidationError
 
+from ._continuation import (
+    _CONTINUATION_LIMIT,
+    _CONTINUE_PROMPT,
+    _append_continuation,
+    _requires_single_response,
+)
 from ._model_response import StructuredResponse, ChatResponse, FinishedReason
 from ._model_card import ModelCard
 from ._utils import _StreamAccumulator
@@ -26,16 +33,43 @@ from ..message import (
     Msg,
     TextBlock,
     UserMsg,
+    AssistantMsg,
     ToolCallBlock,
     ThinkingBlock,
     ToolResultBlock,
     DataBlock,
     HintBlock,
 )
+from ..message._base import _join_text_blocks
 from ..types._tool_choice import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
+
+
+def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
+    """Repair incomplete tool arguments in a final model response."""
+    if response.finished_reason == FinishedReason.LENGTH:
+        # Truncated calls are kept verbatim for diagnostics, never dispatched.
+        return response
+    for block in response.content:
+        if not isinstance(block, ToolCallBlock):
+            continue
+
+        try:
+            parsed = json.loads(block.input)
+            if isinstance(parsed, dict):
+                continue
+        except json.JSONDecodeError:
+            pass
+
+        try:
+            parsed = _json_loads_with_repair(block.input)
+        except ToolJSONDecodeError:
+            continue
+        block.input = json.dumps(parsed, ensure_ascii=False)
+
+    return response
 
 
 class ChatModelBase:
@@ -60,6 +94,11 @@ class ChatModelBase:
     retry_delay: float
     """Seconds to sleep between retry attempts."""
 
+    _include_prefix_reasoning = False
+
+    max_continuations: int = 0
+    """Maximum extra AgentScope turns for length-truncated text."""
+
     context_size: int
     """The model context size that will be used in the context compression."""
 
@@ -74,6 +113,8 @@ class ChatModelBase:
         context_size: int = 32768,
         raise_on_refusal: bool = False,
         raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the chat model base.
 
@@ -94,6 +135,8 @@ class ChatModelBase:
                 Seconds to sleep between retry attempts.
             context_size (`int`, defaults to `32768`):
                 The model context size used for context compression.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra AgentScope turns for length-truncated text.
             raise_on_refusal (`bool`, defaults to `False`):
                 Whether a provider's explicit refusal signal should raise a
                 ``ContentBlockedError`` instead of remaining normal output.
@@ -115,6 +158,9 @@ class ChatModelBase:
         self.model = model
         self.parameters = parameters
         self.stream = stream
+        self.max_continuations = _CONTINUATION_LIMIT.validate_python(
+            max_continuations,
+        )
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.context_size = context_size
@@ -212,11 +258,13 @@ class ChatModelBase:
         # Load each YAML file and create ModelCard
         model_class_type = getattr(cls, "type", "")
         model_cards = []
+        continuation_schema = _CONTINUATION_LIMIT.json_schema()
         for yaml_file in yaml_files:
             try:
                 card = ModelCard.from_yaml(
                     yaml_path=str(yaml_file),
                     parameter_class=cls.Parameters,
+                    max_continuations_schema=continuation_schema,
                 )
                 card.model_class = model_class_type
                 model_cards.append(card)
@@ -231,11 +279,183 @@ class ChatModelBase:
 
         return model_cards
 
+    # pylint: disable-next=unused-argument
+    def _native_prefix(self, kwargs: dict) -> dict | None:
+        """Return native assistant fields, or None for a follow-up turn."""
+        return None
+
+    def _should_skip_continuation(self, kwargs: dict) -> bool:
+        """Check request options that require a single model response."""
+        return _requires_single_response(
+            kwargs,
+            getattr(self, "extra_body", None),
+        )
+
     async def __call__(
         self,
         messages: list[Msg],
         tools: list[dict] | None = None,
         tool_choice: ToolChoice | None = None,
+        *,
+        _skip_text_continuation: bool = False,
+        **kwargs: Any,
+    ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+        """Return one logical response, continuing length-limited text."""
+        call = self._call_with_retries
+        limit = self.max_continuations
+        response = await call(messages, tools, tool_choice, **kwargs)
+        if (
+            not limit
+            or _skip_text_continuation
+            or (
+                isinstance(response, ChatResponse)
+                and response.finished_reason != FinishedReason.LENGTH
+            )
+            or self._should_skip_continuation(kwargs)
+        ):
+            return response
+
+        async def segments() -> AsyncGenerator[ChatResponse, None]:
+            current = response
+            history = messages
+            options = kwargs
+            combined: ChatResponse | None = None
+            last_text: TextBlock | None = None
+            thinking = ""
+            emitted = False
+            for attempt in range(limit + 1):
+                first_block_id: str | None = None
+                first_text_id: str | None = None
+
+                def align(chunk: ChatResponse) -> None:
+                    # Join only adjacent text blocks across the boundary.
+                    nonlocal first_block_id, first_text_id
+                    if combined is None:
+                        return
+                    chunk.id = combined.id
+                    if not chunk.content:
+                        return
+                    first_block_id = first_block_id or chunk.content[0].id
+                    for block in chunk.content:
+                        if not isinstance(block, TextBlock):
+                            continue
+                        first_text_id = first_text_id or block.id
+                        if last_text and block.id == first_block_id:
+                            block.id = last_text.id
+                        elif block.id == first_text_id:
+                            block.continues_text = True
+
+                partial = None
+                try:
+                    if combined is not None:
+                        partial = _StreamAccumulator()
+                        current = await call(
+                            history,
+                            tools,
+                            tool_choice,
+                            _accumulator=partial,
+                            **options,
+                        )
+                    if isinstance(current, ChatResponse):
+                        part = current
+                    else:
+                        part = None
+                        async with aclosing(current):
+                            async for chunk in current:
+                                if chunk.is_last:
+                                    part = chunk
+                                else:
+                                    align(chunk)
+                                    emitted = True
+                                    yield chunk
+                        if part is None:
+                            raise RuntimeError("Missing final model response.")
+                except ContentBlockedError as error:
+                    error.partial_output |= emitted
+                    raise
+                except Exception as error:
+                    if combined is None or partial is None:
+                        raise
+                    logger.warning(
+                        "Continuation failed for model %s: %s",
+                        self.model,
+                        error,
+                    )
+                    part = partial.build()
+                    if part.finished_reason != FinishedReason.CONTENT_FILTER:
+                        part.finished_reason = FinishedReason.LENGTH
+                    align(part)
+                    _append_continuation(combined, part)
+                    yield combined
+                    return
+
+                assert part is not None
+                align(part)
+                can_continue = (
+                    part.finished_reason == FinishedReason.LENGTH
+                    and attempt < limit
+                    and any(
+                        isinstance(b, TextBlock) and b.text
+                        for b in part.content
+                    )
+                    and all(
+                        isinstance(b, (TextBlock, ThinkingBlock))
+                        for b in part.content
+                    )
+                )
+                if combined is None:
+                    combined = part
+                else:
+                    _append_continuation(combined, part)
+                if not can_continue:
+                    yield combined
+                    return
+
+                tail = combined.content[-1]
+                last_text = tail if isinstance(tail, TextBlock) else None
+
+                prefix = _join_text_blocks(combined.content)
+                # Adapters override the default with provider fields.
+                # pylint: disable-next=assignment-from-none
+                native = self._native_prefix(kwargs)
+                if native is None:
+                    options = kwargs
+                    history = [
+                        *messages,
+                        AssistantMsg("assistant", prefix),
+                        UserMsg("user", _CONTINUE_PROMPT),
+                    ]
+                else:
+                    history = messages
+                    message = {
+                        "role": "assistant",
+                        "content": prefix,
+                        **native,
+                    }
+                    if self._include_prefix_reasoning:
+                        latest = "".join(
+                            b.thinking
+                            for b in part.content
+                            if isinstance(b, ThinkingBlock)
+                        )
+                        thinking = latest or thinking
+                        if thinking:
+                            message["reasoning_content"] = thinking
+                    options = {**kwargs, "_continuation": message}
+
+        stream = segments()
+        if not isinstance(response, ChatResponse):
+            return stream
+        async with aclosing(stream):
+            return await anext(stream)
+
+    async def _call_with_retries(
+        self,
+        messages: list[Msg],
+        tools: list[dict] | None = None,
+        tool_choice: ToolChoice | None = None,
+        *,
+        _accumulator: _StreamAccumulator | None = None,
         **kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the model with retry logic.
@@ -251,6 +471,8 @@ class ChatModelBase:
                 The tools available to the model.
             tool_choice (`ToolChoice | None`, optional):
                 The tool choice mode or function name.
+            _accumulator (`_StreamAccumulator | None`, optional):
+                Holds the received deltas if a continuation stream fails.
             **kwargs:
                 Additional keyword arguments passed to the underlying API.
         """
@@ -258,8 +480,9 @@ class ChatModelBase:
         retryable = self._get_retryable_exceptions()
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
-            # The accumulated chat response
             try:
+                if attempt:
+                    await asyncio.sleep(self.retry_delay)
                 res = await self._call_api(
                     self.model,
                     messages=messages,
@@ -291,7 +514,6 @@ class ChatModelBase:
                         str(normalized_error),
                         self.retry_delay,
                     )
-                    await asyncio.sleep(self.retry_delay)
                 else:
                     logger.warning(
                         "All %d attempt(s) failed for model %s.",
@@ -310,13 +532,13 @@ class ChatModelBase:
         # Consume the model calling result
         # =====================================================================
         if isinstance(res, ChatResponse):
-            return res
+            return _repair_tool_call_arguments(res)
 
         async def _stream() -> AsyncGenerator[ChatResponse, None]:
             """The wrapper around model calling."""
             # For backward compatibility
             yield_acc_res = True
-            acc_res = _StreamAccumulator()
+            acc_res = _accumulator or _StreamAccumulator()
             emitted = False
             try:
                 async for chunk in res:
@@ -335,10 +557,12 @@ class ChatModelBase:
                             continue
                     else:
                         yield_acc_res = False
+                        _repair_tool_call_arguments(chunk)
                     emitted = True
                     yield chunk
             except asyncio.CancelledError:
-                acc_res.finished_reason = FinishedReason.INTERRUPTED
+                if acc_res.finished_reason != FinishedReason.CONTENT_FILTER:
+                    acc_res.finished_reason = FinishedReason.INTERRUPTED
                 yield_acc_res = True
             except Exception as e:
                 normalized_error = self._normalize_exception(e)
@@ -357,7 +581,7 @@ class ChatModelBase:
                         await maybe_awaitable
 
             if yield_acc_res:
-                yield acc_res.build()
+                yield _repair_tool_call_arguments(acc_res.build())
 
         return _stream()
 
@@ -770,6 +994,12 @@ class ChatModelBase:
             raise StructuredOutputError(
                 f"Failed to get the completed response from model "
                 f"{model_name}.",
+            )
+
+        if completed_response.finished_reason == FinishedReason.LENGTH:
+            raise StructuredOutputError(
+                f"Structured output from model {model_name} reached "
+                "the output token limit.",
             )
 
         structured_output: dict[str, Any] | None = None

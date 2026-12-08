@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ...credential import XAICredential
 from ...formatter import XAIChatFormatter
@@ -25,6 +25,18 @@ if TYPE_CHECKING:
 else:
     AsyncClient = Any
     Response = Any
+
+
+def _xai_finish_reason(response: Response) -> FinishedReason:
+    """Require a successful terminal reason before accepting tool calls."""
+    reason = getattr(response, "finish_reason", None)
+    if reason in ("REASON_STOP", "REASON_TOOL_CALLS"):
+        return FinishedReason.COMPLETED
+    if reason in ("REASON_MAX_LEN", "REASON_MAX_CONTEXT"):
+        return FinishedReason.LENGTH
+    if reason == "REASON_TIME_LIMIT":
+        raise TimeoutError("xAI stopped generation at its time limit.")
+    raise EOFError(f"xAI returned no valid finish_reason: {reason}.")
 
 
 class XAIChatModel(ChatModelBase):
@@ -103,6 +115,8 @@ class XAIChatModel(ChatModelBase):
         context_size: int = 131072,
         formatter: XAIChatFormatter | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the xAI chat model.
 
@@ -115,6 +129,8 @@ class XAIChatModel(ChatModelBase):
             `None`):
                 The xAI API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -140,6 +156,7 @@ class XAIChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
         )
@@ -375,15 +392,16 @@ class XAIChatModel(ChatModelBase):
             id=response_id,
         )
 
-        if last_response is not None:
-            for tc in last_response.tool_calls or []:
-                trailing.append_tool_call(
-                    block_id=tc.id,
-                    name=tc.function.name,
-                    input=tc.function.arguments,
-                )
+        if last_response is None:
+            raise EOFError("xAI stream ended without a response.")
+        for tc in getattr(last_response, "tool_calls", None) or []:
+            trailing.append_tool_call(
+                block_id=tc.id,
+                name=tc.function.name,
+                input=tc.function.arguments,
+            )
 
-        if last_response is not None and last_response.usage is not None:
+        if getattr(last_response, "usage", None) is not None:
             u = last_response.usage
             trailing.usage = ChatUsage(
                 input_tokens=u.prompt_tokens,
@@ -396,7 +414,19 @@ class XAIChatModel(ChatModelBase):
                 ),
             )
 
-        if trailing.content or trailing.usage:
+        try:
+            trailing.finished_reason = _xai_finish_reason(last_response)
+        except (TimeoutError, EOFError):
+            # Retain the last argument snapshot for diagnostics.
+            if trailing.content or trailing.usage:
+                yield trailing
+            raise
+
+        if (
+            trailing.content
+            or trailing.usage
+            or trailing.finished_reason == FinishedReason.LENGTH
+        ):
             yield trailing
 
     def _parse_completion_response(
@@ -416,6 +446,7 @@ class XAIChatModel(ChatModelBase):
             `ChatResponse`:
                 A single ``ChatResponse`` with ``is_last=True``.
         """
+        reason = _xai_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         if response.reasoning_content:
@@ -450,6 +481,7 @@ class XAIChatModel(ChatModelBase):
 
         resp_kwargs: dict[str, Any] = {
             "content": content_blocks,
+            "finished_reason": reason,
             "is_last": True,
             "usage": usage,
         }

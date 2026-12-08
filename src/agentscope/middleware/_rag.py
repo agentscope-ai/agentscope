@@ -580,8 +580,9 @@ def _format_results(
 ) -> list[TextBlock | DataBlock]:
     """Render search results as a numbered, cited list of blocks.
 
-    Every result becomes ``[N] (source: ...)`` followed by its chunk
-    content (text inlined, multimodal blocks kept as standalone
+    Every result becomes a numbered source citation, including the page or
+    slide number when available, followed by its chunk content (text inlined,
+    multimodal blocks kept as standalone
     :class:`DataBlock` entries).  Adjacent text fragments are merged
     into a single :class:`TextBlock` so downstream consumers see one
     contiguous text block instead of many small ones.
@@ -598,7 +599,13 @@ def _format_results(
     entries: list[TextBlock | DataBlock] = []
     last = len(results)
     for index, result in enumerate(results, start=1):
-        prefix = f"[{index}] (source: {result.chunk.source})\n"
+        source = result.chunk.source
+        for location in ("page", "slide"):
+            number = result.chunk.metadata.get(location)
+            if type(number) is int and number > 0:
+                source = f"{source}, {location}: {number}"
+                break
+        prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):
             block.text = prefix + block.text
@@ -953,13 +960,12 @@ class RAGMiddleware(MiddlewareBase):
             # embedding API only does one vector per block for now.
             blocks: list[TextBlock | DataBlock] = []
             for msg in deepcopy(msgs):
-                # Blank text is not a query.  Dropping it — instead of
-                # labelling it — keeps an image-only message a pure
-                # multimodal query rather than a "{name}:" text search.
+                # Handoffs can include blocks that embedding models reject.
                 content = [
                     b
                     for b in msg.content
-                    if not isinstance(b, TextBlock) or b.text.strip()
+                    if (isinstance(b, TextBlock) and b.text.strip())
+                    or isinstance(b, DataBlock)
                 ]
                 first_text = next(
                     (b for b in content if isinstance(b, TextBlock)),
