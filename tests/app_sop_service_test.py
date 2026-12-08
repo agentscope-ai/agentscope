@@ -952,3 +952,128 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
         self.assertIsNone(
             await chat._parked_dispatch("user-1", run.sessions["modeller"]),
         )
+
+    async def test_human_refusal_at_max_attempts_fails_without_extra_attempt(
+        self,
+    ) -> None:
+        """Exhausting max_attempts via human refusal settles FAILED cleanly."""
+        sop = _sop(
+            "user-1",
+            HumanVerifier(question="Watertight?"),
+            ("modeller", "modeller"),
+        )
+        sop.data.steps[0].max_attempts = 2
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "hull v1"})],
+            ),
+            run.id,
+        )
+        first_verdict = await service.record_verdict(
+            "user-1",
+            run.id,
+            0,
+            False,
+            "panel 1 leaks",
+        )
+        self.assertEqual(first_verdict.state.phase, SOPPhase.PENDING)
+        self.assertEqual(
+            len(first_verdict.state.steps[0].verifications),
+            1,
+        )
+
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "hull v2"})],
+            ),
+            run.id,
+        )
+        final_verdict = await service.record_verdict(
+            "user-1",
+            run.id,
+            0,
+            False,
+            "still leaks",
+        )
+        self.assertEqual(final_verdict.state.phase, SOPPhase.FAILED)
+        self.assertEqual(
+            final_verdict.state.steps[0].phase,
+            SOPPhase.FAILED,
+        )
+        self.assertEqual(
+            len(final_verdict.state.steps[0].verifications),
+            2,
+        )
+
+        follow_up = _ScriptedChat(self.storage, self.bus, [])
+        await self._drive(follow_up, run.id)
+        self.assertListEqual(follow_up.asked, [])
+        stored = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored.state.phase, SOPPhase.FAILED)
+        self.assertEqual(len(stored.state.steps[0].verifications), 2)
+
+    async def test_resumed_parked_reviewer_refusal_at_max_attempts_fails(
+        self,
+    ) -> None:
+        """Refusing a parked agent review on the last try fails immediately."""
+        sop = _sop(
+            "user-1",
+            AgentVerifier(
+                agent=SOPAgentRef(agent_id="a-2", session_key="reviewer"),
+            ),
+            ("modeller", "reviewer"),
+        )
+        sop.data.steps[0].max_attempts = 1
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "a hull"}), "park"],
+            ),
+            run.id,
+        )
+        parked = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(parked.state.phase, SOPPhase.AWAITING)
+
+        result = await SubmitVerdict(
+            storage=self.storage,
+            user_id="user-1",
+            sop_run_id=run.id,
+            step_index=0,
+            verifier="ve",
+        )(passed=False, message="panel 3 leaks")
+        self.assertEqual(result.content[0].text, "Refused; no attempts left.")
+
+        stored = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored.state.phase, SOPPhase.FAILED)
+        self.assertEqual(len(stored.state.steps[0].verifications), 1)
+
+        follow_up = _ScriptedChat(self.storage, self.bus, [])
+        await self._drive(follow_up, run.id)
+        self.assertListEqual(follow_up.asked, [])
+        stored_after = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored_after.state.phase, SOPPhase.FAILED)

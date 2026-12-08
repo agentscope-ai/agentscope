@@ -178,7 +178,11 @@ class SessionSOPStep(SOPStepBase):
                     state.phase = SOPPhase.COMPLETED
                 else:
                     state.submission = None
-                    state.phase = SOPPhase.PENDING
+                    state.phase = (
+                        SOPPhase.FAILED
+                        if len(verdicts) >= self.max_attempts
+                        else SOPPhase.PENDING
+                    )
                 return
 
             if not reviewing and state.submission is not None:
