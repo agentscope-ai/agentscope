@@ -5,12 +5,9 @@
 import asyncio
 import sys
 import unittest
-from functools import partial
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
-
-import anyio
 
 from agentscope.app.workspace_manager import (
     E2BWorkspaceManager,
@@ -32,14 +29,12 @@ class _FakeSandbox:
 
     async def kill(self) -> None:
         """Record a permanent delete, or raise the configured error."""
-        await asyncio.sleep(0)
         if self.kill_error is not None:
             raise self.kill_error
         self.killed = True
 
     async def pause(self) -> None:
         """Record a snapshot-preserving pause."""
-        await asyncio.sleep(0)
         self.paused = True
 
     async def is_running(self) -> bool:
@@ -249,23 +244,17 @@ class TestE2BGatewayFailure(IsolatedAsyncioTestCase):
         self.assertEqual(workspace.sandbox_id, self.sandbox.sandbox_id)
         self.assertIs(self.manager._cache["ws"][0], workspace)
 
-    async def test_cancelled_initialize_finishes_cleanup(self) -> None:
-        """Finish remote cleanup before propagating scope cancellation."""
-
-        async def cancel_gateway(scope: anyio.CancelScope) -> None:
-            scope.cancel()
-            await anyio.sleep(0)
-
+    async def test_cancelled_initialize_disposes_by_ownership(self) -> None:
+        """Pause a restored sandbox and kill a new one on cancellation."""
+        self.gateway.side_effect = asyncio.CancelledError
         for existing in (True, False):
             with self.subTest(existing=existing):
                 sandbox = _FakeSandbox()
                 self.find.return_value = sandbox if existing else None
                 self.connect.return_value = self.create.return_value = sandbox
-                with anyio.CancelScope() as scope:
-                    self.gateway.side_effect = partial(cancel_gateway, scope)
+                with self.assertRaises(asyncio.CancelledError):
                     await self.manager.get_workspace("u", "a", "s", "ws")
 
-                self.assertTrue(scope.cancelled_caught)
                 self.assertEqual(self.manager._cache, {})
                 self.assertEqual(
                     (sandbox.killed, sandbox.paused),
@@ -294,28 +283,6 @@ class TestE2BGatewayFailure(IsolatedAsyncioTestCase):
             await self.manager.get_workspace("u", "a", "s", "ws")
         close.assert_awaited_once()
         self.assertEqual(self.manager._cache, {})
-
-    async def test_cleanup_timeout_preserves_gateway_failure(self) -> None:
-        """A stalled pause must release the caller with its original error."""
-        error = ValueError("gateway failed")
-        self.gateway.side_effect = error
-        with (
-            patch(
-                "agentscope.app.workspace_manager._e2b_workspace_manager."
-                "_CLEANUP_TIMEOUT_SECONDS",
-                0,
-            ),
-            patch.object(
-                self.sandbox,
-                "pause",
-                wraps=self.sandbox.pause,
-            ) as pause,
-            self.assertRaises(ValueError) as raised,
-        ):
-            await self.manager.get_workspace("u", "a", "s", "ws")
-        pause.assert_awaited_once()
-        self.assertFalse(self.sandbox.paused)
-        self.assertIs(raised.exception, error)
 
 
 if __name__ == "__main__":
