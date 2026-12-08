@@ -257,9 +257,17 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
     """
     await websocket.accept()
     try:
-        start = RealtimeASRStartRequest.model_validate(
-            await websocket.receive_json(),
-        )
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+        payload = _parse_realtime_frame(message.get("text"))
+        try:
+            start = RealtimeASRStartRequest.model_validate(payload)
+        except ValidationError as error:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(error),
+            ) from error
         token = websocket.query_params.get("token")
         if token is None:
             raise HTTPException(
@@ -298,25 +306,18 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
                     response = await asr_model.push(audio)
                     await _send_transcript(websocket, response)
                     continue
-                text = message.get("text")
-                if text is None:
-                    continue
-                control = json.loads(text)
+                control = _parse_realtime_frame(message.get("text"))
                 if control.get("type") != "stop":
-                    raise ValueError("Unsupported realtime ASR control frame.")
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Unsupported realtime ASR control frame.",
+                    )
                 response = await asr_model.transcribe()
                 await _send_transcript(websocket, response)
                 await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
                 return
     except WebSocketDisconnect:
         return
-    except ValidationError as error:
-        # Invalid input from the client, not a server failure.
-        await _send_realtime_error(
-            websocket,
-            str(error),
-            close_code=status.WS_1008_POLICY_VIOLATION,
-        )
     except HTTPException as error:
         # Client errors (4xx, e.g. unknown credential or model) are the
         # caller's fault and must not read as an internal server error;
@@ -331,15 +332,30 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
             str(error.detail),
             close_code=close_code,
         )
-    except (json.JSONDecodeError, ValueError) as error:
-        # Malformed frames from the client, not a server failure.
-        await _send_realtime_error(
-            websocket,
-            str(error),
-            close_code=status.WS_1008_POLICY_VIOLATION,
-        )
     except Exception as error:  # pylint: disable=broad-exception-caught
         await _send_realtime_error(websocket, str(error))
+
+
+def _parse_realtime_frame(text: str | None) -> dict:
+    """Decode a browser text frame containing a JSON object."""
+    if text is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expected a JSON text frame.",
+        )
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expected a JSON object.",
+        )
+    return payload
 
 
 async def _send_transcript(websocket: WebSocket, response: object) -> None:
