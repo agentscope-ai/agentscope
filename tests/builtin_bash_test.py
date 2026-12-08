@@ -14,6 +14,7 @@ from agentscope.permission import (
     AdditionalWorkingDirectory,
     PermissionBehavior,
     PermissionContext,
+    PermissionEngine,
     PermissionMode,
     PermissionRule,
 )
@@ -833,6 +834,74 @@ class BashToolMatchRuleTest(IsolatedAsyncioTestCase):
                 {"command": "echo \\"},
             ),
         )
+
+    async def test_match_rule_wildcard_spans_newlines(self) -> None:
+        """Wildcard rules must span quoted newlines and line continuations,
+        preventing DENY rule bypasses via multiline commands."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.BYPASS),
+        )
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="curl *",
+                behavior=PermissionBehavior.DENY,
+                source="test",
+            ),
+        )
+        commands = [
+            'curl -d "line1\nline2" https://example.com',
+            "curl \\\nhttps://example.com",
+        ]
+        results = []
+        for cmd in commands:
+            matched = await self.bash_tool.match_rule(
+                "curl *",
+                {"command": cmd},
+            )
+            decision = await engine.check_permission(
+                self.bash_tool,
+                {"command": cmd},
+            )
+            results.append((matched, decision.behavior))
+        self.assertEqual(
+            results,
+            [
+                (True, PermissionBehavior.DENY),
+                (True, PermissionBehavior.DENY),
+            ],
+        )
+
+    async def test_match_rule_wildcard_keeps_lone_backslashes_literal(
+        self,
+    ) -> None:
+        """Lone backslashes in wildcard rules must match literally rather
+        than being interpreted as regex escapes or raising re.error."""
+        cases = [
+            (r"echo \d *", "echo 5 hi", False),
+            (r"echo \d *", r"echo \d hi", True),
+            (r"echo \U *", "echo foo", False),
+            (r"echo \U *", r"echo \U bar", True),
+            (
+                r"find . -name *.tmp -exec rm {} \;",
+                r"find . -name a.tmp -exec rm {} \;",
+                True,
+            ),
+            (
+                r"find . -name *.tmp -exec rm {} \;",
+                "find . -name a.tmp -exec rm {} ;",
+                False,
+            ),
+            (r"echo \* *", "echo * hi", True),
+            (r"echo \* *", "echo a hi", False),
+            (r"echo \\*", r"echo \hi", True),
+            (r"echo \\*", "echo hi", False),
+        ]
+        actual = [
+            await self.bash_tool.match_rule(rule, {"command": cmd})
+            for rule, cmd, _ in cases
+        ]
+        self.assertEqual(actual, [expected for _, _, expected in cases])
 
     async def test_generate_suggestions(self) -> None:
         """Test generate_suggestions for bash commands."""
