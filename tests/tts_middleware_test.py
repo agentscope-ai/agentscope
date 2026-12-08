@@ -555,7 +555,7 @@ class TestTTSMiddlewareRealtime(IsolatedAsyncioTestCase):
                 tts.synthesize = AsyncMock(return_value=None)
 
                 async def next_handler(
-                    events: list[Any] = upstream_events,
+                    events: tuple[Any, ...] = tuple(upstream_events),
                     **_kwargs: Any,
                 ) -> AsyncGenerator:
                     for evt in events:
