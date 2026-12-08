@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """TracingMiddleware and supporting utilities for OpenTelemetry tracing."""
 import asyncio
+from collections.abc import Mapping
 import json
 from contextlib import nullcontext, suppress
 from typing import (
@@ -14,6 +15,7 @@ from typing import (
 )
 
 import aioitertools
+from pydantic import BaseModel
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
@@ -84,6 +86,26 @@ def _set_span_error_status(span: "Span", e: BaseException) -> None:
     span.set_status(StatusCode.ERROR, str(e))
     span.record_exception(e)
     span.end()
+
+
+def _get_model_parameters(model: ChatModelBase) -> dict[str, Any]:
+    """Extract configured generation parameters from a chat model.
+
+    Args:
+        model (`ChatModelBase`):
+            The chat model instance whose parameters should be read.
+
+    Returns:
+        `dict[str, Any]`:
+            Non-``None`` parameter values dumped from ``model.parameters``,
+            or an empty dictionary when unavailable.
+    """
+    params = getattr(model, "parameters", None)
+    if isinstance(params, BaseModel):
+        return params.model_dump(exclude_none=True)
+    if isinstance(params, Mapping):
+        return {k: v for k, v in params.items() if v is not None}
+    return {}
 
 
 async def _trace_async_generator_wrapper(
@@ -282,8 +304,10 @@ class TracingMiddleware(MiddlewareBase):
 
         tracer = _get_tracer()
 
+        legacy_kwargs = getattr(model, "generate_kwargs", None)
         combined_kwargs = {
-            **getattr(model, "generate_kwargs", {}),
+            **_get_model_parameters(model),
+            **(legacy_kwargs if isinstance(legacy_kwargs, Mapping) else {}),
             **input_kwargs,
         }
         request_attributes = _get_llm_request_attributes(
