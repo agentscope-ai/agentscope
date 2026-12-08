@@ -4,8 +4,10 @@ import asyncio
 from asyncio import Queue
 from typing import Any, AsyncGenerator
 
+import anyio
 from pydantic import BaseModel, ConfigDict
 
+from .._logging import logger
 from .._utils._common import _json_loads_with_repair
 from ..agent import Agent
 from ..event import (
@@ -101,6 +103,7 @@ class _TeamAssign(ToolBase):
 
 _RESULT_STATES = {
     ReplyFinishedReason.COMPLETED: ToolResultState.SUCCESS,
+    ReplyFinishedReason.LENGTH: ToolResultState.SUCCESS,
     ReplyFinishedReason.EXCEED_MAX_ITERS: ToolResultState.SUCCESS,
     ReplyFinishedReason.INTERRUPTED: ToolResultState.INTERRUPTED,
     ReplyFinishedReason.ERROR: ToolResultState.ERROR,
@@ -233,6 +236,10 @@ class TeamPipeline:
             # first awaiting call is the parked one, the rest are queued
             results: list[ToolResultBlock] = []
             member = self._parked_member(inputs.reply_id)
+            # Reject invalid events before entering assignment execution;
+            # they must not interrupt the team's pending work.
+            # pylint: disable-next=protected-access
+            await member.agent._check_incoming_event(inputs)
             async for evt in self._run_assignments(
                 self._assigning_calls(member),
                 results,
@@ -354,6 +361,22 @@ class TeamPipeline:
                 await queue.put(sentinel)
 
         gather_task = asyncio.create_task(run_all())
+
+        async def stop_assignments() -> asyncio.CancelledError | None:
+            """Cancel the round once and drain it before returning."""
+            if not gather_task.done():
+                gather_task.cancel()
+            completion = asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = None
+            with anyio.CancelScope() as scope:
+                while not completion.done():
+                    try:
+                        await asyncio.shield(completion)
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                        scope.shield = True
+            return cancellation
+
         try:
             while (evt := await queue.get()) is not sentinel:
                 yield evt
@@ -361,15 +384,33 @@ class TeamPipeline:
         except asyncio.CancelledError:
             # The members close themselves as interrupted in their own tasks,
             # stream what they produced before passing the cancellation on
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            await stop_assignments()
             while not queue.empty():
                 if (evt := queue.get_nowait()) is not sentinel:
                     yield evt
             raise
+        except Exception:
+            # Only failed assignment execution aborts the parked team.
+            # Call the internal interrupt path once so cleanup failures
+            # cannot recursively retry or replace the member's exception.
+            try:
+                if self.leader.state.has_awaiting_tool_calls(self.leader.name):
+                    async for evt in self._reply(
+                        UserInterruptEvent(
+                            reply_id=self.leader.state.reply_id,
+                        ),
+                    ):
+                        yield evt
+            except Exception:
+                logger.warning(
+                    "Failed to interrupt the team after a member failure.",
+                    exc_info=True,
+                )
+            raise
         finally:
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = await stop_assignments()
+            if cancellation is not None:
+                raise cancellation
         # Results land in the leader's context in the order it called
         order = {_.id: i for i, _ in enumerate(tool_calls)}
         results.extend(sorted(round_results, key=lambda _: order[_.id]))

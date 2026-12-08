@@ -362,10 +362,16 @@ async def _search_across(
     Each knowledge base handles its own filtering — it silently drops
     :class:`DataBlock` inputs when its embedding model is not
     multimodal — so callers can pass the same query list to every
-    knowledge base without per-KB pre-filtering.  Per-KB hits are
-    flattened, sorted by descending score, and truncated to ``top_k``.
-    With a ``rerank_model``, retrieval widens to ``rerank_candidate_k`` hits
-    and :func:`_rerank_results` picks the final ``top_k`` out of them.
+    knowledge base without per-KB pre-filtering.  That filtering is
+    best-effort: a multimodal model can still reject a block it does
+    not accept, and a knowledge base can fail for unrelated reasons
+    (unavailable embedding provider or vector store).  A failing
+    knowledge base is logged by name and skipped, so the others still
+    contribute; if none of them has a hit, the first error propagates
+    instead.  Per-KB hits are flattened, sorted by descending
+    score, and truncated to ``top_k``.  With a ``rerank_model``,
+    retrieval widens to ``rerank_candidate_k`` hits and
+    :func:`_rerank_results` picks the final ``top_k`` out of them.
     Rerank is best-effort — a failing model keeps the vector order.
 
     .. note::
@@ -411,18 +417,57 @@ async def _search_across(
         rerank_candidate_k = top_k
 
     queries_list = list(queries)
-    per_kb = await asyncio.gather(
-        *(
-            kb.search(
+
+    async def _search_one(
+        kb: "KnowledgeBase",
+    ) -> list["VectorSearchResult"] | Exception:
+        """Turn a per-KB failure into a value so the others still merge."""
+        try:
+            return await kb.search(
                 queries=queries_list,
                 top_k=rerank_candidate_k,
                 score_threshold=score_threshold,
             )
-            for kb in knowledge_bases
-        ),
-    )
+        except Exception as error:
+            return error
 
-    merged = [r for sub in per_kb for r in sub]
+    searches = [asyncio.create_task(_search_one(kb)) for kb in knowledge_bases]
+    group = asyncio.gather(*searches)
+    try:
+        per_kb = await asyncio.shield(group)
+    except asyncio.CancelledError as cancellation:
+        if group.done():
+            # A cancelled child leaves its siblings running.
+            for search in searches:
+                search.cancel()
+        else:
+            group.cancel(*cancellation.args)
+            await group
+        raise
+
+    failures: list[tuple["KnowledgeBase", Exception]] = []
+    successful: list[list["VectorSearchResult"]] = []
+    for kb, hits in zip(knowledge_bases, per_kb):
+        if isinstance(hits, Exception):
+            failures.append((kb, hits))
+        else:
+            successful.append(hits)
+
+    merged = [r for sub in successful for r in sub]
+    if failures and not merged:
+        # Nothing else to show, so report the failure instead of
+        # "No relevant content found."  The caller logs it.
+        raise failures[0][1]
+
+    # Only the knowledge bases that are really skipped get a warning;
+    # one that left nothing to merge was re-raised above.
+    for kb, error in failures:
+        logger.warning(
+            "Knowledge base %r search failed; skipping it.",
+            kb.name,
+            exc_info=error,
+        )
+
     merged.sort(key=lambda r: r.score, reverse=True)
     results = merged[:rerank_candidate_k]
     if rerank_model is None or not results:
@@ -535,8 +580,9 @@ def _format_results(
 ) -> list[TextBlock | DataBlock]:
     """Render search results as a numbered, cited list of blocks.
 
-    Every result becomes ``[N] (source: ...)`` followed by its chunk
-    content (text inlined, multimodal blocks kept as standalone
+    Every result becomes a numbered source citation, including the page
+    number when available, followed by its chunk content (text inlined,
+    multimodal blocks kept as standalone
     :class:`DataBlock` entries).  Adjacent text fragments are merged
     into a single :class:`TextBlock` so downstream consumers see one
     contiguous text block instead of many small ones.
@@ -553,7 +599,11 @@ def _format_results(
     entries: list[TextBlock | DataBlock] = []
     last = len(results)
     for index, result in enumerate(results, start=1):
-        prefix = f"[{index}] (source: {result.chunk.source})\n"
+        source = result.chunk.source
+        page = result.chunk.metadata.get("page")
+        if type(page) is int and page > 0:
+            source = f"{source}, page: {page}"
+        prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):
             block.text = prefix + block.text
@@ -795,6 +845,12 @@ class RAGMiddleware(MiddlewareBase):
                     "hint_template must contain exactly one '{context}' "
                     f"placeholder; found {count}.",
                 )
+            try:
+                value.format(context="")
+            except (IndexError, KeyError) as e:
+                raise ValueError(
+                    f"hint_template has an unknown placeholder: {e}.",
+                ) from e
             return value
 
     def __init__(

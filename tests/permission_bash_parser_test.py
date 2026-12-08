@@ -99,6 +99,8 @@ class BashCommandParserTest(IsolatedAsyncioTestCase):
         test_cases = [
             ("git commit -m 'fix'", ["git commit"]),
             ("npm run build", ["npm run"]),
+            ("NODE_ENV=测试 npm run build", ["npm run"]),
+            ("git 中文 status", ["git 中文"]),
             ("docker compose up", ["docker compose"]),
             ("cargo build --release", ["cargo build"]),
             ("python -m pytest", ["python -m"]),
@@ -467,6 +469,74 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
                     f"(contains non-read-only subcommand)",
                 )
 
+    async def test_separator_hidden_commands_not_read_only(self) -> None:
+        """Test newline and ``&`` separators cannot hide mutations."""
+        hidden_commands = [
+            "cat file.txt\nrm -rf /tmp/victim",
+            "cat file.txt\nmkdir new_dir",
+            "cat file.txt & rm -rf /tmp/victim",
+            "cat file.txt & touch file.txt",
+            "ls\nshutdown now",
+            "ls\r\nshutdown now",
+            "cat \u20ac\u20ac\u20ac\nrm -f ls",
+            "cat \u20ac\u20ac\u20ac & rm -f ls",
+        ]
+        for cmd in hidden_commands:
+            with self.subTest(cmd=repr(cmd)):
+                self.assertFalse(
+                    self.parser.is_read_only_command(cmd),
+                    f"Expected '{cmd!r}' to be non-read-only "
+                    f"(contains non-read-only subcommand)",
+                )
+
+    async def test_separator_compound_all_read_only(self) -> None:
+        """Test newline- and ``&``-separated all-read-only compounds."""
+        read_only_commands = [
+            "git status\ngit diff",
+            "cat file1.txt\ncat file2.txt",
+            "git status & git log",
+            "cat file.txt &",
+            "cat caf\u00e9.txt\npwd",
+            "cat caf\u00e9.txt & pwd",
+        ]
+        for cmd in read_only_commands:
+            with self.subTest(cmd=repr(cmd)):
+                self.assertTrue(
+                    self.parser.is_read_only_command(cmd),
+                    f"Expected '{cmd!r}' to be read-only "
+                    f"(all subcommands are read-only)",
+                )
+
+    async def test_split_compound_command_unicode(self) -> None:
+        """Test compound splitting preserves Unicode command text."""
+        for separator in ["\n", " & "]:
+            for commands in [
+                ["cat \u20ac\u20ac\u20ac", "rm -f ls"],
+                ["cat caf\u00e9.txt", "pwd"],
+            ]:
+                command = separator.join(commands)
+                with self.subTest(command=command):
+                    root = self.parser.parser.parse(
+                        command.encode("utf8"),
+                    ).root_node
+                    self.assertEqual(
+                        self.parser.split_compound_command(root, command),
+                        commands,
+                    )
+
+    async def test_separator_lookalikes_stay_read_only(self) -> None:
+        """Test quoted ``&`` and heredoc newlines are not separators."""
+        read_only_commands = [
+            'grep "a&b" file.txt',
+            "cat <<EOF\nhello world\nEOF",
+        ]
+        for cmd in read_only_commands:
+            with self.subTest(cmd=repr(cmd)):
+                self.assertTrue(
+                    self.parser.is_read_only_command(cmd),
+                    f"Expected '{cmd!r}' to be read-only",
+                )
+
     async def test_commands_with_output_redirection(self) -> None:
         """Test commands with output redirections are not read-only."""
         redirect_commands = [
@@ -587,6 +657,12 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     async def test_cp_command(self) -> None:
         """Test file path extraction from cp commands."""
         test_cases = [
+            ("cp é .bashrc", [("cp", "é"), ("cp", ".bashrc")]),
+            ("cp ✓ .bashrc", [("cp", "✓"), ("cp", ".bashrc")]),
+            (
+                "cp \U0001f600 .bashrc",
+                [("cp", "\U0001f600"), ("cp", ".bashrc")],
+            ),
             (
                 "cp file.txt backup.txt",
                 [("cp", "file.txt"), ("cp", "backup.txt")],
@@ -679,6 +755,7 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 [("redirect", "output.txt")],
             ),
             ("cat file.txt > backup.txt", [("redirect", "backup.txt")]),
+            ("cat 中文.txt > 备份.txt", [("redirect", "备份.txt")]),
             ("ls -la >> list.txt", [("redirect", "list.txt")]),
         ]
         for cmd, expected in test_cases:
@@ -689,6 +766,7 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     async def test_compound_commands(self) -> None:
         """Test file path extraction from compound commands."""
         test_cases = [
+            ("echo ✓; cp ✓ copy.txt", [("cp", "✓"), ("cp", "copy.txt")]),
             (
                 "rm file1.txt && rm file2.txt",
                 [("rm", "file1.txt"), ("rm", "file2.txt")],
@@ -782,6 +860,7 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         test_cases = [
             ("echo 'hello' > output.txt", ["output.txt"]),
             ("cat file.txt > backup.txt", ["backup.txt"]),
+            ("cat 中文.txt > 备份.txt", ["备份.txt"]),
             ("ls -la > list.txt", ["list.txt"]),
             ("git log > history.txt", ["history.txt"]),
         ]
@@ -981,6 +1060,75 @@ class BashParserSedConstraintsTest(IsolatedAsyncioTestCase):
                     self.dangerous_files,
                 )
                 self.assertEqual(result, expected)
+
+    async def test_substitution_escaped_and_extra_delimiters(self) -> None:
+        """Escaped delimiters stay inside pattern/replacement, not flags."""
+        rejected_cases = [
+            (
+                "sed 's|a\\|b|g|e' notes.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed 's|a\\|b|g|w /tmp/out' notes.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's/a\\/b/g/ge' notes.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed 's/a\\/b/g/gw /tmp/out' notes.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's#a\\#b##w /tmp/out' notes.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's/a\\/b/g/;e id' notes.txt",
+                "sed expression 's/a\\/b/g/;e id' not in allowlist",
+            ),
+            (
+                "sed 's|a|b|g|e' notes.txt",
+                "sed expression 's|a|b|g|e' not in allowlist",
+            ),
+            (
+                "sed 's/a/b' notes.txt",
+                "sed expression 's/a/b' not in allowlist",
+            ),
+            (
+                "sed 's/a/b\\/' notes.txt",
+                "sed expression 's/a/b\\/' not in allowlist",
+            ),
+            (
+                "sed 's/a\\\\/g/e' notes.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+        ]
+        for cmd, expected in rejected_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+        allowed_cases = [
+            "sed 's/a\\/b/c\\/d/g' notes.txt",
+            "sed 's|a\\|b|c\\|d|g' notes.txt",
+            "sed 's#a\\#b#c\\#d#' notes.txt",
+            "sed 's/a\\\\/b/g' notes.txt",
+        ]
+        for cmd in allowed_cases:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                )
 
     async def test_denylist_write_operations(self) -> None:
         """Test denylist: write operations (w/W)."""
@@ -1619,3 +1767,74 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.parser = None
+
+
+class BashParserReadOnlyOptionTest(unittest.TestCase):
+    """Read-only classification of ``rg`` / ``tree`` options (#3249).
+
+    These exercise only the pure command classifier (no shell is executed),
+    so they also run on Windows, where the Bash tool itself is unavailable.
+    """
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    def test_rg_pre_is_not_read_only(self) -> None:
+        """``rg --pre <program>`` runs a program on every searched file."""
+        expected = {
+            "rg --pre ./hook.sh foo .": False,
+            "rg --pre=./hook.sh foo .": False,
+            "rg --pre ./hook.sh -n foo .": False,
+            "rg foo .": True,
+            "rg -n foo .": True,
+            "rg --pretty foo .": True,
+            "rg -- --pre": True,
+            "rg -e --pre README.md": True,
+            "rg --regexp '--pre=value' README.md": True,
+            "rg -ne --pre README.md": False,
+            "rg --line-number -e --pre README.md": True,
+            "rg -g'*.md' -- --pre": False,
+            "rg --unrecognized pattern": False,
+            "rg -e": False,
+            "rg -e -- --pre=cat foo": False,
+            "rg --colors match:fg:red --pre=cat foo": False,
+            'rg "$PATTERN" README.md': False,
+            "rg $PATTERN README.md": False,
+            "rg '$PATTERN' README.md": True,
+            "rg *.py": False,
+            "rg -g '*.py' pattern": True,
+            r'rg "\d+" README.md': True,
+        }
+        for cmd, read_only in expected.items():
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.is_read_only_command(cmd),
+                    read_only,
+                )
+
+    def test_tree_o_is_not_read_only(self) -> None:
+        """``tree -o <file>`` writes the listing to a file."""
+        expected = {
+            "tree -o out.txt": False,
+            "tree -oout.txt": False,
+            "tree -a -o out.txt": False,
+            "tree -ao out.txt": False,
+            "tree -I '-old*' -L 1 src": True,
+            "tree -P '-only*' src": True,
+            "tree -aP '-only*' src": False,
+            "tree -L2 -I '-old*' src": False,
+            "tree --unrecognized src": False,
+            "tree -I": False,
+            "tree -- -only": True,
+            "tree -I -- -o out.txt": False,
+            "tree -P '-only*' -o out.txt": False,
+            "tree $DIRECTORY": False,
+            "tree -L 2": True,
+            "tree": True,
+        }
+        for cmd, read_only in expected.items():
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.is_read_only_command(cmd),
+                    read_only,
+                )
