@@ -34,7 +34,9 @@ from agentscope.message import (
 _FIXED_ID = "TESTID1234567"
 
 
-class TestDashScopeFormatter(IsolatedAsyncioTestCase):
+class TestDashScopeFormatter(  # pylint: disable=too-many-public-methods
+    IsolatedAsyncioTestCase,
+):
     """Comprehensive tests for DashScope Chat and MultiAgent formatters."""
 
     async def asyncSetUp(self) -> None:
@@ -1412,3 +1414,68 @@ class TestDashScopeFormatter(IsolatedAsyncioTestCase):
             ],
             res,
         )
+
+    async def test_tool_media_follows_split_results(self) -> None:
+        """Media follows all tool responses when results span messages."""
+        call = AssistantMsg(
+            name="agent",
+            content=[
+                ToolCallBlock(id="plot", name="plot", input="{}"),
+                ToolCallBlock(id="stats", name="stats", input="{}"),
+            ],
+        )
+        plot = AssistantMsg(
+            name="agent",
+            content=[
+                ToolResultBlock(
+                    id="plot",
+                    name="plot",
+                    output=[
+                        DataBlock(
+                            source=Base64Source(
+                                data="iVBORw0KGgo=",
+                                media_type="image/png",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        )
+        stats = AssistantMsg(
+            name="agent",
+            content=[
+                ToolResultBlock(id="stats", name="stats", output="3 points"),
+            ],
+        )
+        empty = AssistantMsg(name="agent", content=[])
+        reply = AssistantMsg(name="agent", content="The plot has 3 points.")
+
+        for formatter_cls in (
+            DashScopeChatFormatter,
+            DashScopeMultiAgentFormatter,
+        ):
+            for case, msgs in (
+                ("split", [call, plot, stats]),
+                ("empty message between", [call, plot, empty, stats]),
+                ("followed by a reply", [call, plot, stats, reply]),
+            ):
+                with self.subTest(formatter=formatter_cls.__name__, case=case):
+                    formatted = await formatter_cls(
+                        input_types=["text/plain", "image/png"],
+                    ).format(msgs)
+
+                    self.assertEqual(
+                        [msg["role"] for msg in formatted[:4]],
+                        ["assistant", "tool", "tool", "user"],
+                    )
+                    self.assertEqual(formatted[1]["tool_call_id"], "plot")
+                    self.assertEqual(formatted[2]["tool_call_id"], "stats")
+                    self.assertIn(
+                        "image_url",
+                        [block["type"] for block in formatted[3]["content"]],
+                    )
+                    # Only the reply, if any, follows the promoted media.
+                    self.assertEqual(
+                        len(formatted),
+                        5 if msgs[-1] is reply else 4,
+                    )
