@@ -251,32 +251,51 @@ class SchedulerManager:
                             session.id,
                         )
                         # An edited schedule may have a new
-                        # permission_mode; sync it onto the reused
-                        # session so later fires honour the change.
-                        if (
-                            session.state.permission_context.mode
-                            != record.data.permission_mode
-                        ):
-                            updated_ctx = (
-                                session.state.permission_context.model_copy(
-                                    update={
-                                        "mode": record.data.permission_mode,
-                                    },
+                        # permission_mode. Persist it only while this
+                        # trigger holds the session run lock, and only
+                        # after re-reading the session, so a checkpoint
+                        # from an in-flight turn cannot be overwritten
+                        # by a stale snapshot. If the lock is busy, skip
+                        # the write: the inbox payload below carries the
+                        # mode, and InboxMiddleware applies it to the
+                        # in-memory agent state under that same lock.
+                        try:
+                            async with message_bus.acquire_lock_bounded(
+                                MessageBusKeys.session_lock(session.id),
+                                ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+                                timeout_secs=1.0,
+                            ):
+                                fresh = await storage.get_session(
+                                    record.user_id,
+                                    record.agent_id,
+                                    session.id,
                                 )
-                            )
-                            updated_state = session.state.model_copy(
-                                update={
-                                    "permission_context": updated_ctx,
-                                },
-                            )
-                            await storage.update_session_state(
-                                user_id=record.user_id,
-                                agent_id=record.agent_id,
-                                session_id=session.id,
-                                state=updated_state,
-                            )
-                            session = session.model_copy(
-                                update={"state": updated_state},
+                                if fresh is not None:
+                                    session = fresh
+                                    if (
+                                        session.state.permission_context.mode
+                                        != record.data.permission_mode
+                                    ):
+                                        permission_context = (
+                                            session.state.permission_context
+                                        )
+                                        permission_context.mode = (
+                                            record.data.permission_mode
+                                        )
+                                        await storage.update_session_state(
+                                            user_id=record.user_id,
+                                            agent_id=record.agent_id,
+                                            session_id=session.id,
+                                            state=session.state,
+                                        )
+                        except TimeoutError:
+                            logger.info(
+                                "[Schedule:%s(%s)] Session %s is running; "
+                                "deferring permission_mode sync to the "
+                                "locked turn",
+                                record.id,
+                                record.data.name,
+                                session.id,
                             )
                 else:
                     logger.info(
@@ -332,12 +351,20 @@ class SchedulerManager:
                         ensure_ascii=False,
                     ),
                 )
+                payload = hint.model_dump(mode="json")
+                if record.data.stateful:
+                    # Consumed by InboxMiddleware while the chat run
+                    # holds the session lock. Not a HintBlock field, so
+                    # it is not injected into the model context.
+                    payload[
+                        "schedule_permission_mode"
+                    ] = record.data.permission_mode.value
                 await deliver_to_inbox(
                     message_bus,
                     user_id=record.user_id,
                     session_id=session.id,
                     agent_id=record.agent_id,
-                    payload=hint.model_dump(mode="json"),
+                    payload=payload,
                 )
 
                 logger.info(

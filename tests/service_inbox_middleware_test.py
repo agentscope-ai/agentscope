@@ -27,6 +27,7 @@ from utils import AnyString
 
 from agentscope.app.message_bus import MessageBus
 from agentscope.app.middleware import InboxMiddleware
+from agentscope.permission import PermissionContext, PermissionMode
 from agentscope.message import (
     AssistantMsg,
     HintBlock,
@@ -544,3 +545,36 @@ class TestInboxMiddlewareDelegatesDownstream(IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(out[1:], ["ds-1", "ds-2"])
+
+
+class TestInboxMiddlewareSchedulePermission(IsolatedAsyncioTestCase):
+    """Stateful schedule fires attach permission_mode on the inbox payload."""
+
+    async def test_schedule_permission_mode_applied_in_memory(self) -> None:
+        """Draining a schedule payload updates the agent permission mode."""
+        bus = _FakeBus()
+        agent = _make_agent(
+            name="A",
+            session_id="s",
+            reply_id="rid",
+            context=[],
+        )
+        agent.state.permission_context = PermissionContext(
+            mode=PermissionMode.BYPASS,
+        )
+        hint = HintBlock(hint="<scheduled-task>go</scheduled-task>")
+        payload = hint.model_dump(mode="json")
+        payload["schedule_permission_mode"] = PermissionMode.DEFAULT.value
+        key = MessageBus._INBOX_KEY.format(sid="s")
+        bus._queues.setdefault(key, []).append((bus._alloc_id(), payload))
+
+        mw = InboxMiddleware(bus)
+        await _drain(mw.on_reasoning(agent, {}, _noop_next_handler))
+
+        self.assertEqual(
+            agent.state.permission_context.mode,
+            PermissionMode.DEFAULT,
+        )
+        # The transport key must not leak into the injected hint.
+        injected = agent.state.context[-1].content[0]
+        self.assertFalse(hasattr(injected, "schedule_permission_mode"))
