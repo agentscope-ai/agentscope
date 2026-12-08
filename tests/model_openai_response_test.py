@@ -123,6 +123,7 @@ def _mock_completion(
 
     resp = MagicMock()
     resp.id = response_id
+    resp.status = "completed"
     resp.output = output
     resp.usage = MagicMock()
     resp.usage.input_tokens = 10
@@ -295,6 +296,74 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
             ],
             [("length", 5), ("length", 5)],
         )
+
+    async def test_noncompleted_generation_raises_before_partial_tool_call(
+        self,
+    ) -> None:
+        """Reject non-completed statuses instead of inventing tool input."""
+        for status, incomplete_reason in (
+            ("incomplete", None),
+            ("incomplete", "provider_timeout"),
+            ("cancelled", None),
+            ("queued", None),
+            ("in_progress", None),
+        ):
+            with self.subTest(status=status, reason=incomplete_reason):
+                response = _mock_completion(
+                    function_calls=[
+                        {
+                            "id": "fc_partial",
+                            "call_id": "call_partial",
+                            "name": "delete_all",
+                            "arguments": "",
+                        },
+                    ],
+                )
+                response.status = status
+                response.error = None
+                response.incomplete_details = MagicMock()
+                response.incomplete_details.reason = incomplete_reason
+                create = AsyncMock(return_value=response)
+                self.mock_client.responses.create = create
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    f"resp-openai-1.*{status}",
+                ):
+                    await self.model([])
+                self.assertEqual(create.await_count, 1)
+
+    async def test_cancelled_generation_uses_agent_fallback(self) -> None:
+        """A cancelled primary response reaches the configured fallback."""
+        response = _mock_completion(
+            function_calls=[
+                {
+                    "id": "fc_partial",
+                    "call_id": "call_partial",
+                    "name": "delete_all",
+                    "arguments": "",
+                },
+            ],
+        )
+        response.status = "cancelled"
+        response.error = None
+        response.incomplete_details = None
+        self.mock_client.responses.create = AsyncMock(return_value=response)
+        fallback = _make_model(stream=False)
+        fallback.client.responses.create = AsyncMock(
+            return_value=_mock_completion(text="Fallback answer"),
+        )
+        try:
+            agent = Agent(
+                name="test",
+                system_prompt="",
+                model=self.model,
+                model_config=ModelConfig(fallback_model=fallback),
+            )
+            result = await agent._call_model(messages=[], tools=[])
+            self.assertEqual([b.type for b in result.content], ["text"])
+            self.assertEqual(result.content[0].text, "Fallback answer")
+        finally:
+            await fallback.client.close()
 
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
