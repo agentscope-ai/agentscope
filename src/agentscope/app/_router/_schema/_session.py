@@ -61,6 +61,11 @@ class CreateSessionRequest(BaseModel):
 
     agent_id: str = Field(description="Agent this session belongs to.")
     pipeline_voice_config: PipelineVoiceConfig | None = None
+    code_mode: bool = Field(
+        default=False,
+        strict=True,
+        description="Enable Code Mode for text chat. Defaults to false.",
+    )
     workspace_id: str | None = Field(
         default=None,
         description=(
@@ -130,6 +135,11 @@ class UpdateSessionRequest(BaseModel):
     name: str | None = Field(
         default=None,
         description="New display name.",
+    )
+    code_mode: bool = Field(
+        default=False,
+        strict=True,
+        description="Enable or disable text-chat Code Mode; omit to keep.",
     )
     chat_model_config: ChatModelConfig | None = Field(
         default=None,

@@ -14,7 +14,7 @@ from typing_extensions import deprecated
 from ..._logging import logger
 from ..._utils._common import _generate_id
 from ...mcp import MCPClient
-from ...workspace import BubblewrapWorkspace
+from ...workspace import BubblewrapBackend, BubblewrapWorkspace
 from ...workspace._bubblewrap._constants import DEFAULT_GATEWAY_PORT
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
@@ -36,6 +36,8 @@ class BubblewrapWorkspaceManager(WorkspaceManagerBase):
     the cache is keyed by workspace id while the host path also includes the
     user id.
     """
+
+    code_mode_backend = BubblewrapBackend
 
     def __init__(
         self,

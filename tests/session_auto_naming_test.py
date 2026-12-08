@@ -94,7 +94,9 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
         )
         self.client = self.enterContext(TestClient(app))
         self.storage = app.state.storage
-        self.agent_id = await self.storage.upsert_agent(
+        # Use the same event loop as the app's Redis client.
+        self.agent_id = self.client.portal.call(
+            self.storage.upsert_agent,
             "alice",
             AgentRecord(
                 user_id="alice",
@@ -115,7 +117,8 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
 
     async def _config(self, session_id: str) -> dict:
         """Return the stored config of *session_id* as plain JSON."""
-        record = await self.storage.get_session(
+        record = self.client.portal.call(
+            self.storage.get_session,
             "alice",
             self.agent_id,
             session_id,
@@ -135,6 +138,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "naming": {"auto": True},
                 "cwd": None,
                 "chat_model_config": None,
+                "code_mode": False,
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
@@ -158,6 +162,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "naming": {"auto": False},
                 "cwd": None,
                 "chat_model_config": None,
+                "code_mode": False,
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
@@ -187,6 +192,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "naming": {"auto": False},
                 "cwd": None,
                 "chat_model_config": None,
+                "code_mode": False,
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
@@ -216,6 +222,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "naming": {"auto": True},
                 "cwd": "sub/dir",
                 "chat_model_config": None,
+                "code_mode": False,
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
@@ -244,6 +251,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "naming": {"auto": False},
                 "cwd": None,
                 "chat_model_config": None,
+                "code_mode": False,
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
@@ -370,6 +378,7 @@ class AutoNameSessionTest(IsolatedAsyncioTestCase):
                         "model_class": "",
                         "parameters": {},
                     },
+                    "code_mode": False,
                     "fallback_chat_model_config": None,
                     "tts_model_config": None,
                     "asr_model_config": None,

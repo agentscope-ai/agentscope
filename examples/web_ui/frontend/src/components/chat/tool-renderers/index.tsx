@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 
 import { ToolCallRow } from './_shared';
 import { BashRenderer } from './BashRenderer';
+import { CodeModeRenderer } from './CodeModeRenderer';
 import {
 	defaultGetDisplayName,
 	defaultRenderBody,
@@ -19,6 +20,7 @@ import { WriteRenderer } from './WriteRenderer';
 import { getClientExternalToolRegistration } from '@/lib/client-external-tools';
 
 const renderers: Record<string, ToolRenderer> = {
+	run_code: CodeModeRenderer,
 	Bash: BashRenderer,
 	Read: ReadRenderer,
 	Write: WriteRenderer,

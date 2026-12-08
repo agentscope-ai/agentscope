@@ -44,6 +44,9 @@ class BubblewrapBackend(BackendBase):
             Extra environment variables for sandboxed processes.
     """
 
+    # --unshare-all includes PID isolation; --die-with-parent binds lifetime.
+    isolates_process_tree: bool = True
+
     def __init__(
         self,
         *,
@@ -177,11 +180,25 @@ class BubblewrapBackend(BackendBase):
         stdin: Any = asyncio.subprocess.DEVNULL,
         stdout: Any = asyncio.subprocess.DEVNULL,
         stderr: Any = asyncio.subprocess.DEVNULL,
+        limit: int = 65536,
     ) -> asyncio.subprocess.Process:
         """Start a long-running command inside Bubblewrap.
 
         Used by :class:`BubblewrapWorkspace` to keep the MCP gateway as a
         tracked subprocess instead of daemonizing it inside the sandbox.
+
+        Args:
+            command (`list[str]`): Executable and arguments in launch order.
+            cwd (`str | None`): Working directory in the backend environment.
+            stdin (`Any`): Standard input source. Defaults to DEVNULL.
+            stdout (`Any`): Standard output destination. Defaults to DEVNULL.
+            stderr (`Any`): Standard error destination. Defaults to DEVNULL.
+            limit (`int`): Stream reader buffer limit in bytes for piped
+                output.
+
+        Returns:
+            `asyncio.subprocess.Process`: The running process with the
+                requested streams attached.
         """
         argv = self._bwrap_argv(command, cwd=cwd)
         kwargs: dict[str, Any] = {}
@@ -192,6 +209,7 @@ class BubblewrapBackend(BackendBase):
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
+            limit=limit,
             **kwargs,
         )
 

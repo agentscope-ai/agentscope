@@ -40,6 +40,7 @@ import os
 import posixpath
 import shlex
 import shutil
+import signal
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
@@ -212,6 +213,15 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
     cheaper native path may override them (see :class:`LocalBackend`).
     """
 
+    isolates_process_tree: bool = False
+    """Whether processes from ``start_process`` have OS-owned descendants.
+
+    Opt in only when terminating the owned process boundary also terminates
+    detached descendants after their immediate parent exits. A POSIX process
+    group or periodic child discovery alone does not provide this guarantee.
+    Code Mode disables direct Python process-launch APIs without this flag.
+    """
+
     #: Path-manipulation module whose semantics match the backend's
     #: environment.  Used by :meth:`join_path`, :meth:`dirname`,
     #: :meth:`isabs`, :meth:`normpath`, and :meth:`abspath` to ensure
@@ -352,6 +362,42 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
             return self._path_module.normpath(path)
         return self._path_module.normpath(
             self._path_module.join(cwd, path),
+        )
+
+    async def start_process(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        stdin: Any = asyncio.subprocess.DEVNULL,
+        stdout: Any = asyncio.subprocess.DEVNULL,
+        stderr: Any = asyncio.subprocess.DEVNULL,
+        limit: int = 65536,
+    ) -> asyncio.subprocess.Process:
+        """Start a managed duplex process, if supported by this backend.
+
+        The caller owns termination and pipe draining. Implementations must
+        create a new process group on POSIX. Unsupported remote backends
+        raise instead of executing code on the host.
+
+        Args:
+            command (`list[str]`): Executable and arguments in launch order.
+            cwd (`str | None`): Working directory in the backend environment.
+            stdin (`Any`): Standard input source. Defaults to DEVNULL.
+            stdout (`Any`): Standard output destination. Defaults to DEVNULL.
+            stderr (`Any`): Standard error destination. Defaults to DEVNULL.
+            limit (`int`): Stream reader buffer limit in bytes for piped
+                output.
+
+        Returns:
+            `asyncio.subprocess.Process`: The running process with the
+                requested streams attached.
+
+        Raises:
+            `NotImplementedError`: The backend cannot launch duplex processes.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support duplex processes.",
         )
 
     def path_key(self, path: str) -> str:
@@ -956,6 +1002,44 @@ class LocalBackend(BackendBase):
     # OS is the host OS.
     os_name = os.name
 
+    async def start_process(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        stdin: Any = asyncio.subprocess.DEVNULL,
+        stdout: Any = asyncio.subprocess.DEVNULL,
+        stderr: Any = asyncio.subprocess.DEVNULL,
+        limit: int = 65536,
+    ) -> asyncio.subprocess.Process:
+        """Start an argv process with caller-owned pipes and lifetime.
+
+        Args:
+            command (`list[str]`): Executable and arguments in launch order.
+            cwd (`str | None`): Working directory in the backend environment.
+            stdin (`Any`): Standard input source. Defaults to DEVNULL.
+            stdout (`Any`): Standard output destination. Defaults to DEVNULL.
+            stderr (`Any`): Standard error destination. Defaults to DEVNULL.
+            limit (`int`): Stream reader buffer limit in bytes for piped
+                output.
+
+        Returns:
+            `asyncio.subprocess.Process`: The running process with the
+                requested streams attached.
+        """
+        kwargs = _subprocess_creation_kwargs()
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        return await asyncio.create_subprocess_exec(
+            *command,
+            cwd=cwd or await self.getcwd(),
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            limit=limit,
+            **kwargs,
+        )
+
     def __init__(self, workdir: str | None = None) -> None:
         """Initialize the local backend.
 
@@ -1021,16 +1105,36 @@ class LocalBackend(BackendBase):
         kwargs = _subprocess_creation_kwargs()
         if cwd is not None:
             kwargs["cwd"] = cwd
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
 
-        try:
-            process = await asyncio.create_subprocess_exec(
+        startup = asyncio.create_task(
+            asyncio.create_subprocess_exec(
                 *command,
-                # Inheriting a stdin pipe can hang CPython startup on Windows.
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 **kwargs,
+            ),
+        )
+        try:
+            process = await asyncio.shield(startup)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=timeout,
             )
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            cleanup = asyncio.create_task(self._stop_shell(startup))
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError() from exc
+            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
         except NotImplementedError as exc:
             # Windows SelectorEventLoop doesn't support subprocesses.
             raise RuntimeError(
@@ -1049,21 +1153,51 @@ class LocalBackend(BackendBase):
                 stderr=str(exc).encode("utf-8"),
             )
 
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
-            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
-
         return ExecResult(
             exit_code=process.returncode or 0,
             stdout=stdout,
             stderr=stderr,
         )
+
+    @staticmethod
+    async def _stop_shell(
+        startup: asyncio.Task[asyncio.subprocess.Process],
+    ) -> None:
+        """Own late startup and drain the command pipes after termination.
+
+        Args:
+            startup (`asyncio.Task[asyncio.subprocess.Process]`): Task starting
+                the command, which may still be pending.
+        """
+        try:
+            process = await startup
+        except (OSError, NotImplementedError):
+            return
+        try:
+            if os.name != "nt":
+                # Descendants may retain the pipes after the shell exits.
+                os.killpg(process.pid, signal.SIGKILL)
+            elif process.returncode is None:
+                killer = await asyncio.create_subprocess_exec(
+                    os.path.join(
+                        os.environ["SystemRoot"],
+                        "System32",
+                        "taskkill.exe",
+                    ),
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(process.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    **_subprocess_creation_kwargs(),
+                )
+                await killer.wait()
+        except ProcessLookupError:
+            pass
+        finally:
+            # Keep ownership even when the platform refuses termination.
+            await process.communicate()
 
     async def read_file(self, path: str) -> bytes:
         """Read a local file as raw bytes.
