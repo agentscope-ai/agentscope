@@ -2168,9 +2168,8 @@ class Agent:
         """Check and handle the incoming messages before the reasoning-acting
         loop."""
         if msgs:
-            copied_msgs: list = deepcopy(msgs)
-            if isinstance(copied_msgs, Msg):
-                copied_msgs = [copied_msgs]
+            copied_msgs = deepcopy([msgs] if isinstance(msgs, Msg) else msgs)
+            # Validate the whole batch before offloading any attachments.
             for msg in copied_msgs:
                 if (
                     not isinstance(msg, Msg)
@@ -2187,6 +2186,7 @@ class Agent:
                         f"tool results or thinking blocks.",
                     )
 
+            for msg in copied_msgs:
                 # Handle the unsupported input data
                 supported = self.model.formatter.supported_input_media_types
                 for i, block in enumerate(msg.content):
@@ -2220,7 +2220,9 @@ class Agent:
                         )
                     msg.content[i] = TextBlock(type="text", text=text)
 
-                self.state.context.append(msg)
+            # Publish together after all preparation succeeds. Other
+            # observations can arrive while the offloader is running.
+            self.state.context.extend(copied_msgs)
 
     async def _batch_tool_calls(
         self,
