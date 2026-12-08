@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Test cases for :class:`E2BWorkspaceManager` pre-warming."""
+"""Test E2B workspace pre-warming and initialization failure cleanup."""
 
 import asyncio
 import sys
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
+
+import anyio
 
 from agentscope.app.workspace_manager import (
     E2BWorkspaceManager,
@@ -29,12 +32,14 @@ class _FakeSandbox:
 
     async def kill(self) -> None:
         """Record a permanent delete, or raise the configured error."""
+        await asyncio.sleep(0)
         if self.kill_error is not None:
             raise self.kill_error
         self.killed = True
 
     async def pause(self) -> None:
         """Record a snapshot-preserving pause."""
+        await asyncio.sleep(0)
         self.paused = True
 
     async def is_running(self) -> bool:
@@ -51,21 +56,14 @@ class _FakeWorkspace:
 
     created: list["_FakeWorkspace"] = []
     fail_initialize = False
-    initialize_error: Exception | None = None
-    close_error: Exception | None = None
-    sandbox_kill_error: Exception | None = None
-    sandbox_created = True
     lease_lost = False
 
     def __init__(self, **kwargs: object) -> None:
         self.kwargs = kwargs
         self.workspace_id = str(kwargs.get("workspace_id") or "new-id")
-        self.initialized = False
-        self.closed = False
         self.close_calls = 0
         self._sandbox: _FakeSandbox | None = _FakeSandbox()
-        self._sandbox_created = _FakeWorkspace.sandbox_created
-        self._sandbox.kill_error = _FakeWorkspace.sandbox_kill_error
+        self._sandbox_created = True
         # Stable handle: the manager clears ``_sandbox`` once killed.
         self.sandbox = self._sandbox
         _FakeWorkspace.created.append(self)
@@ -73,11 +71,8 @@ class _FakeWorkspace:
     async def initialize(self) -> None:
         """Yield once so builds can interleave."""
         await asyncio.sleep(0)
-        if _FakeWorkspace.initialize_error is not None:
-            raise _FakeWorkspace.initialize_error
         if _FakeWorkspace.fail_initialize:
             raise RuntimeError("gateway bootstrap failed")
-        self.initialized = True
 
     async def prepare_for_reuse(self) -> bool:
         """Keep a live prewarmed workspace available."""
@@ -86,16 +81,9 @@ class _FakeWorkspace:
     async def close(self) -> None:
         """Pause the sandbox — never kill it."""
         self.close_calls += 1
-        if _FakeWorkspace.close_error is not None:
-            raise _FakeWorkspace.close_error
         if self._sandbox is not None:
             await self._sandbox.pause()
             self._sandbox = None
-        self.closed = True
-
-
-class _FakeNotFound(Exception):
-    """Stand-in for ``e2b.NotFoundException``."""
 
 
 class TestE2BWorkspaceManagerPrewarm(IsolatedAsyncioTestCase):
@@ -105,10 +93,6 @@ class TestE2BWorkspaceManagerPrewarm(IsolatedAsyncioTestCase):
         """Patch the workspace class used by the manager."""
         _FakeWorkspace.created.clear()
         _FakeWorkspace.fail_initialize = False
-        _FakeWorkspace.initialize_error = None
-        _FakeWorkspace.close_error = None
-        _FakeWorkspace.sandbox_kill_error = None
-        _FakeWorkspace.sandbox_created = True
         self.workspace_patch = patch(
             "agentscope.app.workspace_manager."
             "_e2b_workspace_manager.E2BWorkspace",
@@ -205,150 +189,133 @@ class TestE2BWorkspaceManagerPrewarm(IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
 
         self.assertEqual(len(_FakeWorkspace.created), 1)
-        self.assertTrue(_FakeWorkspace.created[0].sandbox.killed)
+        workspace = _FakeWorkspace.created[0]
+        self.assertEqual(
+            (workspace.sandbox.killed, workspace.sandbox.paused),
+            (True, False),
+        )
+        self.assertEqual(workspace.close_calls, 1)
+        self.assertEqual(manager._cache, {})
 
 
 class TestE2BGatewayFailure(IsolatedAsyncioTestCase):
-    """Exercise real ``E2BWorkspace`` create and reattach paths."""
+    """Exercise manager cleanup through the real workspace lifecycle."""
 
-    async def _assert_failure_disposal(
-        self,
-        *,
-        existing: bool,
-        error: BaseException,
-    ) -> None:
-        """Run ``get_workspace`` with ``_setup_mcp_gateway`` failing."""
-        manager = E2BWorkspaceManager()
-        sandbox = _FakeSandbox(sandbox_id="sbx-existing")
-        fake_async_sandbox = SimpleNamespace(
-            connect=AsyncMock(return_value=sandbox),
-            create=AsyncMock(return_value=sandbox),
+    def setUp(self) -> None:
+        """Replace E2B network calls and gateway setup with offline doubles."""
+        self.manager = E2BWorkspaceManager()
+        self.sandbox = _FakeSandbox()
+        self.connect = AsyncMock(return_value=self.sandbox)
+        self.create = AsyncMock(return_value=self.sandbox)
+        sdk = SimpleNamespace(
+            AsyncSandbox=SimpleNamespace(
+                connect=self.connect,
+                create=self.create,
+            ),
         )
-        fake_e2b = SimpleNamespace(
-            AsyncSandbox=fake_async_sandbox,
-            NotFoundException=_FakeNotFound,
-        )
-        existing_info = (
-            SimpleNamespace(sandbox_id="sbx-existing") if existing else None
-        )
-        with (
-            patch.dict(sys.modules, {"e2b": fake_e2b}),
+        self.enterContext(patch.dict(sys.modules, {"e2b": sdk}))
+        self.find = AsyncMock(return_value=self.sandbox)
+        self.gateway = AsyncMock()
+        self.enterContext(
             patch.multiple(
                 E2BWorkspace,
-                _find_existing_sandbox=AsyncMock(return_value=existing_info),
+                _find_existing_sandbox=self.find,
                 _restore_mcp_specs=AsyncMock(return_value={}),
                 _ensure_workspace_layout=AsyncMock(),
-                _setup_mcp_gateway=AsyncMock(side_effect=error),
+                _setup_mcp_gateway=self.gateway,
+                _migrate_skill_layout=AsyncMock(),
+                _setup_skills=AsyncMock(),
             ),
-            self.assertRaises(type(error)),
-        ):
-            await manager.get_workspace("u", "a", "s", "ws")
-        self.assertEqual(manager._cache, {})
+        )
+
+    async def test_retry_reattaches_to_same_sandbox(self) -> None:
+        """A gateway timeout pauses the sandbox for the next attempt."""
+        self.gateway.side_effect = [TimeoutError(), None]
+        with self.assertRaises(TimeoutError):
+            await self.manager.get_workspace("u", "a", "s", "ws")
+        self.assertEqual(self.manager._cache, {})
         self.assertEqual(
-            (sandbox.killed, sandbox.paused),
-            (not existing, existing),
+            (self.sandbox.killed, self.sandbox.paused),
+            (False, True),
         )
 
-    async def test_gateway_timeout_preserves_restored_sandbox(self) -> None:
-        """Pause a restored sandbox and kill a newly created one."""
-        for existing in (True, False):
-            with self.subTest(existing=existing):
-                await self._assert_failure_disposal(
-                    existing=existing,
-                    error=TimeoutError(),
-                )
-
-    async def test_cancelled_initialize_preserves_restored_sandbox(
-        self,
-    ) -> None:
-        """Cancellation must also pause a restored sandbox, not kill it."""
-        for existing in (True, False):
-            with self.subTest(existing=existing):
-                await self._assert_failure_disposal(
-                    existing=existing,
-                    error=asyncio.CancelledError(),
-                )
-
-
-class TestE2BWorkspaceManagerDispose(IsolatedAsyncioTestCase):
-    """A failed ``initialize`` disposes uncached new sandboxes safely."""
-
-    async def asyncSetUp(self) -> None:
-        """Patch the workspace class used by the manager."""
-        _FakeWorkspace.created.clear()
-        _FakeWorkspace.fail_initialize = False
-        _FakeWorkspace.initialize_error = None
-        _FakeWorkspace.close_error = None
-        _FakeWorkspace.sandbox_kill_error = None
-        _FakeWorkspace.sandbox_created = True
-        self.workspace_patch = patch(
-            "agentscope.app.workspace_manager."
-            "_e2b_workspace_manager.E2BWorkspace",
-            _FakeWorkspace,
+        workspace = await self.manager.get_workspace("u", "a", "s", "ws")
+        connect = call(
+            sandbox_id=self.sandbox.sandbox_id,
+            timeout=workspace.timeout_seconds,
         )
-        self.workspace_patch.start()
+        self.assertEqual(self.connect.await_args_list, [connect, connect])
+        self.create.assert_not_awaited()
+        self.assertEqual(workspace.sandbox_id, self.sandbox.sandbox_id)
+        self.assertIs(self.manager._cache["ws"][0], workspace)
 
-    async def asyncTearDown(self) -> None:
-        """Undo patches."""
-        self.workspace_patch.stop()
+    async def test_cancelled_initialize_finishes_cleanup(self) -> None:
+        """Finish remote cleanup before propagating scope cancellation."""
 
-    async def test_failed_initialize_kills_new_sandbox(self) -> None:
-        """Kill (not pause) a newly created sandbox on failed init."""
-        _FakeWorkspace.initialize_error = RuntimeError("sandbox failed")
-        manager = E2BWorkspaceManager()
+        async def cancel_gateway(scope: anyio.CancelScope) -> None:
+            scope.cancel()
+            await anyio.sleep(0)
 
-        with self.assertRaisesRegex(RuntimeError, "sandbox failed"):
-            await manager.get_workspace("u1", "a1", "s1", "ws-id")
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                sandbox = _FakeSandbox()
+                self.find.return_value = sandbox if existing else None
+                self.connect.return_value = self.create.return_value = sandbox
+                with anyio.CancelScope() as scope:
+                    self.gateway.side_effect = partial(cancel_gateway, scope)
+                    await self.manager.get_workspace("u", "a", "s", "ws")
 
-        self.assertEqual(len(_FakeWorkspace.created), 1)
-        workspace = _FakeWorkspace.created[0]
-        self.assertEqual(workspace.close_calls, 1)
-        self.assertTrue(workspace.sandbox.killed)
-        self.assertFalse(workspace.sandbox.paused)
-        self.assertTrue(workspace.closed)
-        self.assertEqual(manager._cache, {})
+                self.assertTrue(scope.cancelled_caught)
+                self.assertEqual(self.manager._cache, {})
+                self.assertEqual(
+                    (sandbox.killed, sandbox.paused),
+                    (not existing, existing),
+                )
 
     async def test_failed_kill_falls_back_to_pause(self) -> None:
-        """If killing a new sandbox fails, ordinary close still runs."""
-        _FakeWorkspace.initialize_error = RuntimeError("sandbox failed")
-        _FakeWorkspace.sandbox_kill_error = RuntimeError("kill failed")
-        manager = E2BWorkspaceManager()
-
-        with self.assertRaisesRegex(RuntimeError, "sandbox failed"):
-            await manager.get_workspace("u1", "a1", "s1", "ws-id")
-
-        workspace = _FakeWorkspace.created[0]
-        self.assertEqual(workspace.close_calls, 1)
-        self.assertFalse(workspace.sandbox.killed)
-        self.assertTrue(workspace.sandbox.paused)
+        """Pause a newly created sandbox if killing it fails."""
+        self.find.return_value = None
+        self.sandbox.kill_error = RuntimeError("kill failed")
+        self.gateway.side_effect = RuntimeError("gateway failed")
+        with self.assertRaisesRegex(RuntimeError, "gateway failed"):
+            await self.manager.get_workspace("u", "a", "s", "ws")
+        self.assertEqual(
+            (self.sandbox.killed, self.sandbox.paused),
+            (False, True),
+        )
 
     async def test_dispose_error_does_not_mask_initialize_error(self) -> None:
-        """Cleanup failures are swallowed; the original error wins."""
-        _FakeWorkspace.initialize_error = ValueError("gateway failed")
-        _FakeWorkspace.close_error = RuntimeError("close failed")
-        _FakeWorkspace.sandbox_kill_error = RuntimeError("kill failed")
-        manager = E2BWorkspaceManager()
+        """Propagate the original gateway failure even if close fails."""
+        self.gateway.side_effect = ValueError("gateway failed")
+        with (
+            patch.object(E2BWorkspace, "close", side_effect=OSError) as close,
+            self.assertRaisesRegex(ValueError, "gateway failed"),
+        ):
+            await self.manager.get_workspace("u", "a", "s", "ws")
+        close.assert_awaited_once()
+        self.assertEqual(self.manager._cache, {})
 
-        with self.assertRaisesRegex(ValueError, "gateway failed"):
-            await manager.get_workspace("u1", "a1", "s1", "ws-id")
-
-        self.assertEqual(_FakeWorkspace.created[0].close_calls, 1)
-        self.assertEqual(manager._cache, {})
-
-    async def test_retry_after_failure_recreates_the_sandbox(self) -> None:
-        """Nothing is cached on failure, so the next call builds anew."""
-        _FakeWorkspace.initialize_error = RuntimeError("sandbox failed")
-        manager = E2BWorkspaceManager()
-        with self.assertRaisesRegex(RuntimeError, "sandbox failed"):
-            await manager.get_workspace("u1", "a1", "s1", "ws-id")
-
-        _FakeWorkspace.initialize_error = None
-        workspace = await manager.get_workspace("u1", "a1", "s1", "ws-id")
-
-        self.assertEqual(len(_FakeWorkspace.created), 2)
-        self.assertIs(manager._cache["ws-id"][0], workspace)
-        self.assertEqual(_FakeWorkspace.created[0].close_calls, 1)
-        self.assertEqual(_FakeWorkspace.created[1].close_calls, 0)
+    async def test_cleanup_timeout_preserves_gateway_failure(self) -> None:
+        """A stalled pause must release the caller with its original error."""
+        error = ValueError("gateway failed")
+        self.gateway.side_effect = error
+        with (
+            patch(
+                "agentscope.app.workspace_manager._e2b_workspace_manager."
+                "_CLEANUP_TIMEOUT_SECONDS",
+                0,
+            ),
+            patch.object(
+                self.sandbox,
+                "pause",
+                wraps=self.sandbox.pause,
+            ) as pause,
+            self.assertRaises(ValueError) as raised,
+        ):
+            await self.manager.get_workspace("u", "a", "s", "ws")
+        pause.assert_awaited_once()
+        self.assertFalse(self.sandbox.paused)
+        self.assertIs(raised.exception, error)
 
 
 if __name__ == "__main__":

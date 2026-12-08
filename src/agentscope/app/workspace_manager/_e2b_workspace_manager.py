@@ -36,6 +36,7 @@ import asyncio
 import time
 from typing import Self, cast
 
+import anyio
 from typing_extensions import deprecated
 
 from ..._logging import logger
@@ -51,6 +52,7 @@ from ._base import WorkspaceManagerBase, IsolationPolicy
 from ._prewarm import PrewarmConfig, WorkspacePrewarmMixin
 
 DEFAULT_SWEEP_INTERVAL = 300.0
+_CLEANUP_TIMEOUT_SECONDS = 30
 
 
 class E2BWorkspaceManager(
@@ -209,8 +211,18 @@ class E2BWorkspaceManager(
         try:
             await ws.initialize()
         except BaseException:
-            # Delete newly created sandboxes, but preserve restored data.
-            await self._dispose_uninitialized(ws)
+            # Allow remote cleanup to finish even if the caller cancelled.
+            with anyio.move_on_after(
+                _CLEANUP_TIMEOUT_SECONDS,
+                shield=True,
+            ) as scope:
+                await self._dispose_uninitialized(ws)
+            if scope.cancel_called:
+                logger.warning(
+                    "E2B workspace %s cleanup timed out after %s seconds",
+                    ws.workspace_id,
+                    _CLEANUP_TIMEOUT_SECONDS,
+                )
             raise
         return ws
 
