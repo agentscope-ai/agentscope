@@ -354,7 +354,7 @@ const ChatPageInner = () => {
 								key={urlAgentId}
 								agentId={urlAgentId}
 								todayIds={new Set(todaySessions.map(({ session }) => session.id))}
-									onSelect={selectSearchResult}
+								onSelect={selectSearchResult}
 							>
 								{sessions.length === 0 ? (
 									<Empty className="border-none py-4 min-h-50">
