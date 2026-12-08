@@ -701,8 +701,7 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
             self.assertNotIsInstance(item, DataBlock)
 
     async def test_static_filters_non_query_blocks_from_input(self) -> None:
-        """Non-query blocks (thinking, hint, tool call/result) must not
-        leak into the embedding query."""
+        """Embed only text and data from a mixed message."""
         self.embedding_model.supports_multimodal = True
         middleware = self._middleware(
             mode="static",
@@ -711,6 +710,10 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
         )
         agent = _make_agent()
         seen_context: list[dict] = []
+        text_block = TextBlock(text="Where is Paris?")
+        expected_text = text_block.model_copy(
+            update={"text": "assistant: Where is Paris?"},
+        )
         data_block = DataBlock(
             source=Base64Source(data="aGk=", media_type="image/png"),
         )
@@ -734,26 +737,49 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
                         name="lookup",
                         output=[TextBlock(text="tool output")],
                     ),
-                    TextBlock(text="Where is Paris?"),
+                    text_block,
                     data_block,
                 ],
             ),
             context_during_reasoning=seen_context,
         )
 
-        self.assertEqual(len(self.embedding_model.calls), 1)
-        query = self.embedding_model.calls[0]
-        self.assertEqual(len(query), 2)
-        self.assertIsInstance(query[0], TextBlock)
-        self.assertEqual(query[0].text, "assistant: Where is Paris?")
-        self.assertEqual(query[1], data_block)
-        self.assertEqual(len(seen_context), 1)
-        self.assertEqual(seen_context[0]["content"][0]["type"], "hint")
+        self.assertEqual(
+            self.embedding_model.calls,
+            [[expected_text, data_block]],
+        )
+        self.assertEqual(
+            seen_context,
+            [
+                {
+                    "name": "assistant",
+                    "role": "assistant",
+                    "id": "reply-1",
+                    "content": [
+                        {
+                            "type": "hint",
+                            "hint": _EXPECTED_HINT,
+                            "source": _HINT_SOURCE,
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": AnyString(),
+                        },
+                    ],
+                    "metadata": {},
+                    "created_at": AnyString(),
+                    "usage": None,
+                    "finished_at": None,
+                    "finished_reason": None,
+                    "structured_output": None,
+                    "error": None,
+                },
+            ],
+        )
 
     async def test_static_skips_search_for_non_query_blocks_only(
         self,
     ) -> None:
-        """Messages containing only non-query blocks skip the search."""
+        """Skip retrieval when no query blocks remain."""
         middleware = self._middleware(mode="static", top_k=1)
         agent = _make_agent()
 

@@ -958,10 +958,7 @@ class RAGMiddleware(MiddlewareBase):
             # embedding API only does one vector per block for now.
             blocks: list[TextBlock | DataBlock] = []
             for msg in deepcopy(msgs):
-                # Keep only embeddable query blocks (non-blank text and
-                # multimodal data).  Messages handed off from another
-                # agent or middleware may also carry thinking, hint, or
-                # tool blocks that embedding models cannot consume.
+                # Handoffs can include blocks that embedding models reject.
                 content = [
                     b
                     for b in msg.content
