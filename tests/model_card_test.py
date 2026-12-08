@@ -17,6 +17,7 @@ from agentscope.credential import OpenAICredential
 from agentscope.embedding import EmbeddingModelCard
 from agentscope.model import (
     AnthropicChatModel,
+    DashScopeChatModel,
     DeepSeekChatModel,
     ModelCard,
     OpenAIChatModel,
@@ -270,6 +271,16 @@ class ModelCardTest(TestCase):
                 ("openai_response", "GPT-4o (Responses API)"),
             ],
         )
+
+    def test_dashscope_thinking_parameters(self) -> None:
+        """Expose Qwen4's toggle and budget and hide both for GLM-5.4."""
+        cards = {card.name: card for card in DashScopeChatModel.list_models()}
+        controls = {"thinking_enable", "thinking_budget"}
+        glm = cards["glm-5.4"].parameter_schema["properties"]
+        qwen = cards["qwen4-35b-a3b"].parameter_schema["properties"]
+        self.assertEqual(controls.intersection(glm), set())
+        self.assertEqual(controls.intersection(qwen), controls)
+        self.assertEqual(qwen["thinking_budget"]["maximum"], 262144)
 
     def test_zhipu_thinking_parameters(self) -> None:
         """Expose only the supported thinking controls for each model."""
