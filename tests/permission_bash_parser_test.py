@@ -790,6 +790,16 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 ],
             ),
             ("touch 2>&- notes", [("touch", "notes")]),
+            ('echo "notes.txt" >log', [("redirect", "log")]),
+            ('echo >log "notes.txt"', [("redirect", "log")]),
+            (
+                'touch "notes.txt" >log',
+                [("touch", "notes.txt"), ("redirect", "log")],
+            ),
+            (
+                'touch >log "notes.txt"',
+                [("redirect", "log"), ("touch", "notes.txt")],
+            ),
         ]
         for command, expected in cases:
             with self.subTest(command=command):
@@ -808,6 +818,8 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             ('echo x > ~"/out"', [("redirect", "./~/out")]),
             ('echo x > ~/"out"', [("redirect", "~/out")]),
             (r"echo x > \~/out", [("redirect", "./~/out")]),
+            (r"echo x > run\ log.txt", []),
+            ("echo x > $'run log.txt'", []),
             ("echo x > '$HOME/.zshrc'", [("redirect", "$HOME/.zshrc")]),
             ("echo x > $HOME/.zshrc", [("redirect", "$HOME/.zshrc")]),
             ('echo x > "$HOME/.zshrc"', [("redirect", "$HOME/.zshrc")]),

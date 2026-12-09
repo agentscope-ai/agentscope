@@ -401,6 +401,16 @@ class BashToolTest(IsolatedAsyncioTestCase):
             ("touch >log notes.txt", (PermissionBehavior.ALLOW, False)),
             ("touch >log ../notes", (PermissionBehavior.PASSTHROUGH, False)),
             ("touch >log review.txt", (PermissionBehavior.ASK, True)),
+            ('touch "review.txt" >log', (PermissionBehavior.ASK, True)),
+            ('touch >log "review.txt"', (PermissionBehavior.ASK, True)),
+            (
+                'echo "review.txt" >log',
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
+            (
+                'echo >log "review.txt"',
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
         ):
             with self.subTest(command=command):
                 decision = await bash.check_permissions(
@@ -411,6 +421,34 @@ class BashToolTest(IsolatedAsyncioTestCase):
                     (decision.behavior, decision.bypass_immune),
                     expected,
                 )
+
+    async def test_unsupported_redirect_quoting(self) -> None:
+        """An allow rule only grants redirects with supported spelling."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+        )
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="touch:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+        for command, expected in (
+            (r"touch note > run\ log.txt", PermissionBehavior.ASK),
+            ("touch note > $'run log.txt'", PermissionBehavior.ASK),
+            ("touch note > logs/$'run log.txt'", PermissionBehavior.ASK),
+            (r'touch note > "run\$log.txt"', PermissionBehavior.ASK),
+            ('touch note > "run log.txt"', PermissionBehavior.ALLOW),
+            (r"touch note > 'run\ log.txt'", PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    self.bash_tool,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, expected)
 
     async def test_symlinked_target_outside_workspace_not_auto_allowed(
         self,
