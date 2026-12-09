@@ -41,6 +41,7 @@ export function TurnHistory({ messages }: { messages: Msg[] }) {
 		button: HTMLButtonElement;
 		touch: boolean;
 	} | null>(null);
+	const navRef = useRef<HTMLElement>(null);
 	const touchPress = useRef(false);
 	const descriptionId = useId();
 	const index = preview ? turns.findIndex((turn) => turn.user.id === preview.button.value) : -1;
@@ -53,6 +54,7 @@ export function TurnHistory({ messages }: { messages: Msg[] }) {
 	if (!turns.length) return null;
 	return (
 		<nav
+			ref={navRef}
 			aria-label={t('chat.history.label')}
 			className="no-scrollbar max-h-full shrink-0 self-center overflow-y-auto overscroll-contain"
 			onPointerLeave={(event) => {
@@ -109,6 +111,15 @@ export function TurnHistory({ messages }: { messages: Msg[] }) {
 						aria-label={t('chat.history.turn', { number: index + 1 })}
 						onOpenAutoFocus={(event) => event.preventDefault()}
 						onCloseAutoFocus={(event) => event.preventDefault()}
+						onInteractOutside={(event) => {
+							const target = event.target;
+							if (
+								target instanceof Element &&
+								navRef.current?.contains(target.closest('button'))
+							) {
+								event.preventDefault();
+							}
+						}}
 						className="w-72 max-w-[calc(100vw-3rem)] gap-2 p-3 motion-reduce:animate-none"
 					>
 						<div id={descriptionId} className="grid gap-2 text-sm">
