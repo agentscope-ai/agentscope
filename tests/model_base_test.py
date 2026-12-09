@@ -3,7 +3,11 @@
 retry / accumulation / interrupt wrapper around ``_call_api``."""
 import asyncio
 import base64
+import json
+import struct
+from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -16,7 +20,72 @@ from agentscope.message import (
     URLSource,
     UserMsg,
 )
-from agentscope.model import ChatResponse, ChatUsage, FinishedReason
+from agentscope.model import (
+    ChatModelBase,
+    ChatResponse,
+    ChatUsage,
+    FinishedReason,
+    StructuredResponse,
+)
+from agentscope.exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    StructuredOutputError,
+)
+from agentscope.tool import ToolChoice
+
+
+class _BadRequestError(Exception):
+    """A provider "bad request" error used to exercise strategy fallback."""
+
+
+class StructuredOutputStrategyMockModel(MockModel):
+    """Record and control structured-output strategy attempts."""
+
+    def __init__(
+        self,
+        responses: list[StructuredResponse | Exception] | None = None,
+        reject_forced: bool = False,
+    ) -> None:
+        """Initialize the strategy mock model."""
+        super().__init__()
+        self.responses = list(responses or [])
+        self.reject_forced = reject_forced
+        self.structured_calls: list[tuple[str | None, dict[str, Any]]] = []
+
+    def _get_disable_thinking_kwargs(self) -> dict:
+        """Expose a provider-specific thinking toggle."""
+        return {"extra_body": {"enable_thinking": False}}
+
+    @classmethod
+    def _get_structured_output_fallback_exceptions(
+        cls,
+    ) -> tuple[type[Exception], ...]:
+        """Declare the provider error that permits a strategy fallback."""
+        return (_BadRequestError,)
+
+    async def _call_api_with_structured_output(
+        self,
+        model_name: str,
+        messages: list,
+        structured_model: Any,
+        tool_choice: ToolChoice | None = None,
+        **kwargs: Any,
+    ) -> StructuredResponse:
+        """Return or raise the configured result for one strategy."""
+        del model_name, messages, structured_model
+        mode = tool_choice.mode if tool_choice is not None else None
+        self.structured_calls.append((mode, kwargs))
+        await asyncio.sleep(0)
+
+        if self.reject_forced and mode == "generate_structured_output":
+            raise _BadRequestError("tool_choice is unsupported")
+        if self.responses:
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return StructuredResponse(content={})
 
 
 def _dump(chat_response: ChatResponse) -> dict:
@@ -102,6 +171,37 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 is_last=True,
             ),
         )
+
+    async def test_non_stream_tool_input_repair(self) -> None:
+        """Repair partial objects and preserve unrecoverable input."""
+        for raw, expected in (
+            ('{"city":"Beijing"', {"city": "Beijing"}),
+            ("not json", "not json"),
+        ):
+            with self.subTest(raw=raw):
+                response = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="tool-1",
+                            name="get_weather",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=True,
+                )
+                self.model.set_responses([response])
+
+                result = await self.model(messages=self.messages)
+
+                self.assertIsInstance(result, ChatResponse)
+                assert isinstance(result, ChatResponse)
+                tool_call = result.content[0]
+                self.assertIsInstance(tool_call, ToolCallBlock)
+                assert isinstance(tool_call, ToolCallBlock)
+                if isinstance(expected, dict):
+                    self.assertDictEqual(json.loads(tool_call.input), expected)
+                else:
+                    self.assertEqual(tool_call.input, expected)
 
     # ------------------------------------------------------------------
     # 2) non-stream CancelledError raised from inside _call_api
@@ -447,9 +547,8 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                     ],
                     is_last=False,
                 ),
-                # accumulated final — thinking / text preserved,
-                # tool_call.input concatenated to the partial JSON
-                # received before the cancellation (no closing "}")
+                # accumulated final — thinking / text preserved and the
+                # partial tool input repaired before it is returned
                 _expected(
                     content=[
                         {
@@ -466,7 +565,7 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                             "type": "tool_call",
                             "id": "tool-1",
                             "name": "get_weather",
-                            "input": '{"city":"Beijing"',
+                            "input": '{"city": "Beijing"}',
                             "state": "pending",
                             "suggested_rules": [],
                         },
@@ -476,6 +575,28 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_stream_late_tool_named_unknown(self) -> None:
+        """An empty name can be filled by a tool literally named unknown."""
+        deltas = [
+            ChatResponse(
+                content=[ToolCallBlock(id="call-1", name=name, input=part)],
+                is_last=False,
+            )
+            for name, part in [("", "{"), ("unknown", "}")]
+        ]
+        self.model.set_responses([deltas])
+
+        stream = await self.model(messages=self.messages)
+        responses = [chunk async for chunk in stream]
+        expected = (
+            deltas[0]
+            .content[0]
+            .model_copy(
+                update={"name": "unknown", "input": "{}"},
+            )
+        )
+        self.assertEqual(responses[-1].content, [expected])
 
     # ------------------------------------------------------------------
     # 7) stream with large tool call arguments — O(n) accumulation
@@ -591,6 +712,32 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_stream_repairs_model_provided_final_chunk(self) -> None:
+        """Repair a partial tool call in a provider's final chunk."""
+        deltas = [
+            ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id="tool-1",
+                        name="get_weather",
+                        input='{"city":"Beijing"',
+                    ),
+                ],
+                is_last=True,
+                id="chunk-final",
+            ),
+        ]
+        self.model.set_responses([deltas])
+
+        gen = await self.model(messages=self.messages)
+        collected = [chunk async for chunk in gen]
+
+        self.assertEqual(len(collected), 1)
+        tool_call = collected[0].content[0]
+        self.assertIsInstance(tool_call, ToolCallBlock)
+        assert isinstance(tool_call, ToolCallBlock)
+        self.assertDictEqual(json.loads(tool_call.input), {"city": "Beijing"})
 
     # ------------------------------------------------------------------
     # 9) stream mixed block types — normal completion (happy path)
@@ -805,6 +952,74 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                             "media_type": "audio/wav",
                         },
                         "name": "out.wav",
+                    },
+                ],
+                is_last=True,
+                finished_reason=FinishedReason.COMPLETED,
+            ),
+        )
+
+    async def test_stream_extended_wav_header_is_preserved(self) -> None:
+        """A non-canonical WAV chunk layout must not be rewritten."""
+        pcm = bytes([1, 2, 3, 4])
+        extended_wav = (
+            b"RIFF"
+            + b"\xff" * 4
+            + b"WAVE"
+            + b"fmt "
+            + struct.pack(
+                "<IHHIIHHH",
+                18,
+                1,
+                1,
+                24000,
+                48000,
+                2,
+                16,
+                0,
+            )
+            + b"data"
+            + b"\xff" * 4
+            + pcm
+        )
+        deltas = [
+            ChatResponse(
+                content=[
+                    DataBlock(
+                        id="audio-1",
+                        source=Base64Source(
+                            data=base64.b64encode(extended_wav).decode(
+                                "ascii",
+                            ),
+                            media_type="audio/wav",
+                        ),
+                    ),
+                ],
+                is_last=False,
+            ),
+        ]
+        self.model.set_responses([deltas])
+
+        gen = await self.model(messages=self.messages)
+        last_chunk = None
+        async for chunk in gen:
+            last_chunk = chunk
+
+        self.assertDictEqual(
+            _dump(last_chunk),
+            _expected(
+                content=[
+                    {
+                        "type": "data",
+                        "id": "audio-1",
+                        "source": {
+                            "type": "base64",
+                            "data": base64.b64encode(extended_wav).decode(
+                                "ascii",
+                            ),
+                            "media_type": "audio/wav",
+                        },
+                        "name": None,
                     },
                 ],
                 is_last=True,
@@ -1068,3 +1283,378 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
+
+
+class StructuredOutputStrategyTest(IsolatedAsyncioTestCase):
+    """Test structured-output fallback strategy behavior."""
+
+    async def asyncSetUp(self) -> None:
+        """Prepare a common structured-output request."""
+        self.messages = [UserMsg(name="user", content="hi")]
+        self.schema = {"type": "object"}
+
+    async def test_length_is_rejected_before_json_repair(self) -> None:
+        """Reject truncated values before schema validation."""
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        for stream in (False, True):
+
+            def response(
+                raw: str,
+                reason: FinishedReason,
+                stream: bool = stream,
+            ) -> ChatResponse | list[ChatResponse]:
+                part = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="t",
+                            name="generate_structured_output",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=not stream,
+                    finished_reason=reason,
+                )
+                return [part] if stream else part
+
+            model = MockModel()
+            partial = response('{"value":"Par', FinishedReason.LENGTH)
+            complete = response('{"value":"OK"}', FinishedReason.COMPLETED)
+            with self.subTest(stream=stream), patch.object(
+                MockModel,
+                "_call_api_with_structured_output",
+                # pylint: disable-next=protected-access
+                ChatModelBase._call_api_with_structured_output,
+            ):
+                model.set_responses([partial])
+                with self.assertRaises(StructuredOutputError):
+                    await model.generate_structured_output(
+                        self.messages,
+                        schema,
+                        tool_choice=ToolChoice(mode="auto"),
+                    )
+                model.set_responses([partial, complete])
+                result = await model.generate_structured_output(
+                    self.messages,
+                    schema,
+                )
+                self.assertEqual(
+                    (result.content, model.cnt),
+                    ({"value": "OK"}, 2),
+                )
+
+    async def test_strategy_order(self) -> None:
+        """Preserve thinking before falling back to disabling it."""
+        model = StructuredOutputStrategyMockModel(
+            responses=[
+                _BadRequestError("tool_choice is unsupported"),
+                StructuredOutputError(
+                    "Failed to generate structured output for model.",
+                ),
+                StructuredResponse(content={}),
+            ],
+        )
+
+        await model.generate_structured_output(self.messages, self.schema)
+
+        self.assertEqual(
+            model.structured_calls,
+            [
+                ("generate_structured_output", {}),
+                ("auto", {}),
+                (
+                    "generate_structured_output",
+                    {"extra_body": {"enable_thinking": False}},
+                ),
+            ],
+        )
+
+    async def test_success_does_not_permanently_promote_strategy(self) -> None:
+        """Every call starts from the strongest immutable strategy."""
+        model = StructuredOutputStrategyMockModel(
+            responses=[
+                _BadRequestError("tool_choice is unsupported"),
+                StructuredResponse(content={}),
+                StructuredResponse(content={}),
+            ],
+        )
+
+        await model.generate_structured_output(self.messages, self.schema)
+        await model.generate_structured_output(self.messages, self.schema)
+
+        self.assertEqual(
+            model.structured_calls,
+            [
+                ("generate_structured_output", {}),
+                ("auto", {}),
+                ("generate_structured_output", {}),
+            ],
+        )
+
+    async def test_explicit_tool_choice_bypasses_fallbacks(self) -> None:
+        """A caller-provided tool choice is forwarded exactly once."""
+        model = StructuredOutputStrategyMockModel(
+            responses=[StructuredResponse(content={})],
+        )
+
+        await model.generate_structured_output(
+            self.messages,
+            self.schema,
+            tool_choice=ToolChoice(mode="auto"),
+        )
+
+        self.assertEqual(model.structured_calls, [("auto", {})])
+
+    async def test_unrelated_error_fails_fast(self) -> None:
+        """Non-compatibility errors do not walk the strategy ladder."""
+        expected = PermissionError("invalid API key")
+        model = StructuredOutputStrategyMockModel(responses=[expected])
+
+        with self.assertRaises(PermissionError) as raised:
+            await model.generate_structured_output(
+                self.messages,
+                self.schema,
+            )
+
+        self.assertEqual(
+            (raised.exception, model.structured_calls),
+            (
+                expected,
+                [("generate_structured_output", {})],
+            ),
+        )
+
+    async def test_content_block_is_normalized_before_fallback(self) -> None:
+        """A blocked request does not traverse output strategies."""
+
+        class _NormalizingStructuredModel(
+            StructuredOutputStrategyMockModel,
+        ):
+            """Normalize the simulated provider bad request."""
+
+            def _normalize_exception(self, error: Exception) -> Exception:
+                """Translate the provider error into a content block."""
+                return ContentBlockedError(
+                    "blocked",
+                    phase=ContentBlockedPhase.INPUT,
+                    provider="test",
+                    original_code="content_filter",
+                )
+
+        original = _BadRequestError("input blocked")
+        model = _NormalizingStructuredModel(responses=[original])
+
+        with self.assertRaises(ContentBlockedError) as raised:
+            await model.generate_structured_output(
+                self.messages,
+                self.schema,
+            )
+
+        self.assertIs(raised.exception.__cause__, original)
+        self.assertEqual(
+            model.structured_calls,
+            [("generate_structured_output", {})],
+        )
+
+    async def test_normalized_retryable_error_is_retried(self) -> None:
+        """Structured output classifies the normalized exception."""
+
+        class _RetryableError(Exception):
+            """A normalized transient provider error."""
+
+        class _NormalizingStructuredModel(
+            StructuredOutputStrategyMockModel,
+        ):
+            """Normalize a provider failure into a retryable error."""
+
+            @classmethod
+            def _get_retryable_exceptions(
+                cls,
+            ) -> tuple[type[Exception], ...]:
+                """Declare the normalized transient error retryable."""
+                return (_RetryableError,)
+
+            def _normalize_exception(self, error: Exception) -> Exception:
+                """Translate the provider error into a transient error."""
+                return _RetryableError(str(error))
+
+        model = _NormalizingStructuredModel(
+            responses=[
+                _BadRequestError("temporary provider failure"),
+                StructuredResponse(content={}),
+            ],
+        )
+        model.max_retries = 1
+        model.retry_delay = 0
+
+        result = await model.generate_structured_output(
+            self.messages,
+            self.schema,
+        )
+
+        self.assertDictEqual(result.content, {})
+        self.assertEqual(
+            model.structured_calls,
+            [
+                ("generate_structured_output", {}),
+                ("generate_structured_output", {}),
+            ],
+        )
+
+    async def test_final_error_is_chained_from_first_error(self) -> None:
+        """The first provider failure remains visible as the root cause."""
+        first_error = _BadRequestError("tool_choice is unsupported")
+        final_error = StructuredOutputError(
+            "Failed to generate structured output for model.",
+        )
+        model = StructuredOutputStrategyMockModel(
+            responses=[
+                first_error,
+                StructuredOutputError(
+                    "Failed to generate structured output for model.",
+                ),
+                StructuredOutputError(
+                    "Failed to generate structured output for model.",
+                ),
+                final_error,
+            ],
+        )
+
+        with self.assertRaises(StructuredOutputError) as raised:
+            await model.generate_structured_output(
+                self.messages,
+                self.schema,
+            )
+
+        self.assertEqual(
+            (
+                raised.exception,
+                raised.exception.__cause__,
+                model.structured_calls,
+            ),
+            (
+                final_error,
+                first_error,
+                [
+                    ("generate_structured_output", {}),
+                    ("auto", {}),
+                    (
+                        "generate_structured_output",
+                        {"extra_body": {"enable_thinking": False}},
+                    ),
+                    (None, {}),
+                ],
+            ),
+        )
+
+    async def test_concurrent_calls_do_not_share_strategy_state(self) -> None:
+        """Concurrent calls independently traverse immutable strategies."""
+        model = StructuredOutputStrategyMockModel(reject_forced=True)
+
+        await asyncio.gather(
+            model.generate_structured_output(self.messages, self.schema),
+            model.generate_structured_output(self.messages, self.schema),
+        )
+
+        self.assertEqual(
+            model.structured_calls,
+            [
+                ("generate_structured_output", {}),
+                ("generate_structured_output", {}),
+                ("auto", {}),
+                ("auto", {}),
+            ],
+        )
+
+
+class _TrackedCleanupModel(MockModel):
+    """Model with observable asynchronous stream cleanup."""
+
+    def __init__(self) -> None:
+        """Initialize cleanup events."""
+        super().__init__(model="mock-model", stream=True)
+        self.cleanup_started = asyncio.Event()
+        self.cleanup_finished = asyncio.Event()
+        self.release_cleanup = asyncio.Event()
+
+    async def _call_api(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncGenerator[ChatResponse, None]:
+        """Return a stream with gated cleanup."""
+        del args, kwargs
+        release_cleanup = self.release_cleanup
+        cleanup_started = self.cleanup_started
+        cleanup_finished = self.cleanup_finished
+
+        async def _inner() -> AsyncGenerator[ChatResponse, None]:
+            try:
+                yield ChatResponse(
+                    content=[TextBlock(text="hello", id="t1")],
+                    is_last=False,
+                )
+                yield ChatResponse(
+                    content=[TextBlock(text=" world", id="t1")],
+                    is_last=False,
+                )
+            finally:
+                cleanup_started.set()
+                await release_cleanup.wait()
+                cleanup_finished.set()
+
+        return _inner()
+
+
+class StreamDelegatedCloseTest(IsolatedAsyncioTestCase):
+    """Test delegated stream cleanup."""
+
+    async def test_aclose_after_first_chunk_closes_delegated_stream(
+        self,
+    ) -> None:
+        """Close the delegated stream after one chunk."""
+        model = _TrackedCleanupModel()
+        model.release_cleanup.set()
+        messages = [UserMsg(name="user", content="hi")]
+        gen = await model(messages=messages)
+        try:
+            first = await anext(gen)
+            self.assertEqual(first.content[0].text, "hello")
+            self.assertFalse(model.cleanup_finished.is_set())
+            await gen.aclose()
+            self.assertTrue(model.cleanup_started.is_set())
+            self.assertTrue(model.cleanup_finished.is_set())
+        finally:
+            model.release_cleanup.set()
+            await gen.aclose()
+
+    async def test_aclose_waits_for_asynchronous_cleanup(self) -> None:
+        """Wait for delegated asynchronous cleanup."""
+        model = _TrackedCleanupModel()
+        messages = [UserMsg(name="user", content="hi")]
+        gen = await model(messages=messages)
+        returned: list[str] = []
+
+        async def _close() -> None:
+            await gen.aclose()
+            returned.append("returned")
+
+        try:
+            first = await anext(gen)
+            self.assertEqual(first.content[0].text, "hello")
+            close_task = asyncio.create_task(_close())
+            await asyncio.wait_for(model.cleanup_started.wait(), timeout=1)
+            await asyncio.sleep(0)
+            self.assertFalse(close_task.done())
+            self.assertFalse(model.cleanup_finished.is_set())
+            self.assertEqual(returned, [])
+            model.release_cleanup.set()
+            await asyncio.wait_for(close_task, timeout=1)
+            self.assertEqual(returned, ["returned"])
+            self.assertTrue(model.cleanup_finished.is_set())
+        finally:
+            model.release_cleanup.set()
+            await gen.aclose()

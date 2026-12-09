@@ -140,8 +140,9 @@ to complete the task independently.
             storage (`Any`):
                 The storage backend used to persist the schedule record.
             scheduler_manager (`Any`):
-                The scheduler manager used to register the APScheduler job.
-                Must expose a ``register_schedule(record)`` coroutine.
+                The scheduler manager, used to tell the timer-owning node
+                that a schedule changed. Must expose a
+                ``notify_changed(schedule_id)`` coroutine.
         """
         self._user_id = user_id
         self._agent_id = agent_id
@@ -206,8 +207,14 @@ to complete the task independently.
         """
         try:
             perm_mode = PermissionMode(permission_mode)
-        except ValueError:
-            perm_mode = PermissionMode.DONT_ASK
+        except ValueError as exc:
+            # Falling back silently would run the schedule in the most
+            # restrictive mode, where every approval becomes a denial,
+            # without telling the caller its request was replaced.
+            raise ValueError(
+                f"Invalid permission_mode {permission_mode!r}; expected "
+                f"one of {[mode.value for mode in PermissionMode]}.",
+            ) from exc
 
         source_session_id = (
             _agent_state.session_id if _agent_state is not None else ""
@@ -222,7 +229,7 @@ to complete the task independently.
                 enabled=enabled,
                 cron_expression=cron_expression,
                 timezone=timezone,
-                started_at=started_at or datetime.now(),
+                started_at=started_at or datetime.now().astimezone(),
                 ended_at=ended_at,
                 stateful=stateful,
                 permission_mode=perm_mode,
@@ -232,8 +239,9 @@ to complete the task independently.
             ),
         )
 
+        self._scheduler_manager.validate_schedule(record)
         await self._storage.upsert_schedule(self._user_id, record)
-        await self._scheduler_manager.register_schedule(record)
+        await self._scheduler_manager.notify_changed(record.id)
 
         return ToolChunk(
             content=[

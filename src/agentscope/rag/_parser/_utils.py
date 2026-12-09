@@ -11,8 +11,8 @@ and :class:`PPTParser`:
   Markdown pipe-table; the default rendering for table content.
 - :func:`_table_to_json` — render the same shape as a JSON array
   prefixed with a one-line ``<system-info>`` marker; used when the
-  caller picks ``table_format="json"`` to avoid Markdown's
-  multi-line-cell ambiguity.
+  caller picks ``table_format="json"`` to preserve the extracted cell
+  strings instead of Markdown rendering.
 """
 import json
 
@@ -37,18 +37,56 @@ def _guess_image_media_type(data: bytes) -> str:
         b"GIF87a": "image/gif",
         b"GIF89a": "image/gif",
         b"BM": "image/bmp",
+        b"II*\x00": "image/tiff",
+        b"MM\x00*": "image/tiff",
     }
     for signature, media_type in signatures.items():
         if data.startswith(signature):
             return media_type
     # WebP: ``RIFF`` at offset 0 + ``WEBP`` at offset 8.
-    if len(data) > 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if data[4:8] == b"ftyp":
+        box_size = int.from_bytes(data[:4], "big")
+        major_offset = 8
+        if box_size == 1:
+            box_size = int.from_bytes(data[8:16], "big")
+            major_offset = 16
+        elif box_size == 0:
+            box_size = len(data)
+
+        # The minor version between major and compatible brands is numeric.
+        box_end = min(box_size, len(data))
+        for offset in range(major_offset, box_end - 3, 4):
+            if offset == major_offset + 4:
+                continue
+            if data[offset : offset + 4] in (b"avif", b"avis"):
+                return "image/avif"
     return "image/jpeg"
+
+
+def _format_markdown_table_cell(cell: str) -> str:
+    """Escape content for use in a Markdown table cell.
+
+    Args:
+        cell (`str`):
+            The raw cell content.
+
+    Returns:
+        `str`:
+            The escaped single-line Markdown cell content.
+    """
+    normalised = cell.replace("\r\n", "\n").replace("\r", "\n")
+    escaped = normalised.replace("\\", "\\\\").replace("|", "\\|")
+    return escaped.replace("\n", "<br>")
 
 
 def _table_to_markdown(table_data: list[list[str]]) -> str:
     """Render a 2-D table as a Markdown pipe-table.
+
+    Pipe characters are escaped so they remain part of the cell, and
+    line endings within a cell are normalised and rendered as ``<br>``
+    tags so each table row stays on one physical Markdown line.
 
     Args:
         table_data (`list[list[str]]`):
@@ -66,14 +104,18 @@ def _table_to_markdown(table_data: list[list[str]]) -> str:
     if num_cols == 0:
         return ""
 
+    header = [_format_markdown_table_cell(cell) for cell in table_data[0]]
     lines = [
-        "| " + " | ".join(table_data[0]) + " |",
+        "| " + " | ".join(header) + " |",
         "| " + " | ".join(["---"] * num_cols) + " |",
     ]
     for row in table_data[1:]:
         # Pad short rows so column counts match the header.
         padded = list(row) + [""] * max(0, num_cols - len(row))
-        lines.append("| " + " | ".join(padded[:num_cols]) + " |")
+        cells = [
+            _format_markdown_table_cell(cell) for cell in padded[:num_cols]
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
 

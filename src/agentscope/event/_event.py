@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """Event types for agent execution."""
-from datetime import datetime
 from enum import StrEnum
-from typing import Any, Dict, Literal, List, TypeAlias
+from typing import Any, Dict, Literal, List, Self, TypeAlias
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing_extensions import deprecated
 
-from .._utils._common import _generate_id
+from .._utils._common import _generate_id, _generate_timestamp
 from ..message import (
     DataBlock,
     TextBlock,
@@ -74,7 +73,7 @@ class EventBase(BaseModel):
 
     id: str = Field(default_factory=_generate_id)
     """Unique event identifier."""
-    created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
+    created_at: str = Field(default_factory=_generate_timestamp)
     """ISO 8601 timestamp of when the event was created."""
     metadata: Dict[str, Any] = Field(default_factory=dict)
     """Optional metadata attached to the event."""
@@ -147,6 +146,10 @@ class ModelCallEndEvent(EventBase):
     """Number of input tokens consumed."""
     output_tokens: int
     """Number of output tokens generated."""
+    cache_input_tokens: int = 0
+    """Number of input tokens read from the prompt cache."""
+    cache_creation_input_tokens: int = 0
+    """Number of input tokens used to create the prompt cache."""
     finished_reason: FinishedReason = Field(
         default=FinishedReason.COMPLETED,
     )
@@ -162,6 +165,13 @@ class TextBlockStartEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the text block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Whether this block resumes the preceding text verbatim."""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat start events from older pickles as independent text."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class TextBlockDeltaEvent(EventBase):
@@ -186,6 +196,9 @@ class TextBlockEndEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the text block."""
+    text: str | None = None
+    """The block's final text, when it is not the concatenation of the
+    deltas: a voice reply cut short is truncated to what the user heard."""
 
 
 class DataBlockStartEvent(EventBase):
@@ -199,6 +212,8 @@ class DataBlockStartEvent(EventBase):
     """Unique identifier of the data block."""
     media_type: str
     """MIME type of the data content (e.g. "image/png")."""
+    name: str | None = None
+    """Name of the data, e.g. a file name."""
 
 
 class DataBlockDeltaEvent(EventBase):
@@ -210,10 +225,21 @@ class DataBlockDeltaEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the data block."""
-    data: str
-    """Incremental base64-encoded data."""
     media_type: str
     """MIME type of the data content."""
+    data: str | None = None
+    """Incremental base64-encoded data, mutually exclusive with `url`."""
+    url: str | None = None
+    """URL pointing to the data, mutually exclusive with `data`."""
+
+    @model_validator(mode="after")
+    def validate_data_source(self) -> Self:
+        """Ensure exactly one data source is provided."""
+        if (self.data is None) == (self.url is None):
+            raise ValueError(
+                "Exactly one of `data` or `url` must be provided.",
+            )
+        return self
 
 
 class DataBlockEndEvent(EventBase):
@@ -371,10 +397,28 @@ class ToolResultDataDeltaEvent(EventBase):
     """Unique identifier of the data block created by this event."""
     media_type: str
     """MIME type of the binary content."""
+    name: str | None = None
+    """Name of the data, e.g. the source file name of a file returned by a
+    tool. Carried so that a reply rebuilt from the event stream keeps the
+    same name as the tool result it was built from."""
     data: str | None = None
     """Base64-encoded binary data, mutually exclusive with `url`."""
     url: str | None = None
     """URL pointing to the binary content, mutually exclusive with `data`."""
+
+    @model_validator(mode="after")
+    def validate_data_source(self) -> Self:
+        """Ensure exactly one data source is provided."""
+        if (self.data is None) == (self.url is None):
+            raise ValueError(
+                "Exactly one of `data` or `url` must be provided.",
+            )
+        return self
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat data delta events from older pickles as unnamed."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("name", None)
 
 
 class ToolResultEndEvent(EventBase):
@@ -394,8 +438,14 @@ class ToolResultEndEvent(EventBase):
     """Optional metadata attached to the tool result event."""
 
 
+@deprecated(
+    "ExceedMaxItersEvent is deprecated and will be removed; check the "
+    "'finished_reason' field of ReplyEndEvent against "
+    "ReplyFinishedReason.EXCEED_MAX_ITERS instead.",
+)
 class ExceedMaxItersEvent(EventBase):
-    """Exceeded max iteration event."""
+    """Deprecated exceeded max iteration event, still emitted for backward
+    compatibility without semantics; use ``ReplyEndEvent.finished_reason``."""
 
     type: Literal[EventType.EXCEED_MAX_ITERS] = EventType.EXCEED_MAX_ITERS
     """Event type."""
@@ -471,6 +521,8 @@ class UserInterruptEvent(EventBase):
     the reply with :attr:`ReplyEndReason.INTERRUPTED`, and does **not**
     enter the reasoning-acting loop.
 
+    A stale ``reply_id`` is ignored without modifying the current reply.
+
     .. note:: This event is only meaningful for parked replies. To
         interrupt a running (actively-generating) reply, cancel the
         underlying task instead — the agent handles that path via its
@@ -516,6 +568,24 @@ class CustomEvent(EventBase):
               changed during a tool call.
             - ``"team_updated"`` — team membership changed (member
               added / team created or dissolved).
+            - ``"delegation_checkpoint"`` — a hidden Live tool result is
+              ready to persist without displaying a tool card. ``value``
+              contains ``delegation_id``, ``reply_id``, and ``tool_call_id``.
+            - ``"external_execution_result_rejected"`` — a Live result
+              submission needs retry. ``value`` contains ``request_id``
+              (the submitted event ID), ``reply_id``, ``tool_call_ids``
+              (only unaccepted results), and a safe ``message``.
+            - ``"chat_input_started"`` — one or more FIFO-queued user
+              messages have started their agent turn.
+            - ``"chat_input_failed"`` — a dequeued user turn failed before
+              the service could produce a usable reply.
+            - ``"chat_input_cancelled"`` — an already-started queued turn
+              was interrupted and will not be replayed automatically.
+            - ``"chat_queue_changed"`` — the editable pending-turn
+              snapshot changed after enqueue, edit, delete, or reorder.
+            - ``"mcp_progress"`` — transient MCP tool progress, with
+              ``reply_id``, ``tool_call_id``, ``progress``, ``total`` and
+              ``message`` in ``value``. Not part of the final tool result.
 
         value (`dict`):
             Arbitrary JSON-serializable payload whose schema depends

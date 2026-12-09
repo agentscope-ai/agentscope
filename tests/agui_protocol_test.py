@@ -44,6 +44,7 @@ from agentscope.event import (
 )
 from agentscope.message import ToolCallBlock, ToolResultBlock, ToolResultState
 from agentscope.model import FinishedReason
+from agentscope.types import ErrorInfo, ErrorType
 
 
 async def _collect_stream(
@@ -104,6 +105,26 @@ class AGUIProtocolStreamTest(IsolatedAsyncioTestCase):
         self.assertEqual(data["threadId"], "sess_1")
         self.assertEqual(data["runId"], "reply_1")
         self.assertNotIn("session_id", data)
+
+    async def test_truncated_reply_ends_with_length_error(self) -> None:
+        """Expose truncation to AG-UI clients."""
+        event = ReplyEndEvent(
+            session_id="sess_1",
+            reply_id="reply_1",
+            finished_reason=ReplyFinishedReason.LENGTH,
+        )
+        body = await _collect_stream(
+            self.mw,
+            [f"data: {event.model_dump_json()}\n\n"],
+        )
+        self.assertEqual(
+            json.loads(body.removeprefix("data: ")),
+            {
+                "type": "RUN_ERROR",
+                "code": "length",
+                "message": "The reply reached the model's output limit",
+            },
+        )
 
     async def test_sse_heartbeat_is_passed_through(self) -> None:
         """Test SSE heartbeat frames are not modified."""
@@ -222,17 +243,56 @@ class AGUIProtocolLifecycleTest(IsolatedAsyncioTestCase):
         self.assertEqual(result["threadId"], "sess_1")
         self.assertEqual(result["runId"], "reply_1")
 
+    async def test_failed_reply_to_run_error(self) -> None:
+        """Report failed replies even when older events lack details."""
+        event = ReplyEndEvent(
+            session_id="sess_1",
+            reply_id="reply_1",
+            finished_reason=ReplyFinishedReason.ERROR,
+        )
+        self.assertEqual(
+            self.mw._convert_to_protocol(event),
+            {
+                "type": "RUN_ERROR",
+                "code": "agent_reply_error",
+                "message": "Agent reply failed",
+            },
+        )
+        event.error = ErrorInfo(
+            type=ErrorType.RATE_LIMIT,
+            message="Quota exceeded",
+        )
+        self.assertEqual(
+            self.mw._convert_to_protocol(event),
+            {
+                "type": "RUN_ERROR",
+                "code": "rate_limit",
+                "message": "Quota exceeded",
+            },
+        )
+
     async def test_exceed_max_iters_to_run_error(self) -> None:
-        """Test ExceedMaxItersEvent -> RUN_ERROR."""
+        """Test ReplyEndEvent with EXCEED_MAX_ITERS -> RUN_ERROR."""
+        event = ReplyEndEvent(
+            session_id="sess_1",
+            reply_id="reply_1",
+            finished_reason=ReplyFinishedReason.EXCEED_MAX_ITERS,
+        )
+        result = self.mw._convert_to_protocol(event)
+
+        self.assertEqual(result["type"], "RUN_ERROR")
+        self.assertEqual(result["code"], "exceed_max_iters")
+
+    async def test_deprecated_exceed_max_iters_to_custom(self) -> None:
+        """Test the deprecated ExceedMaxItersEvent -> CUSTOM."""
         event = ExceedMaxItersEvent(
             reply_id="reply_1",
             name="my_agent",
         )
         result = self.mw._convert_to_protocol(event)
 
-        self.assertEqual(result["type"], "RUN_ERROR")
-        self.assertIn("my_agent", result["message"])
-        self.assertEqual(result["code"], "exceed_max_iters")
+        self.assertEqual(result["type"], "CUSTOM")
+        self.assertEqual(result["name"], "exceed_max_iters")
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
@@ -455,7 +515,7 @@ class AGUIProtocolToolResultTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(result["type"], "TOOL_CALL_RESULT")
         self.assertEqual(result["toolCallId"], "tc_1")
-        self.assertEqual(result["messageId"], "reply_1")
+        self.assertEqual(result["messageId"], "reply_1:tc_1")
         self.assertEqual(result["content"], "partial result")
 
     async def test_tool_result_end_fallback_to_state(self) -> None:
@@ -469,7 +529,52 @@ class AGUIProtocolToolResultTest(IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result["type"], "TOOL_CALL_RESULT")
+        self.assertEqual(result["messageId"], "reply_1:tc_1")
         self.assertEqual(result["content"], "error")
+
+    async def test_multiple_tool_results_use_unique_message_ids(self) -> None:
+        """Test that two tool results of one reply get distinct ids."""
+        for tool_call_id, delta in (
+            ("tc_1", "result A"),
+            ("tc_2", "result B"),
+        ):
+            self.mw._convert_to_protocol(
+                ToolResultTextDeltaEvent(
+                    reply_id="reply_1",
+                    tool_call_id=tool_call_id,
+                    delta=delta,
+                ),
+            )
+
+        results = [
+            self.mw._convert_to_protocol(
+                ToolResultEndEvent(
+                    reply_id="reply_1",
+                    tool_call_id=tool_call_id,
+                    state=ToolResultState.SUCCESS,
+                ),
+            )
+            for tool_call_id in ("tc_2", "tc_1")
+        ]
+
+        self.assertListEqual(
+            results,
+            [
+                {
+                    "type": "TOOL_CALL_RESULT",
+                    "messageId": "reply_1:tc_2",
+                    "toolCallId": "tc_2",
+                    "content": "result B",
+                },
+                {
+                    "type": "TOOL_CALL_RESULT",
+                    "messageId": "reply_1:tc_1",
+                    "toolCallId": "tc_1",
+                    "content": "result A",
+                },
+            ],
+        )
+        self.assertDictEqual(self.mw._tool_result_buffers, {})
 
     async def test_tool_result_start_to_custom(self) -> None:
         """Test ToolResultStartEvent -> CUSTOM."""

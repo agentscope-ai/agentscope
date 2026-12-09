@@ -17,12 +17,39 @@ Lifecycle is managed via the async context manager protocol
 (``__aenter__`` / ``__aexit__``), which the app lifespan calls
 automatically.
 """
+import asyncio
 from abc import ABC, abstractmethod
-from typing import Any, Self
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
+from typing import Any, Awaitable, Callable, Self
 
 from pydantic import BaseModel, Field
 
 from .._document import Chunk
+from ..._logging import logger
+
+
+async def _rollback_collection(
+    name: str,
+    rollback: Callable[[], Awaitable[None]],
+) -> None:
+    """Finish cleanup before propagating any further cancellation."""
+
+    async def cleanup() -> None:
+        try:
+            await rollback()
+        except Exception:
+            logger.exception("Failed to roll back collection %r", name)
+
+    task = asyncio.create_task(cleanup())
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    if cancellation is not None:
+        raise cancellation
 
 
 class VectorRecord(BaseModel):
@@ -60,8 +87,10 @@ class VectorSearchResult(BaseModel):
     """
 
     score: float
-    """Similarity score.  Higher = more similar for cosine /
-    dot-product; lower = more similar for L2 distance."""
+    """Relevance score, always higher-is-better.  Backends whose
+    metric is a distance (lower-is-better) negate it before returning,
+    so the value is comparable within one store but not across stores
+    using different metrics."""
 
     document_id: str
     """The ID of the source document the matched chunk belongs to —
@@ -140,6 +169,45 @@ class VectorStoreBase(ABC):
     # Collection management
     # ------------------------------------------------------------------
 
+    async def ensure_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare the collection for document operations and vector search."""
+        await self.ensure_document_collection(name, dimensions)
+        await self.ensure_search_index(name, dimensions)
+
+    async def ensure_document_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare a collection, resolving dimensions only for creation."""
+        if not await self.has_collection(name):
+            size = dimensions() if callable(dimensions) else dimensions
+            await self.create_collection(name, dimensions=size)
+
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> Callable[[], Awaitable[None]]:
+        """Allocate a fresh KB collection and return its rollback operation."""
+        if await self.has_collection(name):
+            raise ValueError(f"Collection {name!r} already exists.")
+        await self.create_collection(name, dimensions=dimensions)
+        return partial(self.delete_collection, name)
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
+    ) -> None:
+        """Submit a missing search index and optionally wait for readiness."""
+
     @abstractmethod
     async def create_collection(
         self,
@@ -205,6 +273,7 @@ class VectorStoreBase(ABC):
         self,
         collection: str,
         document_id: str,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> None:
         """Delete all records belonging to one source document.
 
@@ -219,11 +288,24 @@ class VectorStoreBase(ABC):
             document_id (`str`):
                 The source document ID whose records should be
                 removed.
+            metadata_filter (`dict[str, Any] | None`, optional):
+                Restrict deletion to records whose chunk metadata matches
+                every ``key == value`` pair in addition to the document ID.
+                ``None`` or an empty dict deletes all records of the
+                document. Backends must not ignore a non-empty filter.
         """
 
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    def prepared_search_batch(
+        self,
+        collection: str,
+    ) -> AbstractContextManager[None]:
+        """Use the index readiness check already made for this query batch."""
+        del collection
+        return nullcontext()
 
     @abstractmethod
     async def search(
@@ -253,7 +335,10 @@ class VectorStoreBase(ABC):
 
         Returns:
             `list[VectorSearchResult]`:
-                Results ordered by descending similarity score.
+                Results ordered by descending
+                :attr:`VectorSearchResult.score`.  Implementations must
+                normalize a distance metric into that higher-is-better
+                score, e.g. by negating it.
         """
 
     # ------------------------------------------------------------------
@@ -289,3 +374,98 @@ class VectorStoreBase(ABC):
                 One summary per distinct ``document_id``, in
                 unspecified order.
         """
+
+    # ------------------------------------------------------------------
+    # Chunk listing
+    # ------------------------------------------------------------------
+
+    async def list_chunks(
+        self,
+        collection: str,
+        document_id: str,
+        *,
+        offset: int = 0,
+        limit: int = 30,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[Chunk]:
+        """List the chunks of one source document in ``chunk_index`` order.
+
+        Returns the slice ``[offset, offset + limit)`` of the document's
+        chunks, ordered by :attr:`Chunk.chunk_index` ascending.  Because
+        ``chunk_index`` is a dense, immutable ``0..N-1`` sequence within
+        a document, the slice is equivalent to the payload filter
+        ``offset <= chunk_index < offset + limit`` — backends should
+        prefer that filter over sort-and-skip so a page never requires
+        scanning the whole document.
+
+        Deliberately **not** an ``@abstractmethod``: it was added after
+        third-party subclasses of :class:`VectorStoreBase` already
+        existed, and making it abstract would break them on upgrade.
+        Backends that do not override it raise
+        :class:`NotImplementedError`, which the application layer maps
+        to HTTP 501 so clients can hide the chunk-browsing UI.
+
+        Args:
+            collection (`str`):
+                The target collection name.
+            document_id (`str`):
+                The source document whose chunks should be listed —
+                the same value carried by
+                :attr:`VectorRecord.document_id` at insertion time.
+            offset (`int`, defaults to ``0``):
+                Number of leading chunks to skip; equals the first
+                returned chunk's ``chunk_index``.
+            limit (`int`, defaults to ``30``):
+                Maximum number of chunks to return.
+            metadata_filter (`dict[str, Any] | None`, optional):
+                If provided, restrict listing to records whose
+                ``chunk.metadata`` matches every ``key == value`` pair
+                in this dict.  Used for defense-in-depth cross-tenant
+                scoping when an isolation strategy co-locates multiple
+                knowledge bases inside the same collection.
+
+        Returns:
+            `list[Chunk]`:
+                At most ``limit`` chunks ordered by ``chunk_index``
+                ascending; empty when the document has no records or
+                ``offset`` is past the end.
+
+        Raises:
+            `NotImplementedError`:
+                If the backend does not support chunk listing.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement list_chunks().",
+        )
+
+
+def _reject_none_metadata_values(
+    store: str,
+    metadata_filter: dict[str, Any] | None,
+) -> None:
+    """Raise for ``None`` values in a metadata filter.
+
+    Only some backends can tell an explicitly null metadata field from a
+    missing key. Stores that cannot call this so that a ``None`` value
+    fails clearly instead of raising a backend error or silently matching
+    records that lack the key, which would widen a scoping filter.
+
+    Args:
+        store (`str`):
+            The store class name, used in the error message.
+        metadata_filter (`dict[str, Any] | None`):
+            The flat ``{key: value}`` filter to check.
+
+    Raises:
+        `ValueError`:
+            If any filter value is ``None``.
+    """
+    null_keys = [
+        key for key, value in (metadata_filter or {}).items() if value is None
+    ]
+    if null_keys:
+        raise ValueError(
+            f"{store} does not support None values in metadata_filter "
+            f"(keys: {', '.join(map(repr, null_keys))}): the backend cannot "
+            "tell an explicitly null field from a missing key.",
+        )

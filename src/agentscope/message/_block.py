@@ -15,12 +15,19 @@ class TextBlock(BaseModel):
     """The type of the text block, which is always 'text'."""
     text: str
     """The text content of the block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Join to the previous text without inserting a separator."""
     id: str = Field(default_factory=_generate_id)
     """The unique identifier of the block."""
     created_at: str = Field(default_factory=_generate_timestamp)
     """The creation time of the block"""
     finished_at: str | None = None
     """The finished time of the block"""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat text blocks from older pickles as independent blocks."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class ThinkingBlock(BaseModel):
@@ -81,7 +88,16 @@ class URLSource(BaseModel):
 
 
 class DataBlock(BaseModel):
-    """The data block for binary content (images, audio, video, etc.)."""
+    """The data block for binary content (images, audio, video, etc.).
+
+    Allows extra provider-specific fields (e.g. OpenAI's ``detail``,
+    DashScope's ``fps``) via ``extra="allow"`` so users can attach media
+    processing parameters without subclassing. Formatters decide where these
+    extras belong in the target API payload because providers use different
+    nesting rules.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["data"] = "data"
     """The type of the data block, which is always 'data'."""

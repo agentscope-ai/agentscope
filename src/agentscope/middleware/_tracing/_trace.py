@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """TracingMiddleware and supporting utilities for OpenTelemetry tracing."""
+import asyncio
 import json
+from contextlib import nullcontext, suppress
 from typing import (
     Any,
     AsyncGenerator,
@@ -26,6 +28,7 @@ from ...event import (
 )
 from ...message import Msg, ToolCallBlock
 from ...model import ChatModelBase
+from ...tool import ToolResponse
 
 from ._attributes import SpanAttributes, OperationNameValues
 from ._extractor import (
@@ -89,24 +92,24 @@ async def _trace_async_generator_wrapper(
 ) -> AsyncGenerator[T, None]:
     """Wrap an async generator so that response attributes are captured from
     the last yielded chunk before the span is closed."""
-    has_error = False
-
+    last_chunk = None
     try:
-        last_chunk = None
         async for chunk in aioitertools.iter(res):
             last_chunk = chunk
             yield chunk
 
+    except (GeneratorExit, asyncio.CancelledError):
+        if last_chunk is not None:
+            with suppress(Exception):
+                span.set_attributes(_get_llm_response_attributes(last_chunk))
+        span.end()
+        raise
     except BaseException as e:
-        has_error = True
         _set_span_error_status(span, e)
         raise
 
-    finally:
-        if not has_error:
-            response_attributes = _get_llm_response_attributes(last_chunk)
-            span.set_attributes(response_attributes)
-            _set_span_success_status(span)
+    span.set_attributes(_get_llm_response_attributes(last_chunk))
+    _set_span_success_status(span)
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +199,7 @@ class TracingMiddleware(MiddlewareBase):
                 ):
                     pass
 
-        has_error = False
+        cancelled = False
         error_exc: BaseException | None = None
         last_msg: Msg | None = None
         hitl_pending: list[str] = []
@@ -223,34 +226,39 @@ class TracingMiddleware(MiddlewareBase):
                 if isinstance(item, Msg):
                     last_msg = item
                 yield item
+        except (GeneratorExit, asyncio.CancelledError):
+            cancelled = True
+            raise
         except BaseException as e:
-            has_error = True
             error_exc = e
             raise
         finally:
-            reply_id = observed_reply_id or agent.state.reply_id
-            if reply_id:
-                span.set_attribute(
-                    SpanAttributes.AGENTSCOPE_REPLY_ID,
-                    reply_id,
-                )
-            if hitl_pending:
-                span.set_attribute(
-                    SpanAttributes.AGENTSCOPE_HITL_PENDING_TOOLS,
-                    json.dumps(hitl_pending, ensure_ascii=False),
-                )
-            if external_pending:
-                span.set_attribute(
-                    SpanAttributes.AGENTSCOPE_EXTERNAL_EXECUTION_PENDING_TOOLS,  # noqa
-                    json.dumps(external_pending, ensure_ascii=False),
-                )
-            if has_error and error_exc is not None:
-                _set_span_error_status(span, error_exc)
-            else:
-                if last_msg is not None:
+            with suppress(Exception) if cancelled else nullcontext():
+                reply_id = observed_reply_id or agent.state.reply_id
+                if reply_id:
+                    span.set_attribute(
+                        SpanAttributes.AGENTSCOPE_REPLY_ID,
+                        reply_id,
+                    )
+                if hitl_pending:
+                    span.set_attribute(
+                        SpanAttributes.AGENTSCOPE_HITL_PENDING_TOOLS,
+                        json.dumps(hitl_pending, ensure_ascii=False),
+                    )
+                if external_pending:
+                    span.set_attribute(
+                        SpanAttributes.AGENTSCOPE_EXTERNAL_EXECUTION_PENDING_TOOLS,  # noqa
+                        json.dumps(external_pending, ensure_ascii=False),
+                    )
+                if error_exc is None and last_msg is not None:
                     span.set_attributes(
                         _get_agent_response_attributes(last_msg),
                     )
+            if cancelled:
+                span.end()
+            elif error_exc is not None:
+                _set_span_error_status(span, error_exc)
+            else:
                 _set_span_success_status(span)
 
     # ------------------------------------------------------------------
@@ -302,6 +310,9 @@ class TracingMiddleware(MiddlewareBase):
                 _set_span_success_status(span)
                 return result
 
+            except (GeneratorExit, asyncio.CancelledError):
+                span.end()
+                raise
             except BaseException as e:
                 _set_span_error_status(span, e)
                 raise
@@ -347,7 +358,6 @@ class TracingMiddleware(MiddlewareBase):
         # (issue #2076).
         span_context = otel_trace.set_span_in_context(span)
 
-        has_error = False
         last_item = None
         gen = next_handler(**input_kwargs)
         try:
@@ -361,14 +371,17 @@ class TracingMiddleware(MiddlewareBase):
                     otel_context.detach(token)
                 last_item = item
                 yield item
+        except (GeneratorExit, asyncio.CancelledError):
+            if isinstance(last_item, ToolResponse):
+                with suppress(Exception):
+                    attrs = _get_tool_response_attributes(last_item)
+                    span.set_attributes(attrs)
+            span.end()
+            raise
         except BaseException as e:
-            has_error = True
             _set_span_error_status(span, e)
             raise
-        finally:
-            if not has_error:
-                if last_item is not None:
-                    span.set_attributes(
-                        _get_tool_response_attributes(last_item),
-                    )
-                _set_span_success_status(span)
+
+        if last_item is not None:
+            span.set_attributes(_get_tool_response_attributes(last_item))
+        _set_span_success_status(span)

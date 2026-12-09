@@ -97,6 +97,8 @@ class _SlowPipelineWorker(IndexWorker):
         self.pipeline_started = asyncio.Event()
         self.pipeline_cancelled = False
         self.pipeline_completed = False
+        self.heartbeat_started = asyncio.Event()
+        self.heartbeat_stopped = False
 
     async def _run_pipeline(
         self,
@@ -113,6 +115,23 @@ class _SlowPipelineWorker(IndexWorker):
         except asyncio.CancelledError:
             self.pipeline_cancelled = True
             raise
+
+    async def _heartbeat(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> None:
+        """Record heartbeat lifecycle while preserving worker behavior."""
+        self.heartbeat_started.set()
+        try:
+            await super()._heartbeat(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
+        finally:
+            self.heartbeat_stopped = True
 
 
 class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
@@ -180,6 +199,46 @@ class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(storage.released), 1)
 
+    async def test_external_cancel_stops_child_tasks_and_releases(
+        self,
+    ) -> None:
+        """Caller cancellation must tear down pipeline and heartbeat."""
+        storage = _LeaseStorage()
+
+        worker = _SlowPipelineWorker(storage, pipeline_seconds=5.0)
+        process_task = asyncio.create_task(
+            worker.process("u", "kb", "doc-cancelled"),
+        )
+        await asyncio.wait_for(
+            asyncio.gather(
+                worker.pipeline_started.wait(),
+                worker.heartbeat_started.wait(),
+            ),
+            timeout=1.0,
+        )
+
+        process_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(process_task, timeout=1.0)
+
+        self.assertTrue(
+            worker.pipeline_cancelled,
+            "Pipeline kept running after worker.process was cancelled.",
+        )
+        self.assertFalse(
+            worker.pipeline_completed,
+            "Pipeline completed after worker.process was cancelled.",
+        )
+        self.assertTrue(
+            worker.heartbeat_stopped,
+            "Heartbeat kept running after worker.process was cancelled.",
+        )
+        self.assertEqual(
+            [u for u in storage.status_updates if u["status"] == "error"],
+            [],
+        )
+        self.assertEqual(len(storage.released), 1)
+
     async def test_not_acquired_short_circuits(self) -> None:
         """When the lease is already held by another worker, do nothing."""
         storage = _LeaseStorage()
@@ -194,3 +253,44 @@ class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
         self.assertFalse(worker.pipeline_started.is_set())
         # No release either — we never held the lease.
         self.assertEqual(storage.released, [])
+
+
+class _CadenceWorker(IndexWorker):
+    """Exposes the renewal cadence without touching protected state."""
+
+    def __init__(self, lease_ttl: timedelta) -> None:
+        super().__init__(
+            storage=_LeaseStorage(),  # type: ignore[arg-type]
+            blob_store=None,  # type: ignore[arg-type]
+            knowledge_base_manager=None,  # type: ignore[arg-type]
+            parsers=[],
+            node_id="test-node",
+            lease_ttl=lease_ttl,
+        )
+
+    @property
+    def renew_interval(self) -> timedelta:
+        """The heartbeat cadence derived from the lease TTL."""
+        return self._renew_interval
+
+
+class IndexWorkerRenewalCadenceTest(IsolatedAsyncioTestCase):
+    """The heartbeat must renew before the lease's halfway point."""
+
+    def test_short_leases_renew_inside_their_half_life(self) -> None:
+        """A 5s floor renewed a 5s lease only at its expiry."""
+        for seconds in (1, 2, 5, 9, 90):
+            ttl = timedelta(seconds=seconds)
+            interval = _CadenceWorker(ttl).renew_interval
+            self.assertLessEqual(
+                interval,
+                ttl / 2,
+                f"A {seconds}s lease renews every {interval}, so a "
+                "sweeper can reap the document before the first "
+                "renewal.",
+            )
+
+    def test_non_positive_lease_ttl_is_rejected(self) -> None:
+        """A zero interval would spin the heartbeat loop."""
+        with self.assertRaisesRegex(ValueError, "lease_ttl"):
+            _CadenceWorker(timedelta(0))
