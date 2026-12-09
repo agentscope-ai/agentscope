@@ -720,6 +720,8 @@ class Agent:
             "<system-reminder>The tool call has been interrupted by "
             f"{cause}.</system-reminder>"
         )
+        reply_id = self.state.reply_id
+        closed_calls: list[tuple[ToolCallBlock, bool]] = []
         for call_block in awaiting_tool_calls.values():
             if reply_failed and call_block.state in (
                 ToolCallState.ASKING,
@@ -742,20 +744,24 @@ class Agent:
                 ),
             )
             call_block.state = ToolCallState.FINISHED
+            closed_calls.append((call_block, needs_start))
+
+        # The consumer may close the stream at any yield.
+        for call_block, needs_start in closed_calls:
             if needs_start:
                 yield ToolResultStartEvent(
-                    reply_id=self.state.reply_id,
+                    reply_id=reply_id,
                     tool_call_id=call_block.id,
                     tool_call_name=call_block.name,
                 )
 
             yield ToolResultTextDeltaEvent(
-                reply_id=self.state.reply_id,
+                reply_id=reply_id,
                 tool_call_id=call_block.id,
                 delta=interruption_message,
             )
             yield ToolResultEndEvent(
-                reply_id=self.state.reply_id,
+                reply_id=reply_id,
                 tool_call_id=call_block.id,
                 state=ToolResultState.INTERRUPTED,
             )

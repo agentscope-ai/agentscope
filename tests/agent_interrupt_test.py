@@ -939,6 +939,52 @@ class AgentInterruptEventTest(IsolatedAsyncioTestCase):
         self.assertListEqual(events, [])
         self.assertListEqual(agent.state.context, [])
 
+    async def test_close_interrupt_stream_with_external_calls(self) -> None:
+        """Closing at the first END must leave the session ready to reply."""
+        tool = _ExternalConcurrentTool()
+        agent, model = self._make_agent([tool])
+        ids = ["a", "b"]
+        await self._park_with(
+            agent,
+            model,
+            [ToolCallBlock(id=i, name=tool.name, input="{}") for i in ids],
+        )
+        self.assertEqual(
+            [c.id for c in agent.state.get_awaiting_tool_calls(agent.name)],
+            ids,
+        )
+
+        msg = agent.state.context[-1]
+        stream = agent.reply_stream(
+            UserInterruptEvent(reply_id=agent.state.reply_id),
+        )
+        try:
+            await anext(stream)
+            at_first_event = msg.model_dump()
+            async for event in stream:
+                if isinstance(event, ToolResultEndEvent):
+                    self.assertEqual(event.tool_call_id, ids[0])
+                    break
+            else:
+                self.fail("Expected a tool result end event")
+        finally:
+            await stream.aclose()
+
+        self.assertEqual(msg.model_dump(), at_first_event)
+        self.assertEqual(
+            [(c.id, c.state) for c in msg.get_content_blocks("tool_call")],
+            [(i, "finished") for i in ids],
+        )
+        self.assertEqual(
+            [(r.id, r.state) for r in msg.get_content_blocks("tool_result")],
+            [(i, "interrupted") for i in ids],
+        )
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
+        )
+        reply = await agent.reply(UserMsg(name="user", content="Continue"))
+        self.assertEqual(reply.get_text_content(), "OK")
+
     async def test_interrupt_event_after_user_confirm(self) -> None:
         """Parked in ASKING state: ``UserInterruptEvent`` patches the
         tool call to FINISHED and appends an INTERRUPTED result (``str``
