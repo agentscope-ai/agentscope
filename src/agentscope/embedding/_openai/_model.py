@@ -151,12 +151,7 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             )
             if cached:
                 return EmbeddingResponse(
-                    embeddings=[
-                        _decode_base64_embedding(value)
-                        if isinstance(value, str)
-                        else value
-                        for value in cached
-                    ],
+                    embeddings=[_decode_embedding(value) for value in cached],
                     usage=EmbeddingUsage(tokens=0, time=0),
                     source="cache",
                 )
@@ -177,9 +172,7 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                     None,
                 )
                 embeddings[index] = (
-                    _decode_base64_embedding(value)
-                    if isinstance(value, str)
-                    else value
+                    _decode_embedding(value) if value is not None else None
                 )
 
         if self.embedding_cache:
@@ -201,8 +194,10 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         )
 
 
-def _decode_base64_embedding(value: str) -> list[float]:
-    """Decode a little-endian float32 vector from the API or a legacy cache."""
+def _decode_embedding(value: list[float] | str) -> list[float]:
+    """Decode base64 vectors from the API or a legacy cache."""
+    if not isinstance(value, str):
+        return value
     raw = base64.b64decode(value, validate=True)
     if len(raw) % 4 != 0:
         raise ValueError(
