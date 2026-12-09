@@ -470,6 +470,24 @@ class BashToolTest(IsolatedAsyncioTestCase):
             ),
             ("sed -n >log 2d notes.txt", PermissionBehavior.ASK),
             ("sed>log 2d notes.txt", PermissionBehavior.ASK),
+            ("sed -n 2p -e 1p notes.txt >log", PermissionBehavior.ASK),
+            ("sed -n -e 2p -e 1p notes.txt >log", PermissionBehavior.ALLOW),
+            (
+                r"sed -n s/draft\[0-9\]/final/p notes.txt >log",
+                PermissionBehavior.ALLOW,
+            ),
+            (
+                "sed -n 's/draft[0-9]/final/p' notes.txt >log",
+                PermissionBehavior.ALLOW,
+            ),
+            (
+                "sed -n s/draft[0-9]/final/p notes.txt >log",
+                PermissionBehavior.ASK,
+            ),
+            (
+                r"sed -n s/draft\\[0-9\]/final/p notes.txt >log",
+                PermissionBehavior.ASK,
+            ),
             (
                 'sed "s/price/$replacement/" notes.txt >log',
                 PermissionBehavior.ASK,

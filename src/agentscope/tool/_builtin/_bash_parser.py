@@ -415,7 +415,7 @@ class BashCommandParser:
             if command in _FILE_COMMANDS:
                 if command == "sed" and redirected:
                     words, args = self._sed_argv(owner)
-                    _, _, files = self._parse_sed_args(args)
+                    _, _, files, _ = self._parse_sed_args(args)
                     file_words = {words[i] for i in files}
                     arguments = [w for w in arguments if w in file_words]
                 for word in arguments:
@@ -905,12 +905,7 @@ class BashCommandParser:
         if "sed" not in command:
             return None
 
-        subcommands = (
-            self.split_into_subcommands(command)
-            if ">" in command or "<" in command
-            else [command]
-        )
-        for subcommand in subcommands:
+        for subcommand in self.split_into_subcommands(command):
             error = self._check_sed_command(subcommand, dangerous_files)
             if error:
                 return error
@@ -944,7 +939,9 @@ class BashCommandParser:
                     break
             else:
                 return None
-        flags, scripts, file_args = self._parse_sed_args(args)
+        flags, scripts, file_args, options_first = self._parse_sed_args(args)
+        if not options_first:
+            return "Place sed options before positional arguments"
         if words is not None:
             files = set(file_args)
             if any(
@@ -979,9 +976,10 @@ class BashCommandParser:
         ):
             text = text[1:-1]
             escape = r'\\(["$`\\\n])'
-        elif word.type in ("word", "number") and not re.search(
-            r"[*?\[{~]", text
-        ):
+        elif word.type in ("word", "number"):
+            unescaped = re.sub(r"\\.", "", text, flags=re.S)
+            if re.search(r"[*?\[{~]", unescaped):
+                return None
             escape = r"\\(.)"
         else:
             return None
@@ -1010,16 +1008,21 @@ class BashCommandParser:
     @staticmethod
     def _parse_sed_args(
         args: list[str],
-    ) -> tuple[list[str], dict[int, str], list[int]]:
-        """Identify options, indexed scripts, and file operands in sed argv."""
+    ) -> tuple[list[str], dict[int, str], list[int], bool]:
+        """Classify sed arguments and check for portable option ordering."""
         flags = []
         expressions = {}
         positional = []
         possible_files = []
+        options_first = True
         i = 0
 
         while i < len(args):
             arg = args[i]
+            is_option = arg.startswith("-") and arg != "-"
+            # POSIX option parsing stops at the first positional argument.
+            if (positional or possible_files) and is_option:
+                options_first = False
             if arg == "--":
                 positional.extend(range(i + 1, len(args)))
                 break
@@ -1044,7 +1047,7 @@ class BashCommandParser:
             elif name == "--file":
                 flags.append("f")
             # Handle flags
-            elif name.startswith("-") and not name.startswith("--"):
+            elif is_option and not name.startswith("--"):
                 # Parse combined flags while respecting options whose value
                 # may be attached to the same token, e.g. -ne'5p',
                 # -e's/a/b/' and -i.bak.
@@ -1091,7 +1094,7 @@ class BashCommandParser:
                     ):
                         i += 1
                         possible_files.append(i)
-            elif not arg.startswith("-"):
+            elif not is_option:
                 positional.append(i)
 
             i += 1
@@ -1102,7 +1105,7 @@ class BashCommandParser:
             # A separated backup suffix is ambiguous between GNU and BSD sed.
             if possible_files:
                 possible_files.append(index)
-        return flags, expressions, positional + possible_files
+        return flags, expressions, positional + possible_files, options_first
 
     def _validate_sed(
         self,

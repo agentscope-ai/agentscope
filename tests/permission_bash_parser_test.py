@@ -1230,6 +1230,22 @@ class BashParserSedConstraintsTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(result, expected)
 
+    async def test_sed_option_order(self) -> None:
+        """Options must precede operands within each sed invocation."""
+        ambiguous = "Place sed options before positional arguments"
+        for command, expected in (
+            ("sed -n 2p -e 1p notes.txt", ambiguous),
+            ("sed -n -e 1p - -e 2p", ambiguous),
+            ("sed -n -e 1p -e 2p notes.txt", None),
+            ("sed -n -- 2p -e 1p", None),
+            ("sed -n 2p notes.txt && echo -n ok", None),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(command, []),
+                    expected,
+                )
+
     async def test_allowlist_substitution(self) -> None:
         """Test allowlist Pattern 2: Substitution commands."""
         test_cases = [
