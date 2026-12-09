@@ -7,7 +7,7 @@ moving when something goes wrong:
 - a *lease* per in-flight document — its ``lease_expires_at`` is the
   upper bound on how long a worker may sit on the document before
   another worker is allowed to take over;
-- a *creation timestamp* on every ``pending`` record — used to catch
+- a *creation or retry timestamp* on every ``pending`` record — used to catch
   documents that were never picked up by a worker (e.g. process died
   right after the upload endpoint persisted the record).
 

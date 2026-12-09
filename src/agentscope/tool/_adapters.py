@@ -37,6 +37,18 @@ from ..message import (
 )
 
 
+def _is_json_value(value: Any) -> bool:
+    """Only JSON-native values can round-trip without changing their type."""
+    if type(value) is list:
+        return all(_is_json_value(item) for item in value)
+    if type(value) is dict:
+        return all(
+            type(key) is str and _is_json_value(item)
+            for key, item in value.items()
+        )
+    return value is None or type(value) in (bool, int, float, str)
+
+
 class FunctionTool(ToolBase):
     """Adapter to convert a Python function to ToolProtocol.
 
@@ -114,9 +126,14 @@ class FunctionTool(ToolBase):
         # A custom schema may differ from the signature, so its arguments
         # are passed as given.
         self._argument_validators = (
-            {} if input_schema else _build_argument_validators(func)
+            {}
+            if input_schema
+            else _build_argument_validators(func, is_state_injected)
         )
-        self.input_schema = input_schema or _extract_input_schema(func)
+        self.input_schema = input_schema or _extract_input_schema(
+            func,
+            skip_state_injected=is_state_injected,
+        )
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
@@ -124,10 +141,22 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
 
-        # Track positional-only parameters since the model uses named inputs.
+    def __getstate__(self) -> Any:
+        """Rebuild dynamic validator classes after restoring the callable."""
+        state = super().__getstate__()
+        # Subclasses with slots also have a separate slot-state dictionary.
+        attrs = state[0] if isinstance(state, tuple) else state
+        if attrs and attrs.get("_argument_validators"):
+            attrs = {**attrs, "_argument_validators": None}
+            return (attrs, state[1]) if isinstance(state, tuple) else attrs
+        return state
+
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(func).parameters.values()
+            parameters = inspect.signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [
@@ -174,11 +203,31 @@ class FunctionTool(ToolBase):
             `ValidationError`:
                 If an argument cannot be converted into its annotated type.
         """
-        for name, validator in self._argument_validators.items():
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
+        # Older pickles predate conversion and may use a custom schema.
+        validators = getattr(self, "_argument_validators", {})
+        if validators is None:
+            validators = _build_argument_validators(
+                self._func,
+                self.is_state_injected,
+            )
+            self._argument_validators = validators
+        for name, validator in validators.items():
             if name in kwargs:
-                kwargs[name] = validator.model_validate(
-                    {"value": kwargs[name]},
-                ).value
+                value = kwargs[name]
+                data = {"value": value}
+                if _is_json_value(value):
+                    kwargs[name] = validator.model_validate_json(
+                        json.dumps(data),
+                    ).value
+                else:
+                    kwargs[name] = validator.model_validate(data).value
 
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
@@ -550,6 +599,9 @@ class MCPTool(ToolBase):
                         await call_task
                     except asyncio.CancelledError:
                         pass
+                elif not call_task.cancelled():
+                    # The stream may close at a progress yield after a failure.
+                    call_task.exception()
 
     @staticmethod
     def _convert_mcp_content_to_blocks(
@@ -581,6 +633,19 @@ class MCPTool(ToolBase):
                         TextBlock(
                             text=content.resource.model_dump_json(
                                 indent=2,
+                            ),
+                        ),
+                    )
+                elif isinstance(
+                    content.resource,
+                    mcp.types.BlobResourceContents,
+                ):
+                    blocks.append(
+                        DataBlock(
+                            source=Base64Source(
+                                media_type=content.resource.mime_type
+                                or "application/octet-stream",
+                                data=content.resource.blob,
                             ),
                         ),
                     )

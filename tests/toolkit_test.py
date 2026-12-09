@@ -4,16 +4,26 @@
 import base64
 import json
 import operator
+import pickle
 from collections import Counter
 from enum import Enum
 from functools import partial
-from typing import Any, AsyncGenerator, Awaitable, Generator, Literal
+from textwrap import dedent
+from typing import (
+    Annotated,
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Generator,
+    Literal,
+)
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+from uuid import UUID
 
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent
@@ -24,6 +34,7 @@ from agentscope.message import (
     AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultState,
     DataBlock,
     Base64Source,
     URLSource,
@@ -188,6 +199,11 @@ class NamedMCPTool(ToolBase):
 def _tool_names(schemas: list[dict]) -> list[str]:
     """Extract tool names in schema order."""
     return [schema["function"]["name"] for schema in schemas]
+
+
+def _uuid_hex(_agent_state: UUID) -> str:
+    """Read a UUID supplied as an ordinary tool argument."""
+    return _agent_state.hex
 
 
 class ToolkitTest(IsolatedAsyncioTestCase):
@@ -1498,6 +1514,53 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_call_after_restoring_legacy_state(self) -> None:
+        """Named inputs retain their meaning for all three signatures."""
+        for func, kwargs, expected in (
+            (dedent, {"text": "    body"}, "body"),
+            (operator.mul, {"a": 6, "b": 7}, "42"),
+            (Counter, {"iterable": 2}, '{"iterable": 2}'),
+        ):
+            with self.subTest(func=func):
+                tool = FunctionTool(func, input_schema={"type": "object"})
+                state = vars(tool).copy()
+                del state["_argument_validators"]
+                del state["_positional_only_params"]
+                del state["_accepts_extra_keywords"]
+                with patch.object(
+                    FunctionTool,
+                    "__getstate__",
+                    return_value=state,
+                ):
+                    restored = pickle.loads(pickle.dumps(tool))
+                result = await restored.call(**kwargs)
+                self.assertEqual(
+                    (result.state, [block.text for block in result.content]),
+                    (ToolResultState.RUNNING, [expected]),
+                )
+
+    async def test_restore_inferred_argument_validators(self) -> None:
+        """A restored tool still converts ordinary state-named parameters."""
+        key = UUID(int=1)
+        restored = pickle.loads(pickle.dumps(FunctionTool(_uuid_hex)))
+        result = await restored.call(_agent_state=str(key))
+        self.assertEqual([block.text for block in result.content], [key.hex])
+
+    async def test_call_after_restoring_cyclic_partial(self) -> None:
+        """A partial's bound arguments are restored after its tool."""
+        func = partial(operator.add, "prefix:")
+        func.tool = FunctionTool(func, name="prefix")
+        state = vars(func.tool)
+        del state["_positional_only_params"]
+        del state["_accepts_extra_keywords"]
+
+        restored = pickle.loads(pickle.dumps(func))
+        result = await restored.tool.call(b="body")
+        self.assertEqual(
+            [block.text for block in result.content],
+            ["prefix:body"],
+        )
+
     async def test_positional_only_parameters(self) -> None:
         """Positional-only parameters are exposed by name in the schema, so
         their named arguments must be passed by position."""
@@ -1667,6 +1730,10 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
             },
         )
 
+
+class FunctionToolInputTest(IsolatedAsyncioTestCase):
+    """Test inferred and explicit input schemas for function tools."""
+
     async def test_arguments_are_converted_to_annotated_types(self) -> None:
         """The schema generated from the signature advertises the
         annotated types, so the JSON arguments reach the function as
@@ -1734,6 +1801,63 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
         )
         # ``Any`` keeps the JSON value as it is
         self.assertEqual(received["note"], {"fragile": True})
+
+    async def test_strict_json_and_python_arguments(self) -> None:
+        """Strict UUIDs accept JSON strings and preserve Python instances."""
+
+        class Entry(BaseModel):
+            """A strict model containing a UUID."""
+
+            model_config = ConfigDict(strict=True)
+            key: UUID
+
+        received = []
+
+        def lookup(
+            key: Annotated[UUID, Field(strict=True)],
+            entries: list[Entry],
+        ) -> str:
+            received.append((key, entries))
+            return str(entries[0].key)
+
+        key = UUID(int=1)
+        entry = Entry(key=key)
+        tool = FunctionTool(lookup)
+        toolkit = Toolkit(tools=[tool])
+        chunks = [
+            chunk
+            async for chunk in toolkit.call_tool(
+                ToolCallBlock(
+                    id="1",
+                    name="lookup",
+                    input=json.dumps(
+                        {"key": str(key), "entries": [{"key": str(key)}]},
+                    ),
+                ),
+                AgentState(),
+            )
+        ]
+        self.assertEqual(chunks[-1].content[0].text, str(key))
+        self.assertEqual(received, [(key, [entry])])
+
+        await tool.call(key=key, entries=[entry])
+        self.assertIs(received[-1][1][0], entry)
+
+    async def test_annotated_parameter_with_same_name_alias(self) -> None:
+        """An alias matching the public parameter name accepts that key."""
+
+        def first(tags: Annotated[list[str], Field(alias="tags")]) -> str:
+            return tags[0]
+
+        toolkit = Toolkit(tools=[FunctionTool(first)])
+        chunks = [
+            chunk
+            async for chunk in toolkit.call_tool(
+                ToolCallBlock(id="1", name="first", input='{"tags":["a"]}'),
+                AgentState(),
+            )
+        ]
+        self.assertEqual(chunks[-1].content[0].text, "a")
 
     async def test_custom_schema_arguments_are_passed_as_given(self) -> None:
         """A custom schema may differ from the signature, so its arguments
