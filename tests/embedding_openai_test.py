@@ -3,7 +3,9 @@
 """Unit tests for OpenAIEmbeddingModel."""
 from dataclasses import asdict
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -265,6 +267,69 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 "usage": {"tokens": 8, "time": A, "type": "embedding"},
                 "source": "api",
             },
+        )
+
+    @patch("openai.AsyncClient")
+    async def test_partial_response(self, mock_client_cls: Any) -> None:
+        """Each rejected batch leaves the cache empty."""
+        first = SimpleNamespace(index=0, embedding=[0.1])
+        outside = SimpleNamespace(index=7, embedding=[0.2])
+        absent = SimpleNamespace(index=1, embedding=None)
+        empty = SimpleNamespace(index=1, embedding=None, dense_embedding=[])
+        for name, items, missing in (
+            ("empty response", [], 2),
+            ("short response", [first], 1),
+            ("out of range", [first, outside], 1),
+            ("duplicate index", [first, first], 1),
+            ("missing vector", [first, absent], 1),
+            ("empty fallback", [first, empty], 1),
+        ):
+            with self.subTest(case=name), TemporaryDirectory() as cache_dir:
+                mock_client_cls.return_value.embeddings.create = AsyncMock(
+                    return_value=SimpleNamespace(data=items),
+                )
+                model = self._cached_model(cache_dir)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"no vector for {missing} of 2 inputs",
+                ):
+                    await model(["a", "b"])
+                self.assertEqual(list(Path(cache_dir).iterdir()), [])
+
+    @patch("openai.AsyncClient")
+    async def test_complete_response(self, mock_client_cls: Any) -> None:
+        """A valid batch retains input order on both API and cache hits."""
+        create = AsyncMock(
+            return_value=SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=1, embedding=[0.2]),
+                    SimpleNamespace(
+                        index=0,
+                        embedding=None,
+                        dense_embedding=[0.0],
+                    ),
+                ],
+                usage=SimpleNamespace(total_tokens=4),
+            ),
+        )
+        mock_client_cls.return_value.embeddings.create = create
+        with TemporaryDirectory() as cache_dir:
+            model = self._cached_model(cache_dir)
+            for source in ("api", "cache"):
+                result = await model(["a", "b"])
+                self.assertEqual(
+                    (result.source, result.embeddings),
+                    (source, [[0.0], [0.2]]),
+                )
+        create.assert_awaited_once()
+
+    @staticmethod
+    def _cached_model(cache_dir: str) -> OpenAIEmbeddingModel:
+        return OpenAIEmbeddingModel(
+            credential=OpenAICredential(api_key="k"),
+            model="text-embedding-3-small",
+            dimensions=1,
+            embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
         )
 
     @patch("openai.AsyncClient")
