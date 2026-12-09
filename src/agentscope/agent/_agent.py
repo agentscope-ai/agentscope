@@ -3484,7 +3484,10 @@ class Agent:
                 if not isinstance(block, ToolCallBlock):
                     if isinstance(block, ToolResultBlock):
                         result_ids.add(block.id)
-                    insert_at = index
+                    # Assistant text and media can occur between parallel
+                    # calls. Only results and user hints end that turn.
+                    if isinstance(block, (ToolResultBlock, HintBlock)):
+                        insert_at = index
                     continue
 
                 if block.id in result_ids:

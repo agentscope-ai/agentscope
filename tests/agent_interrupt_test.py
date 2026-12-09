@@ -30,6 +30,7 @@ from agentscope.event import (
     ToolResultStartEvent,
     UserInterruptEvent,
 )
+from agentscope.formatter import AnthropicChatFormatter
 from agentscope.message import (
     AssistantMsg,
     TextBlock,
@@ -405,20 +406,33 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         self.assertEqual(reply.get_text_content(), "OK")
 
     async def test_retry_repairs_history_before_model_call(self) -> None:
-        """An earlier retry may already follow the incomplete tool batch."""
+        """Repair an interleaved batch without splitting later rounds."""
         agent, model = self._make_agent([])
+        calls = {
+            key: ToolCallBlock(id=key, name="lookup", input="{}")
+            for key in ("a", "b", "c", "d")
+        }
+        completed = {
+            key: ToolResultBlock(
+                id=key,
+                name="lookup",
+                output="done",
+                state="success",
+            )
+            for key in ("a", "c", "d")
+        }
         agent.state.context = [
             AssistantMsg(
                 name=agent.name,
                 content=[
-                    ToolCallBlock(id="a", name="first", input="{}"),
-                    ToolCallBlock(id="b", name="second", input="{}"),
-                    ToolResultBlock(
-                        id="b",
-                        name="second",
-                        output="done",
-                        state="success",
-                    ),
+                    calls["a"],
+                    calls["b"],
+                    TextBlock(text="One more lookup"),
+                    calls["c"],
+                    completed["a"],
+                    completed["c"],
+                    calls["d"],
+                    completed["d"],
                 ],
             ),
             UserMsg(name="user", content="First retry"),
@@ -427,21 +441,46 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         response = ChatResponse(content=[TextBlock(text="OK")], is_last=True)
         with patch.object(model, "_call_api", return_value=response) as api:
             await agent.reply(UserMsg(name="user", content="Try again"))
-        formatted = await model.formatter.format(
-            api.await_args.kwargs["messages"],
-        )
+        messages = api.await_args.kwargs["messages"]
+        formatted = await model.formatter.format(messages)
         self.assertEqual(
             [msg["role"] for msg in formatted],
-            ["system", "assistant", "tool", "tool", "user", "user"],
+            "system assistant tool tool tool assistant tool user user".split(),
         )
         self.assertEqual(
-            {msg["tool_call_id"] for msg in formatted[2:4]},
-            {"a", "b"},
+            [call["id"] for call in formatted[1]["tool_calls"]],
+            ["a", "b", "c"],
+        )
+        self.assertCountEqual(
+            [msg["tool_call_id"] for msg in formatted[2:5]],
+            ["a", "b", "c"],
+        )
+        formatted = await AnthropicChatFormatter().format(messages)
+        self.assertEqual(
+            [msg["role"] for msg in formatted],
+            "system assistant user assistant user user user".split(),
+        )
+        self.assertEqual(
+            [
+                b["id"]
+                for b in formatted[1]["content"]
+                if b["type"] == "tool_use"
+            ],
+            ["a", "b", "c"],
+        )
+        self.assertCountEqual(
+            [b["tool_use_id"] for b in formatted[2]["content"]],
+            ["a", "b", "c"],
         )
         results = agent.state.context[0].get_content_blocks("tool_result")
         self.assertEqual(
             {r.id: r.state for r in results},
-            {"a": "interrupted", "b": "success"},
+            {
+                "a": "success",
+                "b": "interrupted",
+                "c": "success",
+                "d": "success",
+            },
         )
 
     async def test_interrupted_partial_tool_input_is_repaired(self) -> None:
