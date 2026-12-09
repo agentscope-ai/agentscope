@@ -66,19 +66,14 @@ class DashScopeChatModel(ChatModelBase):
             title="Thinking",
             description=(
                 "Whether to enable or disable thinking mode. When unset, "
-                "DashScope uses its default behavior for the model. "
-                "The SDK forwards explicit values to DashScope even when "
-                "the model card hides this control, as for glm-5.4."
+                "DashScope uses its default behavior for the model."
             ),
         )
 
         thinking_budget: int | None = Field(
             default=None,
             title="Thinking Budget",
-            description=(
-                "The thinking budget in tokens. The SDK forwards an "
-                "explicit budget to DashScope for model-specific validation."
-            ),
+            description="The thinking budget for the LLM output.",
             gt=0,
         )
 
@@ -679,7 +674,5 @@ class DashScopeChatModel(ChatModelBase):
         return fmt_tools, mode
 
     def _get_disable_thinking_kwargs(self) -> dict:
-        """Skip the no-thinking retry for glm-5.4, which requires thinking."""
-        if self.model == "glm-5.4":
-            return {}
+        """DashScope uses ``enable_thinking=False`` in extra_body."""
         return {"extra_body": {"enable_thinking": False}}
