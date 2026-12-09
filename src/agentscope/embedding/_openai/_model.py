@@ -129,6 +129,9 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             `EmbeddingResponse`: Embedding vectors and usage info. The token
             count is ``None`` when a compatible endpoint omits usage, while
             the elapsed time is still recorded.
+
+        Raises:
+            `ValueError`: An input has no non-empty embedding vector.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -169,6 +172,13 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                     "dense_embedding",
                     None,
                 )
+
+        missing = sum(1 for vector in embeddings if not vector)
+        if missing:
+            raise ValueError(
+                f"The embedding API returned no vector for {missing} of "
+                f"{len(inputs)} inputs.",
+            )
 
         if self.embedding_cache:
             await self.embedding_cache.store(
