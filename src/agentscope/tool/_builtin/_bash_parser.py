@@ -361,20 +361,18 @@ class BashCommandParser:
                 if path is None:
                     continue
                 if owner == "redirect":
-                    if not self._is_fd_redirect(word, path):
-                        paths.append((owner, path))
-                elif owner in _FILE_COMMANDS and path.startswith("-"):
+                    if self._is_fd_redirect(word, path):
+                        continue
+                elif path.startswith("-") and word.parent.type == "command":
+                    # Only filter options on the command itself. Trailing
+                    # redirect arguments can be path values of earlier options.
                     parent = word.parent
-                    if parent.type == "file_redirect":
-                        parent = self._redirect_owner(parent.parent)
-                    if parent in commands_after_double_dash or (
-                        owner == "tee" and path == "-"
-                    ):
-                        paths.append((owner, path))
-                    elif path == "--":
-                        commands_after_double_dash.add(parent)
-                else:
-                    paths.append((owner, path))
+                    if parent not in commands_after_double_dash:
+                        if path == "--":
+                            commands_after_double_dash.add(parent)
+                        if (owner, path) != ("tee", "-"):
+                            continue
+                paths.append((owner, path))
 
         except Exception:
             # Fallback to simple token-based extraction
