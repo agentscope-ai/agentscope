@@ -763,6 +763,41 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 result = self.parser.extract_file_paths(cmd)
                 self.assertEqual(result, expected)
 
+    async def test_file_arguments_after_redirections(self) -> None:
+        """Keep command arguments that share a redirect node."""
+        cases = [
+            (
+                "touch >build.log notes.txt",
+                [("redirect", "build.log"), ("touch", "notes.txt")],
+            ),
+            (
+                'cp input >log "first copy" 2>errors second',
+                [
+                    ("cp", "input"),
+                    ("redirect", "log"),
+                    ("cp", "first copy"),
+                    ("redirect", "errors"),
+                    ("cp", "second"),
+                ],
+            ),
+            (
+                "touch first && cp first >log second",
+                [
+                    ("touch", "first"),
+                    ("cp", "first"),
+                    ("redirect", "log"),
+                    ("cp", "second"),
+                ],
+            ),
+            ("touch 2>&- notes", [("touch", "notes")]),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+
     async def test_quoted_and_expanded_redirection_targets(self) -> None:
         """Extract paths across quoting, expansion, and descriptor forms."""
         test_cases = [

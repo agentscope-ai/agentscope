@@ -353,6 +353,7 @@ class BashToolTest(IsolatedAsyncioTestCase):
                 ('touch note > "$LOG_DIR/out.log"', fallback),
                 ("touch note > $LOG_DIR/out.log", fallback),
                 ("touch note > local.log 2>$ERR_LOG", fallback),
+                ("touch > local.log $REPORT", fallback),
                 ("touch note > run-$((index + 1)).log", fallback),
                 ("touch note > '$LOG_DIR/out.log'", PermissionBehavior.ALLOW),
                 ('touch note > "logs"/out.log', PermissionBehavior.ALLOW),
@@ -363,6 +364,25 @@ class BashToolTest(IsolatedAsyncioTestCase):
                         {"command": command},
                     )
                     self.assertEqual(decision.behavior, expected)
+
+    async def test_permissions_for_trailing_file_arguments(self) -> None:
+        """Both path checks include operands following a redirect."""
+        bash = Bash(dangerous_files=["review.txt"])
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        for command, expected in (
+            ("touch >log notes.txt", (PermissionBehavior.ALLOW, False)),
+            ("touch >log ../notes", (PermissionBehavior.PASSTHROUGH, False)),
+            ("touch >log review.txt", (PermissionBehavior.ASK, True)),
+        ):
+            with self.subTest(command=command):
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    expected,
+                )
 
     async def test_symlinked_target_outside_workspace_not_auto_allowed(
         self,

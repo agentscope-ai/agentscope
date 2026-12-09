@@ -358,9 +358,15 @@ class BashCommandParser:
                 List to append (command_name, path) tuples to
         """
         if node.type == "file_redirect":
-            path = self._redirect_path(node)
-            if path is not None:
-                paths.append(("redirect", path))
+            target, arguments = self._redirect_words(node)
+            if target is not None:
+                path = self._redirect_path(target)
+                if path is not None:
+                    paths.append(("redirect", path))
+            if arguments:
+                owner = self._redirect_owner(node) or "argument"
+                for argument in arguments:
+                    paths.append((owner, self._path_text(argument)))
 
         # Check for commands
         if node.type == "command":
@@ -404,8 +410,10 @@ class BashCommandParser:
 
         def visit(node: Node, in_target: bool) -> bool:
             if node.type == "file_redirect":
-                target = node.child_by_field_name("destination")
-                return target is not None and visit(target, True)
+                return any(
+                    visit(word, True)
+                    for word in node.children_by_field_name("destination")
+                )
             if in_target and node.type in (
                 "simple_expansion",
                 "expansion",
@@ -419,11 +427,35 @@ class BashCommandParser:
         return visit(root, False)
 
     @staticmethod
-    def _redirect_path(node: Node) -> Optional[str]:
-        """Read a redirect destination without evaluating shell expansions."""
-        target = node.child_by_field_name("destination")
-        if target is None:
+    def _redirect_words(node: Node) -> tuple[Optional[Node], list[Node]]:
+        """Separate the redirect target from trailing command arguments."""
+        words = node.children_by_field_name("destination")
+        if not words:
+            return None, []
+        operator = words[0].prev_sibling
+        if operator is not None and operator.type in ("<&-", ">&-"):
+            return None, words
+        return words[0], words[1:]
+
+    @staticmethod
+    def _redirect_owner(node: Node) -> Optional[str]:
+        """Find the command to which trailing redirect arguments belong."""
+        parent = node.parent
+        if parent is None:
             return None
+        body = parent.child_by_field_name("body")
+        if parent.type == "command":
+            body = parent
+        while body is not None and body.type in ("list", "pipeline"):
+            body = body.named_children[-1]
+        if body is None or body.type != "command":
+            return None
+        name = body.child_by_field_name("name")
+        return name.text.decode("utf8") if name is not None else None
+
+    @staticmethod
+    def _path_text(target: Node) -> str:
+        """Read a path without evaluating shell expansions."""
         parts = (
             target.named_children
             if target.type == "concatenation"
@@ -435,7 +467,11 @@ class BashCommandParser:
             if part.type in ("string", "raw_string"):
                 text = text[1:-1]
             fragments.append(text)
-        path = "".join(fragments)
+        return "".join(fragments)
+
+    def _redirect_path(self, target: Node) -> Optional[str]:
+        """Return the path for a file redirect or None for an fd redirect."""
+        path = self._path_text(target)
         operator = target.prev_sibling
         if (
             operator is not None
@@ -1111,6 +1147,10 @@ class BashCommandParser:
         """
 
         # Check if this node is a dangerous type
+        if node.type == "file_redirect":
+            _, arguments = self._redirect_words(node)
+            if arguments and self._redirect_owner(node) is None:
+                return "Cannot identify the command after a redirection"
         if node.type in DANGEROUS_NODE_TYPES:
             return (
                 f"Command contains {node.type} which cannot be "
