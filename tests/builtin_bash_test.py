@@ -14,6 +14,7 @@ from agentscope.permission import (
     AdditionalWorkingDirectory,
     PermissionBehavior,
     PermissionContext,
+    PermissionEngine,
     PermissionMode,
     PermissionRule,
 )
@@ -340,6 +341,28 @@ class BashToolTest(IsolatedAsyncioTestCase):
             context,
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_working_directory_redirect_variables(self) -> None:
+        """Only literal redirect paths qualify for working-directory grants."""
+        for mode, fallback in (
+            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ASK),
+            (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
+        ):
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            for command, expected in (
+                ('touch note > "$LOG_DIR/out.log"', fallback),
+                ("touch note > $LOG_DIR/out.log", fallback),
+                ("touch note > local.log 2>$ERR_LOG", fallback),
+                ("touch note > run-$((index + 1)).log", fallback),
+                ("touch note > '$LOG_DIR/out.log'", PermissionBehavior.ALLOW),
+                ('touch note > "logs"/out.log', PermissionBehavior.ALLOW),
+            ):
+                with self.subTest(mode=mode, command=command):
+                    decision = await engine.check_permission(
+                        self.bash_tool,
+                        {"command": command},
+                    )
+                    self.assertEqual(decision.behavior, expected)
 
     async def test_symlinked_target_outside_workspace_not_auto_allowed(
         self,

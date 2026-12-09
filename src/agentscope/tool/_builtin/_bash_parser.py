@@ -399,6 +399,26 @@ class BashCommandParser:
             self._extract_paths_from_node(child, paths)
 
     @staticmethod
+    def has_variable_redirect(root: Node) -> bool:
+        """Check redirect destinations for runtime variable expansion."""
+
+        def visit(node: Node, in_target: bool) -> bool:
+            if node.type == "file_redirect":
+                target = node.child_by_field_name("destination")
+                return target is not None and visit(target, True)
+            if in_target and node.type in (
+                "simple_expansion",
+                "expansion",
+                "arithmetic_expansion",
+            ):
+                return True
+            return any(
+                visit(child, in_target) for child in node.named_children
+            )
+
+        return visit(root, False)
+
+    @staticmethod
     def _redirect_path(node: Node) -> Optional[str]:
         """Read a redirect destination without evaluating shell expansions."""
         target = node.child_by_field_name("destination")
