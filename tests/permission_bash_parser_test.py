@@ -791,6 +791,26 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             ),
             ("touch 2>&- notes", [("touch", "notes")]),
             (
+                'touch -c >log "--" -report.log && touch -c fresh.log',
+                [
+                    ("redirect", "log"),
+                    ("touch", "-report.log"),
+                    ("touch", "fresh.log"),
+                ],
+            ),
+            (
+                "cp -- -source >log -dest",
+                [("cp", "-source"), ("redirect", "log"), ("cp", "-dest")],
+            ),
+            (
+                "touch >-- -c fresh.log",
+                [("redirect", "--"), ("touch", "fresh.log")],
+            ),
+            (
+                "tee -a - >log -",
+                [("tee", "-"), ("redirect", "log"), ("tee", "-")],
+            ),
+            (
                 'tee -a "first copy.log" >stream.log second.log third.log',
                 [
                     ("tee", "first copy.log"),

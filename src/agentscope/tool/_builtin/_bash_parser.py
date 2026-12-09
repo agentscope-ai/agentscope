@@ -351,7 +351,7 @@ class BashCommandParser:
             root = tree.root_node
 
             # Extract paths from commands
-            tee_after_double_dash = set()
+            commands_after_double_dash = set()
             for owner, word, redirected in self._path_words(root):
                 path = (
                     self._path_text(word)
@@ -363,15 +363,17 @@ class BashCommandParser:
                 if owner == "redirect":
                     if not self._is_fd_redirect(word, path):
                         paths.append((owner, path))
-                elif owner == "tee" and path.startswith("-"):
+                elif owner in _FILE_COMMANDS and path.startswith("-"):
                     parent = word.parent
                     if parent.type == "file_redirect":
                         parent = self._redirect_owner(parent.parent)
-                    if parent in tee_after_double_dash:
+                    if parent in commands_after_double_dash or (
+                        owner == "tee" and path == "-"
+                    ):
                         paths.append((owner, path))
                     elif path == "--":
-                        tee_after_double_dash.add(parent)
-                elif owner not in _FILE_COMMANDS or not path.startswith("-"):
+                        commands_after_double_dash.add(parent)
+                else:
                     paths.append((owner, path))
 
         except Exception:

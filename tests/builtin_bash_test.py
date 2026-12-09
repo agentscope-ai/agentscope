@@ -395,12 +395,15 @@ class BashToolTest(IsolatedAsyncioTestCase):
 
     async def test_permissions_for_trailing_file_arguments(self) -> None:
         """Both path checks include operands following a redirect."""
-        bash = Bash(dangerous_files=["review.txt"])
+        bash = Bash(dangerous_files=["review.txt", "-report.log", "-"])
         context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
         for command, expected in (
             ("touch >log notes.txt", (PermissionBehavior.ALLOW, False)),
             ("touch >log ../notes", (PermissionBehavior.PASSTHROUGH, False)),
             ("touch >log review.txt", (PermissionBehavior.ASK, True)),
+            ("touch -- >log -report.log", (PermissionBehavior.ASK, True)),
+            ("touch >log -- -report.log", (PermissionBehavior.ASK, True)),
+            ("tee >log -", (PermissionBehavior.ASK, True)),
             ('touch "review.txt" >log', (PermissionBehavior.ASK, True)),
             ('touch >log "review.txt"', (PermissionBehavior.ASK, True)),
             ('tee -a "review.txt" >log', (PermissionBehavior.ASK, True)),
