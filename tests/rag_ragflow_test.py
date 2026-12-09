@@ -229,6 +229,57 @@ class RAGFlowKnowledgeBaseTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await knowledge.aclose()
 
+    async def test_search_expands_the_rerank_window_for_large_pages(
+        self,
+    ) -> None:
+        """A first page larger than the server default expands its window."""
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            page_size = body["page_size"]
+            candidates = body.get("rerank_candidates_count", 64)
+            if body["page"] * page_size > candidates:
+                return httpx.Response(
+                    200,
+                    json={"code": 102, "message": "Rerank window too small"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "chunks": [
+                            {
+                                "id": f"chunk-{index}",
+                                "document_id": "doc-1",
+                                "document_keyword": "manual.txt",
+                                "content": f"Match {index}",
+                                "similarity": 0.9,
+                            }
+                            for index in range(page_size)
+                        ],
+                    },
+                },
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with patch("httpx.AsyncClient", return_value=client):
+            knowledge = RAGFlowKnowledgeBase(
+                name="manual",
+                description="The user manual.",
+                config=RAGFlowConfig(
+                    api_key="secret",
+                    base_url="https://ragflow.example",
+                    dataset_id="dataset-1",
+                ),
+            )
+        self.addAsyncCleanup(knowledge.aclose)
+
+        for top_k in (64, 65):
+            with self.subTest(top_k=top_k):
+                results = await knowledge.search(["manual"], top_k=top_k)
+                self.assertEqual(len(results), top_k)
+
     async def test_document_lifecycle_maps_status_and_paginates_chunks(
         self,
     ) -> None:

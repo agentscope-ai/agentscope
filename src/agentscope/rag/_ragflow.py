@@ -119,6 +119,10 @@ class RAGFlowKnowledgeBase(KnowledgeBaseBase):
             "knn_top_k": self._config.knn_top_k,
             "keyword": self._config.keyword,
         }
+        # RAGFlow requires the rerank window to cover the requested page.
+        # Keep its default of 64 candidates for smaller requests.
+        if page_size > 64:
+            body["rerank_candidates_count"] = page_size
         if self._config.rerank_id:
             body["rerank_id"] = self._config.rerank_id
         if self._config.metadata_condition:
