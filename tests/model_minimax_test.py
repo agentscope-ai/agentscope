@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the MiniMax chat model and formatter."""
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+from anthropic import BadRequestError
 
 from agentscope.credential import MiniMaxCredential
 from agentscope.formatter import (
@@ -21,22 +24,34 @@ from agentscope.model import MiniMaxChatModel
 class MiniMaxTest(IsolatedAsyncioTestCase):
     """Tests for the MiniMax-specific behavior."""
 
-    def test_no_thinking_fallback(self) -> None:
-        """Only offer the fallback when the model can disable thinking."""
-        for name, expected in (
-            ("MiniMax-M3", {"thinking": {"type": "disabled"}}),
-            ("MiniMax-M4", {}),
-        ):
-            with self.subTest(model=name):
-                model = MiniMaxChatModel(
-                    credential=MiniMaxCredential(api_key="test"),
-                    model=name,
-                )
-                self.assertEqual(
-                    # pylint: disable-next=protected-access
-                    model._get_disable_thinking_kwargs(),
-                    expected,
-                )
+    async def test_m4_propagates_disable_thinking_error(self) -> None:
+        """Propagate MiniMax's rejection when the caller disables thinking."""
+        model = MiniMaxChatModel(
+            credential=MiniMaxCredential(api_key="test"),
+            model="MiniMax-M4",
+            parameters=MiniMaxChatModel.Parameters(thinking_enable=False),
+            stream=False,
+        )
+        error = BadRequestError(
+            "MiniMax-M4 requires adaptive thinking",
+            response=httpx.Response(
+                400,
+                request=httpx.Request("POST", "https://example.com/messages"),
+            ),
+            body=None,
+        )
+        create = AsyncMock(side_effect=error)
+        with patch.object(model.client.messages, "create", create):
+            with self.assertRaises(BadRequestError) as raised:
+                await model([])
+        self.assertIs(raised.exception, error)
+        create.assert_awaited_once_with(
+            model="MiniMax-M4",
+            messages=[],
+            stream=False,
+            max_tokens=8192,
+            thinking={"type": "disabled"},
+        )
 
     async def test_thinking_enable_nullable(self) -> None:
         """Null omits thinking, while booleans send explicit modes."""
