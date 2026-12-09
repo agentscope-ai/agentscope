@@ -175,8 +175,14 @@ class K8sWorkspace(SandboxedWorkspaceBase):
 
     async def _provision_backend(self) -> None:
         """Create or reattach to the K8s Pod, bootstrap if needed."""
-        from kubernetes_asyncio import client as k8s_client
-        from kubernetes_asyncio import config as k8s_config
+        try:
+            from kubernetes_asyncio import client as k8s_client
+            from kubernetes_asyncio import config as k8s_config
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "K8sWorkspace requires kubernetes-asyncio. "
+                'Install it with: pip install "agentscope[workspace-k8s]"',
+            ) from error
 
         if self._kubeconfig:
             await k8s_config.load_kube_config(

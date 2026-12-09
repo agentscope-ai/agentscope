@@ -266,6 +266,14 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         ``initialize`` has bound the backend; every step is idempotent
         so an interrupted bootstrap re-runs cleanly.
         """
+        try:
+            import e2b  # noqa: F401
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "E2BWorkspace requires e2b. "
+                'Install it with: pip install "agentscope[workspace-e2b]"',
+            ) from error
+
         await self._attach_or_create_sandbox()
         self._backend = E2BBackend(
             self._sandbox,
