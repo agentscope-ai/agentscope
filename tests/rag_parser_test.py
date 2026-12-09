@@ -944,6 +944,10 @@ def _make_xlsx_simple(
 class TextParserTest(IsolatedAsyncioTestCase):
     """Behavioural coverage for :class:`TextParser`."""
 
+    def test_tsv_extension_is_advertised(self) -> None:
+        """The upload picker accepts tab-separated text files."""
+        self.assertIn(".tsv", TextParser.supported_extensions())
+
     async def test_decode_bytes(self) -> None:
         """Bytes are decoded with the configured encoding."""
         parser = TextParser()
