@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Middleware that turns reasoning text into speech and injects it as
 ``DATA_BLOCK_*`` events into the agent's event stream."""
+from collections.abc import Iterator
 from contextlib import AsyncExitStack, aclosing
 from typing import TYPE_CHECKING, AsyncGenerator, Callable
 
@@ -14,11 +15,44 @@ from ..event import (
     DataBlockStartEvent,
     TextBlockDeltaEvent,
     TextBlockEndEvent,
+    TextBlockStartEvent,
 )
 from ..tts import TTSModelBase, TTSResponse
+from ..message import Msg
 
 if TYPE_CHECKING:
     from ..agent import Agent
+
+
+class _SpeechQueue:
+    """Serialize overlapping text blocks onto a single TTS session."""
+
+    def __init__(self) -> None:
+        self.fragments: dict[str, list[str]] = {}
+        self.ended: set[str] = set()
+
+    def operations(
+        self,
+        event: TextBlockStartEvent | TextBlockDeltaEvent | TextBlockEndEvent,
+        realtime: bool,
+    ) -> Iterator[tuple[str, bool]]:
+        """Yield (text, push) operations in the order blocks were opened."""
+        parts = self.fragments.setdefault(event.block_id, [])
+        if isinstance(event, TextBlockDeltaEvent) and event.delta:
+            parts.append(event.delta)
+        elif isinstance(event, TextBlockEndEvent):
+            self.ended.add(event.block_id)
+
+        while (first := next(iter(self.fragments), None)) is not None:
+            parts = self.fragments[first]
+            if realtime and parts:
+                text = "".join(parts)
+                parts.clear()
+                yield text, True
+            if first not in self.ended:
+                break
+            self.ended.remove(first)
+            yield "".join(self.fragments.pop(first)), False
 
 
 class TTSMiddleware(MiddlewareBase):
@@ -31,10 +65,11 @@ class TTSMiddleware(MiddlewareBase):
       emitted as one ``DATA_BLOCK_START`` + N ``DATA_BLOCK_DELTA`` +
       ``DATA_BLOCK_END``.
     - Realtime TTS (``realtime=True``): each
-      ``TextBlockDeltaEvent`` is pushed into the model via
+      ``TextBlockDeltaEvent`` for the active block is pushed via
       :meth:`TTSModelBase.push`; any audio produced is emitted immediately.
       On ``TextBlockEndEvent`` :meth:`TTSModelBase.synthesize` is called
-      to drain remaining audio, and the data block is closed.
+      to drain remaining audio, and the data block is closed. Deltas for
+      later blocks wait until earlier blocks have finished.
 
     Each ``DataBlockDeltaEvent.data`` carries an **incremental** base64 PCM
     chunk; the full audio is the concatenation of every delta's decoded
@@ -42,8 +77,9 @@ class TTSMiddleware(MiddlewareBase):
 
     Provider failures propagate by default. With ``continue_on_error=True``,
     they disable speech for this reply and emit ``CustomEvent("tts_error")``
-    with a reply ID and failure stage, while text continues. Upstream errors,
-    injected consumer errors and task cancellation always propagate.
+    with a failure stage and input message IDs before reply start, or the
+    reply ID afterwards, while text continues. Upstream errors, injected
+    consumer errors and task cancellation always propagate.
     """
 
     def __init__(
@@ -72,7 +108,7 @@ class TTSMiddleware(MiddlewareBase):
     ) -> AsyncGenerator:
         """Intercept the reply stream, synthesize speech for text blocks,
         and inject ``DATA_BLOCK_*`` audio events into the output."""
-        text_buffer: str = ""
+        speech = _SpeechQueue()
         audio_block_id: str | None = None
         audio_media_type: str | None = None
 
@@ -90,64 +126,74 @@ class TTSMiddleware(MiddlewareBase):
 
         try:
             if not enabled:
-                yield self._failure_event(agent, "initialization")
+                inputs = input_kwargs.get("inputs")
+                messages = inputs if isinstance(inputs, list) else [inputs]
+                yield CustomEvent(
+                    name="tts_error",
+                    value={
+                        "stage": "initialization",
+                        "message_ids": [
+                            msg.id for msg in messages if isinstance(msg, Msg)
+                        ],
+                        # Continuations already carry the target reply;
+                        # new inputs must never inherit the previous one.
+                        "reply_id": getattr(inputs, "reply_id", None),
+                    },
+                )
             async for evt in next_handler(**input_kwargs):
                 yield evt
                 if not enabled:
                     continue
-                push = False
-                if isinstance(evt, TextBlockDeltaEvent):
-                    text_buffer += evt.delta
-                    if not self.tts.realtime or not evt.delta:
-                        continue
-                    text = evt.delta
-                    push = True
-                elif isinstance(evt, TextBlockEndEvent):
-                    text = text_buffer
-                    text_buffer = ""
-                else:
+                if not isinstance(
+                    evt,
+                    (
+                        TextBlockStartEvent,
+                        TextBlockDeltaEvent,
+                        TextBlockEndEvent,
+                    ),
+                ):
                     continue
+                for text, push in speech.operations(evt, self.tts.realtime):
+                    # Catch errors from advancing TTS only. Outward yields must
+                    # stay outside the handler so consumer athrow() propagates.
+                    pending = self._audio_events(
+                        agent,
+                        text,
+                        push,
+                        audio_block_id,
+                        audio_media_type,
+                    )
+                    async with aclosing(pending):
+                        while True:
+                            try:
+                                audio_evt = await anext(pending)
+                            except StopAsyncIteration:
+                                break
+                            except Exception as exc:
+                                if not self.continue_on_error:
+                                    raise
+                                logger.warning(
+                                    "Skipping TTS for this reply: %s",
+                                    exc,
+                                )
+                                enabled = False
+                                break
+                            if isinstance(audio_evt, DataBlockStartEvent):
+                                audio_block_id = audio_evt.block_id
+                                audio_media_type = audio_evt.media_type
+                            yield audio_evt
 
-                # Catch errors from advancing TTS only. Outward yields must
-                # stay outside the handler so consumer athrow() propagates.
-                pending = self._audio_events(
-                    agent,
-                    text,
-                    push,
-                    audio_block_id,
-                    audio_media_type,
-                )
-                async with aclosing(pending):
-                    while True:
-                        try:
-                            audio_evt = await anext(pending)
-                        except StopAsyncIteration:
-                            break
-                        except Exception as exc:
-                            if not self.continue_on_error:
-                                raise
-                            logger.warning(
-                                "Skipping TTS for the rest of this reply: %s",
-                                exc,
+                    if not push or not enabled:
+                        if audio_block_id is not None:
+                            yield DataBlockEndEvent(
+                                reply_id=agent.state.reply_id,
+                                block_id=audio_block_id,
                             )
-                            enabled = False
-                            text_buffer = ""
-                            break
-                        if isinstance(audio_evt, DataBlockStartEvent):
-                            audio_block_id = audio_evt.block_id
-                            audio_media_type = audio_evt.media_type
-                        yield audio_evt
-
-                if not push or not enabled:
-                    if audio_block_id is not None:
-                        yield DataBlockEndEvent(
-                            reply_id=agent.state.reply_id,
-                            block_id=audio_block_id,
-                        )
-                    audio_block_id = None
-                    audio_media_type = None
-                if not enabled:
-                    yield self._failure_event(agent, "synthesis")
+                        audio_block_id = None
+                        audio_media_type = None
+                    if not enabled:
+                        yield self._failure_event(agent, "synthesis")
+                        break
         except BaseException as exc:
             propagating_error = exc
             raise
