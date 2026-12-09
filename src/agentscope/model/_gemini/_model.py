@@ -447,7 +447,7 @@ class GeminiChatModel(ChatModelBase):
             default=None,
             title="Thinking Level",
             description="The reasoning effort for supported Gemini 4 models."
-            " Hydrogen defaults to high and also supports xhigh;"
+            " Hydrogen and Neon default to high and also support xhigh;"
             " Argon and Carbon default to medium and cap at high.",
         )
 
@@ -610,6 +610,7 @@ class GeminiChatModel(ChatModelBase):
             "gemini-4-argon",
             "gemini-4-carbon",
             "gemini-4-hydrogen",
+            "gemini-4-neon",
         )
 
     @staticmethod
@@ -635,7 +636,10 @@ class GeminiChatModel(ChatModelBase):
             if level is not None:
                 level = level.upper()
                 levels = ("low", "medium", "high")
-                if model_name.rsplit("/", 1)[-1] == "gemini-4-hydrogen":
+                if model_name.rsplit("/", 1)[-1] in (
+                    "gemini-4-hydrogen",
+                    "gemini-4-neon",
+                ):
                     levels += ("xhigh",)
                 if level not in tuple(item.upper() for item in levels):
                     raise ValueError(
@@ -715,7 +719,7 @@ class GeminiChatModel(ChatModelBase):
         elif self.parameters.thinking_level is not None:
             raise ValueError(
                 "The thinking_level parameter is currently supported only "
-                "for Gemini 4 Argon, Carbon, and Hydrogen in this adapter.",
+                "for supported Gemini 4 models in this adapter.",
             )
         elif self.parameters.thinking_enable is not None:
             if self.parameters.thinking_enable:
