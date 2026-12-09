@@ -203,7 +203,7 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
 
 def _decode_base64_embedding(value: str) -> list[float]:
     """Decode a little-endian float32 vector from the API or a legacy cache."""
-    raw = base64.b64decode(value)
+    raw = base64.b64decode(value, validate=True)
     if len(raw) % 4 != 0:
         raise ValueError(
             "base64 embedding payload is not a multiple of 4 bytes: "

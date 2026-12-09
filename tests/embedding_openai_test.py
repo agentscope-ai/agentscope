@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Unit tests for OpenAIEmbeddingModel."""
+import binascii
 from dataclasses import asdict
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -17,7 +19,7 @@ A = AnyValue()
 
 
 def _make_response(
-    embeddings: list[list[float]],
+    embeddings: list[list[float]] | list[str],
     total_tokens: int = 10,
 ) -> MagicMock:
     """Build a mock ``openai.embeddings.create`` response."""
@@ -503,6 +505,27 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         self.assertTrue(
             all(isinstance(value, float) for value in result.embeddings[0]),
         )
+
+    @patch("openai.AsyncClient")
+    async def test_invalid_base64_is_not_cached(
+        self,
+        mock_client: Any,
+    ) -> None:
+        """Reject non-alphabet characters before writing the batch to disk."""
+        client = mock_client.return_value
+        client.embeddings.create = AsyncMock(
+            return_value=_make_response(["AAAA!PwAAgL4="]),
+        )
+        with TemporaryDirectory() as cache_dir:
+            model = OpenAIEmbeddingModel(
+                credential=OpenAICredential(api_key="test-key"),
+                model="compatible-embedding",
+                dimensions=2,
+                embedding_cache=FileEmbeddingCache(cache_dir),
+            )
+            with self.assertRaises(binascii.Error):
+                await model(["hello"], encoding_format="base64")
+            self.assertEqual(list(Path(cache_dir).iterdir()), [])
 
     async def test_base64_encoding_is_decoded_from_cache(self) -> None:
         """A cached base64 response is returned as float vectors too."""
