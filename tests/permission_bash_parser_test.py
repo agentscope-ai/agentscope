@@ -763,6 +763,37 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 result = self.parser.extract_file_paths(cmd)
                 self.assertEqual(result, expected)
 
+    async def test_redirected_sed_file_operands(self) -> None:
+        """Only sed input files and redirect targets are paths."""
+        cases = [
+            (
+                r'sed "s/price/\$5/" notes.txt > log',
+                [("sed", "notes.txt"), ("redirect", "log")],
+            ),
+            (
+                r'sed -e >log "s/price/\$5/" -e "s/a/b/" notes.txt',
+                [("redirect", "log"), ("sed", "notes.txt")],
+            ),
+            (
+                r'sed --expression="s/price/\$5/" >log "notes file"',
+                [("redirect", "log"), ("sed", "notes file")],
+            ),
+            (
+                "sed -n -e 1p >log 1p",
+                [("redirect", "log"), ("sed", "1p")],
+            ),
+            (
+                "sed -n notes.txt -e 1p -- -input >log",
+                [("sed", "notes.txt"), ("sed", "-input"), ("redirect", "log")],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+
     async def test_file_arguments_after_redirections(self) -> None:
         """Keep command arguments that share a redirect node."""
         cases = [

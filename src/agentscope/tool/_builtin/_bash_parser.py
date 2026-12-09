@@ -363,7 +363,11 @@ class BashCommandParser:
                 if owner == "redirect":
                     if self._is_fd_redirect(word, path):
                         continue
-                elif path.startswith("-") and word.parent.type == "command":
+                elif (
+                    path.startswith("-")
+                    and word.parent.type == "command"
+                    and not (owner == "sed" and redirected)
+                ):
                     # Only filter options on the command itself. Trailing
                     # redirect arguments can be path values of earlier options.
                     parent = word.parent
@@ -409,6 +413,11 @@ class BashCommandParser:
             name = owner.child_by_field_name("name")
             command = name.text.decode("utf8") if name is not None else ""
             if command in _FILE_COMMANDS:
+                if command == "sed" and redirected:
+                    words, args = self._sed_argv(owner)
+                    _, _, files = self._parse_sed_args(args)
+                    file_words = {words[i] for i in files}
+                    arguments = [w for w in arguments if w in file_words]
                 for word in arguments:
                     if redirected or word.type == "word":
                         yield command, word, redirected
@@ -896,32 +905,124 @@ class BashCommandParser:
         if "sed" not in command:
             return None
 
-        # Parse command using shlex
-        try:
-            tokens = shlex.split(command)
-        except ValueError:
-            return "sed command has invalid shell syntax"
+        subcommands = (
+            self.split_into_subcommands(command)
+            if ">" in command or "<" in command
+            else [command]
+        )
+        for subcommand in subcommands:
+            error = self._check_sed_command(subcommand, dangerous_files)
+            if error:
+                return error
+        return None
 
-        # Find sed command position
-        sed_idx = None
-        for i, token in enumerate(tokens):
-            if token == "sed" or token.endswith("/sed"):
-                sed_idx = i
-                break
+    def _check_sed_command(
+        self,
+        command: str,
+        dangerous_files: List[str],
+    ) -> str | None:
+        words = None
+        if ">" in command or "<" in command:
+            root = self.parser.parse(command.encode("utf8")).root_node
+            if len(root.named_children) == 1:
+                statement = root.named_children[0]
+                owner = self._redirect_owner(statement)
+                if owner is not None and statement.child_by_field_name(
+                    "redirect",
+                ):
+                    name = owner.child_by_field_name("name")
+                    if name is not None and name.text == b"sed":
+                        words, args = self._sed_argv(owner)
+        if words is None:
+            try:
+                tokens = shlex.split(command)
+            except ValueError:
+                return "sed command has invalid shell syntax"
+            for i, token in enumerate(tokens):
+                if token == "sed" or token.endswith("/sed"):
+                    args = tokens[i + 1 :]
+                    break
+            else:
+                return None
+        flags, scripts, file_args = self._parse_sed_args(args)
+        if words is not None:
+            files = set(file_args)
+            if any(
+                self._literal_sed_arg(word) is None
+                for i, word in enumerate(words)
+                if i not in files or i in scripts
+            ):
+                return "Cannot statically analyze sed argument"
+        return self._validate_sed(
+            flags,
+            list(scripts.values()),
+            [args[i] for i in file_args],
+            dangerous_files,
+        )
 
-        if sed_idx is None:
+    @classmethod
+    def _literal_sed_arg(cls, word: Node) -> str | None:
+        """Remove shell quoting from a static sed argument."""
+        if word.type == "concatenation":
+            parts = []
+            for child in word.named_children:
+                part = cls._literal_sed_arg(child)
+                if part is None:
+                    return None
+                parts.append(part)
+            return "".join(parts)
+        text = word.text.decode("utf8")
+        if word.type == "raw_string":
+            return text[1:-1]
+        if word.type == "string" and all(
+            child.type == "string_content" for child in word.named_children
+        ):
+            text = text[1:-1]
+            escape = r'\\(["$`\\\n])'
+        elif word.type in ("word", "number") and not re.search(
+            r"[*?\[{~]", text
+        ):
+            escape = r"\\(.)"
+        else:
             return None
+        return re.sub(escape, lambda m: m[1].strip("\n"), text, flags=re.S)
 
-        # Extract flags and expressions
-        args = tokens[sed_idx + 1 :]
+    def _sed_argv(self, owner: Node) -> tuple[list[Node], list[str]]:
+        """Collect sed arguments, including those following redirections."""
+        words = list(owner.children_by_field_name("argument"))
+        parent = owner.parent
+        while parent is not None and parent.type in (
+            "redirected_statement",
+            "list",
+            "pipeline",
+        ):
+            if self._redirect_owner(parent) == owner:
+                for redirect in parent.children_by_field_name("redirect"):
+                    _, trailing = self._redirect_words(redirect)
+                    words.extend(trailing)
+            parent = parent.parent
+        args = []
+        for word in words:
+            value = self._literal_sed_arg(word)
+            args.append(word.text.decode("utf8") if value is None else value)
+        return words, args
+
+    @staticmethod
+    def _parse_sed_args(
+        args: list[str],
+    ) -> tuple[list[str], dict[int, str], list[int]]:
+        """Identify options, indexed scripts, and file operands in sed argv."""
         flags = []
-        expressions = []
-        file_args = []
+        expressions = {}
+        positional = []
+        possible_files = []
         i = 0
-        found_first_expr = False
 
         while i < len(args):
             arg = args[i]
+            if arg == "--":
+                positional.extend(range(i + 1, len(args)))
+                break
             # A GNU long option may carry its value right after '=', which
             # keeps option name and value in one token. Split them, or the
             # value -- a sed script, a backup suffix -- vanishes from the
@@ -934,12 +1035,10 @@ class BashCommandParser:
             # matched before the combined short flags below
             if name in ("-e", "--expression"):
                 if assigned:
-                    expressions.append(inline)
-                    found_first_expr = True
+                    expressions[i] = inline
                 elif i + 1 < len(args):
-                    expressions.append(args[i + 1])
-                    found_first_expr = True
                     i += 1
+                    expressions[i] = args[i]
             # --file is the long spelling of -f, which the flag allowlist
             # below rejects: an expression read from a file is never seen here.
             elif name == "--file":
@@ -955,12 +1054,10 @@ class BashCommandParser:
                     remainder = flag_chars[index + 1 :]
                     if char == "e":
                         if remainder:
-                            expressions.append(remainder)
-                            found_first_expr = True
+                            expressions[i] = remainder
                         elif i + 1 < len(args):
-                            expressions.append(args[i + 1])
-                            found_first_expr = True
                             i += 1
+                            expressions[i] = args[i]
                         break
                     if char in ("f", "i"):
                         # -f consumes a script filename and -i consumes an
@@ -980,6 +1077,7 @@ class BashCommandParser:
                         and (next_arg.startswith(".") or "." not in next_arg)
                     ):
                         i += 1
+                        possible_files.append(i)
             elif name == "--in-place":
                 flags.append("i")
                 # Written with '=', the backup suffix already came along in
@@ -992,17 +1090,28 @@ class BashCommandParser:
                         and (next_arg.startswith(".") or "." not in next_arg)
                     ):
                         i += 1
+                        possible_files.append(i)
             elif not arg.startswith("-"):
-                # First non-flag, non-option arg is expression (if no -e used)
-                if not found_first_expr:
-                    expressions.append(arg)
-                    found_first_expr = True
-                else:
-                    file_args.append(arg)
+                positional.append(i)
 
             i += 1
 
-        # If no expressions found, command is invalid
+        if positional and not expressions:
+            index = positional.pop(0)
+            expressions[index] = args[index]
+            # A separated backup suffix is ambiguous between GNU and BSD sed.
+            if possible_files:
+                possible_files.append(index)
+        return flags, expressions, positional + possible_files
+
+    def _validate_sed(
+        self,
+        flags: list[str],
+        expressions: list[str],
+        file_args: list[str],
+        dangerous_files: list[str],
+    ) -> str | None:
+        """Apply the sed flag, script, and in-place file checks."""
         if not expressions:
             return "sed command missing expression"
 

@@ -445,6 +445,46 @@ class BashToolTest(IsolatedAsyncioTestCase):
                     expected,
                 )
 
+    async def test_redirected_sed_permissions(self) -> None:
+        """Check sed scripts and file paths according to their roles."""
+        bash = Bash(dangerous_files=["review.txt"])
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        for command, expected in (
+            (r'sed "s/price/\$5/" notes.txt >log', PermissionBehavior.ALLOW),
+            (
+                r'sed -e >log "s/price/\$5/" notes.txt',
+                PermissionBehavior.ALLOW,
+            ),
+            (r'sed "s/price/\$5/" review.txt >log', PermissionBehavior.ASK),
+            (
+                r'sed "s/price/\$5/" notes.txt >review.txt',
+                PermissionBehavior.ASK,
+            ),
+            (
+                r'sed "s/price/\$5/" ../notes.txt >log',
+                PermissionBehavior.PASSTHROUGH,
+            ),
+            (
+                r'sed "s/price/\$5/" >log "run\$log.txt"',
+                PermissionBehavior.ASK,
+            ),
+            ("sed -n >log 2d notes.txt", PermissionBehavior.ASK),
+            ("sed>log 2d notes.txt", PermissionBehavior.ASK),
+            (
+                'sed "s/price/$replacement/" notes.txt >log',
+                PermissionBehavior.ASK,
+            ),
+        ):
+            with self.subTest(command=command):
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (expected, expected == PermissionBehavior.ASK),
+                )
+
     async def test_unsupported_redirect_quoting(self) -> None:
         """An allow rule only grants redirects with supported spelling."""
         engine = PermissionEngine(
