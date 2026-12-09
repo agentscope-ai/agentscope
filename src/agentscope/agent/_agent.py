@@ -693,10 +693,8 @@ class Agent:
 
     async def _close_unfinished_tool_calls(
         self,
-        interruption_message: str = (
-            "<system-reminder>The tool call has been interrupted by "
-            "the user.</system-reminder>"
-        ),
+        *,
+        reply_failed: bool = False,
     ) -> AsyncGenerator[
         ToolResultStartEvent | ToolResultTextDeltaEvent | ToolResultEndEvent,
         None,
@@ -719,9 +717,19 @@ class Agent:
             elif isinstance(block, ToolResultBlock):
                 awaiting_tool_calls.pop(block.id, None)
 
+        cause = "a failure" if reply_failed else "the user"
+        interruption_message = (
+            "<system-reminder>The tool call has been interrupted by "
+            f"{cause}.</system-reminder>"
+        )
         for index in awaiting_tool_calls.values():
             call_block = last_msg.content[index]
             assert isinstance(call_block, ToolCallBlock)
+            if reply_failed and call_block.state in (
+                ToolCallState.ASKING,
+                ToolCallState.SUBMITTED,
+            ):
+                continue
 
             # ALLOWED calls are running and SUBMITTED external calls are
             # awaiting their result; both already emitted START.
@@ -767,7 +775,9 @@ class Agent:
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
         """Core reply logic."""
 
-        end_event: ReplyEndEvent | None = None
+        interrupted_end: ReplyEndEvent | None = None
+        input_validated = False
+        reply_failed = False
         try:
             # Dispatch the unified inputs by type into the legacy local
             # variables
@@ -799,14 +809,10 @@ class Agent:
                     "schema is used instead.",
                 )
 
-            # Parked-interrupt short-circuit: only signal an INTERRUPTED
-            # end when there is actual HITL work to close; otherwise the
-            # session is effectively idle and the call is a silent no-op.
-            # ``finally`` reuses the CancelledError cleanup path when
-            # ``end_event`` is set — no reasoning-acting loop either way.
+            # Interrupting an idle session produces no events.
             if isinstance(inputs, UserInterruptEvent):
                 if self.state.has_awaiting_tool_calls(self.name):
-                    end_event = ReplyEndEvent(
+                    interrupted_end = ReplyEndEvent(
                         session_id=self.state.session_id,
                         reply_id=self.state.reply_id,
                         finished_reason=ReplyFinishedReason.INTERRUPTED,
@@ -819,6 +825,7 @@ class Agent:
             #  - if event is None and agent is not waiting for an event
             # ===================================================================
             is_awaiting = await self._check_incoming_event(event)
+            input_validated = True
 
             # ===================================================================
             # Step 2: Handling agent event if applicable
@@ -829,21 +836,7 @@ class Agent:
                 async for evt in self._handle_incoming_event(event):
                     yield evt
             else:
-                # Recover any orphan tool calls left by a prior crashed or
-                # interrupted run (#1888): a call appended to the context
-                # before the failure, with no result, would make the next
-                # provider call fail. Must run while the orphan's assistant
-                # message is still the tail (i.e. before the incoming
-                # message is appended), and silently: tool-result events
-                # may not precede the ReplyStartEvent of the new reply.
-                async for _ in self._close_unfinished_tool_calls(
-                    interruption_message=(
-                        "<system-reminder>The tool call was interrupted "
-                        "before it could complete.</system-reminder>"
-                    ),
-                ):
-                    pass
-
+                self._recover_interrupted_tool_calls()
                 await self._handle_incoming_messages(msgs)
                 # Update the context with the incoming message and state
                 self.state.reply_context = ReplyContext(
@@ -920,7 +913,7 @@ class Agent:
                             yield evt
 
                         if interrupted:
-                            end_event = ReplyEndEvent(
+                            interrupted_end = ReplyEndEvent(
                                 session_id=self.state.session_id,
                                 reply_id=self.state.reply_id,
                                 finished_reason=(
@@ -972,7 +965,7 @@ class Agent:
                                     break_execution_for_interruption = True
 
                             if break_execution_for_interruption:
-                                end_event = ReplyEndEvent(
+                                interrupted_end = ReplyEndEvent(
                                     session_id=self.state.session_id,
                                     reply_id=self.state.reply_id,
                                     finished_reason=(
@@ -992,23 +985,13 @@ class Agent:
                     self.state.cur_iter += 1
 
         except Exception:
-            # A mid-stream failure can leave orphan tool calls (a call
-            # appended to the context before the failure, with no result).
-            # Close them so the next run isn't rejected by the provider
-            # for an unpaired tool call (#1888), then re-raise.
-            async for _ in self._close_unfinished_tool_calls(
-                interruption_message=(
-                    "<system-reminder>The tool call was interrupted by "
-                    "a failure before it could complete.</system-reminder>"
-                ),
-            ):
-                yield _
+            reply_failed = input_validated
             raise
 
         except asyncio.CancelledError:
             # Handle the CancelledError within the _reply_impl for the
             # agent middlewares
-            end_event = ReplyEndEvent(
+            interrupted_end = ReplyEndEvent(
                 session_id=self.state.session_id,
                 reply_id=self.state.reply_id,
                 finished_reason=ReplyFinishedReason.INTERRUPTED,
@@ -1018,26 +1001,21 @@ class Agent:
                 raise
 
         finally:
-            if end_event is not None:
-                interrupted_end = (
-                    end_event.finished_reason
-                    == ReplyFinishedReason.INTERRUPTED
+            if reply_failed or interrupted_end is not None:
+                async for evt in self._close_unfinished_tool_calls(
+                    reply_failed=reply_failed,
+                ):
+                    yield evt
+
+            if interrupted_end is not None:
+                yield interrupted_end
+                # The fallback message terminates the stream.
+                yield AssistantMsg(
+                    id=self.state.reply_id,
+                    name=self.name,
+                    content=self.react_config.interruption_message,
+                    finished_reason=ReplyFinishedReason.INTERRUPTED,
                 )
-                if interrupted_end:
-                    # Handle the context when interruption
-                    async for _ in self._close_unfinished_tool_calls():
-                        yield _
-
-                yield end_event
-
-                if interrupted_end:
-                    # The fallback msg goes last: Msg terminates the stream
-                    yield AssistantMsg(
-                        id=self.state.reply_id,
-                        name=self.name,
-                        content=self.react_config.interruption_message,
-                        finished_reason=ReplyFinishedReason.INTERRUPTED,
-                    )
 
     async def _inject_runtime_state(
         self,
@@ -2835,78 +2813,32 @@ class Agent:
         return result
 
     def _recover_interrupted_tool_calls(self) -> None:
-        """Close orphan tool calls left in the context by a mid-stream failure.
+        """Pair historical calls before a new reply reaches the model."""
+        result_ids: set[str] = set()
+        for msg in reversed(self.state.context):
+            insert_at = len(msg.content)
+            for index in reversed(range(len(msg.content))):
+                block = msg.content[index]
+                if not isinstance(block, ToolCallBlock):
+                    if isinstance(block, ToolResultBlock):
+                        result_ids.add(block.id)
+                    insert_at = index
+                    continue
 
-        A tool call is appended to ``self.state.context`` before its tool
-        result is produced. If the run is interrupted in that window (for
-        example by a process crash or a failure outside ``toolkit.call_tool``,
-        whose own exceptions are turned into results), the context is left
-        with a tool call that has no matching tool result. Sending such
-        history back to the model provider is rejected and bricks the session.
-
-        To keep the session recoverable, synthesize an ``interrupted`` tool
-        result for every tool call that still lacks one and attach it to the
-        same message that holds the orphan tool call, mirroring the structure
-        produced by ``_execute_tool_call``. This is the Python counterpart of
-        the ``PendingToolRecoveryHook`` used to fix the same problem in
-        ``agentscope-java``.
-
-        This runs at the start of a fresh reply (a new user message, not an
-        event-driven resume). At that point every tool call in the context
-        belongs to a previous, already-finished run, so any that still lack a
-        result are genuine orphans. Tool calls awaiting an outside event
-        (``asking``/``submitted``) never reach here: a fresh message while the
-        agent is awaiting is rejected before this runs, and an event-driven
-        resume takes a different branch.
-        """
-        # ``get_content_blocks`` always returns an iterable, but pylint cannot
-        # infer this for a message drawn from ``state.context``.
-        # pylint: disable=not-an-iterable
-
-        # Pairing is by tool call id, and a result may live in any message,
-        # so collect every result id across the whole context first.
-        result_ids = {
-            block.id
-            for msg in self.state.context
-            for block in msg.get_content_blocks("tool_result")
-        }
-
-        for msg in self.state.context:
-            # Only assistant messages carry tool calls.
-            if msg.role != "assistant":
-                continue
-
-            orphan_calls = [
-                block
-                for block in msg.get_content_blocks("tool_call")
-                if block.id not in result_ids
-            ]
-            if not orphan_calls:
-                continue
-
-            # ``get_content_blocks`` returned tool calls, so the content is a
-            # mutable list of blocks (never a plain string here).
-            for tool_call in orphan_calls:
-                msg.content.append(
-                    ToolResultBlock(
-                        id=tool_call.id,
-                        name=tool_call.name,
-                        output=(
-                            "The tool call was interrupted before it could "
-                            "complete, so no result is available."
+                if block.id in result_ids:
+                    result_ids.remove(block.id)
+                elif msg.role == "assistant" and msg.name == self.name:
+                    # Keep parallel calls together and precede later turns.
+                    msg.content.insert(
+                        insert_at,
+                        ToolResultBlock(
+                            id=block.id,
+                            name=block.name,
+                            output="Tool execution was interrupted.",
+                            state=ToolResultState.INTERRUPTED,
                         ),
-                        state=ToolResultState.INTERRUPTED,
-                    ),
-                )
-                tool_call.state = ToolCallState.FINISHED
-                logger.warning(
-                    "Recovered an interrupted tool call '%s' (id=%s) in "
-                    "agent '%s' with a synthesized tool result to keep the "
-                    "session valid.",
-                    tool_call.name,
-                    tool_call.id,
-                    self.name,
-                )
+                    )
+                    block.state = ToolCallState.FINISHED
 
     async def _prepare_model_input(self) -> dict[str, Any]:
         """A unified method to prepare the chat model input according to

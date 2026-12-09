@@ -14,6 +14,7 @@
 import asyncio
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -24,8 +25,10 @@ from agentscope.event import (
     UserInterruptEvent,
 )
 from agentscope.message import (
+    AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     UserMsg,
 )
 from agentscope.model import ChatResponse
@@ -309,6 +312,68 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
         return agent, model
+
+    async def test_acting_failure_closes_tool_call(self) -> None:
+        """Record the interrupted result before propagating the failure."""
+        tool = _TimeoutSequentialTool()
+        agent, model = self._make_agent([tool])
+        call = ToolCallBlock(id="tc", name=tool.name, input="{}")
+        model.set_responses([ChatResponse(content=[call], is_last=True)])
+
+        with patch.object(agent, "_acting", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "^boom$"):
+                await agent.reply(UserMsg(name="user", content="Run"))
+
+        self.assertEqual(
+            [b.model_dump() for b in agent.state.context[-1].content],
+            [
+                _tool_call_dict("tc", tool.name, "{}"),
+                {
+                    **_interrupted_tool_result_dict("tc", tool.name, False),
+                    "output": AnyString(),
+                },
+            ],
+        )
+
+    async def test_retry_repairs_history_before_model_call(self) -> None:
+        """An earlier retry may already follow the incomplete tool batch."""
+        agent, model = self._make_agent([])
+        agent.state.context = [
+            AssistantMsg(
+                name=agent.name,
+                content=[
+                    ToolCallBlock(id="a", name="first", input="{}"),
+                    ToolCallBlock(id="b", name="second", input="{}"),
+                    ToolResultBlock(
+                        id="b",
+                        name="second",
+                        output="done",
+                        state="success",
+                    ),
+                ],
+            ),
+            UserMsg(name="user", content="First retry"),
+        ]
+
+        response = ChatResponse(content=[TextBlock(text="OK")], is_last=True)
+        with patch.object(model, "_call_api", return_value=response) as api:
+            await agent.reply(UserMsg(name="user", content="Try again"))
+        formatted = await model.formatter.format(
+            api.await_args.kwargs["messages"],
+        )
+        self.assertEqual(
+            [msg["role"] for msg in formatted],
+            ["system", "assistant", "tool", "tool", "user", "user"],
+        )
+        self.assertEqual(
+            {msg["tool_call_id"] for msg in formatted[2:4]},
+            {"a", "b"},
+        )
+        results = agent.state.context[0].get_content_blocks("tool_result")
+        self.assertEqual(
+            {r.id: r.state for r in results},
+            {"a": "interrupted", "b": "success"},
+        )
 
     async def test_sequential_tool_cancelled_mid_execution(self) -> None:
         """Sequential batch: model emits one slow sequential tool call,

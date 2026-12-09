@@ -360,6 +360,9 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [{**basic_dict, **_} for _ in expected_events],
         )
 
+        with self.assertRaisesRegex(ValueError, "received no event"):
+            await self.agent.reply(UserMsg(name="user", content="Status?"))
+
         # Assert context after first call
         msg_base = self._get_msg_base()
         expected_context = [
