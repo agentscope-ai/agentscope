@@ -8,6 +8,7 @@ import re
 import warnings
 
 from asyncio import Queue
+from collections.abc import Collection
 from copy import deepcopy
 from contextlib import aclosing
 from fnmatch import fnmatch
@@ -935,10 +936,12 @@ class Agent:
         exits only after its ``ReplyEndEvent`` escapes the middleware chain,
         so an ``on_reply`` middleware can swallow the event (receive it
         without yielding) to force another reasoning-acting round."""
+        started_tool_ids: set[str] = set()
         if not self._reply_middlewares:
             agen = self._reply_impl(
                 inputs=inputs,
                 structured_schema=structured_schema,
+                started_tool_ids=started_tool_ids,
             )
         else:
 
@@ -957,6 +960,7 @@ class Agent:
                         self._reply_impl(
                             inputs=inputs,
                             structured_schema=structured_schema,
+                            started_tool_ids=started_tool_ids,
                         ),
                     ) as stream:
                         async for item in stream:
@@ -998,16 +1002,26 @@ class Agent:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
                     self._receive_reply_end = True
+                elif isinstance(item, ToolResultStartEvent):
+                    started_tool_ids.add(item.tool_call_id)
+                elif isinstance(item, ToolResultEndEvent):
+                    started_tool_ids.discard(item.tool_call_id)
                 yield item
 
     @staticmethod
     def interrupt_reply(
         state: AgentState,
         name: str,
+        *,
+        started_tool_ids: Collection[str] = (),
     ) -> Iterator[AgentEvent]:
         """Close the current reply's unfinished tools and emit its end."""
         reply_id = state.reply_id
-        yield from Agent._close_unfinished_tool_calls(state, name)
+        yield from Agent._close_unfinished_tool_calls(
+            state,
+            name,
+            started_tool_ids=started_tool_ids,
+        )
         yield ReplyEndEvent(
             session_id=state.session_id,
             reply_id=reply_id,
@@ -1019,6 +1033,7 @@ class Agent:
         state: AgentState,
         name: str,
         *,
+        started_tool_ids: Collection[str],
         reply_failed: bool = False,
     ) -> list[AgentEvent]:
         """Close the whole batch before a consumer can stop at an event."""
@@ -1049,6 +1064,10 @@ class Agent:
                     state.reply_id,
                     call,
                     interruption_message,
+                    result_started=(
+                        call.state == ToolCallState.SUBMITTED
+                        or call.id in started_tool_ids
+                    ),
                 ),
             )
             state.append_context(
@@ -1069,13 +1088,11 @@ class Agent:
         reply_id: str,
         call: ToolCallBlock,
         interruption_message: str,
+        *,
+        result_started: bool = False,
     ) -> Iterator[AgentEvent]:
         """Close a tool call in the event stream without executing it."""
-        # Running and externally submitted calls already emitted START.
-        if call.state not in (
-            ToolCallState.ALLOWED,
-            ToolCallState.SUBMITTED,
-        ):
+        if not result_started:
             yield ToolResultStartEvent(
                 reply_id=reply_id,
                 tool_call_id=call.id,
@@ -1102,11 +1119,13 @@ class Agent:
         | ExternalExecutionResultEvent
         | None = None,
         structured_schema: Type[BaseModel] | None = None,
+        *,
+        started_tool_ids: set[str],
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
         """Core reply logic."""
 
         interrupted = False
-        reply_active = False
+        reply_active = is_awaiting = False
         try:
             if isinstance(
                 inputs,
@@ -1153,12 +1172,10 @@ class Agent:
             #  - update the reply state as a new reply process
             # ===================================================================
             if is_awaiting:
+                await self._validate_external_results(event)
                 reply_active = True
                 async for evt in self._handle_incoming_event(event):
                     yield evt
-                # Count the round if this event completed its last tool call.
-                if not self.state.get_unfinished_tool_calls(self.name):
-                    self.state.cur_iter += 1
             else:
                 self._recover_interrupted_tool_calls()
                 await self._handle_incoming_messages(msgs)
@@ -1338,13 +1355,15 @@ class Agent:
                 raise
 
         except Exception as exc:
-            if reply_active and not self._receive_reply_end:
-                for cleanup_event in self._close_unfinished_tool_calls(
-                    self.state,
-                    self.name,
-                    reply_failed=True,
-                ):
-                    yield cleanup_event
+            if (reply_active or is_awaiting) and not self._receive_reply_end:
+                if reply_active:
+                    for cleanup_event in self._close_unfinished_tool_calls(
+                        self.state,
+                        self.name,
+                        started_tool_ids=started_tool_ids,
+                        reply_failed=True,
+                    ):
+                        yield cleanup_event
                 yield ReplyEndEvent(
                     session_id=self.state.session_id,
                     reply_id=self.state.reply_id,
@@ -1355,7 +1374,11 @@ class Agent:
 
         finally:
             if interrupted:
-                for event in self.interrupt_reply(self.state, self.name):
+                for event in self.interrupt_reply(
+                    self.state,
+                    self.name,
+                    started_tool_ids=started_tool_ids,
+                ):
                     yield event
                 # The fallback message terminates the stream.
                 yield AssistantMsg(
@@ -2061,6 +2084,17 @@ class Agent:
 
         return event is not None
 
+    async def _validate_external_results(
+        self,
+        event: UserConfirmResultEvent | ExternalExecutionResultEvent | None,
+    ) -> None:
+        """Validate the whole callback before resuming the parked reply."""
+        if isinstance(event, ExternalExecutionResultEvent):
+            for result in event.execution_results:
+                tool = await self.toolkit.get_tool(result.name)
+                if tool is not None:
+                    await tool.check_external_result(result)
+
     async def _handle_incoming_event(
         self,
         event: UserConfirmResultEvent | ExternalExecutionResultEvent | None,
@@ -2139,13 +2173,6 @@ class Agent:
         elif isinstance(event, ExternalExecutionResultEvent):
             # Directly append the execution results into context
             for tool_result in event.execution_results:
-                # Whoever executed this promised a shape; a result that
-                # breaks it is their bug to fix, and the reply stays
-                # parked so they can send it again.
-                tool = await self.toolkit.get_tool(tool_result.name)
-                if tool is not None:
-                    await tool.check_external_result(tool_result)
-
                 # Correlate requested receipts after validating tool metadata.
                 if event.metadata.get(_EXTERNAL_REQUEST_ID) == event.id:
                     tool_result = tool_result.model_copy(
@@ -2180,6 +2207,10 @@ class Agent:
 
         else:
             raise ValueError(f"Invalid event type: {event}")
+
+        # Count the round if this event completed its last tool call.
+        if not self.state.get_unfinished_tool_calls(self.name):
+            self.state.cur_iter += 1
 
     async def _handle_incoming_messages(
         self,

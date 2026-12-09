@@ -6,6 +6,8 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from jsonschema import ValidationError
+
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig
@@ -277,6 +279,21 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 ],
             },
         ]
+
+    async def _assert_callback_rejected(
+        self,
+        callback: ExternalExecutionResultEvent,
+    ) -> None:
+        """Invalid metadata leaves every result in the callback retryable."""
+        before = self.agent.state.model_dump()
+        invalid = callback.model_copy(deep=True)
+        invalid.execution_results[-1].metadata["unexpected"] = True
+        events = []
+        with self.assertRaises(ValidationError):
+            async for event in self.agent.reply_stream(invalid):
+                events.append(event.type)
+        self.assertEqual(events, ["REPLY_END"])
+        self.assertEqual(self.agent.state.model_dump(), before)
 
     async def test_external_input_is_normalized_after_repair(self) -> None:
         """External clients receive valid JSON after input repair."""
@@ -573,6 +590,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         """
         # Register external sequential tool
         ext_tool = MockExternalSequentialTool()
+        ext_tool.metadata_schema = {"additionalProperties": False}
         self.agent.toolkit = Toolkit(
             tools=[ext_tool],
         )
@@ -736,6 +754,8 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+        await self._assert_callback_rejected(external_result_event)
 
         # Second call: resume with external execution result
         events = []
@@ -1242,6 +1262,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         4. Continue reasoning only after both results are applied
         """
         ext_tool = MockExternalConcurrentTool()
+        ext_tool.metadata_schema = {"additionalProperties": False}
         self.agent.toolkit = Toolkit(
             tools=[ext_tool],
         )
@@ -1413,6 +1434,8 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+        await self._assert_callback_rejected(external_result_event)
 
         events = []
         async for event in self.agent.reply_stream(
