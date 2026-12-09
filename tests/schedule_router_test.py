@@ -460,6 +460,9 @@ class ScheduleWeekdayTest(TestCase):
             "1-5": [1, 2, 5, 6, 7, 8, 9, 12, 13, 14],
             "0-7/3": [3, 4, 7, 10, 11, 14],
             "mon-fri": [1, 2, 5, 6, 7, 8, 9, 12, 13, 14],
+            "MON-FRI/2": [2, 5, 7, 9, 12, 14],
+            "MON-WED/2,fri": [2, 5, 7, 9, 12, 14],
+            "fri-sun/2": [2, 4, 9, 11],
         }
         for expression, days in expected_days.items():
             with self.subTest(expression=expression):
@@ -480,9 +483,11 @@ class ScheduleWeekdayTest(TestCase):
                     [datetime(2026, 1, day, 9, tzinfo=tz) for day in days],
                 )
 
-        record.data.cron_expression = "0 9 * * 8"
-        with self.assertRaises(ValueError):
-            SchedulerManager.validate_schedule(record)
+        for expression in ("8", "mon-fri/0", "mon-fri/"):
+            with self.subTest(expression=expression):
+                record.data.cron_expression = f"0 9 * * {expression}"
+                with self.assertRaises(ValueError):
+                    SchedulerManager.validate_schedule(record)
 
 
 class ScheduleCalendarTest(TestCase):
