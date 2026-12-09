@@ -45,6 +45,7 @@ _FILE_COMMANDS = {
     "touch",
     "ln",
     "sed",
+    "tee",
     "mkdir",
     "rmdir",
 }
@@ -350,6 +351,7 @@ class BashCommandParser:
             root = tree.root_node
 
             # Extract paths from commands
+            tee_after_double_dash = set()
             for owner, word, redirected in self._path_words(root):
                 path = (
                     self._path_text(word)
@@ -361,7 +363,15 @@ class BashCommandParser:
                 if owner == "redirect":
                     if not self._is_fd_redirect(word, path):
                         paths.append((owner, path))
-                elif not path.startswith("-"):
+                elif owner == "tee" and path.startswith("-"):
+                    parent = word.parent
+                    if parent.type == "file_redirect":
+                        parent = self._redirect_owner(parent.parent)
+                    if parent in tee_after_double_dash:
+                        paths.append((owner, path))
+                    elif path == "--":
+                        tee_after_double_dash.add(parent)
+                elif owner not in _FILE_COMMANDS or not path.startswith("-"):
                     paths.append((owner, path))
 
         except Exception:
@@ -402,6 +412,14 @@ class BashCommandParser:
                 for word in arguments:
                     if redirected or word.type == "word":
                         yield command, word, redirected
+            elif node.type == "file_redirect" and command not in (
+                "echo",
+                "printf",
+            ):
+                # An unknown command can use any trailing bare word as a path.
+                for word in arguments:
+                    if word.type == "word":
+                        yield command, word, True
         for child in node.named_children:
             yield from self._path_words(child, redirected_command)
 

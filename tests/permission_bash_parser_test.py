@@ -790,6 +790,38 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 ],
             ),
             ("touch 2>&- notes", [("touch", "notes")]),
+            (
+                'tee -a "first copy.log" >stream.log second.log third.log',
+                [
+                    ("tee", "first copy.log"),
+                    ("redirect", "stream.log"),
+                    ("tee", "second.log"),
+                    ("tee", "third.log"),
+                ],
+            ),
+            (
+                'tee >stream.log -a "copy log.txt"',
+                [("redirect", "stream.log"), ("tee", "copy log.txt")],
+            ),
+            (
+                "tee -- >stream.log -first -a && tee -a next.log",
+                [
+                    ("redirect", "stream.log"),
+                    ("tee", "-first"),
+                    ("tee", "-a"),
+                    ("tee", "next.log"),
+                ],
+            ),
+            (
+                'custom-tool before >log after "text" -suffix',
+                [
+                    ("redirect", "log"),
+                    ("custom-tool", "after"),
+                    ("custom-tool", "-suffix"),
+                ],
+            ),
+            ("echo >log notes.txt", [("redirect", "log")]),
+            ("printf >log notes.txt", [("redirect", "log")]),
             ('echo "notes.txt" >log', [("redirect", "log")]),
             ('echo >log "notes.txt"', [("redirect", "log")]),
             (

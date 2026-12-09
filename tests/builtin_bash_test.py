@@ -403,6 +403,14 @@ class BashToolTest(IsolatedAsyncioTestCase):
             ("touch >log review.txt", (PermissionBehavior.ASK, True)),
             ('touch "review.txt" >log', (PermissionBehavior.ASK, True)),
             ('touch >log "review.txt"', (PermissionBehavior.ASK, True)),
+            ('tee -a "review.txt" >log', (PermissionBehavior.ASK, True)),
+            ("tee >log notes.txt review.txt", (PermissionBehavior.ASK, True)),
+            ("custom-tool >log review.txt", (PermissionBehavior.ASK, True)),
+            ("tee >log notes.txt", (PermissionBehavior.PASSTHROUGH, False)),
+            (
+                "printf >log review.txt",
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
             (
                 'echo "review.txt" >log',
                 (PermissionBehavior.PASSTHROUGH, False),
