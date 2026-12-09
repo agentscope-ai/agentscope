@@ -320,6 +320,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         self,
         tools: list[ToolBase],
         raise_cancelled_error: bool = False,
+        middlewares: list[MiddlewareBase] | None = None,
     ) -> tuple[Agent, MockModel]:
         model = MockModel(model="mock-model", stream=True)
         agent = Agent(
@@ -327,6 +328,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             system_prompt="You are a test agent.",
             model=model,
             toolkit=Toolkit(tools=tools),
+            middlewares=middlewares,
             # The runtime state injection is covered by
             # agent_injection_test, turn it off to keep the assertions
             # focused.
@@ -336,6 +338,63 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             ),
         )
         return agent, model
+
+    async def test_buffered_start_is_emitted_once_during_cleanup(self) -> None:
+        """A reply middleware can forward START with the next event."""
+
+        class BufferStart(MiddlewareBase):
+            """Delay each tool result start by one event."""
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Forward the buffered start before the following event."""
+                pending = None
+                async for event in next_handler(**input_kwargs):
+                    if pending is not None:
+                        yield pending
+                        pending = None
+                    if isinstance(event, ToolResultStartEvent):
+                        pending = event
+                    else:
+                        yield event
+
+        for error in (asyncio.CancelledError, RuntimeError):
+            with self.subTest(error=error):
+                tool = _TimeoutSequentialTool()
+                agent, model = self._make_agent(
+                    [tool],
+                    raise_cancelled_error=True,
+                    middlewares=[BufferStart()],
+                )
+                call = ToolCallBlock(id="tc", name=tool.name, input="{}")
+                model.set_responses(
+                    [ChatResponse(content=[call], is_last=True)],
+                )
+                events = []
+                with (
+                    patch.object(agent, "_acting", side_effect=error),
+                    self.assertRaises(error),
+                ):
+                    async for event in agent.reply_stream(
+                        UserMsg(name="user", content="Run"),
+                    ):
+                        if getattr(event, "tool_call_id", None) == call.id:
+                            events.append(event.type)
+                self.assertEqual(
+                    events,
+                    [
+                        "TOOL_CALL_START",
+                        "TOOL_CALL_DELTA",
+                        "TOOL_CALL_END",
+                        "TOOL_RESULT_START",
+                        "TOOL_RESULT_TEXT_DELTA",
+                        "TOOL_RESULT_END",
+                    ],
+                )
 
     async def test_closing_stream_at_tool_end_keeps_result(self) -> None:
         """A consumer can persist the completed state and close at END."""

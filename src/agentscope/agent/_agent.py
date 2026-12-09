@@ -936,13 +936,33 @@ class Agent:
         exits only after its ``ReplyEndEvent`` escapes the middleware chain,
         so an ``on_reply`` middleware can swallow the event (receive it
         without yielding) to force another reasoning-acting round."""
-        started_tool_ids: set[str] = set()
+
+        async def core_reply(
+            inputs: Msg
+            | list[Msg]
+            | UserConfirmResultEvent
+            | UserInterruptEvent
+            | ExternalExecutionResultEvent
+            | None,
+            structured_schema: Type[BaseModel] | None,
+        ) -> AsyncGenerator[AgentEvent | Msg, None]:
+            started_tool_ids: set[str] = set()
+            async with aclosing(
+                self._reply_impl(
+                    inputs=inputs,
+                    structured_schema=structured_schema,
+                    started_tool_ids=started_tool_ids,
+                ),
+            ) as stream:
+                async for item in stream:
+                    if isinstance(item, ToolResultStartEvent):
+                        started_tool_ids.add(item.tool_call_id)
+                    elif isinstance(item, ToolResultEndEvent):
+                        started_tool_ids.discard(item.tool_call_id)
+                    yield item
+
         if not self._reply_middlewares:
-            agen = self._reply_impl(
-                inputs=inputs,
-                structured_schema=structured_schema,
-                started_tool_ids=started_tool_ids,
-            )
+            agen = core_reply(inputs, structured_schema)
         else:
 
             async def execute_chain(
@@ -957,11 +977,7 @@ class Agent:
             ) -> AsyncGenerator[AgentEvent | Msg, None]:
                 if index >= len(self._reply_middlewares):
                     async with aclosing(
-                        self._reply_impl(
-                            inputs=inputs,
-                            structured_schema=structured_schema,
-                            started_tool_ids=started_tool_ids,
-                        ),
+                        core_reply(inputs, structured_schema),
                     ) as stream:
                         async for item in stream:
                             yield item
@@ -1002,10 +1018,6 @@ class Agent:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
                     self._receive_reply_end = True
-                elif isinstance(item, ToolResultStartEvent):
-                    started_tool_ids.add(item.tool_call_id)
-                elif isinstance(item, ToolResultEndEvent):
-                    started_tool_ids.discard(item.tool_call_id)
                 yield item
 
     @staticmethod
