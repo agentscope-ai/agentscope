@@ -365,6 +365,34 @@ class BashToolTest(IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(decision.behavior, expected)
 
+    async def test_redirect_tilde_paths(self) -> None:
+        """Resolve quoted tildes in the workspace and bare tildes in HOME."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            home = os.path.join(root, "test-home")
+            os.makedirs(os.path.join(workspace, "~"))
+            os.mkdir(home)
+            with patch.dict(os.environ, {"HOME": home}):
+                bare = "touch note > ~/out"
+                quoted = 'touch note > "~/out"'
+                for command, sensitive, expected in (
+                    (bare, [], PermissionBehavior.PASSTHROUGH),
+                    (quoted, [], PermissionBehavior.ALLOW),
+                    (bare, ["test-home"], PermissionBehavior.ASK),
+                    (quoted, ["~"], PermissionBehavior.ASK),
+                ):
+                    with self.subTest(command=command, sensitive=sensitive):
+                        bash = Bash(
+                            cwd=workspace,
+                            dangerous_directories=sensitive,
+                        )
+                        decision = await bash.check_permissions(
+                            {"command": command},
+                            context,
+                        )
+                        self.assertEqual(decision.behavior, expected)
+
     async def test_permissions_for_trailing_file_arguments(self) -> None:
         """Both path checks include operands following a redirect."""
         bash = Bash(dangerous_files=["review.txt"])

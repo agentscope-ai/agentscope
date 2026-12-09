@@ -467,7 +467,15 @@ class BashCommandParser:
             if part.type in ("string", "raw_string"):
                 text = text[1:-1]
             fragments.append(text)
-        return "".join(fragments)
+        path = "".join(fragments)
+        if path.startswith("~"):
+            # Quoting any part of the tilde prefix makes it literal in Bash.
+            prefix = target.text.decode("utf8").partition("/")[0]
+            if prefix != path.partition("/")[0]:
+                return "./" + path
+        elif parts[0].type == "word" and path.startswith(r"\~"):
+            return "./" + path[1:]
+        return path
 
     def _redirect_path(self, target: Node) -> Optional[str]:
         """Return the path for a file redirect or None for an fd redirect."""

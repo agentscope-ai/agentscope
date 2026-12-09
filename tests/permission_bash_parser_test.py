@@ -802,7 +802,12 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         """Extract paths across quoting, expansion, and descriptor forms."""
         test_cases = [
             ("echo x > ~/.zshrc", [("redirect", "~/.zshrc")]),
-            ('echo x > "~/.zshrc"', [("redirect", "~/.zshrc")]),
+            ('echo x > "~/.zshrc"', [("redirect", "./~/.zshrc")]),
+            ("echo x > '~/out'", [("redirect", "./~/out")]),
+            ('echo x > "~"/out', [("redirect", "./~/out")]),
+            ('echo x > ~"/out"', [("redirect", "./~/out")]),
+            ('echo x > ~/"out"', [("redirect", "~/out")]),
+            (r"echo x > \~/out", [("redirect", "./~/out")]),
             ("echo x > '$HOME/.zshrc'", [("redirect", "$HOME/.zshrc")]),
             ("echo x > $HOME/.zshrc", [("redirect", "$HOME/.zshrc")]),
             ('echo x > "$HOME/.zshrc"', [("redirect", "$HOME/.zshrc")]),
@@ -822,7 +827,7 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             ),
             (
                 'cat key > "~/.ssh/authorized_keys"',
-                [("redirect", "~/.ssh/authorized_keys")],
+                [("redirect", "./~/.ssh/authorized_keys")],
             ),
         ]
         for cmd, expected in test_cases:
