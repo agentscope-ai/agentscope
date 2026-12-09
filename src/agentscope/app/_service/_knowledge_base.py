@@ -372,10 +372,9 @@ class KnowledgeBaseService:
 
         Streams ``stream`` into the blob store (so the bytes never
         live fully in memory), records a ``pending`` document, and
-        pushes an index-task entry onto the message bus.  Returns
-        immediately — a worker (in-process or dedicated) takes over
-        from here and the client tracks progress via
-        :meth:`get_document_status`.
+        requests indexing. If dispatch fails, the sweeper can enqueue
+        the persisted document later. The client can track the worker's
+        progress via :meth:`get_document_status`.
 
         Args:
             user_id (`str`):
@@ -441,13 +440,28 @@ class KnowledgeBaseService:
             )
             raise
 
-        await enqueue_index_task(
-            self._bus,
-            user_id=owner_id,
-            knowledge_base_id=knowledge_base_id,
-            document_id=document_id,
-        )
+        await self._dispatch_for_indexing(stored)
         return stored
+
+    async def _dispatch_for_indexing(
+        self,
+        record: KnowledgeDocumentRecord,
+    ) -> None:
+        """Dispatch a persisted document, leaving it recoverable on failure."""
+        try:
+            await enqueue_index_task(
+                self._bus,
+                user_id=record.user_id,
+                knowledge_base_id=record.knowledge_base_id,
+                document_id=record.id,
+            )
+        except Exception:
+            # The push may have succeeded before the wake-up failed. The
+            # sweeper recovers pending documents even if the push failed.
+            logger.exception(
+                "Index dispatch failed for document %s",
+                record.id,
+            )
 
     async def retry_document(
         self,
@@ -497,20 +511,7 @@ class KnowledgeBaseService:
                 detail="Storage does not support atomic retry.",
             ) from exc
         if changed:
-            try:
-                await enqueue_index_task(
-                    self._bus,
-                    user_id=owner_id,
-                    knowledge_base_id=knowledge_base_id,
-                    document_id=document_id,
-                )
-            except Exception:
-                # Do not roll back: the push may already have succeeded, or a
-                # worker may already be running. The sweeper can redispatch.
-                logger.exception(
-                    "Retry dispatch failed for document %s",
-                    document_id,
-                )
+            await self._dispatch_for_indexing(record)
         current = await self._storage.get_knowledge_document(
             owner_id,
             knowledge_base_id,

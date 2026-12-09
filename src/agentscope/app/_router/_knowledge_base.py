@@ -645,9 +645,9 @@ async def upload_knowledge_document(
     """Register an uploaded document and dispatch it for indexing.
 
     The HTTP connection covers only the upload phase: the request body
-    is streamed into the blob store, a ``pending`` document record is
-    persisted, the indexing task is dispatched, and the response is
-    returned.  Parsing / chunking / embedding happen asynchronously in
+    is streamed into the blob store and a ``pending`` document record is
+    persisted. If the initial dispatch fails, the index sweeper re-enqueues
+    pending documents. Parsing / chunking / embedding happen asynchronously in
     a worker; the client tracks progress via
     :func:`list_knowledge_document_status`.
 

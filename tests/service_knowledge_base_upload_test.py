@@ -497,6 +497,38 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp.json()["documents"], [])
 
+    async def test_upload_returns_persisted_id_when_dispatch_fails(
+        self,
+    ) -> None:
+        """A bus failure after registration still leaves a trackable upload."""
+        self._app.state.enable_index_worker = False
+        headers = {"X-User-ID": "user-1"}
+        url = f"/knowledge_bases/{self._kb_id}/documents"
+        with TestClient(self._app, raise_server_exceptions=False) as client:
+            for method in ("queue_push", "publish"):
+                with self.subTest(method=method):
+                    with patch.object(
+                        self._app.state.message_bus,
+                        method,
+                        side_effect=ConnectionError("index bus unavailable"),
+                    ):
+                        response = client.post(
+                            url,
+                            files={"file": ("report.txt", b"monthly report")},
+                            headers=headers,
+                        )
+                    self.assertEqual(response.status_code, 201, response.text)
+                    document_id = response.json()["document_id"]
+                    status = client.get(
+                        f"{url}/status",
+                        params={"ids": document_id},
+                        headers=headers,
+                    )
+                    self.assertEqual(status.status_code, 200, status.text)
+                    (item,) = status.json()["items"]
+                    self.assertEqual(item["id"], document_id)
+                    self.assertEqual(item["status"], "pending")
+
     async def test_status_for_unknown_id_is_silently_skipped(self) -> None:
         """Asking for a non-existent doc returns an empty items list."""
         headers = {"X-User-ID": "user-1"}
