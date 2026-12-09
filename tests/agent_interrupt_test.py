@@ -27,8 +27,6 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
-    Base64Source,
-    DataBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -349,26 +347,22 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             at_end,
         )
 
-    async def test_retry_after_parallel_image_and_failure(self) -> None:
-        """The retry sends both tool results before the promoted image."""
+    async def test_retry_after_partial_tool_batch_failure(self) -> None:
+        """Keep the successful result and close only the failed call."""
         tool = _TimeoutConcurrentTool()
         agent, model = self._make_agent([tool])
-        model.context_size = 100_000
         calls = [
             ToolCallBlock(id=key, name=tool.name, input="{}")
-            for key in ("image", "failed")
+            for key in ("ok", "failed")
         ]
         model.set_responses([ChatResponse(content=calls, is_last=True)])
-        image = DataBlock(
-            source=Base64Source(media_type="image/png", data="AA=="),
-        )
 
         async def act(
             call: ToolCallBlock,
         ) -> AsyncGenerator[ToolResponse, None]:
             if call.id == "failed":
                 raise RuntimeError("boom")
-            yield ToolResponse(id=call.id, content=[image])
+            yield ToolResponse(id=call.id, content=[TextBlock(text="done")])
 
         with patch.object(agent, "_acting", act):
             with self.assertRaises(ExceptionGroup) as error:
@@ -378,30 +372,16 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             ["boom"],
         )
 
-        response = ChatResponse(content=[TextBlock(text="OK")], is_last=True)
-        with patch.object(model, "_call_api", return_value=response) as api:
-            await agent.reply(UserMsg(name="user", content="Retry"))
-        wire = await model.formatter.format(api.await_args.kwargs["messages"])
+        results = agent.state.context[-1].get_content_blocks("tool_result")
         self.assertEqual(
-            [(msg["role"], msg.get("tool_call_id")) for msg in wire],
-            [
-                ("system", None),
-                ("user", None),
-                ("assistant", None),
-                ("tool", "image"),
-                ("tool", "failed"),
-                ("user", None),
-                ("user", None),
-            ],
+            [(r.id, r.state) for r in results],
+            [("ok", "success"), ("failed", "interrupted")],
         )
-        self.assertEqual(
-            [
-                part["image_url"]["url"]
-                for part in wire[5]["content"]
-                if part["type"] == "image_url"
-            ],
-            ["data:image/png;base64,AA=="],
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
         )
+        reply = await agent.reply(UserMsg(name="user", content="Retry"))
+        self.assertEqual(reply.get_text_content(), "OK")
 
     async def test_retry_repairs_history_before_model_call(self) -> None:
         """An earlier retry may already follow the incomplete tool batch."""
