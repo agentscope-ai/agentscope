@@ -10,10 +10,11 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import List, Optional, Set, Tuple
-
+import codecs
 import re
 import shlex
+import warnings
+from typing import List, Optional, Set, Tuple
 
 import tree_sitter_bash as tsbash
 from tree_sitter import Language, Parser, Node
@@ -140,6 +141,94 @@ FIND_MUTATING_PREDICATES = {
     "-okdir",
 }
 
+# ``find`` predicates occupy option positions, while names, paths and patterns
+# are literal data. Track those roles so a harmless ``-delete`` in a pattern is
+# not mistaken for the mutating predicate.
+_FIND_OPTIONS_WITHOUT_OPERANDS = {
+    "!",
+    "(",
+    ")",
+    ",",
+    "-H",
+    "-L",
+    "-P",
+    "-a",
+    "-and",
+    "-d",
+    "-daystart",
+    "-delete",
+    "-depth",
+    "-empty",
+    "-false",
+    "-follow",
+    "-help",
+    "-ignore_readdir_race",
+    "-ls",
+    "-mount",
+    "-noignore_readdir_race",
+    "-noleaf",
+    "-not",
+    "-nogroup",
+    "-nouser",
+    "-o",
+    "-or",
+    "-print",
+    "-print0",
+    "-prune",
+    "-quit",
+    "-true",
+    "-version",
+    "--help",
+    "--version",
+    "-xdev",
+}
+_FIND_OPTIONS_WITH_REQUIRED_PREDICATES = {"-exec", "-execdir", "-ok", "-okdir"}
+_FIND_OPTIONS_WITH_OPERANDS = {
+    "-D",
+    "-amin",
+    "-anewer",
+    "-atime",
+    "-cmin",
+    "-cnewer",
+    "-ctime",
+    "-context",
+    "-files0-from",
+    "-fls",
+    "-fprint",
+    "-fprint0",
+    "-fprintf",
+    "-fstype",
+    "-gid",
+    "-group",
+    "-ilname",
+    "-iname",
+    "-inum",
+    "-ipath",
+    "-iregex",
+    "-iwholename",
+    "-links",
+    "-lname",
+    "-maxdepth",
+    "-mindepth",
+    "-mmin",
+    "-mtime",
+    "-name",
+    "-newer",
+    "-path",
+    "-perm",
+    "-printf",
+    "-regex",
+    "-regextype",
+    "-samefile",
+    "-size",
+    "-type",
+    "-uid",
+    "-used",
+    "-user",
+    "-wholename",
+    "-xtype",
+}
+
 # Only split shell text whose words have literal values. Quoted globs are
 # literal; unquoted globs, expansions and line continuations need review.
 _LITERAL_SHELL_TEXT = re.compile(
@@ -151,6 +240,63 @@ _LITERAL_SHELL_TEXT = re.compile(
     )+""",
     re.VERBOSE,
 )
+
+
+def _decode_static_ansi_c_quoting(text: str) -> Optional[str]:
+    """Decode an ANSI-C quoting word without expanding shell variables."""
+    if not text.startswith("$'") or not text.endswith("'"):
+        return None
+    body = text[2:-1]
+    if not body.isascii():
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return codecs.decode(body.encode("ascii"), "unicode_escape")
+    except (UnicodeError, ValueError):
+        return None
+
+
+def _decode_shell_quoting(token: str) -> Optional[str]:
+    """Decode literal shell quoting used to construct a ``find`` word."""
+    decoded = _decode_static_ansi_c_quoting(token)
+    if decoded is not None:
+        return decoded
+    if token.startswith('"') and token.endswith('"') and len(token) > 1:
+        body = token[1:-1]
+        if any(character in body for character in "$`\\!"):
+            return None
+        return body
+    try:
+        return shlex.split(token, posix=True)[0]
+    except (IndexError, ValueError):
+        return None
+
+
+def _find_token_role(
+    tokens: List[str],
+    index: int,
+    expected_value: int,
+    required_predicate: bool,
+    allow_predicate: bool,
+) -> str:
+    """Return ``option`` in predicate position, else ``value``."""
+    if expected_value > 0:
+        return "value"
+    token = tokens[index]
+    if index == 0:
+        return "option" if token.startswith("-") else "value"
+    if required_predicate and allow_predicate:
+        return "option"
+    if token in _FIND_OPTIONS_WITH_REQUIRED_PREDICATES:
+        return "option"
+    if token in _FIND_OPTIONS_WITHOUT_OPERANDS:
+        return "option"
+    if token in _FIND_OPTIONS_WITH_OPERANDS:
+        return "option"
+    if token.startswith("-"):
+        return "option"
+    return "value"
 
 
 class BashCommandParser:
@@ -232,6 +378,8 @@ class BashCommandParser:
 
         if cmd.startswith(("rg ", "tree ")):
             return self._is_read_only_search_command(cmd)
+        if cmd.startswith(("ag ", "ack ")):
+            return not self._has_pager_option(cmd)
 
         # Check if it starts with a read-only prefix
         for readonly_cmd in READ_ONLY_COMMANDS:
@@ -287,6 +435,20 @@ class BashCommandParser:
                 return False
         return True
 
+    @staticmethod
+    def _has_pager_option(cmd: str) -> bool:
+        """Return whether ``ag`` or ``ack`` was given an executable pager."""
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            return True
+        for token in tokens[1:]:
+            if token == "--":
+                break
+            if token == "--pager" or token.startswith("--pager="):
+                return True
+        return False
+
     def _is_mutating_find_command(self, cmd: str) -> bool:
         """Check if a find command contains mutating predicates via AST."""
         try:
@@ -303,13 +465,75 @@ class BashCommandParser:
         if name_node is None or name_node.text.decode("utf8") != "find":
             return False
 
+        source = cmd.encode("utf8")
+        tokens: List[str] = []
         for child in cmd_node.children:
-            if child.type == "word":
-                text = child.text.decode("utf8")
-                if text in FIND_MUTATING_PREDICATES:
+            if child.type in (
+                "word",
+                "number",
+                "string",
+                "concatenation",
+                "ansi_c_string",
+                "simple_expansion",
+            ):
+                text = source[child.start_byte : child.end_byte].decode("utf8")
+                decoded = _decode_shell_quoting(text)
+                tokens.append(decoded if decoded is not None else text)
+                continue
+            if child.type == "raw_string":
+                text = source[child.start_byte : child.end_byte].decode("utf8")
+                if not (text.startswith("'") and text.endswith("'")):
                     return True
+                tokens.append(text[1:-1])
+                continue
+            if child.type == "operator":
+                if source[child.start_byte : child.end_byte] == b";":
+                    break
+                return True
+            if child.type not in (
+                "command_name",
+                "comment",
+                "variable_assignment",
+            ):
+                return True
 
-        return False
+        expected_value = 0
+        required_predicate = False
+        allow_predicate = True
+        for index, token in enumerate(tokens):
+            role = _find_token_role(
+                tokens,
+                index,
+                expected_value,
+                required_predicate,
+                allow_predicate,
+            )
+            if expected_value > 0:
+                expected_value -= 1
+                continue
+            if role == "option":
+                if token in FIND_MUTATING_PREDICATES:
+                    return True
+                if token in _FIND_OPTIONS_WITH_REQUIRED_PREDICATES:
+                    required_predicate = True
+                    allow_predicate = False
+                    expected_value = 1
+                elif token in _FIND_OPTIONS_WITH_OPERANDS:
+                    expected_value = 1
+                elif token.startswith("-newer") and len(token) > len("-newer"):
+                    expected_value = 1
+                elif token.startswith("-O"):
+                    continue
+                elif token in _FIND_OPTIONS_WITHOUT_OPERANDS:
+                    allow_predicate = False
+                else:
+                    return True
+            elif token.startswith(("$", '"', "'")):
+                return True
+            else:
+                continue
+
+        return expected_value > 0
 
     def extract_file_paths(
         self,
