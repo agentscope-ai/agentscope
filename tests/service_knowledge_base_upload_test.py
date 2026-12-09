@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import fakeredis.aioredis
 from fastapi.testclient import TestClient
@@ -48,7 +49,7 @@ from agentscope.app.storage import (
     RedisStorage,
 )
 from agentscope.app.workspace_manager._base import WorkspaceManagerBase
-from agentscope.rag import VectorStoreBase
+from agentscope.rag import ExcelParser, VectorStoreBase
 from agentscope.rag._vdb._vector_store import (
     DocumentSummary,
     VectorRecord,
@@ -496,6 +497,95 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 headers=headers,
             )
             self.assertEqual(resp.json()["documents"], [])
+
+    async def test_upload_indexes_xlsm_workbooks(self) -> None:
+        """Advertise and index XLSM regardless of the OS MIME table."""
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        workbook.active.append(["Account", "Amount"])
+        workbook.active.append(["Quarterly revenue", 42])
+        xlsx = io.BytesIO()
+        workbook.save(xlsx)
+        xlsm = io.BytesIO()
+        # Set the workbook content type without needing to embed a macro.
+        with (
+            ZipFile(xlsx) as original,
+            ZipFile(xlsm, "w", compression=ZIP_DEFLATED) as updated,
+        ):
+            for name in original.namelist():
+                entry = original.read(name)
+                if name == "[Content_Types].xml":
+                    entry = entry.replace(
+                        b"application/vnd.openxmlformats-officedocument."
+                        b"spreadsheetml.sheet.main+xml",
+                        b"application/vnd.ms-excel.sheet."
+                        b"macroEnabled.main+xml",
+                    )
+                updated.writestr(name, entry)
+
+        mime_type = "application/vnd.ms-excel.sheet.macroEnabled.12"
+        headers = {"X-User-ID": "user-1"}
+        base = f"/knowledge_bases/{self._kb_id}/documents"
+        self._app.state.knowledge_parsers = [ExcelParser()]
+        with (
+            patch(
+                "agentscope.app._service._index_worker.mimetypes",
+            ) as mime_table,
+            TestClient(self._app) as client,
+        ):
+            mime_table.guess_type.return_value = (None, None)
+            supported = client.get(
+                "/knowledge_bases/supported_content_types",
+                headers=headers,
+            )
+            self.assertEqual(supported.status_code, 200, supported.text)
+            options = supported.json()
+            for content_type in (mime_type, "application/octet-stream"):
+                with self.subTest(content_type=content_type):
+                    response = client.post(
+                        base,
+                        files={
+                            "file": (
+                                "sales.XLSM",
+                                xlsm.getvalue(),
+                                content_type,
+                            ),
+                        },
+                        headers=headers,
+                    )
+                    self.assertEqual(response.status_code, 201, response.text)
+                    document_id = response.json()["document_id"]
+                    for _ in range(100):
+                        response = client.get(
+                            f"{base}/status",
+                            params={"ids": document_id},
+                            headers=headers,
+                        )
+                        self.assertEqual(
+                            response.status_code,
+                            200,
+                            response.text,
+                        )
+                        item = response.json()["items"][0]
+                        if item["status"] in ("ready", "error"):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(item["status"], "ready", item)
+                    response = client.get(
+                        f"{base}/{document_id}/chunks",
+                        headers=headers,
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertTrue(
+                        any(
+                            "Quarterly revenue" in chunk["content"]["text"]
+                            for chunk in response.json()["chunks"]
+                        ),
+                        response.text,
+                    )
+            self.assertIn(".xlsm", options["extensions"])
+            self.assertIn(mime_type.lower(), options["media_types"])
 
     async def test_status_for_unknown_id_is_silently_skipped(self) -> None:
         """Asking for a non-existent doc returns an empty items list."""

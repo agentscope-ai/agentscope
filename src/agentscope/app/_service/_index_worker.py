@@ -65,6 +65,7 @@ _EXTENSION_MEDIA_TYPES: dict[str, str] = {
     ".markdown": "text/markdown",
     ".rst": "text/x-rst",
     ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
+    ".xlsm": "application/vnd.ms-excel.sheet.macroenabled.12",
     ".xlsx": (
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     ),
