@@ -489,7 +489,17 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 "dimensions": len(vector),
             },
         )
-        self.assertEqual(result.embeddings, [vector])
+        self.assertDictEqual(
+            asdict(result),
+            {
+                "embeddings": [vector],
+                "id": A,
+                "created_at": A,
+                "type": "embedding",
+                "usage": {"tokens": 1, "time": A, "type": "embedding"},
+                "source": "api",
+            },
+        )
         self.assertTrue(
             all(isinstance(value, float) for value in result.embeddings[0]),
         )
@@ -535,6 +545,7 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
             )
 
         with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
             with patch("openai.AsyncClient", side_effect=create_client):
                 model = OpenAIEmbeddingModel(
                     credential=OpenAICredential(
@@ -543,14 +554,78 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                     ),
                     model="compatible-embedding",
                     dimensions=len(vector),
-                    embedding_cache=FileEmbeddingCache(cache_dir),
+                    embedding_cache=cache,
                     max_retries=0,
                 )
                 async with model.client:
                     first = await model(["hello"], encoding_format="base64")
                     second = await model(["hello"], encoding_format="base64")
+                stored = await cache.retrieve(
+                    identifier={
+                        "base_url": str(model.client.base_url),
+                        "api_kwargs": json.loads(requests[0].content),
+                    },
+                )
 
-        self.assertEqual(first.source, "api")
-        self.assertEqual(second.source, "cache")
-        self.assertEqual(second.embeddings, [vector])
+        self.assertEqual(stored, [vector])
+        for response, source, tokens, elapsed in (
+            (first, "api", 1, A),
+            (second, "cache", 0, 0),
+        ):
+            with self.subTest(source=source):
+                self.assertDictEqual(
+                    asdict(response),
+                    {
+                        "embeddings": [vector],
+                        "id": A,
+                        "created_at": A,
+                        "type": "embedding",
+                        "usage": {
+                            "tokens": tokens,
+                            "time": elapsed,
+                            "type": "embedding",
+                        },
+                        "source": source,
+                    },
+                )
         self.assertEqual(len(requests), 1)
+
+    @patch("openai.AsyncClient")
+    async def test_legacy_base64_cache_hit(self, mock_client: Any) -> None:
+        """Read a batch written before base64 responses were decoded."""
+        client = mock_client.return_value
+        client.base_url = "https://embedding.invalid/v1/"
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
+            await cache.store(
+                embeddings=["AAAAPwAAgL4=", "AACAPwAAAEA="],
+                identifier={
+                    "base_url": client.base_url,
+                    "api_kwargs": {
+                        "input": ["hello", "world"],
+                        "model": "compatible-embedding",
+                        "dimensions": 2,
+                        "encoding_format": "base64",
+                    },
+                },
+            )
+            model = OpenAIEmbeddingModel(
+                credential=OpenAICredential(api_key="test-key"),
+                model="compatible-embedding",
+                dimensions=2,
+                embedding_cache=cache,
+            )
+            result = await model(["hello", "world"], encoding_format="base64")
+
+        client.embeddings.create.assert_not_called()
+        self.assertDictEqual(
+            asdict(result),
+            {
+                "embeddings": [[0.5, -0.25], [1.0, 2.0]],
+                "id": A,
+                "created_at": A,
+                "type": "embedding",
+                "usage": {"tokens": 0, "time": 0, "type": "embedding"},
+                "source": "cache",
+            },
+        )

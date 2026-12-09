@@ -151,7 +151,12 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             )
             if cached:
                 return EmbeddingResponse(
-                    embeddings=cached,
+                    embeddings=[
+                        _decode_base64_embedding(value)
+                        if isinstance(value, str)
+                        else value
+                        for value in cached
+                    ],
                     usage=EmbeddingUsage(tokens=0, time=0),
                     source="cache",
                 )
@@ -166,7 +171,16 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             if not isinstance(index, int):
                 index = pos
             if 0 <= index < len(inputs):
-                embeddings[index] = _decode_embedding(item)
+                value = item.embedding or getattr(
+                    item,
+                    "dense_embedding",
+                    None,
+                )
+                embeddings[index] = (
+                    _decode_base64_embedding(value)
+                    if isinstance(value, str)
+                    else value
+                )
 
         if self.embedding_cache:
             await self.embedding_cache.store(
@@ -187,22 +201,12 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         )
 
 
-def _decode_embedding(item: Any) -> list[float] | None:
-    """Return a numeric vector for one embedding item.
-
-    ``encoding_format="base64"`` makes the API return each vector as a
-    base64-encoded little-endian float32 buffer, while the float format
-    returns a list. ``Embedding`` (and every cache and ``VectorRecord``
-    downstream) expects a list of floats, so decode the base64 form here
-    rather than letting the string travel into the cache.
-    """
-    embedding = item.embedding or getattr(item, "dense_embedding", None)
-    if isinstance(embedding, str):
-        raw = base64.b64decode(embedding)
-        if len(raw) % 4 != 0:
-            raise ValueError(
-                "base64 embedding payload is not a multiple of 4 bytes: "
-                f"{len(raw)} bytes",
-            )
-        return list(struct.unpack(f"<{len(raw) // 4}f", raw))
-    return embedding
+def _decode_base64_embedding(value: str) -> list[float]:
+    """Decode a little-endian float32 vector from the API or a legacy cache."""
+    raw = base64.b64decode(value)
+    if len(raw) % 4 != 0:
+        raise ValueError(
+            "base64 embedding payload is not a multiple of 4 bytes: "
+            f"{len(raw)} bytes",
+        )
+    return list(struct.unpack(f"<{len(raw) // 4}f", raw))
