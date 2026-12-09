@@ -5,13 +5,19 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse
+from .._content_block import (
+    _normalize_openai_compatible_content_error,
+    _openai_compatible_response_block_error,
+)
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _chat_finish_reason, _iter_chat_choices
 from ..._utils._common import _generate_id
 from ...credential import VolcengineCredential
+from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, VolcengineChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -25,9 +31,13 @@ else:
 
 
 class VolcengineChatModel(ChatModelBase):
-    """The Volcengine Ark chat model."""
+    """The Volcengine Ark chat model.
 
-    class Parameters(BaseModel):
+    Known model IDs use their native Chat API prefill protocol. Other IDs,
+    including opaque endpoint IDs, use a follow-up turn.
+    """
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Volcengine Ark chat model."""
 
         max_tokens: int | None = Field(
@@ -88,6 +98,9 @@ class VolcengineChatModel(ChatModelBase):
         context_size: int = 256000,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Volcengine Ark chat model.
 
@@ -116,6 +129,13 @@ class VolcengineChatModel(ChatModelBase):
             client_kwargs (`dict[str, Any] | None`, defaults to `None`):
                 Extra keyword arguments forwarded to ``openai.AsyncClient``
                 (e.g. ``timeout``, ``default_headers``, ``http_client``).
+            raise_on_content_filter (`bool`, defaults to `False`):
+                Raise ``ContentBlockedError`` for supported filter signals.
+                Disabled by default. See ``ChatModelBase.__init__`` for
+                compatibility, structured-output, and stream retry limits.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
+                Zero disables automatic continuation.
         """
         super().__init__(
             credential=credential,
@@ -125,6 +145,8 @@ class VolcengineChatModel(ChatModelBase):
             max_retries=max_retries,
             retry_delay=retry_delay,
             context_size=context_size,
+            raise_on_content_filter=raise_on_content_filter,
+            max_continuations=max_continuations,
         )
         self.formatter = formatter or VolcengineChatFormatter()
         self.client_kwargs = client_kwargs or {}
@@ -156,12 +178,70 @@ class VolcengineChatModel(ChatModelBase):
 
         return (openai.BadRequestError,)
 
+    def _normalize_exception(self, error: Exception) -> Exception:
+        """Normalize explicit Volcengine content-filter errors."""
+        if not self.raise_on_content_filter:
+            return error
+        for phase, codes in (
+            (
+                ContentBlockedPhase.INPUT,
+                {
+                    "sensitivecontentdetected",
+                    "sensitivecontentdetected.severeviolation",
+                    "sensitivecontentdetected.violence",
+                    "inputtextsensitivecontentdetected",
+                    "inputtextsensitivecontentdetected.policyviolation",
+                    "inputimagesensitivecontentdetected",
+                    "inputimagesensitivecontentdetected.policyviolation",
+                },
+            ),
+            (
+                ContentBlockedPhase.OUTPUT,
+                {"outputtextsensitivecontentdetected"},
+            ),
+        ):
+            normalized = _normalize_openai_compatible_content_error(
+                error,
+                provider="volcengine",
+                blocked_codes=codes,
+                phase=phase,
+            )
+            if normalized is not None:
+                return normalized
+        return error
+
+    def _native_prefix(self, kwargs: dict) -> dict | None:
+        """Select the Ark Chat API protocol for the deployed model."""
+        if self.model in {
+            "deepseek-v4-1-flash-261017",
+            "deepseek-v4-1-flash-260910",
+            "deepseek-v4-1-flash-economy-261017",
+            "kimi-k3-1-pro-261024",
+        }:
+            return {"prefix": True}
+        if self.model in {
+            "doubao-seed-evolving",
+            "doubao-seed-2-1-pro-260915",
+            "doubao-seed-2-1-lite-260915",
+            "doubao-seed-2-1-pro-260628",
+            "doubao-seed-2-1-turbo-260628",
+            "doubao-seed-2-0-lite-260428",
+            "doubao-seed-2-0-mini-260428",
+            "doubao-seed-2-0-pro-260215",
+            "doubao-seed-character-260628",
+            "glm-5-3-flash-260828",
+        }:
+            return {}
+        return None
+
     async def _call_api(
         self,
         model_name: str,
         messages: list[Msg],
         tools: list[dict] | None = None,
         tool_choice: ToolChoice | None = None,
+        *,
+        _continuation: dict | None = None,
         **generate_kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the Volcengine Ark chat completions API.
@@ -185,6 +265,8 @@ class VolcengineChatModel(ChatModelBase):
                 enabled.
         """
         formatted_messages = await self.formatter.format(messages)
+        if _continuation is not None:
+            formatted_messages = [*formatted_messages, _continuation]
 
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -210,12 +292,15 @@ class VolcengineChatModel(ChatModelBase):
             thinking_type = (
                 "enabled" if self.parameters.thinking_enable else "disabled"
             )
-            kwargs.setdefault("extra_body", {})
-            kwargs["extra_body"].setdefault("thinking", {})
-            kwargs["extra_body"]["thinking"].setdefault(
-                "type",
-                thinking_type,
-            )
+            # Build a new dict so the caller's extra_body is never mutated
+            extra_body = kwargs.get("extra_body") or {}
+            kwargs["extra_body"] = {
+                **extra_body,
+                "thinking": {
+                    "type": thinking_type,
+                    **extra_body.get("thinking", {}),
+                },
+            }
 
         fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
 
@@ -260,9 +345,10 @@ class VolcengineChatModel(ChatModelBase):
         thinking_id: str = _generate_id()
         # The mapping from index to tool call id
         tool_call_mapping: dict = OrderedDict()
+        has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -277,17 +363,17 @@ class VolcengineChatModel(ChatModelBase):
                     u = chunk.usage
                     details = getattr(u, "prompt_tokens_details", None)
                     usage = ChatUsage(
-                        input_tokens=u.prompt_tokens,
-                        output_tokens=u.completion_tokens,
+                        input_tokens=u.prompt_tokens or 0,
+                        output_tokens=u.completion_tokens or 0,
                         time=(datetime.now() - start_datetime).total_seconds(),
                         cache_input_tokens=(
-                            getattr(details, "cached_tokens", 0)
+                            getattr(details, "cached_tokens", 0) or 0
                             if details
                             else 0
                         ),
                     )
 
-                if not chunk.choices:
+                if choice is None:
                     # Volcengine emits a trailing usage-only chunk with no
                     # choices; forward it as an empty-content delta so the
                     # base class ``__call__`` can absorb ``usage`` into
@@ -298,7 +384,16 @@ class VolcengineChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                delta_res.finished_reason = _chat_finish_reason([choice])
+                blocked_error = _openai_compatible_response_block_error(
+                    choice,
+                    include_content_filter=self.raise_on_content_filter,
+                    provider="volcengine",
+                    request_id=response_id,
+                    partial_output=has_output,
+                )
+                if blocked_error is not None:
+                    raise blocked_error
                 delta = choice.delta
 
                 # Thinking block
@@ -338,7 +433,12 @@ class VolcengineChatModel(ChatModelBase):
                         input=delta_args or "",
                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
+                    has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
 
@@ -363,6 +463,14 @@ class VolcengineChatModel(ChatModelBase):
 
         if response.choices:
             choice = response.choices[0]
+            blocked_error = _openai_compatible_response_block_error(
+                choice,
+                include_content_filter=self.raise_on_content_filter,
+                provider="volcengine",
+                request_id=getattr(response, "id", None),
+            )
+            if blocked_error is not None:
+                raise blocked_error
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -384,15 +492,16 @@ class VolcengineChatModel(ChatModelBase):
             u = response.usage
             details = getattr(u, "prompt_tokens_details", None)
             usage = ChatUsage(
-                input_tokens=u.prompt_tokens,
-                output_tokens=u.completion_tokens,
+                input_tokens=u.prompt_tokens or 0,
+                output_tokens=u.completion_tokens or 0,
                 time=(datetime.now() - start_datetime).total_seconds(),
                 cache_input_tokens=(
-                    getattr(details, "cached_tokens", 0) if details else 0
+                    getattr(details, "cached_tokens", 0) or 0 if details else 0
                 ),
             )
 
         resp_kwargs: dict[str, Any] = {
+            "finished_reason": _chat_finish_reason(response.choices),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

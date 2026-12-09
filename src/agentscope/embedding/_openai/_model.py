@@ -126,13 +126,12 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 Extra keyword arguments forwarded to the OpenAI API.
 
         Returns:
-            `EmbeddingResponse`: Embedding vectors and usage info.
+            `EmbeddingResponse`: Embedding vectors and usage info. The token
+            count is ``None`` when a compatible endpoint omits usage, while
+            the elapsed time is still recorded.
 
         Raises:
-            `ValueError`:
-                If the provider returns fewer vectors than there are inputs,
-                or an index outside the batch, so the result would be
-                partial.
+            `ValueError`: An input has no non-empty embedding vector.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -141,11 +140,15 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             **kwargs,
         }
         if self.pass_dimensions:
-            api_kwargs["dimensions"] = self.dimensions
+            api_kwargs.setdefault("dimensions", self.dimensions)
 
+        cache_identifier: dict[str, Any] = {
+            "base_url": str(self.client.base_url),
+            "api_kwargs": api_kwargs,
+        }
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
             )
             if cached:
                 return EmbeddingResponse(
@@ -170,28 +173,27 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                     None,
                 )
 
-        # ``embeddings`` was pre-filled with ``None``, so a short response or
-        # an out-of-range index silently leaves holes. Returning those would
-        # hand callers ``None`` vectors to index or compare, and caching them
-        # would make the bad result permanent for every later identical call.
-        if any(vector is None for vector in embeddings):
-            missing = sum(1 for vector in embeddings if vector is None)
+        missing = sum(1 for vector in embeddings if not vector)
+        if missing:
             raise ValueError(
                 f"The embedding API returned no vector for {missing} of "
-                f"{len(inputs)} inputs; refusing to return or cache "
-                "partial embeddings.",
+                f"{len(inputs)} inputs.",
             )
 
         if self.embedding_cache:
             await self.embedding_cache.store(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
                 embeddings=embeddings,
             )
 
         return EmbeddingResponse(
             embeddings=embeddings,
             usage=EmbeddingUsage(
-                tokens=response.usage.total_tokens,
+                tokens=(
+                    response.usage.total_tokens
+                    if response.usage is not None
+                    else None
+                ),
                 time=time,
             ),
         )

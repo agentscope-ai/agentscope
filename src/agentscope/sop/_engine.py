@@ -130,6 +130,13 @@ class SOPEngine:
                     record,
                 ):
                     yield event
+                if (
+                    not interrupting
+                    and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
+                    and len(record.verifications) >= step.max_attempts
+                ):
+                    # Settle the attempt before consumers can checkpoint it.
+                    record.phase = SOPPhase.FAILED
                 yield CustomEvent(
                     name="SOP_STEP_ENDED",
                     value={
@@ -142,15 +149,12 @@ class SOPEngine:
                 if interrupting:
                     # The parked reply was closed; nothing is retried.
                     return
-                if record.phase is SOPPhase.AWAITING:
-                    # Let go of the stream rather than hold a coroutine
-                    # open; the caller comes back with an answer.
+                if record.phase in (SOPPhase.AWAITING, SOPPhase.FAILED):
+                    # Parked for an answer, or given up by the step itself;
+                    # either way, let go of the stream rather than retry.
                     return
                 if record.phase is SOPPhase.COMPLETED:
                     break
-                if len(record.verifications) >= step.max_attempts:
-                    record.phase = SOPPhase.FAILED
-                    return
 
     def _handover(self, index: int) -> list[Msg]:
         """What a step is given to work from.

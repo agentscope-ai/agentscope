@@ -22,17 +22,22 @@ Coverage
 * Wrong reply_id → event silently skipped
 * Missing block  → warning, no crash
 """
+import base64
 from typing import Any
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
 from agentscope.event import (
     ConfirmResult,
+    CustomEvent,
     DataBlockDeltaEvent,
     DataBlockEndEvent,
     DataBlockStartEvent,
     ExternalExecutionResultEvent,
+    HintBlockEvent,
     ModelCallEndEvent,
     ReplyEndEvent,
     ReplyFinishedReason,
@@ -54,6 +59,8 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import (
+    AssistantMsg,
+    HintBlock,
     Msg,
     ToolCallBlock,
     ToolResultBlock,
@@ -130,6 +137,7 @@ def _db_url(
     block_id: str,
     url: str,
     media_type: str,
+    name: str,
     finished_at: Any = None,
 ) -> dict:
     """DataBlock (URL source) dict."""
@@ -137,7 +145,7 @@ def _db_url(
         "type": "data",
         "id": block_id,
         "source": {"type": "url", "url": url, "media_type": media_type},
-        "name": None,
+        "name": name,
         "created_at": AnyString(),
         "finished_at": finished_at,
     }
@@ -734,6 +742,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             block_id=_RES_URL_B,
             media_type="image/jpeg",
             url="https://example.com/img.jpg",
+            name="preview.jpg",
         )
         gt_res_img_url = _base(
             _s7b_prefix
@@ -747,6 +756,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                             _RES_URL_B,
                             "https://example.com/img.jpg",
                             "image/jpeg",
+                            "preview.jpg",
                         ),
                     ],
                     "running",
@@ -775,6 +785,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                             _RES_URL_B,
                             "https://example.com/img.jpg",
                             "image/jpeg",
+                            "preview.jpg",
                         ),
                     ],
                     "error",
@@ -797,6 +808,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                         _RES_URL_B,
                         "https://example.com/img.jpg",
                         "image/jpeg",
+                        "preview.jpg",
                     ),
                 ],
                 "error",
@@ -989,6 +1001,27 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                 msg=f"Mismatch after event[{idx}] ({event.type})",
             )
 
+    async def test_custom_events_are_skipped(self) -> None:
+        """Custom notifications must not modify the accumulated message."""
+        original_dump = self.msg.model_dump()
+        events = [
+            CustomEvent(name="state_updated"),
+            CustomEvent(
+                name="mcp_progress",
+                value={
+                    "reply_id": _REPLY_ID,
+                    "tool_call_id": _TC_ALLOW,
+                    "progress": 1,
+                    "total": 2,
+                    "message": "Processing",
+                },
+            ),
+        ]
+        for event in events:
+            with self.subTest(name=event.name):
+                self.assertIs(self.msg.append_event(event), self.msg)
+                self.assertDictEqual(self.msg.model_dump(), original_dump)
+
     async def test_wrong_reply_id_is_skipped(self) -> None:
         """An event whose reply_id does not match msg.id must be ignored."""
         original_dump = self.msg.model_dump()
@@ -1058,3 +1091,566 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """No teardown needed."""
+
+
+class HintBlockReplayTest(TestCase):
+    """Tests for reconstructing one-shot hint blocks."""
+
+    def test_replay_preserves_recorded_hint_timestamp(self) -> None:
+        """Preserve the recorded time when replaying a hint twice."""
+        recorded_at = "2026-11-30T10:00:00+00:00"
+        event = HintBlockEvent(
+            reply_id=_REPLY_ID,
+            block_id="hint-1",
+            source="system",
+            hint="Saved hint",
+            created_at=recorded_at,
+        )
+        expected = HintBlock(
+            id=event.block_id,
+            source=event.source,
+            hint=event.hint,
+            created_at=recorded_at,
+            finished_at=recorded_at,
+        )
+        for playback_at in (
+            "2026-11-30T10:05:00+00:00",
+            "2026-11-30T11:00:00+00:00",
+        ):
+            with self.subTest(playback_at=playback_at), patch(
+                "agentscope._utils._common._timestamp_factory",
+                return_value=playback_at,
+            ):
+                msg = AssistantMsg("agent", [], id=_REPLY_ID)
+                msg.append_event(event)
+                self.assertEqual(msg.content, [expected])
+
+
+class ToolResultDataDeltaMergeTest(TestCase):
+    """Msg.append_event groups same-id Base64 deltas into one DataBlock."""
+
+    def test_same_block_id_deltas_merge_into_one_block(self) -> None:
+        """Same-ID deltas concatenate bytes and keep the latest name."""
+        msg = AssistantMsg(name="assistant", content=[])
+        msg.append_event(
+            ToolResultStartEvent(
+                reply_id=msg.id,
+                tool_call_id="tc-1",
+                tool_call_name="audio",
+            ),
+        )
+        for payload, name in (
+            (b"hello", "draft.wav"),
+            (b"wor", "final.wav"),
+            (b"ld", None),
+        ):
+            event = ToolResultDataDeltaEvent(
+                reply_id=msg.id,
+                tool_call_id="tc-1",
+                block_id="audio-1",
+                media_type="audio/wav",
+                data=base64.b64encode(payload).decode("ascii"),
+                name=name,
+            )
+            wire = event.model_dump(exclude_none=True)
+            if name is None:
+                self.assertNotIn("name", wire)
+            msg.append_event(ToolResultDataDeltaEvent.model_validate(wire))
+            self.assertEqual(
+                msg.content[0].output[0].name,
+                name or "final.wav",
+            )
+        msg.append_event(
+            ToolResultEndEvent(
+                reply_id=msg.id,
+                tool_call_id="tc-1",
+                state="success",
+            ),
+        )
+
+        tool_blocks = [b for b in msg.content if b.type == "tool_result"]
+        self.assertEqual(len(tool_blocks), 1)
+        # b"hello" + b"world" -> base64("helloworld") = "aGVsbG93b3JsZA=="
+        self.assertListEqual(
+            [b.model_dump() for b in tool_blocks[0].output],
+            [
+                {
+                    "type": "data",
+                    "id": "audio-1",
+                    "source": {
+                        "type": "base64",
+                        "data": "aGVsbG93b3JsZA==",
+                        "media_type": "audio/wav",
+                    },
+                    "name": "final.wav",
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+        )
+
+    def test_different_block_ids_stay_separate(self) -> None:
+        """Different block ids still produce separate DataBlocks."""
+        msg = AssistantMsg(name="assistant", content=[])
+        msg.append_event(
+            ToolResultStartEvent(
+                reply_id=msg.id,
+                tool_call_id="tc-1",
+                tool_call_name="audio",
+            ),
+        )
+        for block_id, payload in (("a", b"hello"), ("b", b"world")):
+            msg.append_event(
+                ToolResultDataDeltaEvent(
+                    reply_id=msg.id,
+                    tool_call_id="tc-1",
+                    block_id=block_id,
+                    media_type="audio/wav",
+                    data=base64.b64encode(payload).decode("ascii"),
+                ),
+            )
+        msg.append_event(
+            ToolResultEndEvent(
+                reply_id=msg.id,
+                tool_call_id="tc-1",
+                state="success",
+            ),
+        )
+
+        tool_blocks = [b for b in msg.content if b.type == "tool_result"]
+        self.assertEqual(len(tool_blocks), 1)
+        self.assertListEqual(
+            [b.model_dump() for b in tool_blocks[0].output],
+            [
+                {
+                    "type": "data",
+                    "id": "a",
+                    "source": {
+                        "type": "base64",
+                        "data": "aGVsbG8=",
+                        "media_type": "audio/wav",
+                    },
+                    "name": None,
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                {
+                    "type": "data",
+                    "id": "b",
+                    "source": {
+                        "type": "base64",
+                        "data": "d29ybGQ=",
+                        "media_type": "audio/wav",
+                    },
+                    "name": None,
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+        )
+
+    def test_empty_media_type_does_not_clear_existing_type(self) -> None:
+        """An empty media type does not replace a prior non-empty type."""
+        msg = AssistantMsg(name="assistant", content=[])
+        msg.append_event(
+            ToolResultStartEvent(
+                reply_id=msg.id,
+                tool_call_id="tc-1",
+                tool_call_name="audio",
+            ),
+        )
+        for media_type, payload in (
+            ("audio/wav", b"hello"),
+            ("", b"world"),
+        ):
+            msg.append_event(
+                ToolResultDataDeltaEvent(
+                    reply_id=msg.id,
+                    tool_call_id="tc-1",
+                    block_id="audio-1",
+                    media_type=media_type,
+                    data=base64.b64encode(payload).decode("ascii"),
+                ),
+            )
+
+        self.assertListEqual(
+            [block.model_dump() for block in msg.content[0].output],
+            [
+                {
+                    "type": "data",
+                    "id": "audio-1",
+                    "source": {
+                        "type": "base64",
+                        "data": "aGVsbG93b3JsZA==",
+                        "media_type": "audio/wav",
+                    },
+                    "name": None,
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+        )
+
+
+class BlockReplayTimestampTest(TestCase):
+    """Replayed block timestamps come from their recorded events."""
+
+    _START = "2026-01-01T00:00:00+00:00"
+    _END = "2026-01-01T00:00:02+00:00"
+
+    def test_replay_preserves_all_streamed_block_timestamps(self) -> None:
+        """Start and end events provide both block timestamps."""
+        cases: list[tuple[str, Any, Any, dict]] = [
+            (
+                "text",
+                TextBlockStartEvent(
+                    reply_id="reply",
+                    block_id="block",
+                    created_at=self._START,
+                ),
+                TextBlockEndEvent(
+                    reply_id="reply",
+                    block_id="block",
+                    created_at=self._END,
+                ),
+                {
+                    "type": "text",
+                    "id": "block",
+                    "text": "",
+                    "created_at": self._START,
+                    "finished_at": self._END,
+                },
+            ),
+            (
+                "thinking",
+                ThinkingBlockStartEvent(
+                    reply_id="reply",
+                    block_id="block",
+                    created_at=self._START,
+                ),
+                ThinkingBlockEndEvent(
+                    reply_id="reply",
+                    block_id="block",
+                    created_at=self._END,
+                ),
+                {
+                    "type": "thinking",
+                    "id": "block",
+                    "thinking": "",
+                    "created_at": self._START,
+                    "finished_at": self._END,
+                },
+            ),
+            (
+                "data",
+                DataBlockStartEvent(
+                    reply_id="reply",
+                    block_id="block",
+                    media_type="image/png",
+                    created_at=self._START,
+                ),
+                DataBlockEndEvent(
+                    reply_id="reply",
+                    block_id="block",
+                    created_at=self._END,
+                ),
+                {
+                    "type": "data",
+                    "id": "block",
+                    "source": {
+                        "type": "base64",
+                        "data": "",
+                        "media_type": "image/png",
+                    },
+                    "name": None,
+                    "created_at": self._START,
+                    "finished_at": self._END,
+                },
+            ),
+            (
+                "tool_call",
+                ToolCallStartEvent(
+                    reply_id="reply",
+                    tool_call_id="block",
+                    tool_call_name="lookup",
+                    created_at=self._START,
+                ),
+                ToolCallEndEvent(
+                    reply_id="reply",
+                    tool_call_id="block",
+                    created_at=self._END,
+                ),
+                {
+                    "type": "tool_call",
+                    "id": "block",
+                    "name": "lookup",
+                    "input": "",
+                    "state": "pending",
+                    "suggested_rules": [],
+                    "created_at": self._START,
+                    "finished_at": self._END,
+                },
+            ),
+            (
+                "tool_result",
+                ToolResultStartEvent(
+                    reply_id="reply",
+                    tool_call_id="block",
+                    tool_call_name="lookup",
+                    created_at=self._START,
+                ),
+                ToolResultEndEvent(
+                    reply_id="reply",
+                    tool_call_id="block",
+                    state=ToolResultState.SUCCESS,
+                    created_at=self._END,
+                ),
+                {
+                    "type": "tool_result",
+                    "id": "block",
+                    "name": "lookup",
+                    "output": [],
+                    "state": "success",
+                    "metadata": {},
+                    "created_at": self._START,
+                    "finished_at": self._END,
+                },
+            ),
+        ]
+        playback_time = "2026-01-02T00:00:00+00:00"
+
+        with patch(
+            "agentscope._utils._common._timestamp_factory",
+            return_value=playback_time,
+        ):
+            for block_type, start_event, end_event, expected in cases:
+                with self.subTest(block_type=block_type):
+                    msg = AssistantMsg(
+                        name="assistant",
+                        content=[],
+                        id="reply",
+                    )
+                    msg.append_event(start_event)
+                    msg.append_event(end_event)
+
+                    block = msg.content[0]
+                    self.assertEqual(block.type, block_type)
+                    self.assertDictEqual(block.model_dump(), expected)
+
+    def test_replay_preserves_tool_result_output_block_timestamps(
+        self,
+    ) -> None:
+        """Tool result text and data blocks keep their delta timestamps."""
+        events: list[Any] = [
+            ToolResultStartEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                tool_call_name="inspect",
+                created_at="2026-01-01T00:00:00+00:00",
+            ),
+            ToolResultTextDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                delta="Found:",
+                created_at="2026-01-01T00:00:01+00:00",
+            ),
+            ToolResultTextDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                delta=" 2 items",
+                created_at="2026-01-01T00:00:02+00:00",
+            ),
+            ToolResultDataDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                block_id="audio-1",
+                media_type="audio/wav",
+                data=base64.b64encode(b"hello").decode("ascii"),
+                created_at="2026-01-01T00:00:03+00:00",
+            ),
+            ToolResultDataDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                block_id="audio-1",
+                media_type="audio/wav",
+                data=base64.b64encode(b"world").decode("ascii"),
+                created_at="2026-01-01T00:00:04+00:00",
+            ),
+            ToolResultDataDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                block_id="img-1",
+                media_type="image/png",
+                url="https://example.com/a.png",
+                name="a.png",
+                created_at="2026-01-01T00:00:05+00:00",
+            ),
+            ToolResultTextDeltaEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                delta="Done.",
+                created_at="2026-01-01T00:00:06+00:00",
+            ),
+            ToolResultEndEvent(
+                reply_id="reply",
+                tool_call_id="tc-1",
+                state=ToolResultState.SUCCESS,
+                created_at="2026-01-01T00:00:07+00:00",
+            ),
+        ]
+        playback_time = "2026-01-02T00:00:00+00:00"
+
+        with patch(
+            "agentscope._utils._common._timestamp_factory",
+            return_value=playback_time,
+        ):
+            msg = AssistantMsg(name="assistant", content=[], id="reply")
+            for event in events:
+                msg.append_event(event)
+
+        self.assertDictEqual(
+            msg.content[0].model_dump(),
+            {
+                "type": "tool_result",
+                "id": "tc-1",
+                "name": "inspect",
+                "output": [
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "Found: 2 items",
+                        "created_at": "2026-01-01T00:00:01+00:00",
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "data",
+                        "id": "audio-1",
+                        "source": {
+                            "type": "base64",
+                            "data": "aGVsbG93b3JsZA==",
+                            "media_type": "audio/wav",
+                        },
+                        "name": None,
+                        "created_at": "2026-01-01T00:00:03+00:00",
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "data",
+                        "id": "img-1",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/a.png",
+                            "media_type": "image/png",
+                        },
+                        "name": "a.png",
+                        "created_at": "2026-01-01T00:00:05+00:00",
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "Done.",
+                        "created_at": "2026-01-01T00:00:06+00:00",
+                        "finished_at": None,
+                    },
+                ],
+                "state": "success",
+                "metadata": {},
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:00:07+00:00",
+            },
+        )
+
+    def test_replay_preserves_string_tool_result_timestamp_on_delta(
+        self,
+    ) -> None:
+        """Promoting a string tool output to blocks keeps its timestamp."""
+        delta_time = "2026-01-01T00:00:01+00:00"
+        playback_time = "2026-01-02T00:00:00+00:00"
+        cases: list[tuple[str, Any, list[dict]]] = [
+            (
+                "text_delta",
+                ToolResultTextDeltaEvent(
+                    reply_id="reply",
+                    tool_call_id="tc-1",
+                    delta=" more",
+                    created_at=delta_time,
+                ),
+                [
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "initial more",
+                        "created_at": self._START,
+                        "finished_at": None,
+                    },
+                ],
+            ),
+            (
+                "data_delta",
+                ToolResultDataDeltaEvent(
+                    reply_id="reply",
+                    tool_call_id="tc-1",
+                    block_id="img-1",
+                    media_type="image/png",
+                    url="https://example.com/a.png",
+                    created_at=delta_time,
+                ),
+                [
+                    {
+                        "type": "text",
+                        "id": AnyString(),
+                        "text": "initial",
+                        "created_at": self._START,
+                        "finished_at": None,
+                    },
+                    {
+                        "type": "data",
+                        "id": "img-1",
+                        "source": {
+                            "type": "url",
+                            "url": "https://example.com/a.png",
+                            "media_type": "image/png",
+                        },
+                        "name": None,
+                        "created_at": delta_time,
+                        "finished_at": None,
+                    },
+                ],
+            ),
+        ]
+
+        with patch(
+            "agentscope._utils._common._timestamp_factory",
+            return_value=playback_time,
+        ):
+            for label, delta_event, expected_output in cases:
+                with self.subTest(case=label):
+                    msg = AssistantMsg(
+                        name="assistant",
+                        content=[
+                            ToolResultBlock(
+                                id="tc-1",
+                                name="inspect",
+                                output="initial",
+                                state=ToolResultState.RUNNING,
+                                created_at=self._START,
+                            ),
+                        ],
+                        id="reply",
+                    )
+                    msg.append_event(delta_event)
+
+                    self.assertDictEqual(
+                        msg.content[0].model_dump(),
+                        {
+                            "type": "tool_result",
+                            "id": "tc-1",
+                            "name": "inspect",
+                            "output": expected_output,
+                            "state": "running",
+                            "metadata": {},
+                            "created_at": self._START,
+                            "finished_at": None,
+                        },
+                    )

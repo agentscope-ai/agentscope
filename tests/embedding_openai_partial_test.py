@@ -1,41 +1,25 @@
 # -*- coding: utf-8 -*-
-"""A partial embedding response must fail loudly, not be cached.
-
-The provider is free to answer with fewer items than were sent, or to label
-them with an index outside the batch. Either way the result is unusable, and
-storing it would make it permanent.
-"""
-import tempfile
-from typing import Any
+"""Tests for OpenAI embedding response validation and caching."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 from agentscope.credential import OpenAICredential
 from agentscope.embedding import FileEmbeddingCache, OpenAIEmbeddingModel
 
 
-def _response(
-    items: list[tuple[int, Any]],
-    total_tokens: int = 4,
-) -> MagicMock:
-    """Build a mock ``embeddings.create`` response from (index, vector)."""
-    resp = MagicMock()
-    resp.data = []
-    for index, embedding in items:
-        item = MagicMock()
-        item.index = index
-        item.embedding = embedding
-        resp.data.append(item)
-    resp.usage = MagicMock(total_tokens=total_tokens)
-    return resp
-
-
 class OpenAIEmbeddingPartialResponseTest(IsolatedAsyncioTestCase):
-    """Truncated or mis-indexed responses must raise before caching."""
+    """Check batch alignment before embeddings reach the cache."""
+
+    def setUp(self) -> None:
+        client = self.enterContext(patch("openai.AsyncClient")).return_value
+        self.create = AsyncMock()
+        client.embeddings.create = self.create
 
     @staticmethod
     def _model(cache_dir: str) -> OpenAIEmbeddingModel:
-        """Build a model wired to a real cache in *cache_dir*."""
         return OpenAIEmbeddingModel(
             credential=OpenAICredential(api_key="k"),
             model="text-embedding-3-small",
@@ -43,95 +27,49 @@ class OpenAIEmbeddingPartialResponseTest(IsolatedAsyncioTestCase):
             embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
         )
 
-    @patch("openai.AsyncClient")
-    async def test_short_response_raises(self, mock_client_cls: Any) -> None:
-        """Fewer vectors than inputs is an error, not ``None`` padding."""
-        mock_client = MagicMock()
-        mock_client.embeddings.create = AsyncMock(
-            return_value=_response([(0, [0.1]), (1, [0.2])]),
-        )
-        mock_client_cls.return_value = mock_client
-
-        with tempfile.TemporaryDirectory() as tmp:
-            model = self._model(tmp)
-            with self.assertRaises(ValueError):
-                await model(["a", "b", "c"])
-
-    @patch("openai.AsyncClient")
-    async def test_out_of_range_index_raises(
-        self,
-        mock_client_cls: Any,
-    ) -> None:
-        """An index outside the batch must not leave an invisible hole."""
-        mock_client = MagicMock()
-        mock_client.embeddings.create = AsyncMock(
-            return_value=_response([(0, [0.1]), (7, [0.2])]),
-        )
-        mock_client_cls.return_value = mock_client
-
-        with tempfile.TemporaryDirectory() as tmp:
-            model = self._model(tmp)
-            with self.assertRaises(ValueError):
-                await model(["a", "b"])
-
-    @patch("openai.AsyncClient")
-    async def test_missing_vector_in_item_raises(
-        self,
-        mock_client_cls: Any,
-    ) -> None:
-        """An item carrying no vector at all is also a partial response."""
-        mock_client = MagicMock()
-        mock_client.embeddings.create = AsyncMock(
-            return_value=_response([(0, [0.1]), (1, None)]),
-        )
-        mock_client_cls.return_value = mock_client
-
-        with tempfile.TemporaryDirectory() as tmp:
-            model = self._model(tmp)
-            with self.assertRaises(ValueError):
-                await model(["a", "b"])
-
-    @patch("openai.AsyncClient")
-    async def test_nothing_is_cached_after_a_failure(
-        self,
-        mock_client_cls: Any,
-    ) -> None:
-        """A rejected response must not be readable back from the cache."""
-        mock_client = MagicMock()
-        create = AsyncMock(return_value=_response([(0, [0.1])]))
-        mock_client.embeddings.create = create
-        mock_client_cls.return_value = mock_client
-
-        with tempfile.TemporaryDirectory() as tmp:
-            model = self._model(tmp)
-            for _ in range(2):
-                with self.assertRaises(ValueError):
+    async def test_partial_response(self) -> None:
+        """Each rejected batch leaves the cache empty."""
+        first = SimpleNamespace(index=0, embedding=[0.1])
+        outside = SimpleNamespace(index=7, embedding=[0.2])
+        absent = SimpleNamespace(index=1, embedding=None)
+        empty = SimpleNamespace(index=1, embedding=None, dense_embedding=[])
+        for name, items, missing in (
+            ("empty response", [], 2),
+            ("short response", [first], 1),
+            ("out of range", [first, outside], 1),
+            ("duplicate index", [first, first], 1),
+            ("missing vector", [first, absent], 1),
+            ("empty fallback", [first, empty], 1),
+        ):
+            with self.subTest(case=name), TemporaryDirectory() as cache_dir:
+                model = self._model(cache_dir)
+                self.create.return_value = SimpleNamespace(data=items)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"no vector for {missing} of 2 inputs",
+                ):
                     await model(["a", "b"])
+                self.assertEqual(list(Path(cache_dir).iterdir()), [])
 
-            # Two API calls, not one call plus a poisoned cache hit.
-            self.assertEqual(create.await_count, 2)
-
-    @patch("openai.AsyncClient")
-    async def test_complete_response_is_unaffected(
-        self,
-        mock_client_cls: Any,
-    ) -> None:
-        """The happy path still returns vectors and populates the cache."""
-        mock_client = MagicMock()
-        create = AsyncMock(
-            return_value=_response([(0, [0.1]), (1, [0.2])]),
+    async def test_complete_response(self) -> None:
+        """A valid batch retains input order on both API and cache hits."""
+        self.create.return_value = SimpleNamespace(
+            data=[
+                SimpleNamespace(index=1, embedding=[0.2]),
+                SimpleNamespace(
+                    index=0,
+                    embedding=None,
+                    dense_embedding=[0.0],
+                ),
+            ],
+            usage=SimpleNamespace(total_tokens=4),
         )
-        mock_client.embeddings.create = create
-        mock_client_cls.return_value = mock_client
-
-        with tempfile.TemporaryDirectory() as tmp:
-            model = self._model(tmp)
-
-            first = await model(["a", "b"])
-            self.assertEqual(first.embeddings, [[0.1], [0.2]])
-            self.assertEqual(first.source, "api")
-
-            second = await model(["a", "b"])
-            self.assertEqual(second.embeddings, [[0.1], [0.2]])
-            self.assertEqual(second.source, "cache")
-            self.assertEqual(create.await_count, 1)
+        with TemporaryDirectory() as cache_dir:
+            model = self._model(cache_dir)
+            for source in ("api", "cache"):
+                result = await model(["a", "b"])
+                self.assertEqual(
+                    (result.source, result.embeddings),
+                    (source, [[0.0], [0.2]]),
+                )
+        self.create.assert_awaited_once()

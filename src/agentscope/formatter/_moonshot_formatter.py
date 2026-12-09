@@ -1,13 +1,21 @@
 # -*- coding: utf-8 -*-
 """The Moonshot AI formatter for agentscope."""
-import base64
-from fnmatch import fnmatch
+
+import asyncio
 from typing import Any
 
-import requests
 from pydantic import Field
 
-from ._openai_formatter import _OpenAIFormatterBase
+from ._formatter_base import (
+    _download_as_base64,
+    _read_local_file_as_base64,
+    file_url_to_path,
+)
+from ._openai_formatter import (
+    _OPENAI_AUDIO_FORMATS,
+    _OpenAIFormatterBase,
+    _format_message_name,
+)
 from .._logging import logger
 from ..message import (
     Msg,
@@ -22,8 +30,9 @@ from ..message import (
 )
 
 
-def _moonshot_format_media_source(
+async def _moonshot_format_media_source(
     source: URLSource | Base64Source,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert an image or video source to Moonshot ``image_url`` or
     ``video_url`` format.
@@ -31,7 +40,20 @@ def _moonshot_format_media_source(
     Moonshot's vision API only accepts base64 data URIs or file IDs — raw
     remote URLs are rejected. This helper downloads remote ``http(s)://``
     URLs and converts them to base64 data URIs, while ``file://`` URLs and
-    ``Base64Source`` go through the same conversion as the OpenAI base.
+    ``Base64Source`` go through the same conversion as the OpenAI base. Extra
+    fields are merged into the nested ``image_url`` or ``video_url``
+    object.
+
+    Args:
+        source (`URLSource | Base64Source`):
+            The image or video source to convert.
+        extra (`dict[str, Any] | None`, optional):
+            Provider-specific media parameters to merge into the nested
+            ``image_url`` or ``video_url`` object.
+
+    Returns:
+        `dict[str, Any]`:
+            A Moonshot image or video content item.
     """
     if isinstance(source, Base64Source):
         url = f"data:{source.media_type};base64,{source.data}"
@@ -39,15 +61,13 @@ def _moonshot_format_media_source(
     elif isinstance(source, URLSource):
         url_str = str(source.url)
         if url_str.startswith("file://"):
-            local_path = url_str.removeprefix("file://")
-            with open(local_path, "rb") as f:
-                encoded = base64.b64encode(f.read()).decode("utf-8")
-            url = f"data:{source.media_type};base64,{encoded}"
+            encoded = await asyncio.to_thread(
+                _read_local_file_as_base64,
+                file_url_to_path(url_str),
+            )
         else:
-            response = requests.get(url_str, timeout=30)
-            response.raise_for_status()
-            encoded = base64.b64encode(response.content).decode("utf-8")
-            url = f"data:{source.media_type};base64,{encoded}"
+            encoded = await asyncio.to_thread(_download_as_base64, url_str)
+        url = f"data:{source.media_type};base64,{encoded}"
 
     else:
         raise ValueError(f"Unsupported media source type: {type(source)}")
@@ -55,7 +75,10 @@ def _moonshot_format_media_source(
     key = (
         "video_url" if source.media_type.startswith("video/") else "image_url"
     )
-    return {"type": key, key: {"url": url}}
+    payload: dict[str, Any] = {"url": url}
+    if extra:
+        payload.update(extra)
+    return {"type": key, key: payload}
 
 
 class MoonshotChatFormatter(_OpenAIFormatterBase):
@@ -72,32 +95,36 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
         default_factory=lambda: [
             "text/plain",
             "image/*",
-            "audio/*",
+            *_OPENAI_AUDIO_FORMATS,
             "video/*",
         ],
         description=(
             "The supported input types. Defaults to "
-            '``["text/plain", "image/*", "audio/*", "video/*"]``.'
+            '``["text/plain", "image/*", "audio/wav", "audio/mp3", '
+            '"audio/mpeg", "video/*"]``.'
         ),
     )
 
-    def _format_image_source(
+    async def _format_image_source(
         self,
         source: URLSource | Base64Source,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return _moonshot_format_media_source(source)
+        return await _moonshot_format_media_source(source, extra)
 
-    def _format_openai_data_block(
+    async def _format_openai_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
-        media_type = block.source.media_type
-        if media_type.startswith("video/") and any(
-            fnmatch(media_type, pattern)
-            for pattern in self.supported_input_media_types
+        supported = self._get_supported_tool_result_block(block)
+        if supported is not None and supported.source.media_type.startswith(
+            "video/",
         ):
-            return _moonshot_format_media_source(block.source)
-        return super()._format_openai_data_block(block)
+            return await _moonshot_format_media_source(
+                supported.source,
+                supported.model_extra,
+            )
+        return await super()._format_openai_data_block(block)
 
     # pylint: disable=too-many-branches
     async def format(
@@ -138,14 +165,19 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
 
                 if isinstance(block, ThinkingBlock):
                     # Preserve reasoning_content for multi-turn
-                    # Preserved Thinking (kimi-k2.6 / kimi-k2-thinking)
-                    reasoning_parts.append(block.thinking)
+                    # Preserved Thinking (kimi-k2.6 / kimi-k2-thinking).
+                    # Skip empty thinking: a redacted ThinkingBlock is
+                    # stored with ``thinking=""``, and emitting it
+                    # alone yields an assistant turn whose content is
+                    # null and which the API rejects.
+                    if block.thinking:
+                        reasoning_parts.append(block.thinking)
 
                 elif isinstance(block, TextBlock):
                     content_blocks.append({"type": "text", "text": block.text})
 
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_openai_data_block(block)
+                    formatted = await self._format_openai_data_block(block)
                     if formatted is not None:
                         content_blocks.append(formatted)
 
@@ -153,7 +185,7 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
                     if content_blocks or tool_calls or reasoning_parts:
                         msg_moonshot = {
                             "role": msg.role,
-                            "name": msg.name,
+                            **_format_message_name(msg.name),
                             "content": content_blocks or None,
                         }
                         if msg.role == "assistant":
@@ -186,8 +218,10 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
                                     {"type": "text", "text": sub.text},
                                 )
                             elif isinstance(sub, DataBlock):
-                                formatted_sub = self._format_openai_data_block(
-                                    sub,
+                                formatted_sub = (
+                                    await self._format_openai_data_block(
+                                        sub,
+                                    )
                                 )
                                 if formatted_sub is not None:
                                     hint_parts.append(formatted_sub)
@@ -212,7 +246,7 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
                     if content_blocks or tool_calls or reasoning_parts:
                         msg_flush = {
                             "role": msg.role,
-                            "name": msg.name,
+                            **_format_message_name(msg.name),
                             "content": content_blocks or None,
                         }
                         if msg.role == "assistant":
@@ -250,8 +284,10 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
                                     {"type": "text", "text": item.text},
                                 )
                             elif isinstance(item, DataBlock):
-                                fmt_item = self._format_openai_data_block(
-                                    item,
+                                fmt_item = (
+                                    await self._format_openai_data_block(
+                                        item,
+                                    )
                                 )
                                 if fmt_item is not None:
                                     promo_content.append(fmt_item)
@@ -274,7 +310,7 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
 
             msg_moonshot = {
                 "role": msg.role,
-                "name": msg.name,
+                **_format_message_name(msg.name),
                 "content": content_blocks or None,
             }
 
@@ -329,32 +365,36 @@ class MoonshotMultiAgentFormatter(_OpenAIFormatterBase):
         default_factory=lambda: [
             "text/plain",
             "image/*",
-            "audio/*",
+            *_OPENAI_AUDIO_FORMATS,
             "video/*",
         ],
         description=(
             "The supported input types. Defaults to "
-            '``["text/plain", "image/*", "audio/*", "video/*"]``.'
+            '``["text/plain", "image/*", "audio/wav", "audio/mp3", '
+            '"audio/mpeg", "video/*"]``.'
         ),
     )
 
-    def _format_image_source(
+    async def _format_image_source(
         self,
         source: URLSource | Base64Source,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return _moonshot_format_media_source(source)
+        return await _moonshot_format_media_source(source, extra)
 
-    def _format_openai_data_block(
+    async def _format_openai_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
-        media_type = block.source.media_type
-        if media_type.startswith("video/") and any(
-            fnmatch(media_type, pattern)
-            for pattern in self.supported_input_media_types
+        supported = self._get_supported_tool_result_block(block)
+        if supported is not None and supported.source.media_type.startswith(
+            "video/",
         ):
-            return _moonshot_format_media_source(block.source)
-        return super()._format_openai_data_block(block)
+            return await _moonshot_format_media_source(
+                supported.source,
+                supported.model_extra,
+            )
+        return await super()._format_openai_data_block(block)
 
     async def format(self, msgs: list[Msg]) -> list[dict[str, Any]]:
         """Format input messages into the Moonshot AI API format for
@@ -384,20 +424,24 @@ class MoonshotMultiAgentFormatter(_OpenAIFormatterBase):
 
         is_first_agent_message = True
         async for typ, group in self._group_messages(msgs[start_index:]):
-            if typ == "tool_sequence":
-                formatted_msgs.extend(
-                    await MoonshotChatFormatter(
-                        input_types=self.input_types,
-                    ).format(group),
-                )
-            elif typ == "agent_message":
-                formatted_group = await self._format_agent_message(
-                    group,
-                    is_first_agent_message,
-                )
-                formatted_msgs.extend(formatted_group)
-                if formatted_group:
-                    is_first_agent_message = False
+            match typ:
+                case "tool_sequence":
+                    formatted_msgs.extend(
+                        await self._format_tool_sequence(group),
+                    )
+                case "agent_message":
+                    (
+                        formatted_group,
+                        has_history,
+                    ) = await self._format_agent_message_with_hints(
+                        group,
+                        is_first_agent_message,
+                        self._format_agent_message,
+                        prompt_requires_text=True,
+                    )
+                    formatted_msgs.extend(formatted_group)
+                    if has_history:
+                        is_first_agent_message = False
 
         return formatted_msgs
 
@@ -410,6 +454,22 @@ class MoonshotMultiAgentFormatter(_OpenAIFormatterBase):
         return await MoonshotChatFormatter(
             input_types=self.input_types,
         ).format(msgs)
+
+    async def _format_hint_message(
+        self,
+        msgs: list[Msg],
+    ) -> list[dict[str, Any]]:
+        """Format hint messages with the Moonshot chat formatter.
+
+        Args:
+            msgs (`list[Msg]`):
+                One message containing a single ``HintBlock``.
+
+        Returns:
+            `list[dict[str, Any]]`:
+                The Moonshot user-message representation.
+        """
+        return await self._format_tool_sequence(msgs)
 
     async def _format_agent_message(
         self,
@@ -430,7 +490,7 @@ class MoonshotMultiAgentFormatter(_OpenAIFormatterBase):
                 if isinstance(block, TextBlock):
                     accumulated_text.append(f"{msg.name}: {block.text}")
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_openai_data_block(block)
+                    formatted = await self._format_openai_data_block(block)
                     if formatted is not None:
                         media_blocks.append(formatted)
 
