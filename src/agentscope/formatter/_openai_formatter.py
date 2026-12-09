@@ -218,6 +218,7 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        pending_media: list[dict] = []
         i = 0
         while i < len(msgs):
             msg = msgs[i]
@@ -225,6 +226,14 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
             tool_calls = []
 
             for block in msg.get_content_blocks():
+                # Keep the tool replies together before promoting their media.
+                if pending_media and not isinstance(
+                    block,
+                    (ToolResultBlock, ThinkingBlock),
+                ):
+                    messages.extend(pending_media)
+                    pending_media.clear()
+
                 if isinstance(block, TextBlock):
                     content_blocks.append({"type": "text", "text": block.text})
 
@@ -328,7 +337,7 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                                 if fmt_item is not None:
                                     promo_content.append(fmt_item)
                         if promo_content:
-                            messages.append(
+                            pending_media.append(
                                 {
                                     "role": "user",
                                     "name": "system-reminder",
@@ -363,6 +372,7 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
             # Move to next message
             i += 1
 
+        messages.extend(pending_media)
         return messages
 
 

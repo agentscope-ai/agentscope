@@ -21,11 +21,14 @@ from utils import AnyString, MockModel
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.event import (
     ReplyEndEvent,
+    ToolResultEndEvent,
     ToolResultStartEvent,
     UserInterruptEvent,
 )
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
+    DataBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -41,6 +44,7 @@ from agentscope.tool import (
     ToolBase,
     ToolChunk,
     Toolkit,
+    ToolResponse,
 )
 
 # Sleep the too long enough that a ``task.cancel()`` scheduled a few
@@ -313,19 +317,25 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         )
         return agent, model
 
-    async def test_acting_failure_closes_tool_call(self) -> None:
-        """Record the interrupted result before propagating the failure."""
+    async def test_closing_stream_at_tool_end_keeps_result(self) -> None:
+        """A consumer can persist the completed state and close at END."""
         tool = _TimeoutSequentialTool()
         agent, model = self._make_agent([tool])
         call = ToolCallBlock(id="tc", name=tool.name, input="{}")
         model.set_responses([ChatResponse(content=[call], is_last=True)])
 
         with patch.object(agent, "_acting", side_effect=RuntimeError("boom")):
-            with self.assertRaisesRegex(RuntimeError, "^boom$"):
-                await agent.reply(UserMsg(name="user", content="Run"))
+            stream = agent.reply_stream(UserMsg(name="user", content="Run"))
+            async for event in stream:
+                if isinstance(event, ToolResultEndEvent):
+                    at_end = agent.state.context[-1].model_dump()["content"]
+                    await stream.aclose()
+                    break
+            else:
+                self.fail("Expected a tool result end event")
 
         self.assertEqual(
-            [b.model_dump() for b in agent.state.context[-1].content],
+            at_end,
             [
                 _tool_call_dict("tc", tool.name, "{}"),
                 {
@@ -333,6 +343,64 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                     "output": AnyString(),
                 },
             ],
+        )
+        self.assertEqual(
+            agent.state.context[-1].model_dump()["content"],
+            at_end,
+        )
+
+    async def test_retry_after_parallel_image_and_failure(self) -> None:
+        """The retry sends both tool results before the promoted image."""
+        tool = _TimeoutConcurrentTool()
+        agent, model = self._make_agent([tool])
+        model.context_size = 100_000
+        calls = [
+            ToolCallBlock(id=key, name=tool.name, input="{}")
+            for key in ("image", "failed")
+        ]
+        model.set_responses([ChatResponse(content=calls, is_last=True)])
+        image = DataBlock(
+            source=Base64Source(media_type="image/png", data="AA=="),
+        )
+
+        async def act(
+            call: ToolCallBlock,
+        ) -> AsyncGenerator[ToolResponse, None]:
+            if call.id == "failed":
+                raise RuntimeError("boom")
+            yield ToolResponse(id=call.id, content=[image])
+
+        with patch.object(agent, "_acting", act):
+            with self.assertRaises(ExceptionGroup) as error:
+                await agent.reply(UserMsg(name="user", content="Run"))
+        self.assertEqual(
+            [str(e) for e in error.exception.exceptions],
+            ["boom"],
+        )
+
+        response = ChatResponse(content=[TextBlock(text="OK")], is_last=True)
+        with patch.object(model, "_call_api", return_value=response) as api:
+            await agent.reply(UserMsg(name="user", content="Retry"))
+        wire = await model.formatter.format(api.await_args.kwargs["messages"])
+        self.assertEqual(
+            [(msg["role"], msg.get("tool_call_id")) for msg in wire],
+            [
+                ("system", None),
+                ("user", None),
+                ("assistant", None),
+                ("tool", "image"),
+                ("tool", "failed"),
+                ("user", None),
+                ("user", None),
+            ],
+        )
+        self.assertEqual(
+            [
+                part["image_url"]["url"]
+                for part in wire[5]["content"]
+                if part["type"] == "image_url"
+            ],
+            ["data:image/png;base64,AA=="],
         )
 
     async def test_retry_repairs_history_before_model_call(self) -> None:

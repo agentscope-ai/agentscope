@@ -708,12 +708,10 @@ class Agent:
         if last_msg.role != "assistant" or last_msg.name != self.name:
             return
 
-        # Searching for tool calls that requires user confirmation or external
-        # execution without tool results
-        awaiting_tool_calls: dict = {}
-        for index, block in enumerate(last_msg.content):
+        awaiting_tool_calls: dict[str, ToolCallBlock] = {}
+        for block in last_msg.content:
             if isinstance(block, ToolCallBlock):
-                awaiting_tool_calls[block.id] = index
+                awaiting_tool_calls[block.id] = block
             elif isinstance(block, ToolResultBlock):
                 awaiting_tool_calls.pop(block.id, None)
 
@@ -722,9 +720,7 @@ class Agent:
             "<system-reminder>The tool call has been interrupted by "
             f"{cause}.</system-reminder>"
         )
-        for index in awaiting_tool_calls.values():
-            call_block = last_msg.content[index]
-            assert isinstance(call_block, ToolCallBlock)
+        for call_block in awaiting_tool_calls.values():
             if reply_failed and call_block.state in (
                 ToolCallState.ASKING,
                 ToolCallState.SUBMITTED,
@@ -733,34 +729,35 @@ class Agent:
 
             # ALLOWED calls are running and SUBMITTED external calls are
             # awaiting their result; both already emitted START.
-            if call_block.state not in (
+            needs_start = call_block.state not in (
                 ToolCallState.ALLOWED,
                 ToolCallState.SUBMITTED,
-            ):
+            )
+            last_msg.content.append(
+                ToolResultBlock(
+                    id=call_block.id,
+                    name=call_block.name,
+                    output=interruption_message,
+                    state=ToolResultState.INTERRUPTED,
+                ),
+            )
+            call_block.state = ToolCallState.FINISHED
+            if needs_start:
                 yield ToolResultStartEvent(
                     reply_id=self.state.reply_id,
-                    tool_call_id=last_msg.content[index].id,
-                    tool_call_name=last_msg.content[index].name,
+                    tool_call_id=call_block.id,
+                    tool_call_name=call_block.name,
                 )
 
-            call_block.state = ToolCallState.FINISHED
             yield ToolResultTextDeltaEvent(
                 reply_id=self.state.reply_id,
-                tool_call_id=last_msg.content[index].id,
+                tool_call_id=call_block.id,
                 delta=interruption_message,
             )
             yield ToolResultEndEvent(
                 reply_id=self.state.reply_id,
-                tool_call_id=last_msg.content[index].id,
+                tool_call_id=call_block.id,
                 state=ToolResultState.INTERRUPTED,
-            )
-            last_msg.content.append(
-                ToolResultBlock(
-                    id=last_msg.content[index].id,
-                    name=last_msg.content[index].name,
-                    output=interruption_message,
-                    state=ToolResultState.INTERRUPTED,
-                ),
             )
 
     async def _reply_impl(
