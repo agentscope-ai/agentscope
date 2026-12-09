@@ -24,6 +24,7 @@ from ._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
+from ._model._session_list import SessionListItem
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
@@ -467,6 +468,37 @@ class StorageBase(ABC):
         Returns:
             `list[SessionRecord]`: List of all sessions for the (user, agent).
         """
+
+    async def list_sessions_page(
+        self,
+        user_id: str,
+        agent_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[SessionListItem], int]:
+        """Return read-only summaries and the total matching count.
+
+        Omit ``limit`` to return every remaining session. Existing storage
+        backends inherit this fallback; SQL projects and pages in the DB.
+        Complete records remain available through ``list_sessions``.
+        """
+        if offset < 0 or (limit is not None and limit < 1):
+            raise ValueError("offset must be >= 0 and limit must be >= 1")
+        records = await self.list_sessions(user_id, agent_id)
+        records = sorted(
+            records,
+            key=lambda record: (record.created_at, record.id),
+            reverse=True,
+        )
+        end = None if limit is None else offset + limit
+        return (
+            [
+                SessionListItem.from_record(record)
+                for record in records[offset:end]
+            ],
+            len(records),
+        )
 
     @abstractmethod
     async def delete_session(
@@ -1291,6 +1323,28 @@ class StorageBase(ABC):
                 ``None`` leaves the existing value unchanged.
         """
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """Atomically move an unleased error document back to pending.
+
+        Match owner, KB, id, status='error', processing_node=None and
+        lease_expires_at=None. Clear data.error and data.chunk_count while
+        retaining identity, upload metadata and blob_uri. Return True only
+        for the caller that performs the transition; return False for missing,
+        held or non-error records. Never implement this as an unguarded upsert.
+
+        Set retry_started_at in the same write and retain it through
+        subsequent status changes to guard against late redeliveries.
+
+        The default raises NotImplementedError so third-party backends remain
+        instantiable without silently providing a non-atomic implementation.
+        """
+        raise NotImplementedError("Atomic document retry is not supported")
+
     @abstractmethod
     async def acquire_knowledge_document_lease(
         self,
@@ -1302,6 +1356,9 @@ class StorageBase(ABC):
         now: datetime | None = None,
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
+
+        Reject terminal records with a retry_started_at timestamp in
+        the same atomic operation. Untagged uploads retain their behavior.
 
         Succeeds only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
@@ -1439,8 +1496,7 @@ class StorageBase(ABC):
 
         Args:
             threshold (`datetime`):
-                Cut-off creation time; only ``pending`` records
-                ``created_at < threshold`` are returned.
+                Cut-off for retry_started_at, or created_at for uploads.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:
