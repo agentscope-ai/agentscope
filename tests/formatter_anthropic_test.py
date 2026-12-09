@@ -11,6 +11,8 @@ from unittest import IsolatedAsyncioTestCase
 from agentscope.formatter import (
     AnthropicChatFormatter,
     AnthropicMultiAgentFormatter,
+    MiniMaxChatFormatter,
+    MiniMaxMultiAgentFormatter,
 )
 from agentscope.message import (
     UserMsg,
@@ -1648,3 +1650,207 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
                     ],
                 )
                 self.assertEqual(res[0]["content"][0]["input"], {})
+
+    async def test_parallel_tool_results_grouped_across_messages(self) -> None:
+        """Keep parallel tool_results in one user message across message
+        boundaries and skipped blocks.
+
+        Anthropic and Anthropic-compatible endpoints (including MiniMax)
+        reject split tool_result user turns with HTTP 400. Consecutive
+        ToolResultBlocks arriving in separate messages, or separated by
+        blocks that emit no Anthropic content (unsigned ThinkingBlock,
+        empty TextBlock, empty HintBlock, or empty messages), must stay in
+        one user message, flushed before any following rendered message.
+        """
+        call_1 = ToolCallBlock(
+            id="call_1",
+            name="get_weather",
+            input='{"city": "Beijing"}',
+        )
+        call_2 = ToolCallBlock(
+            id="call_2",
+            name="get_weather",
+            input='{"city": "Shanghai"}',
+        )
+        result_1 = ToolResultBlock(
+            id="call_1",
+            name="get_weather",
+            output=[TextBlock(text="Sunny, 28C")],
+            state=ToolResultState.SUCCESS,
+        )
+        result_2 = ToolResultBlock(
+            id="call_2",
+            name="get_weather",
+            output=[TextBlock(text="Cloudy, 24C")],
+            state=ToolResultState.SUCCESS,
+        )
+        unsigned_thinking = ThinkingBlock(thinking="internal")
+        empty_text = TextBlock(text="")
+        empty_hint = HintBlock(hint="")
+        unsupported_audio = DataBlock(
+            source=Base64Source(
+                data="AAAA",
+                media_type="audio/wav",
+            ),
+        )
+        reply = TextBlock(text="Beijing is sunny and Shanghai is cloudy.")
+
+        expected = [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call_1",
+                        "name": "get_weather",
+                        "input": {"city": "Beijing"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "call_2",
+                        "name": "get_weather",
+                        "input": {"city": "Shanghai"},
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [{"type": "text", "text": "Sunny, 28C"}],
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_2",
+                        "content": [{"type": "text", "text": "Cloudy, 24C"}],
+                    },
+                ],
+            },
+        ]
+
+        formatters = (
+            AnthropicChatFormatter(),
+            AnthropicMultiAgentFormatter(),
+            MiniMaxChatFormatter(),
+            MiniMaxMultiAgentFormatter(),
+        )
+        for fmt in formatters:
+            for case, groups in (
+                ("split", [[result_1], [result_2]]),
+                (
+                    "mixed unsigned thinking",
+                    [[result_1], [unsigned_thinking, result_2]],
+                ),
+                (
+                    "unsigned thinking message between",
+                    [[result_1], [unsigned_thinking], [result_2]],
+                ),
+                ("empty message between", [[result_1], [], [result_2]]),
+                (
+                    "empty hint message between",
+                    [[result_1], [empty_hint], [result_2]],
+                ),
+                (
+                    "unsupported media message between",
+                    [[result_1], [unsupported_audio], [result_2]],
+                ),
+                (
+                    "intra-message unsigned thinking",
+                    [[result_1, unsigned_thinking, result_2]],
+                ),
+                (
+                    "intra-message empty text",
+                    [[result_1, empty_text, result_2]],
+                ),
+                (
+                    "intra-message empty hint",
+                    [[result_1, empty_hint, result_2]],
+                ),
+                (
+                    "intra-message unsupported media",
+                    [[result_1, unsupported_audio, result_2]],
+                ),
+            ):
+                with self.subTest(formatter=type(fmt).__name__, case=case):
+                    msgs = [
+                        AssistantMsg(name="assistant", content=group)
+                        for group in [[call_1, call_2], *groups]
+                    ]
+                    self.assertEqual(expected, await fmt.format(msgs))
+
+        # A rendered reply following split tool results flushes them first.
+        expected_with_reply = [
+            *expected,
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Beijing is sunny and Shanghai is cloudy.",
+                    },
+                ],
+            },
+        ]
+        for case, groups in (
+            ("reply in same message", [[result_1], [result_2, reply]]),
+            ("reply in next message", [[result_1], [result_2], [reply]]),
+        ):
+            with self.subTest(case=case):
+                msgs = [
+                    AssistantMsg(name="assistant", content=group)
+                    for group in [[call_1, call_2], *groups]
+                ]
+                self.assertEqual(
+                    expected_with_reply,
+                    await AnthropicChatFormatter().format(msgs),
+                )
+
+        # A real non-empty HintBlock between tool results still flushes in
+        # order rather than reordering across the hint.
+        hint_msgs = [
+            AssistantMsg(name="assistant", content=[call_1, call_2]),
+            AssistantMsg(name="assistant", content=[result_1]),
+            AssistantMsg(
+                name="assistant",
+                content=[HintBlock(hint="Check units.")],
+            ),
+            AssistantMsg(name="assistant", content=[result_2]),
+        ]
+        expected_with_hint = [
+            expected[0],
+            {"role": "user", "content": [expected[1]["content"][0]]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Check units."}],
+            },
+            {"role": "user", "content": [expected[1]["content"][1]]},
+        ]
+        for fmt in formatters:
+            with self.subTest(
+                formatter=type(fmt).__name__,
+                case="non-empty hint between",
+            ):
+                self.assertEqual(
+                    expected_with_hint,
+                    await fmt.format(hint_msgs),
+                )
+
+        # In multi-agent formatting, a rendered agent message following split
+        # tool results flushes the single grouped tool_result turn first.
+        multi_reply_res = await AnthropicMultiAgentFormatter().format(
+            [
+                AssistantMsg(name="assistant", content=[call_1, call_2]),
+                AssistantMsg(name="assistant", content=[result_1]),
+                AssistantMsg(name="assistant", content=[result_2]),
+                AssistantMsg(name="assistant", content=[reply]),
+            ],
+        )
+        self.assertEqual(expected, multi_reply_res[:2])
+        self.assertEqual(len(multi_reply_res), 3)
+        self.assertEqual(multi_reply_res[2]["role"], "user")
+        self.assertIn(
+            "assistant: Beijing is sunny and Shanghai is cloudy.",
+            multi_reply_res[2]["content"][0]["text"],
+        )
