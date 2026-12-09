@@ -1610,3 +1610,55 @@ class RAGHintTemplateValidationTest(IsolatedAsyncioTestCase):
         """A template without a context field fails validation."""
         with self.assertRaises(ValueError):
             RAGMiddleware.Parameters(hint_template="no placeholder here")
+
+
+class RAGRerankPromptValidationTest(IsolatedAsyncioTestCase):
+    """``rerank_prompt`` must parse into valid placeholders, not match text."""
+
+    def test_escaped_query_placeholder_is_rejected(self) -> None:
+        """An escaped ``{{query}}`` is literal text and drops the query."""
+        for template in (
+            "Rank candidates for {{query}}",
+            "Pick {top_k} candidates for {{query}}",
+        ):
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(ValueError, r"\{query\}"):
+                    RAGMiddleware.Parameters(rerank_prompt=template)
+
+    def test_attribute_index_and_format_spec_are_rejected(self) -> None:
+        """Attribute access, indexing, conversions, and specs are rejected."""
+        for template in (
+            "Rank {query} ({query.__class__})",
+            "Rank {query} ({top_k.real})",
+            "Rank {query} ({query[0]})",
+            "Rank {query!r}",
+            "Pick {top_k:02d} for {query}",
+            "Rank {query} and {}",
+            "Rank {query} and {0}",
+            "Rank {query} {",
+        ):
+            with self.subTest(template=template):
+                with self.assertRaises(ValueError):
+                    RAGMiddleware.Parameters(rerank_prompt=template)
+
+    async def test_escaped_braces_with_real_query_render_correctly(
+        self,
+    ) -> None:
+        """Escaped braces alongside a real ``{query}`` render verbatim."""
+        params = RAGMiddleware.Parameters(
+            rerank_prompt="Literal {{query}} for {{{query}}} (top {top_k})",
+        )
+        reranker = _RecordingRerankModel(["c1"])
+        await _search_across(
+            [_StubKnowledgeBase([_make_result("Paris.", "doc-1", 0.9)])],
+            ["Where is Paris?"],
+            top_k=1,
+            score_threshold=None,
+            rerank_model=reranker,
+            rerank_candidate_k=1,
+            rerank_prompt=params.rerank_prompt,
+        )
+        self.assertEqual(
+            reranker.structured_calls[0][0].content[0].text,
+            "Literal {query} for {Where is Paris?} (top 1)",
+        )
