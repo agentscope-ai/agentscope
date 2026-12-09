@@ -2,6 +2,7 @@
 # pylint: disable=too-many-public-methods
 """The storage base class."""
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Self
 
@@ -25,6 +26,7 @@ from ._model import (
     VoiceProfileRecord,
 )
 from ._model._session_list import SessionListItem
+from ._model._message_window import MessageWindow
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
@@ -850,6 +852,89 @@ class StorageBase(ABC):
             chronological order, has_more). ``has_more`` is ``True``
             when older messages exist before the returned page.
         """
+
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Yield chronological pages starting with the newest page."""
+        before = None
+        while True:
+            page, more = await self.list_messages(
+                user_id,
+                session_id,
+                before=before,
+                limit=page_size,
+            )
+            yield page
+            if not more or not page:
+                return
+            before = page[0].id
+
+    async def iter_search_text_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        pattern: str,
+    ) -> AsyncIterator[Iterable[tuple[str, str]]]:
+        """Yield newest-first ID/text candidates, optionally prefiltered."""
+        _ = pattern  # The generic backend leaves filtering to the caller.
+        async for page in self.iter_message_pages(user_id, session_id, 100):
+            yield (
+                (msg.id, msg.get_text_content())
+                for msg in reversed(page)
+                if msg.role in ("user", "assistant")
+            )
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Read around an ID using a custom backend's existing cursors."""
+        session = await self.get_session(user_id, agent_id, session_id)
+        if not session or (session.user_id, session.agent_id) != (
+            user_id,
+            agent_id,
+        ):
+            return None
+        following: list[Msg] = []
+        cursor = None
+        while True:
+            page, more = await self.list_messages(
+                user_id,
+                session_id,
+                before=cursor,
+                limit=100,
+            )
+            for index, msg in enumerate(page):
+                if msg.id == anchor:
+                    preceding, _ = await self.list_messages(
+                        user_id,
+                        session_id,
+                        before=anchor,
+                        limit=older + 1,
+                    )
+                    return MessageWindow.from_page(
+                        preceding + page[index:] + following,
+                        len(preceding),
+                        older,
+                        newer,
+                    )
+            if not page or not more:
+                return None
+            following = (page + following)[: newer + 1]
+            cursor = page[0].id
 
     # ------------------------------------------------------------------
     # SOP persistence

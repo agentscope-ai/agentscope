@@ -357,6 +357,18 @@
 			"emptyTitle": "暂无会话",
 			"emptyNoAgent": "请先选择一个智能体。",
 			"emptyHasAgent": "创建会话开始对话。",
+			"search": "搜索会话或消息",
+			"clearSearch": "清空搜索",
+			"noMatches": "没有匹配的会话",
+			"searchError": "搜索会话失败。",
+			"openError": "无法打开此会话。",
+			"loadingMatch": "正在加载匹配的消息…",
+			"jumpError": "无法打开匹配的消息。",
+			"messageMissing": "这条消息已不存在。",
+			"pageUnavailable": "聊天记录已变更，无法继续向这一侧翻页。请回到最新消息，再重新打开搜索结果。",
+			"backToLatest": "回到最新",
+			"loadOlder": "加载更早的消息",
+			"loadNewer": "加载更晚的消息",
 			"today": "今天",
 			"earlier": "更早"
 		}

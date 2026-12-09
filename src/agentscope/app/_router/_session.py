@@ -3,11 +3,12 @@
 import asyncio
 import inspect
 import json
+import re
 from collections import OrderedDict
 from typing import AsyncGenerator, Awaitable, Callable
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
@@ -28,6 +29,8 @@ from ._schema import (
     InterruptSessionResponse,
     ListMessagesResponse,
     ListSessionsResponse,
+    MessageSearchMatch,
+    SessionSearchResult,
     SessionStatusResponse,
     SessionView,
     TeamDetailResponse,
@@ -63,6 +66,7 @@ from ..storage import (
     TeamRecord,
 )
 from ...message import ToolCallState
+from ..storage._model._message_window import MessageWindow
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...event import CustomEvent
 from ..workspace_manager import WorkspaceManagerBase
@@ -362,6 +366,79 @@ async def list_sessions(
             ),
         )
     return ListSessionsResponse(sessions=views, total=total)
+
+
+async def _find_message_match(
+    request: Request,
+    storage: StorageBase,
+    user_id: str,
+    session_id: str,
+    pattern: str,
+) -> MessageSearchMatch | None:
+    """Read newest pages first and stop at the first visible text match."""
+    pages = storage.iter_search_text_pages(user_id, session_id, pattern)
+    regex = re.compile(pattern)
+    while not await request.is_disconnected():
+        messages = await anext(pages, None)
+        if messages is None:
+            return None
+        for message_id, text in messages:
+            match = regex.search(text)
+            if match:
+                start, end = match.span()
+                left, right = max(0, start - 36), end + 60
+                suffix = text[end:right]
+                if right < len(text):
+                    suffix += "…"
+                return MessageSearchMatch(
+                    message_id=message_id,
+                    prefix=("…" if left else "") + text[left:start],
+                    match=match.group(),
+                    suffix=suffix,
+                )
+    raise HTTPException(status_code=499, detail="Client disconnected.")
+
+
+@session_router.get("/search", summary="Search sessions and saved messages")
+async def search_sessions(
+    request: Request,
+    agent_id: str = Query(),
+    q: str = Query(min_length=1, max_length=256),
+    user_id: str = Depends(get_current_user_id),
+    storage: StorageBase = Depends(get_storage),
+    access: ResourceAccessService = Depends(get_resource_access_service),
+) -> list[SessionSearchResult]:
+    """Search the viewer's sessions for a literal name, ID or body match."""
+    await access.resolve_agent(user_id, agent_id)
+    keyword = q.strip()
+    if not keyword:
+        return []
+    pattern = f"(?i){re.escape(keyword)}"
+    items, _ = await storage.list_sessions_page(user_id, agent_id)
+    results = []
+    for item in items:
+        session = item.session
+        message = await _find_message_match(
+            request,
+            storage,
+            user_id,
+            session.id,
+            pattern,
+        )
+        name = session.config.name
+        if (
+            message
+            or re.search(pattern, name)
+            or re.search(pattern, session.id)
+        ):
+            results.append(
+                SessionSearchResult(
+                    session_id=session.id,
+                    name=name,
+                    message=message,
+                ),
+            )
+    return results
 
 
 @session_router.post(
@@ -705,6 +782,32 @@ async def _patch_session_config(
 # ----------------------------------------------------------------------
 # Messages: fetch persisted messages for a session
 # ----------------------------------------------------------------------
+
+
+@session_router.get("/{session_id}/messages/window")
+async def get_message_window(
+    session_id: str,
+    agent_id: str = Query(),
+    anchor: str = Query(min_length=1),
+    older: int = Query(20, ge=0, le=100),
+    newer: int = Query(20, ge=0, le=100),
+    user_id: str = Depends(get_current_user_id),
+    storage: StorageBase = Depends(get_storage),
+    access: ResourceAccessService = Depends(get_resource_access_service),
+) -> MessageWindow:
+    """Read the anchor and its neighbors in the viewer's session."""
+    await access.resolve_agent(user_id, agent_id)
+    window = await storage.read_message_window(
+        user_id,
+        agent_id,
+        session_id,
+        anchor,
+        older,
+        newer,
+    )
+    if window is None:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    return window
 
 
 @session_router.get(

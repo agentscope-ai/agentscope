@@ -12,10 +12,12 @@ import {
 	Trash2,
 	Users,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { toast } from 'sonner';
 
 import { ChatViewport } from './ChatViewport';
+import { SessionSearch } from './SessionSearch';
 import type { SessionRecord, SessionSourceKind } from '@/api';
 import { AgentDialog } from '@/components/dialog/AgentDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
@@ -92,6 +94,24 @@ const LAST_SESSION_KEY = 'chat_last_session';
 
 const ChatPageInner = () => {
 	const navigate = useNavigate();
+	const location = useLocation();
+	const activeLocation = useRef<typeof location | null>(location);
+	const searchSelection = useRef<symbol | null>(null);
+	useLayoutEffect(() => {
+		activeLocation.current = location;
+		return () => {
+			activeLocation.current = null;
+			searchSelection.current = null;
+		};
+	}, [location]);
+	const backToLatest = useCallback(() => {
+		if (location.state?.messageId && activeLocation.current === location) {
+			void navigate(location, {
+				replace: true,
+				state: { ...location.state, messageId: undefined },
+			});
+		}
+	}, [location, navigate]);
 	const {
 		agentId: urlAgentId,
 		sessionId: urlSessionId,
@@ -118,6 +138,21 @@ const ChatPageInner = () => {
 	const [renameSession, setRenameSession] = useState<SessionRecord | null>(null);
 	const [deleteSessionOpen, setDeleteSessionOpen] = useState(false);
 	const [sessionToDelete, setSessionToDelete] = useState<SessionRecord | null>(null);
+
+	const selectSearchResult = async (id: string, messageId?: string) => {
+		const selection = Symbol();
+		searchSelection.current = selection;
+		if (!sessions.some(({ session }) => session.id === id)) {
+			const fresh = await refetchSessions();
+			if (selection !== searchSelection.current) return;
+			if (!fresh.some(({ session }) => session.id === id)) {
+				toast.error(t('chat.session.openError'));
+				return;
+			}
+		}
+		navigate(`/chat/${urlAgentId}/${id}`, { state: { messageId } });
+		setOpenMobile(false);
+	};
 
 	const selectedAgent = agents.find((a) => a.id === urlAgentId) ?? null;
 	const currentView = sessions.find((v) => v.session.id === urlSessionId) ?? null;
@@ -315,7 +350,12 @@ const ChatPageInner = () => {
 								</SidebarMenu>
 							</SidebarGroup>
 
-							<div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+							<SessionSearch
+								key={urlAgentId}
+								agentId={urlAgentId}
+								todayIds={new Set(todaySessions.map(({ session }) => session.id))}
+								onSelect={selectSearchResult}
+							>
 								{sessions.length === 0 ? (
 									<Empty className="border-none py-4 min-h-50">
 										<EmptyHeader>
@@ -512,7 +552,7 @@ const ChatPageInner = () => {
 										</SidebarGroup>
 									</>
 								)}
-							</div>
+							</SessionSearch>
 						</SidebarGroupContent>
 					</SidebarGroup>
 				</SidebarContent>
@@ -522,6 +562,7 @@ const ChatPageInner = () => {
 					agentId={effectiveAgentId}
 					sessionId={effectiveSessionId}
 					onSessionsChanged={refetchSessions}
+					onBackToLatest={backToLatest}
 				/>
 			</div>
 			{selectedAgent && (

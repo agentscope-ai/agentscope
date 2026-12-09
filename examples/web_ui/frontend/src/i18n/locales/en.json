@@ -357,6 +357,18 @@
 			"emptyTitle": "No sessions",
 			"emptyNoAgent": "Select an agent first.",
 			"emptyHasAgent": "Create a session to start chatting.",
+			"search": "Search sessions and messages",
+			"clearSearch": "Clear search",
+			"noMatches": "No matching sessions.",
+			"searchError": "Couldn’t search sessions.",
+			"openError": "Couldn’t open this session.",
+			"loadingMatch": "Loading the matching message…",
+			"jumpError": "Couldn’t open the matching message.",
+			"messageMissing": "This message no longer exists.",
+			"pageUnavailable": "Chat history changed. Go back to the latest messages and reopen the search result to continue.",
+			"backToLatest": "Back to latest",
+			"loadOlder": "Load earlier messages",
+			"loadNewer": "Load later messages",
 			"today": "Today",
 			"earlier": "Earlier"
 		}

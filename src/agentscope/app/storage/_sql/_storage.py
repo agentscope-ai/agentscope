@@ -16,12 +16,14 @@ nodes in a distributed deployment regardless of each node's local
 timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 
 import sqlalchemy as sa
 
 from .._base import StorageBase
+from .._model._message_window import MessageWindow
 from .._model._session import _origin_kwargs
 from .._model._session_list import SessionListItem
 from .._model import (
@@ -1874,14 +1876,12 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 stacklevel=2,
             )
 
-        from sqlalchemy import and_, or_, select
-
         async with self._session() as sess:
-            cond = MessageRow.session_id == session_id
+            boundary = None
             if before is not None:
                 cursor = (
                     await sess.execute(
-                        select(
+                        sa.select(
                             MessageRow.created_at,
                             MessageRow.msg_id,
                         ).where(
@@ -1892,44 +1892,188 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 ).one_or_none()
                 if cursor is None:
                     return [], False
-                c_created, c_msg = cursor
-                # Strictly older than the cursor in the
-                # ``(created_at, msg_id)`` total order (spelled out
-                # rather than a row-value comparison so every dialect
-                # can plan it).
-                cond = and_(
-                    cond,
-                    or_(
-                        MessageRow.created_at < c_created,
-                        and_(
-                            MessageRow.created_at == c_created,
-                            MessageRow.msg_id < c_msg,
-                        ),
-                    ),
-                )
-
-            # Fetch newest-first with one extra row to detect whether
-            # older messages remain, then flip back to chronological.
-            rows = list(
-                (
-                    await sess.execute(
-                        select(MessageRow)
-                        .where(cond)
-                        .order_by(
-                            MessageRow.created_at.desc(),
-                            MessageRow.msg_id.desc(),
-                        )
-                        .limit(limit + 1),
-                    )
-                )
-                .scalars()
-                .all(),
+                boundary = (cursor.created_at, cursor.msg_id)
+            rows, more = await self._read_message_page(
+                sess,
+                session_id,
+                limit,
+                boundary,
             )
+        return [Msg.model_validate(row.payload) for row in rows], more
 
-        has_more = len(rows) > limit
-        page = rows[:limit]
-        page.reverse()
-        return [Msg.model_validate(r.payload) for r in page], has_more
+    @staticmethod
+    async def _read_message_page(
+        sess: "AsyncSession",
+        session_id: str,
+        limit: int,
+        boundary: tuple[datetime, str] | None,
+    ) -> tuple[list[MessageRow], bool]:
+        """Read one chronological page strictly before the stored boundary."""
+        query = sa.select(MessageRow).where(
+            MessageRow.session_id == session_id,
+        )
+        if boundary is not None:
+            created_at, msg_id = boundary
+            query = query.where(
+                sa.or_(
+                    MessageRow.created_at < created_at,
+                    sa.and_(
+                        MessageRow.created_at == created_at,
+                        MessageRow.msg_id < msg_id,
+                    ),
+                ),
+            )
+        query = query.order_by(
+            MessageRow.created_at.desc(),
+            MessageRow.msg_id.desc(),
+        ).limit(limit + 1)
+        rows = (await sess.scalars(query)).all()
+        return list(reversed(rows[:limit])), len(rows) > limit
+
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Continue from the saved sort key even if its row is deleted."""
+        boundary = None
+        while True:
+            async with self._session() as sess:
+                rows, more = await self._read_message_page(
+                    sess,
+                    session_id,
+                    page_size,
+                    boundary,
+                )
+            yield [Msg.model_validate(row.payload) for row in rows]
+            if not more or not rows:
+                return
+            boundary = (rows[0].created_at, rows[0].msg_id)
+
+    async def iter_search_text_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        pattern: str,
+    ) -> AsyncIterator[Iterable[tuple[str, str]]]:
+        """Project top-level SQLite text blocks and return the newest hit."""
+        if self._engine.dialect.name != "sqlite":
+            async for page in super().iter_search_text_pages(
+                user_id,
+                session_id,
+                pattern,
+            ):
+                yield page
+            return
+
+        # group_concat uses the current block's separator, matching
+        # Msg.get_text_content for both independent and continued blocks.
+        query = sa.text(
+            """
+            SELECT msg_id, (
+                SELECT group_concat(body, separator)
+                FROM (
+                    SELECT json_extract(value, '$.text') AS body,
+                           CASE WHEN json_extract(value, '$.continues_text')
+                                THEN '' ELSE char(10) END AS separator
+                    FROM json_each(messages.payload, '$.content')
+                    WHERE json_extract(value, '$.type') = 'text'
+                    ORDER BY key
+                )
+            ) AS visible_text
+            FROM messages
+            JOIN sessions ON sessions.id = messages.session_id
+            WHERE messages.session_id = :session_id
+              AND sessions.user_id = :user_id
+              AND json_extract(messages.payload, '$.role')
+                  IN ('user', 'assistant')
+              AND visible_text REGEXP :pattern
+            ORDER BY messages.created_at DESC, msg_id DESC
+            LIMIT 1
+            """,
+        )
+        async with self._session() as sess:
+            row = (
+                await sess.execute(
+                    query,
+                    {
+                        "user_id": user_id,
+                        "session_id": session_id,
+                        "pattern": pattern,
+                    },
+                )
+            ).one_or_none()
+        if row is not None:
+            yield [(row.msg_id, row.visible_text)]
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Read the anchor and bounded neighbors in one scoped snapshot."""
+        columns = MessageRow.created_at, MessageRow.msg_id, MessageRow.payload
+        pivot = (
+            sa.select(*columns)
+            .join(SessionRow, SessionRow.id == MessageRow.session_id)
+            .where(
+                SessionRow.user_id == user_id,
+                SessionRow.agent_id == agent_id,
+                MessageRow.session_id == session_id,
+                MessageRow.msg_id == anchor,
+            )
+            .cte("anchor")
+        )
+        order = sa.tuple_(MessageRow.created_at, MessageRow.msg_id)
+        boundary = sa.tuple_(pivot.c.created_at, pivot.c.msg_id)
+        neighbors = (
+            sa.select(*columns)
+            .select_from(MessageRow)
+            .join(pivot, sa.true())
+            .where(MessageRow.session_id == session_id)
+        )
+        left = (
+            neighbors.where(order < boundary)
+            .order_by(MessageRow.created_at.desc(), MessageRow.msg_id.desc())
+            .limit(older + 1)
+            .subquery()
+        )
+        right = (
+            neighbors.where(order > boundary)
+            .order_by(MessageRow.created_at, MessageRow.msg_id)
+            .limit(newer + 1)
+            .subquery()
+        )
+        rows = sa.union_all(
+            sa.select(left),
+            sa.select(pivot),
+            sa.select(right),
+        ).subquery()
+        query = sa.select(rows.c.payload).order_by(
+            rows.c.created_at,
+            rows.c.msg_id,
+        )
+        async with self._session() as sess:
+            page = [
+                Msg.model_validate(raw)
+                for raw in (await sess.scalars(query)).all()
+            ]
+        center = next(
+            (i for i, msg in enumerate(page) if msg.id == anchor),
+            None,
+        )
+        if center is None:
+            return None
+        return MessageWindow.from_page(page, center, older, newer)
 
     # ------------------------------------------------------------------
     # Teams
