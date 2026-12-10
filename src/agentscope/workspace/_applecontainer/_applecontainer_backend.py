@@ -18,6 +18,7 @@ import posixpath
 import tempfile
 
 from ...tool import BackendBase, ExecResult
+from ._cli import run_container_cli
 
 
 class AppleContainerBackend(BackendBase):
@@ -92,7 +93,6 @@ class AppleContainerBackend(BackendBase):
         """
         workdir = cwd or self._workdir
         cli_cmd = [
-            "container",
             "exec",
             "--workdir",
             workdir,
@@ -100,30 +100,20 @@ class AppleContainerBackend(BackendBase):
         ] + list(command)
 
         try:
-            process = await asyncio.create_subprocess_exec(
+            returncode, stdout, stderr = await run_container_cli(
                 *cli_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                timeout=timeout,
             )
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=timeout,
-                )
-            except asyncio.TimeoutError:
-                await self._kill_and_drain(process)
-                return ExecResult(
-                    exit_code=-1,
-                    stdout=b"",
-                    stderr=b"timed out",
-                )
-            except asyncio.CancelledError:
-                await self._kill_and_drain(process)
-                raise
             return ExecResult(
-                exit_code=process.returncode or 0,
+                exit_code=returncode or 0,
                 stdout=stdout,
                 stderr=stderr,
+            )
+        except asyncio.TimeoutError:
+            return ExecResult(
+                exit_code=-1,
+                stdout=b"",
+                stderr=b"timed out",
             )
         except FileNotFoundError:
             return ExecResult(
@@ -138,25 +128,6 @@ class AppleContainerBackend(BackendBase):
                 stdout=b"",
                 stderr=str(exc).encode("utf-8"),
             )
-
-    @staticmethod
-    async def _kill_and_drain(process: asyncio.subprocess.Process) -> None:
-        """Reap the CLI even if cancellation is repeated during cleanup."""
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        cleanup = asyncio.create_task(process.communicate())
-        cancelled = False
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                cancelled = True
-        cleanup.result()
-        if cancelled:
-            raise asyncio.CancelledError
 
     # ── file I/O ───────────────────────────────────────────────────
 
@@ -215,22 +186,14 @@ class AppleContainerBackend(BackendBase):
 
             # Copy the temp file into the container.
             container_path = f"{self._container_id}:{path}"
-            process = await asyncio.create_subprocess_exec(
-                "container",
+            returncode, _, stderr = await run_container_cli(
                 "cp",
                 tmp_path,
                 container_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
             )
-            try:
-                _stdout, stderr = await process.communicate()
-            except asyncio.CancelledError:
-                await self._kill_and_drain(process)
-                raise
-            if process.returncode != 0:
+            if returncode != 0:
                 raise OSError(
-                    f"container cp failed (exit {process.returncode}): "
+                    f"container cp failed (exit {returncode}): "
                     f"{stderr.decode(errors='replace')}",
                 )
         finally:
