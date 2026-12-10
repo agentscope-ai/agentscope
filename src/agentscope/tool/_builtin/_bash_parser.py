@@ -1436,7 +1436,8 @@ class BashCommandParser:
                 ):
                     return None
                 if re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw) and re.search(
-                    rb"[=:]~", raw
+                    rb"[=:]~",
+                    raw,
                 ):
                     return None
             escape = r"\\(.)"

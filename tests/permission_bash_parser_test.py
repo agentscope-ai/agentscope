@@ -673,128 +673,11 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
     sys.platform == "win32",
     "Bash tool is not supported on Windows",
 )
-class BashParserFilePathsTest(IsolatedAsyncioTestCase):
-    """Test extract_file_paths() method."""
+class BashParserTransferOptionsTest(IsolatedAsyncioTestCase):
+    """Check how transfer options affect file path extraction."""
 
     async def asyncSetUp(self) -> None:
-        """Set up test fixtures."""
         self.parser = BashCommandParser()
-
-    async def test_rm_command(self) -> None:
-        """Test file path extraction from rm commands."""
-        test_cases = [
-            ("rm file.txt", [("rm", "file.txt")]),
-            ("rm -rf /tmp/test", [("rm", "/tmp/test")]),
-            (
-                "rm file1.txt file2.txt",
-                [("rm", "file1.txt"), ("rm", "file2.txt")],
-            ),
-            ("rm -f *.log", [("rm", "*.log")]),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
-
-    async def test_mv_command(self) -> None:
-        """Test file path extraction from mv commands."""
-        test_cases = [
-            ("mv old.txt new.txt", [("mv", "old.txt"), ("mv", "new.txt")]),
-            (
-                "mv /tmp/file.txt /home/user/",
-                [("mv", "/tmp/file.txt"), ("mv", "/home/user/")],
-            ),
-            (
-                "mv -f file1.txt file2.txt",
-                [("mv", "file1.txt"), ("mv", "file2.txt")],
-            ),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
-
-    async def test_cp_command(self) -> None:
-        """Test file path extraction from cp commands."""
-        test_cases = [
-            ("cp é .bashrc", [("cp", "é"), ("cp", ".bashrc")]),
-            ("cp ✓ .bashrc", [("cp", "✓"), ("cp", ".bashrc")]),
-            (
-                "cp \U0001f600 .bashrc",
-                [("cp", "\U0001f600"), ("cp", ".bashrc")],
-            ),
-            (
-                "cp file.txt backup.txt",
-                [("cp", "file.txt"), ("cp", "backup.txt")],
-            ),
-            ("cp -r /src /dest", [("cp", "/src"), ("cp", "/dest")]),
-            (
-                "cp file1.txt file2.txt /tmp/",
-                [("cp", "file1.txt"), ("cp", "file2.txt"), ("cp", "/tmp/")],
-            ),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
-
-    async def test_chmod_command(self) -> None:
-        """Test file path extraction from chmod commands."""
-        test_cases = [
-            ("chmod +x script.sh", [("chmod", "+x"), ("chmod", "script.sh")]),
-            ("chmod 755 /usr/bin/tool", [("chmod", "/usr/bin/tool")]),
-            ("chmod -R 644 /tmp/files", [("chmod", "/tmp/files")]),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
-
-    async def test_chown_command(self) -> None:
-        """Test file path extraction from chown commands."""
-        test_cases = [
-            (
-                "chown user:group file.txt",
-                [("chown", "user:group"), ("chown", "file.txt")],
-            ),
-            (
-                "chown -R user /var/www",
-                [("chown", "user"), ("chown", "/var/www")],
-            ),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
-
-    async def test_touch_command(self) -> None:
-        """Test file path extraction from touch commands."""
-        test_cases = [
-            ("touch file.txt", [("touch", "file.txt")]),
-            (
-                "touch file1.txt file2.txt",
-                [("touch", "file1.txt"), ("touch", "file2.txt")],
-            ),
-            ("touch /tmp/newfile.log", [("touch", "/tmp/newfile.log")]),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
-
-    async def test_ln_command(self) -> None:
-        """Test file path extraction from ln commands."""
-        test_cases = [
-            ("ln -s target link", [("ln", "target"), ("ln", "link")]),
-            (
-                "ln /src/file /dest/file",
-                [("ln", "/src/file"), ("ln", "/dest/file")],
-            ),
-        ]
-        for cmd, expected in test_cases:
-            with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
 
     async def test_attached_target_directory_option(self) -> None:
         """Test extraction of a target directory that rides along with the
@@ -976,7 +859,8 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             expected = [(name, path) for path in paths]
             with self.subTest(command=command):
                 self.assertEqual(
-                    self.parser.extract_file_paths(command), expected
+                    self.parser.extract_file_paths(command),
+                    expected,
                 )
                 self.assertEqual(
                     self.parser.has_indeterminate_file_paths(command),
@@ -987,6 +871,134 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                         self.parser.extract_file_paths(command),
                         expected,
                     )
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
+class BashParserFilePathsTest(IsolatedAsyncioTestCase):
+    """Test extract_file_paths() method."""
+
+    async def asyncSetUp(self) -> None:
+        """Set up test fixtures."""
+        self.parser = BashCommandParser()
+
+    async def test_rm_command(self) -> None:
+        """Test file path extraction from rm commands."""
+        test_cases = [
+            ("rm file.txt", [("rm", "file.txt")]),
+            ("rm -rf /tmp/test", [("rm", "/tmp/test")]),
+            (
+                "rm file1.txt file2.txt",
+                [("rm", "file1.txt"), ("rm", "file2.txt")],
+            ),
+            ("rm -f *.log", [("rm", "*.log")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_mv_command(self) -> None:
+        """Test file path extraction from mv commands."""
+        test_cases = [
+            ("mv old.txt new.txt", [("mv", "old.txt"), ("mv", "new.txt")]),
+            (
+                "mv /tmp/file.txt /home/user/",
+                [("mv", "/tmp/file.txt"), ("mv", "/home/user/")],
+            ),
+            (
+                "mv -f file1.txt file2.txt",
+                [("mv", "file1.txt"), ("mv", "file2.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_cp_command(self) -> None:
+        """Test file path extraction from cp commands."""
+        test_cases = [
+            ("cp é .bashrc", [("cp", "é"), ("cp", ".bashrc")]),
+            ("cp ✓ .bashrc", [("cp", "✓"), ("cp", ".bashrc")]),
+            (
+                "cp \U0001f600 .bashrc",
+                [("cp", "\U0001f600"), ("cp", ".bashrc")],
+            ),
+            (
+                "cp file.txt backup.txt",
+                [("cp", "file.txt"), ("cp", "backup.txt")],
+            ),
+            ("cp -r /src /dest", [("cp", "/src"), ("cp", "/dest")]),
+            (
+                "cp file1.txt file2.txt /tmp/",
+                [("cp", "file1.txt"), ("cp", "file2.txt"), ("cp", "/tmp/")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_chmod_command(self) -> None:
+        """Test file path extraction from chmod commands."""
+        test_cases = [
+            ("chmod +x script.sh", [("chmod", "+x"), ("chmod", "script.sh")]),
+            ("chmod 755 /usr/bin/tool", [("chmod", "/usr/bin/tool")]),
+            ("chmod -R 644 /tmp/files", [("chmod", "/tmp/files")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_chown_command(self) -> None:
+        """Test file path extraction from chown commands."""
+        test_cases = [
+            (
+                "chown user:group file.txt",
+                [("chown", "user:group"), ("chown", "file.txt")],
+            ),
+            (
+                "chown -R user /var/www",
+                [("chown", "user"), ("chown", "/var/www")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_touch_command(self) -> None:
+        """Test file path extraction from touch commands."""
+        test_cases = [
+            ("touch file.txt", [("touch", "file.txt")]),
+            (
+                "touch file1.txt file2.txt",
+                [("touch", "file1.txt"), ("touch", "file2.txt")],
+            ),
+            ("touch /tmp/newfile.log", [("touch", "/tmp/newfile.log")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_ln_command(self) -> None:
+        """Test file path extraction from ln commands."""
+        test_cases = [
+            ("ln -s target link", [("ln", "target"), ("ln", "link")]),
+            (
+                "ln /src/file /dest/file",
+                [("ln", "/src/file"), ("ln", "/dest/file")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
 
     async def test_sed_command(self) -> None:
         """Test file path extraction from sed commands."""
