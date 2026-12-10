@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Workspace router — manage MCP clients and skills on a workspace."""
 import asyncio
+import math
 import mimetypes
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 from fastapi import (
@@ -36,6 +39,7 @@ from .._service._workspace import (
 )
 from ..storage import MCPRecord, StorageBase
 from ...mcp import MCPClient
+from ...mcp._config import DEFAULT_HTTP_TIMEOUT
 from ...skill import Skill
 from ...workspace._base import (
     MCPConcurrentMutationError,
@@ -56,12 +60,8 @@ from ._schema import (
     UpdateMCPToolRequest,
 )
 from ..._utils._common import _describe_exception
-from ..._logging import logger
 
 workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
-
-_MCP_DISCOVERY_TIMEOUT_SECONDS = 10.0
-
 
 # ---------------------------------------------------------------------------
 # MCP endpoints
@@ -84,6 +84,29 @@ def _stdio_rejection_reason(
             "this service's allowed stdio commands."
         )
     return None
+
+
+@asynccontextmanager
+async def _management_deadline(
+    client: MCPClient | None,
+    operation: str,
+) -> AsyncIterator[None]:
+    """Bound one management step, including transports without a deadline."""
+    seconds = DEFAULT_HTTP_TIMEOUT
+    if client is not None and client.mcp_config.type == "http_mcp":
+        timeout = client.mcp_config.timeout
+        if timeout is not None and math.isfinite(timeout):
+            seconds = timeout
+    deadline = asyncio.timeout(seconds)
+    try:
+        async with deadline:
+            yield
+    except TimeoutError as exc:
+        if deadline.expired():
+            raise TimeoutError(
+                f"{operation} timed out after {seconds:g} seconds.",
+            ) from exc
+        raise
 
 
 @workspace_router.get("/mcp")
@@ -109,15 +132,16 @@ async def list_mcps(
         base = client.model_dump()
         try:
             read_only = False
-            async with asyncio.timeout(_MCP_DISCOVERY_TIMEOUT_SECONDS):
-                if include_disabled:
-                    try:
+            if include_disabled:
+                try:
+                    async with _management_deadline(client, "Tool discovery"):
                         raw_tools = await client.list_all_raw_tools()
-                    except GatewayCatalogUnavailableError:
+                except GatewayCatalogUnavailableError:
+                    async with _management_deadline(client, "Tool discovery"):
                         raw_tools = await client.list_raw_tools()
-                        read_only = True
-                else:
-                    raw_tools = await client.list_raw_tools()
+                    read_only = True
+            else:
+                raw_tools = await client.list_raw_tools()
             tools = [
                 ToolInfo(
                     name=client.get_model_tool_name(tool.name),
@@ -132,20 +156,6 @@ async def list_mcps(
                 is_healthy=True,
                 tools=tools,
                 tool_catalog_read_only=read_only,
-            )
-        except TimeoutError:
-            logger.warning(
-                "MCP management discovery timed out: mcp=%r timeout=%r",
-                client.name,
-                _MCP_DISCOVERY_TIMEOUT_SECONDS,
-            )
-            return MCPClientStatus(
-                **base,
-                is_healthy=False,
-                error=(
-                    f"Tool discovery timed out after "
-                    f"{_MCP_DISCOVERY_TIMEOUT_SECONDS:g} seconds."
-                ),
             )
         except Exception as e:
             return MCPClientStatus(
@@ -178,25 +188,27 @@ async def set_mcp_tool_enabled(
         session_id,
     )
     try:
-        async with asyncio.timeout(_MCP_DISCOVERY_TIMEOUT_SECONDS):
-            client = await workspace.get_mcp_client(
+        async with _management_deadline(None, "MCP lookup"):
+            spec = await workspace.get_mcp_spec(
                 mcp_name,
                 agent_id=agent_id,
                 session_id=session_id,
-                connect_if_missing=not isinstance(
-                    workspace,
-                    SandboxedWorkspaceBase,
-                ),
             )
-            tools = await client.list_all_raw_tools() if client else []
-    except TimeoutError as e:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                f"Tool discovery for MCP {mcp_name!r} timed out after "
-                f"{_MCP_DISCOVERY_TIMEOUT_SECONDS:g} seconds."
-            ),
-        ) from e
+        client = None
+        if spec is not None:
+            async with _management_deadline(spec, "MCP connection"):
+                client = await workspace.get_mcp_client(
+                    mcp_name,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    connect_if_missing=not isinstance(
+                        workspace,
+                        SandboxedWorkspaceBase,
+                    ),
+                )
+        if client is not None:
+            async with _management_deadline(client, "Tool discovery"):
+                tools = await client.list_all_raw_tools()
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

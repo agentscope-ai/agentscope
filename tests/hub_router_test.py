@@ -1153,7 +1153,11 @@ class HubRouterTest(_WorkspaceRouterTestCase):
             MCPClient(
                 name=name,
                 is_stateful=True,
-                mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+                mcp_config={
+                    "type": "http_mcp",
+                    "url": "https://mcp.invalid",
+                    "timeout": 0.05,
+                },
             )
             for name in ("slow", "healthy")
         ]
@@ -1172,11 +1176,6 @@ class HubRouterTest(_WorkspaceRouterTestCase):
             patch.object(workspace, "default_mcps", clients),
             patch.object(MCPClient, "connect", connect),
             patch.object(MCPClient, "list_all_raw_tools", discovery),
-            patch.object(
-                workspace_router,
-                "_MCP_DISCOVERY_TIMEOUT_SECONDS",
-                0.05,
-            ),
         ):
 
             def toggle(name: str) -> Any:
@@ -1198,13 +1197,148 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 (
                     503,
                     {
-                        "detail": "Tool discovery for MCP 'slow' timed out "
-                        "after 0.05 seconds.",
+                        "detail": (
+                            "MCP connection timed out after 0.05 seconds."
+                        ),
                     },
                     ["healthy", "slow"],
                 ),
             )
             discovery.assert_awaited_once_with()
+
+    def test_slow_mcp_has_separate_connection_and_discovery_deadlines(
+        self,
+    ) -> None:
+        """A healthy MCP can spend its HTTP timeout on each step."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        spec = MCPClient(
+            name="files",
+            is_stateful=True,
+            mcp_config={
+                "type": "http_mcp",
+                "url": "https://mcp.invalid",
+                "timeout": 0.3,
+            },
+        )
+
+        async def connect(_client: MCPClient) -> None:
+            await asyncio.sleep(0.18)
+
+        async def discover(_client: MCPClient) -> list[mcp_types.Tool]:
+            await asyncio.sleep(0.18)
+            return [mcp_types.Tool(name="read", inputSchema={})]
+
+        with (
+            patch.object(workspace, "default_mcps", [spec]),
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.03),
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "list_all_raw_tools", discover),
+        ):
+            toggle = self._client.patch(
+                "/workspace/mcp/files/tools",
+                params=self._scope,
+                json={"tool_name": "read", "enabled": False},
+                headers=HEADERS,
+            )
+            self.assertEqual((toggle.status_code, toggle.content), (204, b""))
+            for include_disabled in (False, True):
+                with self.subTest(include_disabled=include_disabled):
+                    response = self._client.get(
+                        "/workspace/mcp",
+                        params={
+                            **self._scope,
+                            "include_disabled": include_disabled,
+                        },
+                        headers=HEADERS,
+                    )
+                    (item,) = response.json()
+                    tools = [
+                        (t["raw_name"], t["enabled"]) for t in item["tools"]
+                    ]
+                    expected = [("read", False)] if include_disabled else []
+                    self.assertEqual(
+                        (response.status_code, item["is_healthy"], tools),
+                        (200, True, expected),
+                    )
+
+    def test_management_bounds_stalled_catalog(self) -> None:
+        """Bound management discovery even without a finite HTTP timeout."""
+
+        async def stalled(_client: MCPClient) -> list[mcp_types.Tool]:
+            await asyncio.sleep(1)
+            raise AssertionError("Catalog outlived its management deadline")
+
+        async def list_visible(client: MCPClient) -> list[mcp_types.Tool]:
+            if client.name == "unbounded":
+                await asyncio.sleep(0.15)
+            return []
+
+        for name, timeout in (("finite", 0.05), ("unbounded", None)):
+            added = self._client.post(
+                "/workspace/mcp",
+                params=self._scope,
+                json={
+                    "name": name,
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "https://mcp.invalid",
+                        "timeout": timeout,
+                    },
+                },
+                headers=HEADERS,
+            )
+            self.assertEqual((added.status_code, added.json()), (201, None))
+        with (
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.08),
+            patch.object(MCPClient, "list_all_raw_tools", stalled),
+            patch.object(MCPClient, "list_raw_tools", list_visible),
+        ):
+            ordinary = self._client.get(
+                "/workspace/mcp",
+                params=self._scope,
+                headers=HEADERS,
+            )
+            self.assertEqual(
+                [(m["name"], m["is_healthy"]) for m in ordinary.json()],
+                [("finite", True), ("unbounded", True)],
+            )
+            listed = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            items = listed.json()
+            self.assertEqual(
+                (listed.status_code, [item["name"] for item in items]),
+                (200, ["finite", "unbounded"]),
+            )
+            for item in items:
+                with self.subTest(name=item["name"]):
+                    timeout = item["mcp_config"]["timeout"] or 0.08
+                    error = (
+                        f"Tool discovery timed out after {timeout} seconds."
+                    )
+                    update = self._client.patch(
+                        f"/workspace/mcp/{item['name']}/tools",
+                        params=self._scope,
+                        json={"tool_name": "read", "enabled": False},
+                        headers=HEADERS,
+                    )
+                    self.assertEqual(
+                        (
+                            item["is_healthy"],
+                            item["error"],
+                            update.status_code,
+                            update.json(),
+                        ),
+                        (False, error, 503, {"detail": error}),
+                    )
 
     def test_toggle_rejects_replacement_during_discovery(self) -> None:
         """A patch validated on an old client cannot affect its successor."""
