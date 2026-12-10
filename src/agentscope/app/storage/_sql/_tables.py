@@ -30,9 +30,11 @@ from typing import Any, ClassVar
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     UniqueConstraint,
 )
@@ -469,20 +471,20 @@ class MessageRow(_Base):
     """One row per persisted :class:`~agentscope.message.Msg`.
 
     Sits outside the ``_JsonRecordMixin`` family because messages are
-    not stand-alone records — they are per-session events. A message is
-    identified by the **composite** primary key ``(session_id, msg_id)``
-    rather than a synthetic concatenated string: ``Msg.id`` is only
-    unique *within* a session, and a composite key keeps the write path
-    ("same ``(session, msg_id)`` → replace", inheriting
-    :class:`RedisStorage.upsert_message`'s semantic) enforced by the DB
-    without having to bound the length of a ``session_id:msg_id`` blob
-    (both ids come from a user-overridable id factory).
+    not stand-alone records — they are per-session events. The unique
+    pair ``(session_id, msg_id)`` identifies a message for upsert. The
+    generated primary key breaks timestamp ties in insertion order.
     """
 
     __tablename__ = "messages"
 
-    session_id: Mapped[str] = mapped_column(String(_ID_LEN), primary_key=True)
-    msg_id: Mapped[str] = mapped_column(String(_ID_LEN), primary_key=True)
+    sequence_id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    session_id: Mapped[str] = mapped_column(String(_ID_LEN), nullable=False)
+    msg_id: Mapped[str] = mapped_column(String(_ID_LEN), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(),
         nullable=False,
@@ -490,5 +492,15 @@ class MessageRow(_Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
 
     __table_args__ = (
-        Index("ix_messages_session_created", "session_id", "created_at"),
+        UniqueConstraint(
+            "session_id",
+            "msg_id",
+            name="uq_messages_session_msg",
+        ),
+        Index(
+            "ix_messages_session_created_sequence",
+            "session_id",
+            "created_at",
+            "sequence_id",
+        ),
     )
