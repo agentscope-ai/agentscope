@@ -46,6 +46,10 @@ from ._volcengine_formatter import (
     VolcengineChatFormatter,
     VolcengineMultiAgentFormatter,
 )
+from ._zhipu_formatter import (
+    ZhipuChatFormatter,
+    ZhipuMultiAgentFormatter,
+)
 
 __all__ = [
     "FormatterBase",
@@ -71,4 +75,6 @@ __all__ = [
     "XAIMultiAgentFormatter",
     "VolcengineChatFormatter",
     "VolcengineMultiAgentFormatter",
+    "ZhipuChatFormatter",
+    "ZhipuMultiAgentFormatter",
 ]
