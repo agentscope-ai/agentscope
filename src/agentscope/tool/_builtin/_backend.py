@@ -40,7 +40,9 @@ import os
 import posixpath
 import shlex
 import shutil
+import signal
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from types import ModuleType
@@ -915,12 +917,11 @@ def _subprocess_creation_kwargs() -> dict[str, Any]:
 
     Returns:
         `dict[str, Any]`:
-            Extra keyword arguments for ``create_subprocess_shell``.
-            Empty on POSIX; on Windows it sets ``creationflags`` to
-            suppress a console window.
+            On POSIX start a session so the command and its children can
+            be stopped together. On Windows suppress the console window.
     """
     if os.name != "nt":
-        return {}
+        return {"start_new_session": True}
 
     import subprocess
 
@@ -931,6 +932,41 @@ def _subprocess_creation_kwargs() -> dict[str, Any]:
             0x08000000,
         ),
     }
+
+
+async def _kill_shell_command(process: asyncio.subprocess.Process) -> None:
+    """Stop a local command and its children, then drain its output pipes."""
+    if os.name == "nt":
+        # Windows needs a live root to terminate the tree. Descendants of
+        # an already-exited root may still hold the output pipes open.
+        if process.returncode is not None:
+            return
+        taskkill = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32",
+            "taskkill.exe",
+        )
+        with suppress(OSError):
+            killer = await asyncio.create_subprocess_exec(
+                taskkill,
+                "/F",
+                "/T",
+                "/PID",
+                str(process.pid),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                **_subprocess_creation_kwargs(),
+            )
+            await killer.wait()
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+    else:
+        # Descendants can still hold the pipes after the group leader exits.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    await process.communicate()
 
 
 class LocalBackend(BackendBase):
@@ -1055,9 +1091,11 @@ class LocalBackend(BackendBase):
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
+            await asyncio.shield(_kill_shell_command(process))
             return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
+        except asyncio.CancelledError:
+            await asyncio.shield(_kill_shell_command(process))
+            raise
 
         return ExecResult(
             exit_code=process.returncode or 0,

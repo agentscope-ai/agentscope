@@ -14,10 +14,13 @@ module runs on Windows too.  Only the handful of cases that genuinely
 rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
+import asyncio
 import os
+import socket
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -175,6 +178,37 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.exit_code, -1)
         self.assertEqual(result.stderr, b"timed out")
+
+    async def test_cancelling_command_stops_its_child(self) -> None:
+        """A child holding the output pipes must exit on cancellation."""
+        loop = asyncio.get_running_loop()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.setblocking(False)
+            port = listener.getsockname()[1]
+            # The child connects when ready and exits if the test disconnects.
+            command = [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; subprocess.run(sys.argv[1:])",
+                sys.executable,
+                "-c",
+                "import socket, sys; addr = ('127.0.0.1', int(sys.argv[1])); "
+                "s = socket.create_connection(addr, 30); s.recv(1)",
+                str(port),
+            ]
+            task = asyncio.create_task(self.backend.exec_shell(command))
+            conn, _ = await asyncio.wait_for(loop.sock_accept(listener), 10)
+            with conn:
+                conn.setblocking(False)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                # Windows can reset a socket when its owner is killed.
+                with suppress(ConnectionResetError):
+                    eof = await asyncio.wait_for(loop.sock_recv(conn, 1), 2)
+                    self.assertEqual(eof, b"")
 
     async def test_unsupported_event_loop_raises_runtime_error(self) -> None:
         """Test NotImplementedError from subprocess creation is wrapped."""
