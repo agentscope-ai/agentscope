@@ -854,10 +854,10 @@ class MCPProgressTest(unittest.IsolatedAsyncioTestCase):
                     )
                 expected = {
                     "content": [
-                        {"type": "text", "text": "before"},
                         {
                             "type": "text",
-                            "text": f"<unconvertible MCP resource URI: {uri}>",
+                            "text": "before\n"
+                            f"<unconvertible MCP resource URI: {uri}>",
                         },
                         {
                             "type": "data",
