@@ -73,6 +73,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import AsyncIterator, Literal, Self
 
+import anyio
 from pydantic import AnyUrl
 
 from .._logging import logger
@@ -662,10 +663,6 @@ class WorkspaceBase:
         state) never leak across agents or sessions. Instances dropped
         by :meth:`_enforce_mcp_capacity` are rebuilt here.
 
-        Subclasses that route through a gateway
-        (:class:`SandboxedWorkspaceBase`) override this to hand back
-        gateway-wired proxies instead of local clients.
-
         Args:
             agent_id (`str | None`, optional):
                 The owning agent. ``None`` means the legacy ``""``.
@@ -677,33 +674,85 @@ class WorkspaceBase:
         agent_id, session_id = agent_id or "", session_id or ""
         async with self._mcp_lock:
             self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
-            live = self._mcp_instances.setdefault((agent_id, session_id), {})
-            specs = self._declared_specs(agent_id, session_id)
-            for spec in specs:
-                if spec.name in live:
-                    continue
-                await self._enforce_mcp_capacity(agent_id, session_id, spec)
-                try:
-                    # Copy rather than share, so two sessions running
-                    # the same MCP hold independent state.
-                    client = MCPClient.model_validate(
-                        spec.model_dump(mode="json"),
-                    )
-                    if client.is_stateful:
-                        await client.connect()
-                    live[spec.name] = client
-                except Exception as e:
-                    logger.warning(
-                        "Failed to start MCP %r for agent=%r session=%r: "
-                        "%s, skipping.",
-                        spec.name,
+            clients = []
+            for spec in self._declared_specs(agent_id, session_id):
+                client = await self._get_or_connect_mcp(
+                    spec,
+                    agent_id,
+                    session_id,
+                )
+                if client is not None:
+                    clients.append(client)
+            return clients
+
+    async def get_mcp_client(
+        self,
+        name: str,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> MCPClient | None:
+        """Resolve one live client without starting other session MCPs.
+
+        An undeclared name returns None. A failed connection raises
+        RuntimeError and can be retried on the next lookup.
+        """
+        agent_id, session_id = agent_id or "", session_id or ""
+        async with self._mcp_lock:
+            self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
+            for spec in self._declared_specs(agent_id, session_id):
+                if spec.name == name:
+                    client = await self._get_or_connect_mcp(
+                        spec,
                         agent_id,
                         session_id,
-                        e,
                     )
-            # Declaration order: an MCP rebuilt after eviction must
-            # not jump to the end.
-            return [live[s.name] for s in specs if s.name in live]
+                    if client is None:
+                        raise RuntimeError(
+                            f"MCP {name!r} is currently unavailable.",
+                        )
+                    return client
+        return None
+
+    async def _get_or_connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient | None:
+        """Reuse or initialize a declared client while holding the MCP lock."""
+        live = self._mcp_instances.setdefault((agent_id, session_id), {})
+        if spec.name not in live:
+            await self._enforce_mcp_capacity(agent_id, session_id, spec)
+            try:
+                live[spec.name] = await self._connect_mcp(
+                    spec,
+                    agent_id,
+                    session_id,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to start MCP %r for agent=%r session=%r: %s",
+                    spec.name,
+                    agent_id,
+                    session_id,
+                    e,
+                )
+                return None
+        return live[spec.name]
+
+    async def _connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient:
+        """Create an independent client for the requesting session."""
+        del agent_id, session_id  # Only gateway-backed clients need the IDs.
+        client = MCPClient.model_validate(spec.model_dump(mode="json"))
+        if client.is_stateful:
+            await client.connect()
+        return client
 
     async def get_mcp_spec(
         self,
@@ -800,10 +849,23 @@ class WorkspaceBase:
 
             candidate_mapping = dict(self._mcp_specs)
             candidate_mapping[key] = candidate_session
-            await self._persist_mcp_specs(
-                candidate_mapping,
-                raise_on_error=True,
+            write = asyncio.create_task(
+                self._persist_mcp_specs(
+                    candidate_mapping,
+                    raise_on_error=True,
+                ),
             )
+            # The backend may already have replaced .mcp when cancelled.
+            # Hold the lock until the write and live state agree.
+            cancellation = None
+            with anyio.CancelScope() as scope:
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                        scope.shield = True
+            write.result()
 
             self._mcp_specs = candidate_mapping
             if live is not None:
@@ -818,6 +880,8 @@ class WorkspaceBase:
                 tool_name,
                 enabled,
             )
+            if cancellation is not None:
+                raise cancellation
 
     # ── for User: dynamic MCP management ───────────────────────────
 

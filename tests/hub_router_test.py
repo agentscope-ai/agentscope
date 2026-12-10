@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-public-methods
 """Hub router test case — browse and install, without any network."""
+import asyncio
 import io
 import json
 import tempfile
@@ -16,6 +17,7 @@ import mcp.types as mcp_types
 from fastapi.testclient import TestClient
 
 from agentscope.app import create_app
+from agentscope.app._router import _workspace as workspace_router
 from agentscope.app.hub import (
     MCPCard,
     MCPHubBase,
@@ -1138,6 +1140,71 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 503,
             ),
         )
+
+    def test_cold_toggle_only_connects_target(self) -> None:
+        """A cold session connects only the target and bounds its handshake."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        clients = [
+            MCPClient(
+                name=name,
+                is_stateful=True,
+                mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+            )
+            for name in ("slow", "healthy")
+        ]
+        connections = []
+
+        async def connect(client: MCPClient) -> None:
+            connections.append(client.name)
+            if client.name == "slow":
+                await asyncio.sleep(1)
+                raise AssertionError("Slow handshake outlived the deadline")
+
+        discovery = AsyncMock(
+            return_value=[mcp_types.Tool(name="read", inputSchema={})],
+        )
+        with (
+            patch.object(workspace, "default_mcps", clients),
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "list_all_raw_tools", discovery),
+            patch.object(
+                workspace_router,
+                "_MCP_DISCOVERY_TIMEOUT_SECONDS",
+                0.05,
+            ),
+        ):
+
+            def toggle(name: str) -> Any:
+                return self._client.patch(
+                    f"/workspace/mcp/{name}/tools",
+                    params=self._scope,
+                    json={"tool_name": "read", "enabled": False},
+                    headers=HEADERS,
+                )
+
+            healthy = toggle("healthy")
+            self.assertEqual(
+                (healthy.status_code, healthy.content, connections),
+                (204, b"", ["healthy"]),
+            )
+            slow = toggle("slow")
+            self.assertEqual(
+                (slow.status_code, slow.json(), connections),
+                (
+                    503,
+                    {
+                        "detail": "Tool discovery for MCP 'slow' timed out "
+                        "after 0.05 seconds.",
+                    },
+                    ["healthy", "slow"],
+                ),
+            )
+            discovery.assert_awaited_once_with()
 
     def test_toggle_rejects_replacement_during_discovery(self) -> None:
         """A patch validated on an old client cannot affect its successor."""

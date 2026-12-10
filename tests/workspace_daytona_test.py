@@ -1223,6 +1223,39 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
             ["default"],
         )
 
+    async def test_named_lookup_registers_only_the_target_proxy(self) -> None:
+        """A cold lookup registers one proxy and reuses it on later lists."""
+        specs = [
+            MCPClient(
+                name=name,
+                mcp_config=StdioMCPConfig(command="python", args=["app.py"]),
+                is_stateful=True,
+            )
+            for name in ("first", "target")
+        ]
+        workspace = DaytonaWorkspace(default_mcps=specs)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        gateway = _FakeGateway.instances[-1]
+        scope = {"agent_id": "agent", "session_id": "session"}
+        with patch.object(
+            gateway,
+            "make_client",
+            wraps=gateway.make_client,
+        ) as factory:
+            target = await workspace.get_mcp_client("target", **scope)
+            factory.assert_called_once_with(
+                specs[1].model_dump(mode="json"),
+                **scope,
+            )
+            self.assertTrue(target.is_connected)
+            clients = await workspace.list_mcps(**scope)
+            self.assertEqual(
+                [client.name for client in clients],
+                ["first", "target"],
+            )
+            self.assertIs(clients[1], target)
+
     async def test_invalid_mcp_file_falls_back_to_default_mcps(self) -> None:
         """Invalid persisted MCP JSON falls back to configured defaults."""
         candidate = _FakeSandbox("sandbox-invalid-mcp")

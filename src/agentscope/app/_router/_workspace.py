@@ -176,33 +176,14 @@ async def set_mcp_tool_enabled(
         agent_id,
         session_id,
     )
-    declared = await workspace.get_mcp_spec(
-        mcp_name,
-        agent_id=agent_id,
-        session_id=session_id,
-    )
-    if declared is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"MCP {mcp_name!r} is not configured in this session.",
-        )
-
-    clients = await workspace.list_mcps(
-        agent_id=agent_id,
-        session_id=session_id,
-    )
-    client = next((item for item in clients if item.name == mcp_name), None)
-    if client is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"MCP {mcp_name!r} is currently unavailable.",
-        )
-
     try:
-        tools = await asyncio.wait_for(
-            client.list_all_raw_tools(),
-            timeout=_MCP_DISCOVERY_TIMEOUT_SECONDS,
-        )
+        async with asyncio.timeout(_MCP_DISCOVERY_TIMEOUT_SECONDS):
+            client = await workspace.get_mcp_client(
+                mcp_name,
+                agent_id=agent_id,
+                session_id=session_id,
+            )
+            tools = await client.list_all_raw_tools() if client else []
     except TimeoutError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -217,6 +198,11 @@ async def set_mcp_tool_enabled(
             detail=_describe_exception(e),
         ) from e
 
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MCP {mcp_name!r} is not configured in this session.",
+        )
     if not any(tool.name == body.tool_name for tool in tools):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

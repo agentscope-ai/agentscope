@@ -2044,6 +2044,51 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_cancel_after_replace_commits_tool_state(self) -> None:
+        """A cancelled writer finishes its commit before releasing the lock."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        (live,) = await ws.list_mcps(**scope)
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        replaced = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+
+        async def write_then_clean(path: str, data: bytes) -> None:
+            await write(path, data)
+            replaced.set()
+            await finish_cleanup.wait()
+
+        with patch.object(backend, "write_file_atomic", write_then_clean):
+            update = asyncio.create_task(
+                ws.set_mcp_tool_enabled("seed", "read", False, **scope),
+            )
+            try:
+                await asyncio.wait_for(replaced.wait(), timeout=5)
+                update.cancel()
+                await asyncio.sleep(0)
+                update.cancel()
+                reader = asyncio.create_task(ws.get_mcp_spec("seed", **scope))
+                await asyncio.sleep(0)
+                self.assertFalse(reader.done())
+            finally:
+                finish_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await update
+
+        declared = await reader
+        (disk,) = self._read_mcp_file()["mcps"]["agent"]["session"]
+        expected = self._make_mcp("seed").model_dump(mode="json")
+        expected["disable_tools"] = ["read"]
+        self.assertEqual(
+            (
+                live.model_dump(mode="json"),
+                declared.model_dump(mode="json"),
+                disk,
+            ),
+            (expected, expected, expected),
+        )
+
     async def test_tool_state_persistence_failure_does_not_commit(
         self,
     ) -> None:
