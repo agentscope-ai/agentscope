@@ -331,9 +331,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             """Wait for the offloaded tool to finish, then push its
             result to the session inbox + enqueue a wakeup.
 
-            On cancellation (e.g. ``ToolStop``) or unhandled exception
-            no result is delivered — the agent is left without a
-            completion notification in those edge cases.
+            On cancellation (e.g. ``ToolStop``) no result is delivered —
+            the agent is left without a completion notification in that
+            edge case. A tool that raised is reported as a failure, so
+            the agent does not mistake it for a successful run.
             """
             try:
                 response: ToolResponse | None = await drain_task
@@ -357,7 +358,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
 
             outcome = "completed"
             if response is not None:
-                if response.state == ToolResultState.ERROR:
+                if response.state in (
+                    ToolResultState.ERROR,
+                    ToolResultState.DENIED,
+                ):
                     outcome = "failed"
                 elif response.state == ToolResultState.INTERRUPTED:
                     outcome = "been cancelled"
