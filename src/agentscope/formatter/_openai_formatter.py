@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 """The OpenAI formatter for agentscope."""
-import base64
+import asyncio
 import re
 from abc import ABC
 from typing import Any
 
-import requests
 from pydantic import Field
 
-from ._formatter_base import FormatterBase, file_url_to_path
+from ._formatter_base import (
+    FormatterBase,
+    _download_as_base64,
+    _read_local_file_as_base64,
+    file_url_to_path,
+)
 from .._logging import logger
 from ..message import (
     Msg,
@@ -61,7 +65,7 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
     """Base class for OpenAI formatters, providing shared data block
     formatting logic."""
 
-    def _format_openai_data_block(
+    async def _format_openai_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
@@ -99,13 +103,19 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
         main_type = block.source.media_type.split("/")[0]
 
         if main_type == "image":
-            return self._format_image_source(block.source, block.model_extra)
+            return await self._format_image_source(
+                block.source,
+                block.model_extra,
+            )
 
         if main_type == "audio":
-            return self._format_audio_source(block.source, block.model_extra)
+            return await self._format_audio_source(
+                block.source,
+                block.model_extra,
+            )
 
         if block.source.media_type == "application/pdf":
-            return self._format_file_source(block.source, block.name)
+            return await self._format_file_source(block.source, block.name)
 
         logger.warning(
             "Unsupported main media type %s for OpenAI API. "
@@ -114,7 +124,7 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
         )
         return None
 
-    def _format_image_source(
+    async def _format_image_source(
         self,
         source: URLSource | Base64Source,
         extra: dict[str, Any] | None = None,
@@ -148,9 +158,10 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
             url_str = str(source.url)
             if url_str.startswith("file://"):
                 # Local file — read and encode as base64 data URI
-                local_path = file_url_to_path(url_str)
-                with open(local_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
+                encoded = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url_str),
+                )
                 url = f"data:{source.media_type};base64,{encoded}"
             else:
                 # Remote URL — pass through as-is
@@ -168,7 +179,7 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
         }
 
     @staticmethod
-    def _format_audio_source(
+    async def _format_audio_source(
         source: URLSource | Base64Source,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
@@ -216,14 +227,13 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
             url_str = str(source.url)
             if url_str.startswith("file://"):
                 # Local file
-                local_path = file_url_to_path(url_str)
-                with open(local_path, "rb") as f:
-                    data = base64.b64encode(f.read()).decode("utf-8")
+                data = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url_str),
+                )
             else:
                 # Remote URL — download and encode
-                response = requests.get(url_str, timeout=30)
-                response.raise_for_status()
-                data = base64.b64encode(response.content).decode("utf-8")
+                data = await asyncio.to_thread(_download_as_base64, url_str)
 
             input_audio_payload = {
                 "data": data,
@@ -239,7 +249,7 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
         raise TypeError(f"Unsupported audio source type: {type(source)}.")
 
     @staticmethod
-    def _format_file_source(
+    async def _format_file_source(
         source: URLSource | Base64Source,
         name: str | None,
     ) -> dict[str, Any]:
@@ -265,15 +275,12 @@ class _OpenAIFormatterBase(FormatterBase, ABC):
         elif isinstance(source, URLSource):
             url_str = str(source.url)
             if url_str.startswith("file://"):
-                with open(
+                data = await asyncio.to_thread(
+                    _read_local_file_as_base64,
                     file_url_to_path(url_str),
-                    "rb",
-                ) as f:
-                    data = base64.b64encode(f.read()).decode("utf-8")
+                )
             else:
-                response = requests.get(url_str, timeout=30)
-                response.raise_for_status()
-                data = base64.b64encode(response.content).decode("utf-8")
+                data = await asyncio.to_thread(_download_as_base64, url_str)
         else:
             raise ValueError(f"Unsupported file source type: {type(source)}")
 
@@ -324,25 +331,26 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        pending_media: list[dict] = []
+
+        def append_non_tool_message(message: dict) -> None:
+            """Flush tool media before the next visible non-tool message."""
+            messages.extend(pending_media)
+            pending_media.clear()
+            messages.append(message)
+
         i = 0
         while i < len(msgs):
             msg = msgs[i]
             content_blocks = []
             tool_calls = []
 
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
-
             for block in msg.get_content_blocks():
-                if pending_media and not isinstance(block, ToolResultBlock):
-                    messages.extend(pending_media)
-                    pending_media = []
-
                 if isinstance(block, TextBlock):
                     content_blocks.append({"type": "text", "text": block.text})
 
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_openai_data_block(
+                    formatted = await self._format_openai_data_block(
                         block,
                     )
                     if formatted is not None:
@@ -357,12 +365,12 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         }
                         if tool_calls:
                             msg_openai["tool_calls"] = tool_calls
-                        messages.append(msg_openai)
+                        append_non_tool_message(msg_openai)
                         content_blocks = []
                         tool_calls = []
 
                     if isinstance(block.hint, str):
-                        messages.append(
+                        append_non_tool_message(
                             {
                                 "role": "user",
                                 "content": [
@@ -378,13 +386,15 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                                     {"type": "text", "text": sub.text},
                                 )
                             elif isinstance(sub, DataBlock):
-                                formatted_sub = self._format_openai_data_block(
-                                    sub,
+                                formatted_sub = (
+                                    await self._format_openai_data_block(
+                                        sub,
+                                    )
                                 )
                                 if formatted_sub is not None:
                                     hint_parts.append(formatted_sub)
                         if hint_parts:
-                            messages.append(
+                            append_non_tool_message(
                                 {"role": "user", "content": hint_parts},
                             )
 
@@ -409,7 +419,7 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         }
                         if tool_calls:
                             msg_openai_flush["tool_calls"] = tool_calls
-                        messages.append(msg_openai_flush)
+                        append_non_tool_message(msg_openai_flush)
                         content_blocks = []
                         tool_calls = []
 
@@ -435,8 +445,10 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                                     {"type": "text", "text": item.text},
                                 )
                             elif isinstance(item, DataBlock):
-                                fmt_item = self._format_openai_data_block(
-                                    item,
+                                fmt_item = (
+                                    await self._format_openai_data_block(
+                                        item,
+                                    )
                                 )
                                 if fmt_item is not None:
                                     promo_content.append(fmt_item)
@@ -450,8 +462,6 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                             )
 
                 elif isinstance(block, ThinkingBlock):
-                    # OpenAI API does not accept reasoning/thinking content
-                    # in conversation history — skip thinking blocks silently.
                     pass
 
                 else:
@@ -459,8 +469,6 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         "Unsupported block type %s in the message, skipped.",
                         type(block),
                     )
-
-            messages.extend(pending_media)
 
             msg_openai = {
                 "role": msg.role,
@@ -473,10 +481,12 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
 
             # When both content and tool_calls are None, skipped
             if msg_openai["content"] or msg_openai.get("tool_calls"):
-                messages.append(msg_openai)
+                append_non_tool_message(msg_openai)
 
             # Move to next message
             i += 1
+
+        messages.extend(pending_media)
 
         return messages
 
@@ -527,12 +537,11 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
             start_index = 1
 
         is_first_agent_message = True
+        tool_msgs: list[Msg] = []
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
                 case "tool_sequence":
-                    formatted_msgs.extend(
-                        await self._format_tool_sequence(group),
-                    )
+                    tool_msgs.extend(group)
                 case "agent_message":
                     (
                         formatted_group,
@@ -543,10 +552,17 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
                         self._format_agent_message,
                         prompt_requires_text=True,
                     )
+                    if formatted_group and tool_msgs:
+                        formatted_msgs.extend(
+                            await self._format_tool_sequence(tool_msgs),
+                        )
+                        tool_msgs.clear()
                     formatted_msgs.extend(formatted_group)
                     if has_history:
                         is_first_agent_message = False
 
+        if tool_msgs:
+            formatted_msgs.extend(await self._format_tool_sequence(tool_msgs))
         return formatted_msgs
 
     async def _format_tool_sequence(
@@ -599,7 +615,7 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
                     accumulated_text.append(f"{msg.name}: {block.text}")
 
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_openai_data_block(
+                    formatted = await self._format_openai_data_block(
                         block,
                     )
                     if formatted is not None:

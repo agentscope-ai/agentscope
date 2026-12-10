@@ -7,6 +7,7 @@ Gemini uses google.genai client with async iterator streaming.
 """
 import base64
 import copy
+from itertools import product
 import json
 import os
 from types import SimpleNamespace
@@ -33,11 +34,15 @@ from agentscope.message import (
     ThinkingBlock,
 )
 from agentscope.message._base import Usage
-from agentscope.model import GeminiChatModel
+from agentscope.model import ChatResponse, GeminiChatModel
+from agentscope.model._continuation import _CONTINUE_PROMPT
 from agentscope.model._gemini._model import _sanitize_schema_for_gemini
 from agentscope._utils._common import _flatten_json_schema
 from agentscope.credential import GeminiCredential
-from agentscope.tool import FunctionTool, ToolChoice
+from agentscope.agent import Agent
+from agentscope.exception import ContentBlockedError
+from agentscope.permission import PermissionBehavior, PermissionDecision
+from agentscope.tool import FunctionTool, ToolChoice, Toolkit
 
 A = AnyString()
 
@@ -85,6 +90,8 @@ def _mock_completion(
     resp = MagicMock()
     resp.response_id = response_id
     resp.candidates = [MagicMock()]
+    resp.candidates[0].index = 0
+    resp.candidates[0].finish_reason = "STOP"
     resp.candidates[0].content = MagicMock()
     resp.candidates[0].content.parts = parts
     resp.usage_metadata = SimpleNamespace(
@@ -101,11 +108,14 @@ def _mock_completion(
 def _make_stream_chunk(
     parts: list,
     response_id: str = "resp-gem-1",
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
     chunk.response_id = response_id
     chunk.candidates = [MagicMock()]
+    chunk.candidates[0].index = 0
+    chunk.candidates[0].finish_reason = finish_reason
     chunk.candidates[0].content = MagicMock()
     chunk.candidates[0].content.parts = parts
     chunk.usage_metadata = SimpleNamespace(
@@ -227,7 +237,11 @@ class TestGemini4Argon(IsolatedAsyncioTestCase):
                         **parameters,
                     )
                     api = AsyncMock(return_value=_mock_completion([]))
-                    stream_api = AsyncMock(return_value=_MockAsyncStream([]))
+                    stream_api = AsyncMock(
+                        return_value=_MockAsyncStream(
+                            [_make_stream_chunk([], finish_reason="STOP")],
+                        ),
+                    )
                     self.model.client.aio.models.generate_content = api
                     self.model.client.aio.models.generate_content_stream = (
                         stream_api
@@ -437,6 +451,7 @@ class TestGemini4Argon(IsolatedAsyncioTestCase):
                 "context_size": 1_048_576,
                 "output_size": 65_536,
                 "parameters": [
+                    "max_continuations",
                     "max_tokens",
                     "thinking_enable",
                     "thinking_level",
@@ -464,6 +479,7 @@ class TestGemini4Argon(IsolatedAsyncioTestCase):
                     "gemini-4-argon",
                     "gemini-4-carbon",
                     "gemini-4-hydrogen",
+                    "gemini-4-neon",
                 )
             },
         )
@@ -522,7 +538,10 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                             return httpx2.Response(
                                 200,
                                 headers={"content-type": "text/event-stream"},
-                                text='data: {"candidates": []}\n\n',
+                                text=(
+                                    'data: {"candidates":'
+                                    '[{"finishReason":"STOP"}]}\n\n'
+                                ),
                             )
                         return httpx2.Response(200, json={"candidates": []})
 
@@ -537,7 +556,7 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                         timeout=12345,
                     )
                     before = request_options.model_dump(exclude_none=True)
-                    with patch.dict(os.environ, env, clear=True):
+                    with patch.object(os, "environ", env.copy()):
                         model = GeminiChatModel(
                             credential=GeminiCredential(api_key="test"),
                             model="gemini-4-hydrogen"
@@ -583,6 +602,340 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                     self.assertEqual(
                         client_options["api_version"],
                         client_version,
+                    )
+
+
+class TestGeminiContinuation(IsolatedAsyncioTestCase):
+    """Check continuation against the requests sent by the Google SDK."""
+
+    async def test_sdk_resumes_are_independent_of_text_budget(self) -> None:
+        """Count AgentScope turns independently of SDK cursor resumes."""
+        requests = []
+        for stream, limit, mixed in product(
+            (False, True),
+            (0, 1),
+            (False, True),
+        ):
+            with self.subTest(stream=stream, limit=limit, mixed=mixed):
+                requests.clear()
+
+                def handle(
+                    request: httpx2.Request,
+                    stream: bool = stream,
+                    mixed: bool = mixed,
+                ) -> httpx2.Response:
+                    i = len(requests)
+                    requests.append(json.loads(request.content))
+                    candidate = {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "ABC"[i]}],
+                        },
+                        "finishReason": "CONTINUATION" if i < 2 else "STOP",
+                    }
+                    if mixed and i == 0:
+                        candidate["finishReason"] = "MAX_TOKENS"
+                    elif i < 2:
+                        candidate["continuationToken"] = ("YQ==", "Yg==")[i]
+                    data = {"candidates": [candidate]}
+                    if stream:
+                        return httpx2.Response(
+                            200,
+                            headers={"content-type": "text/event-stream"},
+                            text=f"data: {json.dumps(data)}\n\n",
+                        )
+                    return httpx2.Response(200, json=data)
+
+                model = GeminiChatModel(
+                    credential=GeminiCredential(api_key="test"),
+                    model="gemini-4-argon",
+                    stream=stream,
+                    max_continuations=limit,
+                    client_kwargs={
+                        "http_options": HttpOptions(
+                            async_client_args={
+                                "transport": httpx2.MockTransport(handle),
+                            },
+                        ),
+                    },
+                )
+                try:
+                    result = await model([UserMsg("user", "Go.")])
+                    if not isinstance(result, ChatResponse):
+                        result = [chunk async for chunk in result][-1]
+                    expected = [requests[0]]
+                    if limit and mixed:
+                        self.assertNotIn("continuationToken", requests[1])
+                        self.assertEqual(
+                            requests[1]["contents"][-1]["parts"][0]["text"],
+                            _CONTINUE_PROMPT,
+                        )
+                        expected.append(requests[1])
+                    elif not mixed:
+                        expected.append(
+                            {**requests[0], "continuationToken": "YQ=="},
+                        )
+                    completed = not mixed or limit > 0
+                    if completed:
+                        expected.append(
+                            {**expected[1], "continuationToken": "Yg=="},
+                        )
+                    self.assertNotIn("continuationToken", requests[0])
+                    self.assertEqual(requests, expected)
+                    self.assertEqual(
+                        (
+                            result.finished_reason,
+                            "".join(b.text for b in result.content),
+                        ),
+                        ("completed", "ABC") if completed else ("length", "A"),
+                    )
+                finally:
+                    await model.client.aio.aclose()
+                    model.client.close()
+
+    async def test_sdk_continuation_tokens(self) -> None:
+        """Keep cursor precedence and honor the SDK resume setting."""
+        candidate = {
+            "content": {"role": "model", "parts": [{"text": "prefix"}]},
+            "finishReason": "CONTINUATION",
+            "continuationToken": "YWJj",
+        }
+        final = {
+            "content": {"role": "model", "parts": [{"text": "end"}]},
+            "finishReason": "STOP",
+        }
+        body = {"continuationToken": "b2xk", "labels": {"test": "cursor"}}
+        override = {"extra_body": body}
+        cases = (
+            ({}, None, False),
+            ({"continuation_token": b"old"}, None, False),
+            ({"continuationToken": b"old"}, None, False),
+            ({"http_options": override}, None, False),
+            ({"continuation_token": b"old"}, None, True),
+            ({"http_options": override}, None, None),
+            ({}, {"continuationToken": "b2xk"}, None),
+            (
+                {"httpOptions": override, "continuation_token": b"ignored"},
+                {"continuationToken": "eA=="},
+                True,
+            ),
+        )
+        requests = []
+        for stream, (options, default, auto) in product((False, True), cases):
+            with self.subTest(stream=stream, options=options, auto=auto):
+                original = copy.deepcopy((options, default))
+                initial: list[str | None] = ["b2xk" if options else None]
+                enabled = auto is not False
+                config = (
+                    {} if auto is None else {"automatic_continuation": auto}
+                )
+                requests.clear()
+
+                def handle(
+                    request: httpx2.Request,
+                    stream: bool = stream,
+                ) -> httpx2.Response:
+                    requests.append(json.loads(request.content))
+                    item = candidate if len(requests) == 1 else final
+                    data = {"candidates": [item]}
+                    if stream:
+                        return httpx2.Response(
+                            200,
+                            headers={"content-type": "text/event-stream"},
+                            text=f"data: {json.dumps(data)}\n\n",
+                        )
+                    return httpx2.Response(200, json=data)
+
+                model = GeminiChatModel(
+                    credential=GeminiCredential(api_key="test"),
+                    model="gemini-4-argon",
+                    stream=stream,
+                    max_continuations=int(bool(options or default)),
+                    client_kwargs={
+                        "http_options": HttpOptions(
+                            extra_body=default,
+                            async_client_args={
+                                "transport": httpx2.MockTransport(handle),
+                            },
+                        ),
+                    },
+                )
+                try:
+                    result = await model(
+                        [UserMsg("user", "Go.")],
+                        **config,
+                        **options,
+                    )
+                    if not isinstance(result, ChatResponse):
+                        chunks = [chunk async for chunk in result]
+                        result = chunks.pop()
+                        self.assertEqual(
+                            [b.text for c in chunks for b in c.content],
+                            ["prefix", "end"] if enabled else ["prefix"],
+                        )
+                    self.assertEqual(
+                        (
+                            [r.get("continuationToken") for r in requests],
+                            result.finished_reason,
+                            "".join(b.text for b in result.content),
+                        ),
+                        (["b2xk", "YWJj"], "completed", "prefixend")
+                        if enabled
+                        else (
+                            initial,
+                            "length",
+                            "prefix",
+                        ),
+                    )
+                    self.assertEqual((options, default), original)
+                    if "http_options" in options or "httpOptions" in options:
+                        self.assertEqual(
+                            [r["labels"] for r in requests],
+                            [body["labels"]] * len(requests),
+                        )
+                    if enabled:
+                        self.assertEqual(
+                            requests[0]["contents"],
+                            requests[1]["contents"],
+                        )
+                finally:
+                    await model.client.aio.aclose()
+                    model.client.close()
+
+    @staticmethod
+    async def _send(
+        stream: bool,
+        default: dict | None,
+        options: HttpOptions | dict,
+        config: dict,
+    ) -> tuple[list, ChatResponse]:
+        """Return the captured request bodies and the final response."""
+        requests = []
+
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            body = json.loads(request.content)
+            requests.append(
+                (body["contents"], body.get("generationConfig", {})),
+            )
+            first_call = len(requests) == 1
+            candidate = {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": "AB" if first_call else "CD"}],
+                },
+                "finishReason": "MAX_TOKENS" if first_call else "STOP",
+            }
+            payload = {"candidates": [candidate]}
+            if stream:
+                return httpx2.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text=f"data: {json.dumps(payload)}\n\n",
+                )
+            return httpx2.Response(200, json=payload)
+
+        model = GeminiChatModel(
+            credential=GeminiCredential(api_key="test"),
+            model="gemini-2.5-flash",
+            stream=stream,
+            max_continuations=1,
+            client_kwargs={
+                "http_options": HttpOptions(
+                    async_client_args={
+                        "transport": httpx2.MockTransport(handle),
+                    },
+                    extra_body=default,
+                ),
+            },
+        )
+        try:
+            key = "httpOptions" if stream else "http_options"
+            result = await model(
+                [UserMsg("user", "Go.")],
+                **{key: options, **config},
+            )
+            if not isinstance(result, ChatResponse):
+                result = [chunk async for chunk in result][-1]
+        finally:
+            await model.client.aio.aclose()
+            model.client.close()
+
+        return requests, result
+
+    async def test_http_body_overrides(self) -> None:
+        """Respect the effective history and structured format."""
+        original = [{"role": "user", "parts": [{"text": "Go."}]}]
+        override = [{"role": "user", "parts": [{"text": "Override"}]}]
+        history = {"contents": override}
+        json_config = {"responseMimeType": "application/json"}
+        schema = {"responseJsonSchema": {"type": "string"}}
+        temperature = {"temperature": 0.2}
+        plain = {"responseMimeType": "text/plain"}
+        cases: list[
+            tuple[dict | None, HttpOptions | dict, dict, list, dict, bool]
+        ] = [
+            (None, {"extraBody": history}, {}, override, {}, False),
+            (history, HttpOptions(timeout=5000), {}, override, {}, False),
+            (
+                None,
+                HttpOptions(extra_body={"generationConfig": json_config}),
+                {},
+                original,
+                json_config,
+                False,
+            ),
+            ({"generationConfig": schema}, {}, {}, original, schema, False),
+            (history, {"extra_body": {}}, {}, original, {}, True),
+            (
+                history,
+                {"extraBody": {"generationConfig": temperature}},
+                {},
+                original,
+                temperature,
+                True,
+            ),
+            (
+                history,
+                {"extra_body": {"generationConfig": plain}},
+                {"response_mime_type": "application/json"},
+                original,
+                plain,
+                True,
+            ),
+        ]
+        for stream in (False, True):
+            for default, options, config, first, generation, resume in cases:
+                with self.subTest(stream=stream, default=default, opt=options):
+                    requests, result = await self._send(
+                        stream,
+                        default,
+                        options,
+                        config,
+                    )
+                    expected = [(first, generation)]
+                    if resume:
+                        follow_up = [
+                            *original,
+                            {"role": "model", "parts": [{"text": "AB"}]},
+                            {
+                                "role": "user",
+                                "parts": [{"text": _CONTINUE_PROMPT}],
+                            },
+                        ]
+                        expected.append((follow_up, generation))
+                    self.assertEqual(
+                        (requests, result.content, result.finished_reason),
+                        (
+                            expected,
+                            [
+                                TextBlock.model_construct(
+                                    id=A,
+                                    created_at=A,
+                                    text="ABCD" if resume else "AB",
+                                ),
+                            ],
+                            "completed" if resume else "length",
+                        ),
                     )
 
 
@@ -646,7 +999,7 @@ class TestGemini4Hydrogen(TestGemini4Argon):
 
     async def test_qualified_model_with_sdk_thinking_config(self) -> None:
         """Accept xhigh for qualified IDs and normalize SDK aliases."""
-        self.model.model = "models/gemini-4-hydrogen"
+        self.model.model = f"models/{self.model_name}"
         api = AsyncMock(return_value=_mock_completion([]))
         self.model.client.aio.models.generate_content = api
         await self.model(
@@ -657,12 +1010,19 @@ class TestGemini4Hydrogen(TestGemini4Argon):
             api.await_args_list,
             [
                 call(
-                    model="models/gemini-4-hydrogen",
+                    model=f"models/{self.model_name}",
                     contents=[],
                     config={"thinking_config": {"thinking_level": "XHIGH"}},
                 ),
             ],
         )
+
+
+class TestGemini4Neon(TestGemini4Hydrogen):
+    """Verify Neon's model card and request parameters."""
+
+    model_name = "gemini-4-neon"
+    model_label = "Gemini 4 Neon"
 
 
 # ---------------------------------------------------------------------------
@@ -672,6 +1032,58 @@ class TestGemini4Hydrogen(TestGemini4Argon):
 
 class TestGeminiNonStream(IsolatedAsyncioTestCase):
     """Tests for GeminiChatModel in non-streaming mode."""
+
+    async def test_continue_text_but_preserve_truncated_json(self) -> None:
+        """Allow text continuation while excluding JSON responses."""
+        self.model.max_continuations = 1
+        for config, expected in (
+            ({}, ("AB", "completed", 2)),
+            ({"response_mime_type": "application/json"}, ("A", "length", 1)),
+        ):
+            with self.subTest(config=config):
+                first = _mock_completion([_make_part(text="A")])
+                first.candidates[0].finish_reason = "MAX_TOKENS"
+                create = AsyncMock(
+                    side_effect=[
+                        first,
+                        _mock_completion([_make_part(text="B")]),
+                    ],
+                )
+                self.mock_client.aio.models.generate_content = create
+                result = await self.model([UserMsg("user", "Go.")], **config)
+                self.assertEqual(
+                    (
+                        result.content[0].text,
+                        result.finished_reason,
+                        create.await_count,
+                    ),
+                    expected,
+                )
+                if create.await_count == 2:
+                    contents = create.await_args.kwargs["contents"]
+                    self.assertEqual(
+                        [m["role"] for m in contents],
+                        ["user", "model", "user"],
+                    )
+
+    async def test_empty_max_tokens_candidate(self) -> None:
+        """Preserve the token limit when no text was generated."""
+        response = _mock_completion([])
+        response.candidates[0].finish_reason = "MAX_TOKENS"
+        response.usage_metadata = None
+        api = self.mock_client.aio.models
+        api.generate_content = AsyncMock(return_value=response)
+        complete = await self.model([])
+        self.model.stream = True
+        api.generate_content_stream = AsyncMock(
+            return_value=_MockAsyncStream([response]),
+        )
+        stream = await self.model([])
+        reasons = [c.finished_reason async for c in stream]
+        self.assertEqual(
+            (complete.finished_reason, reasons),
+            ("length", ["length"]),
+        )
 
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
@@ -1081,7 +1493,10 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
         """Stream text yields n deltas + 1 final with full content."""
         chunks = [
             _make_stream_chunk([_make_part(text="Hello")]),
-            _make_stream_chunk([_make_part(text=" world")]),
+            _make_stream_chunk(
+                [_make_part(text=" world")],
+                finish_reason="STOP",
+            ),
         ]
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
             return_value=_MockAsyncStream(chunks),
@@ -1132,7 +1547,10 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
 
         for cache_count, expected in [(None, 0), (0, 0), (5, 5)]:
             with self.subTest(cache_count=cache_count):
-                chunk = _make_stream_chunk([_make_part(text="hello")])
+                chunk = _make_stream_chunk(
+                    [_make_part(text="hello")],
+                    finish_reason="STOP",
+                )
                 chunk.usage_metadata = GenerateContentResponseUsageMetadata(
                     prompt_token_count=10,
                     candidates_token_count=5,
@@ -1176,7 +1594,10 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
 
     async def test_stream_usage_classifies_tool_use_tokens(self) -> None:
         """Streaming usage classifies tool-use tokens as input."""
-        chunk = _make_stream_chunk([_make_part(text="hello")])
+        chunk = _make_stream_chunk(
+            [_make_part(text="hello")],
+            finish_reason="STOP",
+        )
         chunk.usage_metadata = SimpleNamespace(
             prompt_token_count=500,
             candidates_token_count=120,
@@ -1212,7 +1633,10 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
         """Stream thinking + text yields deltas then accumulated final."""
         chunks = [
             _make_stream_chunk([_make_part(text="Think", thought=True)]),
-            _make_stream_chunk([_make_part(text="Answer")]),
+            _make_stream_chunk(
+                [_make_part(text="Answer")],
+                finish_reason="STOP",
+            ),
         ]
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
             return_value=_MockAsyncStream(chunks),
@@ -1275,6 +1699,7 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
                         },
                     ),
                 ],
+                finish_reason="STOP",
             ),
         ]
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
@@ -1318,6 +1743,7 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
                         },
                     ),
                 ],
+                finish_reason="STOP",
             ),
         ]
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
@@ -1400,7 +1826,15 @@ class TestGeminiThoughtSignatures(IsolatedAsyncioTestCase):
                         if streaming:
                             generate = AsyncMock(
                                 return_value=_MockAsyncStream(
-                                    [_make_stream_chunk([p]) for p in parts],
+                                    [
+                                        _make_stream_chunk(
+                                            [part],
+                                            finish_reason="STOP"
+                                            if i == len(parts) - 1
+                                            else None,
+                                        )
+                                        for i, part in enumerate(parts)
+                                    ],
                                 ),
                             )
                             client.aio.models.generate_content_stream = (
@@ -2601,6 +3035,7 @@ class TestGeminiSchemaUtils(unittest.TestCase):
             ("default", data),
             ("const", data),
             ("enum", [{"$ref": "#/$defs/Value"}]),
+            ("example", {"nested": data, "$ref": "#/$defs/Value"}),
             ("examples", [{"nested": data}]),
         ):
             for with_ref in (False, True):
@@ -2623,6 +3058,36 @@ class TestGeminiSchemaUtils(unittest.TestCase):
                             },
                         },
                     )
+
+    def test_flatten_treats_example_as_annotation(self) -> None:
+        """An example sibling merges with the target instead of allOf."""
+        self.assertEqual(
+            _flatten_json_schema(
+                {
+                    "$defs": {
+                        "Value": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                    "properties": {
+                        "value": {
+                            "$ref": "#/$defs/Value",
+                            "example": {"$ref": "#/$defs/Value"},
+                        },
+                    },
+                },
+            ),
+            {
+                "properties": {
+                    "value": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "example": {"$ref": "#/$defs/Value"},
+                    },
+                },
+            },
+        )
 
     def test_flatten_legacy_definitions_ref(self) -> None:
         """Legacy 'definitions' keyword is resolved like '$defs'."""
@@ -2982,3 +3447,184 @@ class TestFlattenEscapedDiscriminators(unittest.TestCase):
                         ),
                         {"discriminator": discriminator},
                     )
+
+
+class TestGeminiToolTermination(IsolatedAsyncioTestCase):
+    """Only STOP confirms a tool call, even after a text continuation."""
+
+    async def test_tool_termination(self) -> None:
+        """Require a successful candidate before dispatching a tool."""
+        for stream in (True, False):
+            for reason in (
+                "CONTINUATION",
+                "MALFORMED_FUNCTION_CALL",
+                "MALFORMED_RESPONSE",
+                "OTHER",
+                "FUTURE_REASON",
+                None,
+                "MODEL_ARMOR",
+                "SAFETY",
+                "STOP",
+            ):
+                with self.subTest(stream=stream, reason=reason):
+                    await self._check(stream, reason)
+            await self._check(stream, "MODEL_ARMOR", strict=True)
+
+    async def _check(
+        self,
+        stream: bool,
+        reason: str | None,
+        strict: bool = False,
+    ) -> None:
+        inputs = []
+        requests = []
+
+        def record(value: str) -> str:
+            """Record one value."""
+            inputs.append(value)
+            return value
+
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            requests.append(request)
+            part, end = [
+                ({"text": "prefix"}, "MAX_TOKENS"),
+                (
+                    {
+                        "functionCall": {
+                            "name": "record",
+                            "args": {"value": "Par"},
+                        },
+                    },
+                    reason,
+                ),
+                ({"text": "done"}, "STOP"),
+            ][len(requests) - 1]
+            body = {"content": {"role": "model", "parts": [part]}}
+            terminal = {"finishReason": end} if end else {}
+            if not stream:
+                return httpx2.Response(
+                    200,
+                    json={"candidates": [body | terminal]},
+                )
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join(
+                    f"data: {json.dumps({'candidates': [frame]})}\n\n"
+                    for frame in (body, terminal)
+                ),
+            )
+
+        model = GeminiChatModel(
+            credential=GeminiCredential(api_key="test"),
+            model="gemini-2.5-flash",
+            stream=stream,
+            max_continuations=2,
+            raise_on_content_filter=strict,
+            client_kwargs={
+                "http_options": HttpOptions(
+                    async_client_args={
+                        "transport": httpx2.MockTransport(handle),
+                    },
+                ),
+            },
+        )
+        tool = FunctionTool(
+            record,
+            permission=PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message="Test tool",
+            ),
+        )
+        agent = Agent(
+            name="writer",
+            system_prompt="Write.",
+            model=model,
+            toolkit=Toolkit(tools=[tool]),
+        )
+        try:
+            if strict:
+                with self.assertRaises(ContentBlockedError):
+                    await agent.reply(UserMsg("user", "Go."))
+                self.assertEqual((len(requests), inputs), (2, []))
+                return
+            reply = await agent.reply(UserMsg("user", "Go."))
+            if reason == "STOP":
+                self.assertEqual((len(requests), inputs), (3, ["Par"]))
+            else:
+                filtered = reason in ("MODEL_ARMOR", "SAFETY")
+                self.assertEqual(
+                    (
+                        len(requests),
+                        inputs,
+                        reply.get_text_content(),
+                        reply.get_content_blocks("tool_call"),
+                        reply.finished_reason,
+                    ),
+                    (
+                        2,
+                        [],
+                        "prefix",
+                        [],
+                        "completed" if filtered else "length",
+                    ),
+                )
+        finally:
+            await model.client.aio.aclose()
+            model.client.close()
+
+
+class _TrackingAsyncStream(_MockAsyncStream):
+    """Async stream that records whether the SDK cleanup ran."""
+
+    def __init__(self, chunks: list) -> None:
+        super().__init__(chunks)
+        self.aclose_count = 0
+
+    async def aclose(self) -> None:
+        """Record SDK stream cleanup."""
+        self.aclose_count += 1
+
+
+class TestGeminiStreamClosesSDKStream(IsolatedAsyncioTestCase):
+    """The parser must close its delegated SDK stream itself."""
+
+    def setUp(self) -> None:
+        self.model = _make_model(stream=True)
+        self.mock_client = MagicMock()
+        self.model.client = self.mock_client
+
+    def _install_stream(self) -> _TrackingAsyncStream:
+        """Install a tracking stream over two text chunks."""
+        chunks = [
+            _make_stream_chunk([_make_part(text="Hello")]),
+            _make_stream_chunk(
+                [_make_part(text=" world")],
+                finish_reason="STOP",
+            ),
+        ]
+        stream = _TrackingAsyncStream(chunks)
+        self.mock_client.aio.models.generate_content_stream = AsyncMock(
+            return_value=stream,
+        )
+        return stream
+
+    async def test_completing_the_stream_closes_sdk_stream(self) -> None:
+        """Full consumption still closes the SDK stream."""
+        stream = self._install_stream()
+
+        gen = await self.model([])
+        _ = [r async for r in gen]
+
+        self.assertEqual(stream.aclose_count, 1)
+
+    async def test_abandoning_the_stream_closes_sdk_stream(self) -> None:
+        """A consumer that stops early must not leak the SDK stream."""
+        stream = self._install_stream()
+
+        gen = await self.model([])
+        iterator = aiter(gen)
+        await anext(iterator)
+        await gen.aclose()
+
+        self.assertEqual(stream.aclose_count, 1)

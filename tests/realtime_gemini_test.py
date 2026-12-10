@@ -1440,6 +1440,35 @@ class GeminiDisconnectTest(IsolatedAsyncioTestCase):
                     await model.close()
                     socket.close.assert_awaited_once_with()
 
+    async def test_cancel_during_setup_releases_the_socket(self) -> None:
+        """A cancelled setup does not keep the socket or the reader."""
+        model = GeminiRealtimeModel(MODEL, CRED)
+        socket = AsyncMock()
+        started = asyncio.Event()
+
+        async def keep_reading() -> None:
+            """Hold the reader open until it is cancelled."""
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch(
+            "websockets.connect",
+            new_callable=AsyncMock,
+            return_value=socket,
+        ), patch.object(model, "_read", keep_reading):
+            task = asyncio.create_task(model.connect("hi"))
+            await started.wait()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            self.assertIsNotNone(model._ws)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        socket.close.assert_awaited_once_with()
+        self.assertIsNone(model._ws)
+        self.assertIsNone(model._reader)
+
     async def test_send_on_closed_socket(self) -> None:
         """websockets' ConnectionClosed becomes the realtime-level error
         and the socket reference is dropped."""

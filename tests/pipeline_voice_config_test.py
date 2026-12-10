@@ -184,7 +184,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
         self.bus = await self.enterAsyncContext(InMemoryMessageBus())
         self.service = ChatService(
             self.storage,
-            _WorkspaceManager(),
+            _WorkspaceManager("."),
             object(),
             object(),
             self.bus,

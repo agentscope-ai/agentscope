@@ -396,11 +396,14 @@ class ExcelParser(ParserBase):
         workbook: Any = None,
     ) -> list[Section]:
         """Parse a single sheet and return its sections."""
+        import pandas as pd
+
         sheet_sections: list[Section] = []
 
         try:
             # Keep cell text as-is instead of letting pandas infer types or NAs
-            df = excel_file.parse(
+            df = pd.read_excel(
+                excel_file,
                 sheet_name=sheet_name,
                 header=None,
                 dtype=object,

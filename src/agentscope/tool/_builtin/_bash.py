@@ -185,12 +185,11 @@ easier to review tool calls and give permission.
         from ._backend import LocalBackend
 
         super().__init__(middlewares=middlewares)
-        self._bash_parser = BashCommandParser()
-
         self.dangerous_files = list(dangerous_files)
         self.dangerous_directories = list(dangerous_directories)
         self._cwd = os.fspath(cwd) if cwd is not None else None
         self._backend = backend or LocalBackend()
+        self._bash_parser = BashCommandParser(os_name=self._backend.os_name)
         if max_output_chars is not None and max_output_chars <= 0:
             raise ValueError(
                 "max_output_chars must be a positive integer or None, "
@@ -243,7 +242,8 @@ easier to review tool calls and give permission.
         This method implements Bash-specific permission checks:
 
         0. Injection risk check (bypass-immune safety ASK if command
-           contains dynamic expansion like ``$(...)`` or ``<(...)``)
+           contains dynamic expansion like ``$(...)`` or ``<(...)``,
+           or a file target contains variable expansions)
         1. Read-only command check — auto-ALLOW in **every mode**
            (including DEFAULT) for known-safe read-only commands
            (``ls``, ``pwd``, ``git status``, ``cat``, etc.). This is
@@ -289,7 +289,12 @@ easier to review tool calls and give permission.
         # statically analyzed (command substitution, process substitution,
         # control flow, etc.). Must run before read-only check so that
         # `$(rm -rf /)` inside an otherwise-safe command is caught.
-        injection_reason = self._bash_parser.check_injection_risk(command)
+        # Check dynamic expansion only in file operands and redirects.
+        injection_reason = self._bash_parser.check_injection_risk(
+            command,
+        ) or self._bash_parser.check_path_expansion_risk(
+            command,
+        )
         if injection_reason:
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
@@ -407,7 +412,11 @@ easier to review tool calls and give permission.
                 sub.strip().split()[0] for sub in subcommands if sub.strip()
             }
 
-            if base_commands and base_commands <= filesystem_commands:
+            if (
+                base_commands
+                and base_commands <= filesystem_commands
+                and not self._bash_parser.has_variable_redirect(tree.root_node)
+            ):
                 # Collect every target path: file arguments AND output
                 # redirections. ``extract_file_paths`` includes both.
                 target_paths = [
@@ -533,9 +542,10 @@ easier to review tool calls and give permission.
         # Replace \* with placeholder
         pattern = pattern.replace("\\*", ESCAPED_STAR)
 
-        # Manually escape regex special characters (except *)
+        # Manually escape regex special characters (except *); escape
+        # backslashes first so remaining lone backslashes stay literal.
         # Don't use re.escape() as it escapes spaces too
-        special_chars = r".^$+?{}[]|()"
+        special_chars = r"\.^$+?{}[]|()"
         for char in special_chars:
             pattern = pattern.replace(char, "\\" + char)
 
@@ -546,18 +556,15 @@ easier to review tool calls and give permission.
         pattern = pattern.replace(ESCAPED_STAR, r"\*")
         pattern = pattern.replace(ESCAPED_BACKSLASH, r"\\")
 
-        # Special optimization: "git *" should match both "git" and "git add"
-        # Pattern: if ends with .*, make it optional
-        if pattern.endswith(".*"):
-            base_pattern = pattern[:-2]  # Remove .*
-            # Try exact match first (handles trailing space)
-            base_pattern = base_pattern.rstrip()
-            if re.fullmatch(base_pattern, command):
-                return True
-
-        # Full regex match
+        # Full regex match (DOTALL so * spans embedded/quoted newlines)
         try:
-            return bool(re.fullmatch(pattern, command))
+            # Special optimization: "git *" should match both "git" and
+            # "git add"
+            if pattern.endswith(".*"):
+                base_pattern = pattern[:-2].rstrip()
+                if re.fullmatch(base_pattern, command, re.DOTALL):
+                    return True
+            return bool(re.fullmatch(pattern, command, re.DOTALL))
         except re.error:
             # Invalid regex, fall back to substring matching
             return rule_content.replace("*", "") in command
@@ -670,41 +677,10 @@ easier to review tool calls and give permission.
             `str | None`:
                 The dangerous path if found, None otherwise
         """
-        tokens = command.strip().split()
-        if not tokens:
-            return None
-
-        # Find rm or rmdir subcommands (handle compound commands)
-        try:
-            tree = self._bash_parser.parser.parse(bytes(command, "utf8"))
-            subcommands = self._bash_parser.split_compound_command(
-                tree.root_node,
-                command,
-            )
-        except Exception:
-            subcommands = [command]
-
-        # Check each subcommand for rm/rmdir
-        for subcmd in subcommands:
-            subcmd_tokens = subcmd.strip().split()
-            if not subcmd_tokens:
-                continue
-            base = subcmd_tokens[0]
-            if base not in ("rm", "rmdir"):
-                continue
-
-            # Collect non-flag arguments as potential paths
-            i = 1
-            while i < len(subcmd_tokens):
-                tok = subcmd_tokens[i]
-                # Skip flags
-                if tok.startswith("-"):
-                    i += 1
-                    continue
-                path = tok.strip("'\"")
+        for name, path in self._bash_parser.extract_file_paths(command):
+            if name in ("rm", "rmdir"):
                 if await self._is_dangerous_removal_path(path, base_dir):
                     return path
-                i += 1
 
         return None
 
@@ -741,7 +717,7 @@ easier to review tool calls and give permission.
         # Expand tilde and resolve to an absolute path inside the
         # backend environment.  Don't resolve symlinks — ``/tmp`` is a
         # symlink on macOS but is still a root-child and should be
-        # flagged.
+        # flagged. Dynamic variables already require explicit review.
         expanded = await self._backend.expanduser(path)
         if base_dir is None:
             base_dir = await self._get_effective_cwd()
