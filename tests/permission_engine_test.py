@@ -547,6 +547,53 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = PermissionContext(mode=PermissionMode.DEFAULT)
         self.engine = PermissionEngine(self.context)
 
+    async def test_file_tools_keep_variable_names_literal(self) -> None:
+        """Permission checks follow the same literal links as file I/O."""
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            outside = os.path.join(root, "outside")
+            sensitive = os.path.join(outside, ".ssh")
+            os.makedirs(workspace)
+            os.makedirs(sensitive)
+            cases = (
+                ("$AS_OUTSIDE", outside, PermissionBehavior.PASSTHROUGH),
+                ("$AS_SENSITIVE", sensitive, PermissionBehavior.ASK),
+            )
+            for name, target, _ in cases:
+                try:
+                    os.symlink(
+                        target,
+                        os.path.join(workspace, name),
+                        target_is_directory=True,
+                    )
+                except OSError as exc:
+                    self.skipTest(f"symlink unavailable: {exc}")
+            context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+            with (
+                patch("os.getcwd", return_value=workspace),
+                patch.dict(
+                    os.environ,
+                    {"AS_OUTSIDE": "ordinary", "AS_SENSITIVE": "ordinary"},
+                ),
+            ):
+                for tool in (Write(), Edit()):
+                    for name, _, expected in cases:
+                        with self.subTest(tool=tool.name, path=name):
+                            decision = await tool.check_permissions(
+                                {
+                                    "file_path": os.path.join(
+                                        workspace,
+                                        name,
+                                        "config",
+                                    ),
+                                },
+                                context,
+                            )
+                            self.assertEqual(
+                                (decision.behavior, decision.bypass_immune),
+                                (expected, expected == PermissionBehavior.ASK),
+                            )
+
     async def test_dangerous_file_blocks_write(self) -> None:
         """Test that Write operations on dangerous files require
         confirmation."""
