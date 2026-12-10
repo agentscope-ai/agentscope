@@ -2,17 +2,23 @@
 """Header-scoped tool discovery through a real Streamable HTTP MCP server."""
 import asyncio
 import socket
+import tempfile
 from collections import defaultdict
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import uvicorn
+from fastapi import FastAPI
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.types import ListToolsResult, Tool
 
+from agentscope.app._router import _workspace as routes
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.tool import MCPTool
+from agentscope.workspace import LocalWorkspace
 
 
 def _expected_schema(tenant: str) -> dict[str, Any]:
@@ -37,6 +43,7 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         self.callers: list[asyncio.Task[Any]] = []
         self.clients: list[MCPClient] = []
         self.tool_requests: list[str] = []
+        self.delays: dict[str, float] = {}
         mcp = MCPServer("header-catalogue", middleware=[self._catalogue])
 
         @mcp.tool()
@@ -105,6 +112,8 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
     ) -> HandlerResult:
         """Snapshot the request's tenant before pausing its response."""
         tenant = context.request.headers.get("x-tenant", "A")
+        if context.method in self.delays:
+            await asyncio.sleep(self.delays[context.method])
         result = None
         if context.method == "tools/list":
             self.tool_requests.append(tenant)
@@ -171,6 +180,91 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
                 _expected_schema(tenant),
             ),
         )
+
+    async def _management_api(self) -> httpx.AsyncClient:
+        """Manage a local workspace backed by the real stateless MCP."""
+        client = MCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url=self.url, timeout=1),
+        )
+        # enterContext keeps the directory alive until the workspace closes.
+        # pylint: disable-next=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
+        workspace = LocalWorkspace(
+            workdir=workdir,
+            default_mcps=[client],
+        )
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        app = FastAPI()
+        app.include_router(routes.workspace_router)
+        service = Mock(resolve=AsyncMock(return_value=workspace))
+        app.dependency_overrides[
+            routes.get_workspace_service
+        ] = lambda: service
+        app.dependency_overrides[routes.get_current_user_id] = lambda: "user"
+        return await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://host",
+                params={"agent_id": "agent", "session_id": "session"},
+            ),
+        )
+
+    async def test_management_allows_separate_http_requests(self) -> None:
+        """Handshake and discovery each get the configured HTTP timeout."""
+        host = await self._management_api()
+        self.delays = {"server/discover": 0.65, "tools/list": 0.65}
+        params = {"include_disabled": "true"}
+        payload = {"tool_name": "shared", "enabled": False}
+        ordinary = await host.get("/workspace/mcp")
+        before = await host.get("/workspace/mcp", params=params)
+        updated = await host.patch("/workspace/mcp/files/tools", json=payload)
+        after = await host.get("/workspace/mcp", params=params)
+        self.assertEqual((updated.status_code, updated.content), (204, b""))
+        for response, enabled in (
+            (ordinary, True),
+            (before, True),
+            (after, False),
+        ):
+            (item,) = response.json()
+            self.assertEqual(
+                (
+                    response.status_code,
+                    item["is_healthy"],
+                    item["error"],
+                    [(t["raw_name"], t["enabled"]) for t in item["tools"]],
+                ),
+                (200, True, None, [("shared", enabled), ("only_A", True)]),
+            )
+
+    async def test_management_reports_single_http_request_timeout(
+        self,
+    ) -> None:
+        """A stalled catalog request still fails at the transport."""
+        host = await self._management_api()
+        self.delays = {"tools/list": 1.5}
+        listed = await host.get(
+            "/workspace/mcp",
+            params={"include_disabled": "true"},
+        )
+        (item,) = listed.json()
+        updated = await host.patch(
+            "/workspace/mcp/files/tools",
+            json={"tool_name": "shared", "enabled": False},
+        )
+        self.assertEqual(
+            (
+                listed.status_code,
+                item["is_healthy"],
+                item["tools"],
+                updated.status_code,
+            ),
+            (200, False, [], 503),
+        )
+        self.assertRegex(item["error"].lower(), "timeout|timed out")
+        self.assertEqual(updated.json(), {"detail": item["error"]})
 
     def _assert_catalogue(self, tools: list[Tool], tenant: str) -> None:
         """Compare every descriptor, including catalogue size and order."""

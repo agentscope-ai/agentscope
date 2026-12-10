@@ -1,10 +1,7 @@
 # -*- coding: utf-8 -*-
 """Workspace router — manage MCP clients and skills on a workspace."""
 import asyncio
-import math
 import mimetypes
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 from fastapi import (
@@ -44,6 +41,7 @@ from ...skill import Skill
 from ...workspace._base import (
     MCPConcurrentMutationError,
     MCPPersistenceError,
+    mcp_management_deadline,
 )
 from ...workspace._gateway_client import GatewayCatalogUnavailableError
 from ...workspace._sandboxed_base import SandboxedWorkspaceBase
@@ -86,29 +84,6 @@ def _stdio_rejection_reason(
     return None
 
 
-@asynccontextmanager
-async def _management_deadline(
-    client: MCPClient | None,
-    operation: str,
-) -> AsyncIterator[None]:
-    """Bound one management step, including transports without a deadline."""
-    seconds = DEFAULT_HTTP_TIMEOUT
-    if client is not None and client.mcp_config.type == "http_mcp":
-        timeout = client.mcp_config.timeout
-        if timeout is not None and math.isfinite(timeout):
-            seconds = timeout
-    deadline = asyncio.timeout(seconds)
-    try:
-        async with deadline:
-            yield
-    except TimeoutError as exc:
-        if deadline.expired():
-            raise TimeoutError(
-                f"{operation} timed out after {seconds:g} seconds.",
-            ) from exc
-        raise
-
-
 @workspace_router.get("/mcp")
 async def list_mcps(
     agent_id: str = Query(...),
@@ -134,10 +109,18 @@ async def list_mcps(
             read_only = False
             if include_disabled:
                 try:
-                    async with _management_deadline(client, "Tool discovery"):
+                    async with mcp_management_deadline(
+                        client,
+                        "Tool discovery",
+                        DEFAULT_HTTP_TIMEOUT,
+                    ):
                         raw_tools = await client.list_all_raw_tools()
                 except GatewayCatalogUnavailableError:
-                    async with _management_deadline(client, "Tool discovery"):
+                    async with mcp_management_deadline(
+                        client,
+                        "Tool discovery",
+                        DEFAULT_HTTP_TIMEOUT,
+                    ):
                         raw_tools = await client.list_raw_tools()
                     read_only = True
             else:
@@ -188,26 +171,22 @@ async def set_mcp_tool_enabled(
         session_id,
     )
     try:
-        async with _management_deadline(None, "MCP lookup"):
-            spec = await workspace.get_mcp_spec(
-                mcp_name,
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-        client = None
-        if spec is not None:
-            async with _management_deadline(spec, "MCP connection"):
-                client = await workspace.get_mcp_client(
-                    mcp_name,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    connect_if_missing=not isinstance(
-                        workspace,
-                        SandboxedWorkspaceBase,
-                    ),
-                )
+        client = await workspace.get_mcp_client(
+            mcp_name,
+            agent_id=agent_id,
+            session_id=session_id,
+            connect_if_missing=not isinstance(
+                workspace,
+                SandboxedWorkspaceBase,
+            ),
+            fallback_timeout=DEFAULT_HTTP_TIMEOUT,
+        )
         if client is not None:
-            async with _management_deadline(client, "Tool discovery"):
+            async with mcp_management_deadline(
+                client,
+                "Tool discovery",
+                DEFAULT_HTTP_TIMEOUT,
+            ):
                 tools = await client.list_all_raw_tools()
     except Exception as e:
         raise HTTPException(

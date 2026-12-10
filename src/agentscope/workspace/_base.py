@@ -64,11 +64,13 @@ import base64
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import tarfile
 import time
 from abc import abstractmethod
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import AsyncIterator, Literal, Self
@@ -229,6 +231,31 @@ class MCPPersistenceError(RuntimeError):
 
 class MCPConcurrentMutationError(RuntimeError):
     """Raised when an MCP disappears before an update can commit."""
+
+
+@asynccontextmanager
+async def mcp_management_deadline(
+    client: MCPClient | None,
+    operation: str,
+    fallback_timeout: float | None,
+) -> AsyncIterator[None]:
+    """Bound lock waits and MCP operations without a finite HTTP timeout."""
+    if client is not None and client.mcp_config.type == "http_mcp":
+        timeout = client.mcp_config.timeout
+        if timeout is not None and math.isfinite(timeout):
+            # A catalog may need several independent HTTP requests.
+            yield
+            return
+    deadline = asyncio.timeout(fallback_timeout)
+    try:
+        async with deadline:
+            yield
+    except TimeoutError as exc:
+        if fallback_timeout is not None and deadline.expired():
+            raise TimeoutError(
+                f"{operation} timed out after {fallback_timeout:g} seconds.",
+            ) from exc
+        raise
 
 
 def _read_skill_frontmatter(raw: bytes, origin: str) -> tuple[str, str]:
@@ -692,16 +719,25 @@ class WorkspaceBase:
         agent_id: str | None = None,
         session_id: str | None = None,
         connect_if_missing: bool = True,
+        fallback_timeout: float | None = None,
     ) -> MCPClient | None:
         """Resolve one live client without starting other session MCPs.
 
         An undeclared name returns None. A failed connection raises
         RuntimeError and can be retried on the next lookup. When
         ``connect_if_missing`` is false, only a cached client is returned.
+        The optional fallback bounds lock acquisition and connections
+        that have no finite transport timeout separately.
         """
         agent_id, session_id = agent_id or "", session_id or ""
         scope = (agent_id, session_id)
-        async with self._mcp_lock:
+        async with AsyncExitStack() as stack:
+            async with mcp_management_deadline(
+                None,
+                "MCP lookup",
+                fallback_timeout,
+            ):
+                await stack.enter_async_context(self._mcp_lock)
             self._mcp_last_used[scope] = time.monotonic()
             for spec in self._declared_specs(agent_id, session_id):
                 if spec.name != name:
@@ -714,11 +750,16 @@ class WorkspaceBase:
                             "Refresh the MCP list and retry.",
                         )
                     return cached
-                client = await self._get_or_connect_mcp(
+                async with mcp_management_deadline(
                     spec,
-                    agent_id,
-                    session_id,
-                )
+                    "MCP connection",
+                    fallback_timeout,
+                ):
+                    client = await self._get_or_connect_mcp(
+                        spec,
+                        agent_id,
+                        session_id,
+                    )
                 if client is None:
                     raise RuntimeError(
                         f"MCP {name!r} is currently unavailable.",
