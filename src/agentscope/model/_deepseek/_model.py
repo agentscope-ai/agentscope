@@ -12,7 +12,11 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import _chat_finish_reason, _iter_chat_choices
+from .._utils import (
+    _CHAT_TERMINAL_REASONS,
+    _chat_finish_reason,
+    _iter_chat_choices,
+)
 from ..._utils._common import _generate_id
 from ...credential import DeepSeekCredential
 from ...formatter import FormatterBase, DeepSeekChatFormatter
@@ -434,6 +438,9 @@ class DeepSeekChatModel(ChatModelBase):
             )
             if blocked_error is not None:
                 raise blocked_error
+            reason = getattr(choice, "finish_reason", None)
+            if reason not in _CHAT_TERMINAL_REASONS:
+                raise RuntimeError(f"DeepSeek generation failed: {reason}.")
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
