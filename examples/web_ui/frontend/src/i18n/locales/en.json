@@ -904,6 +904,26 @@
 			"add": "Add MCP",
 			"addDescription": "Reuse one you have already installed, or paste a configuration.",
 			"fromConfig": "From configuration",
+			"parameters": {
+				"title": "Input parameters",
+				"required": "Required",
+				"optional": "Optional",
+				"prohibited": "Must be omitted",
+				"choices": "Allowed values: {{values}}",
+				"default": "Default: {{value}}",
+				"raw": "View original definition",
+				"none": "No input required",
+				"seeDefinition": "See the original definition for input requirements.",
+				"types": {
+					"string": "Text",
+					"integer": "Whole number",
+					"number": "Number",
+					"boolean": "Yes or no",
+					"array": "List",
+					"object": "Object",
+					"null": "Null"
+				}
+			},
 			"toolsCount": "{{enabled}} of {{total}} tools enabled",
 			"enableTool": "Enable tool {{name}}",
 			"disableTool": "Disable tool {{name}}",

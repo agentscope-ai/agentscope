@@ -130,6 +130,7 @@ async def list_mcps(
                     name=client.get_model_tool_name(tool.name),
                     raw_name=tool.name,
                     description=tool.description or "",
+                    input_schema=tool.input_schema,
                     enabled=client.is_tool_enabled(tool.name),
                 )
                 for tool in raw_tools

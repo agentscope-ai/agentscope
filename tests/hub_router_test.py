@@ -786,6 +786,47 @@ class HubRouterTest(_WorkspaceRouterTestCase):
 
     # ── workspace <-> library ─────────────────────────────────────
 
+    def test_workspace_lists_tool_input_schema(self) -> None:
+        """Return the full input schema alongside the tool description."""
+        schema = {
+            "type": "object",
+            "properties": {"text": {"$ref": "#/$defs/Text"}},
+            "required": ["text"],
+            "$defs": {"Text": {"type": "string", "minLength": 1}},
+        }
+        tool = mcp_types.Tool(
+            name="echo",
+            description="Echo the input.",
+            inputSchema=schema,
+        )
+        mcp_id = self._install_mcp("echo").json()["id"]
+        self._client.post(
+            "/workspace/mcp/from-library",
+            params=self._scope,
+            json={"mcp_ids": [mcp_id]},
+            headers=HEADERS,
+        )
+        with patch.object(MCPClient, "list_raw_tools", return_value=[tool]):
+            response = self._client.get(
+                "/workspace/mcp",
+                params=self._scope,
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()[0]["tools"],
+            [
+                {
+                    "name": "mcp__echo__echo",
+                    "raw_name": "echo",
+                    "description": "Echo the input.",
+                    "enabled": True,
+                    "input_schema": schema,
+                },
+            ],
+        )
+
     def test_hand_added_mcp_lands_in_the_library(self) -> None:
         """One typed in by hand is reusable next session, and carries no
         card, which is what marks it as un-rekeyable."""
@@ -1044,6 +1085,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                                 ),
                                 "raw_name": raw.name,
                                 "description": "",
+                                "input_schema": {"type": "object"},
                                 "enabled": False,
                             },
                         ],
@@ -1134,6 +1176,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "name": "mcp__files__read",
                         "raw_name": "read",
                         "description": "",
+                        "input_schema": {},
                         "enabled": True,
                     },
                 ],

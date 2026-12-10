@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Schemas for equipping a workspace with MCPs and skills."""
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from ....mcp import MCPClient
@@ -102,6 +104,7 @@ class ToolInfo(BaseModel):
     name: str
     raw_name: str
     description: str | None = None
+    input_schema: dict[str, Any]
     enabled: bool = True
 
 

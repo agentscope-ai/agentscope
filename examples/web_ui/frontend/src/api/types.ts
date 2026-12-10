@@ -585,6 +585,7 @@ export interface ToolInfo {
 	name: string;
 	raw_name: string;
 	description?: string | null;
+	input_schema?: Record<string, unknown>;
 	enabled: boolean;
 }
 

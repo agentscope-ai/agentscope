@@ -9,11 +9,12 @@ import {
 	TriangleAlert,
 	Unplug,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
-import type { MCPClient, MCPClientStatus, MCPView } from '@/api';
+import type { MCPClient, MCPClientStatus, MCPView, ToolInfo } from '@/api';
 import { AddMCPDialog } from '@/components/dialog/AddMCPDialog.tsx';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
+import { McpToolParameters } from '@/components/panel/McpToolParameters';
 import { PanelEmpty } from '@/components/panel/PanelEmpty';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar.tsx';
@@ -34,6 +35,8 @@ import {
 	ItemMedia,
 	ItemTitle,
 } from '@/components/ui/item';
+import { LazyDetails } from '@/components/ui/lazy-details';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { useMCPs } from '@/hooks/useMCPs.ts';
@@ -63,7 +66,12 @@ interface McpPanelProps {
 	onSetToolEnabled: (mcpName: string, toolName: string, enabled: boolean) => Promise<void>;
 }
 
-interface McpRowProps {
+interface ToolSelection {
+	openTool: string | null;
+	onToolOpenChange: (rawName: string, open: boolean) => void;
+}
+
+interface McpRowProps extends ToolSelection {
 	mcp: MCPClientStatus;
 	/**
 	 * The same MCP in the user's library, matched by name. The workspace
@@ -77,6 +85,176 @@ interface McpRowProps {
 	isToolPending: (toolName: string) => boolean;
 }
 
+type ToolDetailSide = 'left' | 'right' | 'inline';
+
+function McpToolRow({
+	tool,
+	side,
+	open,
+	setOpen,
+}: {
+	tool: ToolInfo;
+	side: ToolDetailSide;
+	open: boolean;
+	setOpen: (open: boolean) => void;
+}) {
+	const triggerRef = useRef<HTMLButtonElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
+	const summary = (
+		<>
+			<span className="truncate font-mono text-xs">{tool.name}</span>
+			{tool.description && (
+				<span className="line-clamp-2 text-xs text-muted-foreground">
+					{tool.description}
+				</span>
+			)}
+		</>
+	);
+	const details = (
+		<>
+			<p className="font-mono font-medium">{tool.name}</p>
+			{tool.description && <p className="whitespace-pre-wrap">{tool.description}</p>}
+			{tool.input_schema && <McpToolParameters schema={tool.input_schema} />}
+		</>
+	);
+	const triggerClass =
+		'flex min-w-0 flex-col gap-y-0.5 rounded-sm text-left focus-visible:outline-ring';
+
+	function hover(open: boolean, event: React.PointerEvent<HTMLDivElement>) {
+		const focused = event.currentTarget.ownerDocument.activeElement;
+		const focusOwnsDetails =
+			focused?.closest('[data-mcp-tool-details]') ||
+			focused?.matches('[data-mcp-tool-trigger][aria-expanded="true"]:focus-visible');
+		if (event.pointerType === 'mouse' && !focusOwnsDetails) {
+			setOpen(open);
+		}
+	}
+
+	if (side === 'inline') {
+		return (
+			<LazyDetails
+				className="min-w-0"
+				summaryClassName={`${triggerClass} cursor-pointer [&::-webkit-details-marker]:hidden`}
+				summary={summary}
+			>
+				{() => (
+					<div className="mt-1 max-h-[min(14rem,35dvh)] space-y-2 overflow-y-auto overscroll-contain rounded-md bg-muted p-3 text-xs wrap-anywhere">
+						{details}
+					</div>
+				)}
+			</LazyDetails>
+		);
+	}
+
+	return (
+		<div
+			onPointerEnter={(event) => hover(true, event)}
+			onPointerLeave={(event) => hover(false, event)}
+		>
+			<Popover open={open} onOpenChange={setOpen}>
+				<PopoverTrigger
+					ref={triggerRef}
+					data-mcp-tool-trigger=""
+					type="button"
+					className={`${triggerClass} w-full`}
+					onFocus={() => setOpen(true)}
+					onClick={(event) => {
+						event.preventDefault();
+						setOpen(true);
+						if (event.detail === 0) {
+							requestAnimationFrame(() =>
+								contentRef.current?.querySelector('summary')?.focus(),
+							);
+						}
+					}}
+				>
+					{summary}
+				</PopoverTrigger>
+				<PopoverContent
+					ref={contentRef}
+					data-mcp-tool-details=""
+					aria-label={tool.name}
+					side={side}
+					align="start"
+					sideOffset={0}
+					collisionPadding={8}
+					onOpenAutoFocus={(event) => event.preventDefault()}
+					onCloseAutoFocus={(event) => event.preventDefault()}
+					onEscapeKeyDown={() => {
+						if (contentRef.current?.contains(document.activeElement))
+							triggerRef.current?.focus();
+					}}
+					className="block w-96 max-w-(--radix-popover-content-available-width) max-h-[min(24rem,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain p-3 text-xs wrap-anywhere"
+				>
+					{details}
+				</PopoverContent>
+			</Popover>
+		</div>
+	);
+}
+
+function McpToolList({
+	mcp,
+	openTool,
+	onToolOpenChange,
+	onToolToggle,
+	isToolPending,
+}: Pick<McpRowProps, 'mcp' | 'onToolToggle' | 'isToolPending'> & ToolSelection) {
+	const { t } = useTranslation();
+	const listRef = useRef<HTMLDivElement>(null);
+	const [side, setSide] = useState<ToolDetailSide>('inline');
+
+	useLayoutEffect(() => {
+		const list = listRef.current;
+		if (!list) return;
+		const measure = () => {
+			const { left, right } = list.getBoundingClientRect();
+			// Leave room for a readable schema, the arrow and the viewport gutter.
+			const minSpace = 240 + 6 + 8;
+			if (left >= minSpace) setSide('left');
+			else if (document.documentElement.clientWidth - right >= minSpace) setSide('right');
+			else setSide('inline');
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(list);
+		observer.observe(document.documentElement);
+		return () => observer.disconnect();
+	}, []);
+
+	return (
+		<div ref={listRef} className="flex min-w-0 flex-col gap-y-1">
+			{mcp.tools.map((tool) => (
+				<div
+					key={tool.raw_name}
+					className="flex min-w-0 items-start gap-3 rounded-md px-2 py-2 hover:bg-muted/50"
+				>
+					<div className={`min-w-0 flex-1 ${tool.enabled ? '' : 'opacity-60'}`}>
+						<McpToolRow
+							tool={tool}
+							side={side}
+							open={openTool === tool.raw_name}
+							setOpen={(open) => onToolOpenChange(tool.raw_name, open)}
+						/>
+					</div>
+					<Switch
+						size="sm"
+						checked={tool.enabled}
+						disabled={isToolPending(tool.raw_name) || mcp.tool_catalog_read_only}
+						onCheckedChange={(enabled) => onToolToggle(tool.raw_name, enabled)}
+						aria-label={t(
+							tool.enabled ? 'panel.mcp.disableTool' : 'panel.mcp.enableTool',
+							{
+								name: tool.name,
+							},
+						)}
+					/>
+				</div>
+			))}
+		</div>
+	);
+}
+
 /**
  * One MCP in the workspace: what it is on top, what it gives you below.
  *
@@ -84,7 +262,15 @@ interface McpRowProps {
  * behind a count. A failed MCP has no tools to show, so it gets the
  * reason instead.
  */
-function McpRow({ mcp, installed, onDelete, onToolToggle, isToolPending }: McpRowProps) {
+function McpRow({
+	mcp,
+	installed,
+	onDelete,
+	openTool,
+	onToolOpenChange,
+	onToolToggle,
+	isToolPending,
+}: McpRowProps) {
 	const { t } = useTranslation();
 	const [open, setOpen] = useState(false);
 	const enabledCount = mcp.tools.filter((tool) => tool.enabled).length;
@@ -178,45 +364,13 @@ function McpRow({ mcp, installed, onDelete, onToolToggle, isToolPending }: McpRo
 									<span>{t('panel.mcp.allToolsDisabled')}</span>
 								</div>
 							)}
-							{mcp.tools.map((tool) => {
-								const pending = isToolPending(tool.raw_name);
-								return (
-									<div
-										key={tool.raw_name}
-										className="flex min-w-0 items-start gap-3 rounded-md px-2 py-2 hover:bg-muted/50"
-									>
-										<div
-											className={`min-w-0 flex-1 ${tool.enabled ? '' : 'opacity-60'}`}
-										>
-											<span
-												className="block min-w-0 truncate font-mono text-xs"
-												title={tool.name}
-											>
-												{tool.name}
-											</span>
-											{tool.description && (
-												<span className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-													{tool.description}
-												</span>
-											)}
-										</div>
-										<Switch
-											size="sm"
-											checked={tool.enabled}
-											disabled={pending || mcp.tool_catalog_read_only}
-											onCheckedChange={(enabled) =>
-												onToolToggle(tool.raw_name, enabled)
-											}
-											aria-label={t(
-												tool.enabled
-													? 'panel.mcp.disableTool'
-													: 'panel.mcp.enableTool',
-												{ name: tool.name },
-											)}
-										/>
-									</div>
-								);
-							})}
+							<McpToolList
+								mcp={mcp}
+								onToolToggle={onToolToggle}
+								isToolPending={isToolPending}
+								openTool={openTool}
+								onToolOpenChange={onToolOpenChange}
+							/>
 						</CollapsibleContent>
 					</Collapsible>
 				) : (
@@ -266,6 +420,7 @@ export function McpPanel({
 	const [deleteOpen, setDeleteOpen] = useState(false);
 	const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 	const [pendingTools, setPendingTools] = useState<Set<string>>(new Set());
+	const [openTool, setOpenTool] = useState<{ mcpName: string; rawName: string } | null>(null);
 	// The workspace stores only what it takes to connect, so the display
 	// fields are looked up in the library, matched on the shared name.
 	const { mcps: library } = useMCPs();
@@ -343,6 +498,16 @@ export function McpPanel({
 						<McpRow
 							key={mcp.name}
 							mcp={mcp}
+							openTool={openTool?.mcpName === mcp.name ? openTool.rawName : null}
+							onToolOpenChange={(rawName, open) => {
+								if (open) setOpenTool({ mcpName: mcp.name, rawName });
+								else
+									setOpenTool((current) =>
+										current?.mcpName === mcp.name && current.rawName === rawName
+											? null
+											: current,
+									);
+							}}
 							installed={byName.get(mcp.name)}
 							onDelete={() => {
 								setDeleteTarget(mcp.name);
