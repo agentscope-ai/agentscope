@@ -286,6 +286,36 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_absolute_pattern(self) -> None:
+        """An absolute pattern matches from the filesystem root, not from
+        ``path``."""
+        for pattern, path, expected in (
+            (
+                os.path.join(self.temp_dir, "*.py"),
+                None,
+                ["test1.py", "test2.py"],
+            ),
+            (
+                os.path.join(self.temp_dir, "subdir", "*.py"),
+                self.temp_dir,
+                ["subdir/test3.py"],
+            ),
+            (
+                os.path.join(self.temp_dir, "**", "test3.py"),
+                os.path.join(self.temp_dir, "subdir"),
+                ["subdir/test3.py"],
+            ),
+        ):
+            with self.subTest(pattern=pattern, path=path):
+                chunk = await self.glob_tool(pattern=pattern, path=path)
+                self.assertListEqual(
+                    sorted(chunk.content[0].text.splitlines()),
+                    [
+                        os.path.join(self.temp_dir, *name.split("/"))
+                        for name in expected
+                    ],
+                )
+
     async def test_dot_prefixed_names_are_preserved(self) -> None:
         """Normalizing '.' must not strip dots from hidden names."""
         directory = os.path.join(self.temp_dir, ".config")
