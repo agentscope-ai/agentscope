@@ -93,6 +93,7 @@ from ..message import (
 )
 from ..skill import Skill
 from ..tool import BackendBase, ToolBase
+from ._purge import AgentPurgedError
 from ._utils import (
     DEFAULT_DATA_DIR,
     DEFAULT_MCP_FILE,
@@ -355,6 +356,11 @@ class WorkspaceBase:
     _skill_lock: asyncio.Lock
     """Guards mutation of the ``skills/`` directory."""
 
+    _purged_agents: set[str]
+    """Agents :meth:`purge_agent` has dropped. Skill writes for them
+    are refused, so an install still in flight cannot recreate the
+    partition of a deleted agent."""
+
     @property
     def _glob_helper_path(self) -> str | None:
         """Optional path (backend-side) to the ``Glob`` helper script.
@@ -417,6 +423,7 @@ class WorkspaceBase:
         self._mcp_instances = {}
         self._mcp_last_used = {}
         self._equipped_partitions = set()
+        self._purged_agents = set()
         self._mcp_lock = asyncio.Lock()
         self._skill_lock = asyncio.Lock()
 
@@ -503,27 +510,57 @@ class WorkspaceBase:
         Returns:
             `str`:
                 Absolute path of the partition directory.
+
+        Raises:
+            AgentPurgedError:
+                If the agent has been purged.
         """
         partition = self._skill_partition(agent_id)
         if partition in self._equipped_partitions:
             return partition
-        backend = self.get_backend()
-        result = await backend.exec_shell(
-            [
-                self._python_command,
-                "-c",
-                _EQUIP_PARTITION_SHIM,
-                self._skill_seed_dir,
-                partition,
-            ],
-        )
-        if not result.ok():
-            raise RuntimeError(
-                f"Failed to equip skill partition {partition!r}: "
-                f"{result.stderr.decode('utf-8', 'replace')}",
+        # Equipping creates the partition, so it must not interleave
+        # with a purge deleting it.
+        async with self._skill_lock:
+            self._refuse_purged(agent_id)
+            if partition in self._equipped_partitions:
+                return partition
+            backend = self.get_backend()
+            result = await backend.exec_shell(
+                [
+                    self._python_command,
+                    "-c",
+                    _EQUIP_PARTITION_SHIM,
+                    self._skill_seed_dir,
+                    partition,
+                ],
             )
-        self._equipped_partitions.add(partition)
+            if not result.ok():
+                raise RuntimeError(
+                    f"Failed to equip skill partition {partition!r}: "
+                    f"{result.stderr.decode('utf-8', 'replace')}",
+                )
+            self._equipped_partitions.add(partition)
         return partition
+
+    def _refuse_purged(self, agent_id: str | None) -> None:
+        """Refuse a skill write for an agent :meth:`purge_agent` dropped.
+
+        Callers hold :attr:`_skill_lock`, which the purge also holds, so
+        a write that passed every earlier check before the agent was
+        deleted still stops here instead of recreating its partition.
+
+        Args:
+            agent_id (`str | None`):
+                The agent the write is for.
+
+        Raises:
+            AgentPurgedError:
+                If the agent has been purged.
+        """
+        if agent_id and agent_id in self._purged_agents:
+            raise AgentPurgedError(
+                f"Agent {agent_id!r} has been deleted.",
+            )
 
     @property
     def _sessions_dir(self) -> str:
@@ -1019,6 +1056,11 @@ class WorkspaceBase:
         keyed by session and cleared by :meth:`purge_session` as those
         sessions are deleted.
 
+        The purge waits for any skill write already holding the skill
+        lock, and every later skill write for the agent — including
+        one that was in flight — raises :class:`AgentPurgedError`, so
+        nothing of the partition comes back. Agent ids are not reused.
+
         Best-effort — failures are logged, never raised, so a purge
         cannot block agent deletion.
 
@@ -1030,8 +1072,12 @@ class WorkspaceBase:
             return
         try:
             partition = self._skill_partition(agent_id)
-            self._equipped_partitions.discard(partition)
-            await self._backend.delete_path(partition)
+            async with self._skill_lock:
+                # Recorded before the delete, so writes are refused even
+                # when the delete fails.
+                self._purged_agents.add(agent_id)
+                self._equipped_partitions.discard(partition)
+                await self._backend.delete_path(partition)
         except Exception as e:
             logger.warning(
                 "Failed to delete the skill partition of agent %r: %s",
@@ -1519,7 +1565,10 @@ class WorkspaceBase:
         import frontmatter as fm
 
         backend = self.get_backend()
-        partition = await self._equip_partition(agent_id)
+        try:
+            partition = await self._equip_partition(agent_id)
+        except AgentPurgedError:
+            return []
 
         skills: list[Skill] = []
         entries = await backend.list_dir(partition, recursive=True)
@@ -1596,6 +1645,7 @@ class WorkspaceBase:
         partition = await self._equip_partition(agent_id)
 
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             dir_name = os.path.basename(os.path.abspath(skill_path))
             remote_dir = backend.join_path(partition, dir_name)
 
@@ -1683,6 +1733,7 @@ class WorkspaceBase:
         archive_path = f"/tmp/skill-{_generate_id()}.{suffix}"
 
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             await backend.exec_shell(["mkdir", "-p", partition])
             # Staged beside ``skills/`` rather than inside it: the same
             # filesystem keeps the final rename atomic, while
