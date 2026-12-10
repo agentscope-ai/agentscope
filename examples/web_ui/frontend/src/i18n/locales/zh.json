@@ -909,6 +909,7 @@
 				"title": "输入参数",
 				"required": "必填",
 				"optional": "选填",
+				"prohibited": "不可传入",
 				"choices": "可选值：{{values}}",
 				"default": "默认值：{{value}}",
 				"raw": "查看原始定义",

@@ -909,6 +909,7 @@
 				"title": "Input parameters",
 				"required": "Required",
 				"optional": "Optional",
+				"prohibited": "Must be omitted",
 				"choices": "Allowed values: {{values}}",
 				"default": "Default: {{value}}",
 				"raw": "View original definition",

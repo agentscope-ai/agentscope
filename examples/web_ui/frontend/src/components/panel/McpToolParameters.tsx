@@ -17,16 +17,12 @@ function localTarget(ref: unknown, root: Schema): unknown {
 	return target;
 }
 
-const choiceKeywords = new Set([
-	'type',
-	'enum',
-	'const',
-	'title',
-	'description',
-	'default',
-	'examples',
-	'$comment',
-]);
+const annotations = ['title', 'description', 'default', 'examples', '$comment'];
+const choiceKeywords = new Set(['type', 'enum', 'const', ...annotations]);
+
+function isNullBranch(part: unknown) {
+	return isObject(part) && part.type === 'null' && Object.keys(part).length === 1;
+}
 
 function acceptsChoice(schema: Schema, value: unknown) {
 	const types = Array.isArray(schema.type) ? schema.type : [schema.type];
@@ -115,9 +111,7 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 			variants.length === 1
 				? { ...readSchema(variants[0], root, seen), ...value }
 				: { ...value };
-		const nonNull = variants.filter(
-			(part) => !(isObject(part) && part.type === 'null' && Object.keys(part).length === 1),
-		);
+		const nonNull = variants.filter((part) => !isNullBranch(part));
 		if (variants.length > 1 && nonNull.length === 1 && isObject(nonNull[0])) {
 			const branch = readSchema(nonNull[0], root, seen);
 			if (!value.type && typeof branch.type === 'string') {
@@ -136,15 +130,8 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 
 type ObjectConstraints = { properties: Map<string, unknown>; required: Set<string> };
 
-const directBranchKeywords = new Set([
-	'properties',
-	'required',
-	'title',
-	'description',
-	'default',
-	'examples',
-	'$comment',
-]);
+const directBranchKeywords = new Set(['properties', 'required', ...annotations]);
+const arrayMetadata = new Set([...annotations, '$defs', 'definitions', '$schema']);
 
 // Unhandled object assertions can narrow even explicitly declared properties.
 const knownObjectKeywords = new Set([
@@ -170,6 +157,40 @@ const knownObjectKeywords = new Set([
 
 function sameDefinition(left: unknown, right: unknown) {
 	return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
+// Project array constraints onto a single element. An unresolved reference or a
+// positional constraint cannot be summarized as one schema for every element.
+function arrayItemSchema(raw: unknown, root: Schema): unknown {
+	const items: unknown[] = [];
+	function collect(node: unknown, path: Set<Schema>): boolean {
+		if (node === true) return true;
+		if (!isObject(node) || path.has(node)) return false;
+		const next = new Set(path).add(node);
+		for (const [key, value] of Object.entries(node)) {
+			if (key === 'items') {
+				if (value !== true) items.push(value);
+			} else if (key === '$ref') {
+				if (!collect(localTarget(value, root), next)) return false;
+			} else if (key === 'anyOf' || key === 'oneOf') {
+				if (!Array.isArray(value)) return false;
+				const branches = value.filter((part) => !isNullBranch(part));
+				if (branches.length !== 1 || !collect(branches[0], next)) return false;
+			} else if (key === 'allOf' && Array.isArray(value)) {
+				if (!value.every((part) => collect(part, next))) return false;
+			} else if (key === 'type') {
+				if (value !== 'array' && !(Array.isArray(value) && value.includes('array')))
+					return false;
+			} else if (!arrayMetadata.has(key)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (!collect(raw, new Set())) return undefined;
+	if (items.includes(false)) return false;
+	if (!items.length) return true;
+	return items.length === 1 ? items[0] : { allOf: items };
 }
 
 function objectFields(schema: unknown, root: Schema) {
@@ -244,6 +265,22 @@ function objectFields(schema: unknown, root: Schema) {
 			for (const [name, field] of conjunct.properties) {
 				if (!properties.has(name)) properties.set(name, field);
 				else if (!sameDefinition(properties.get(name), field)) {
+					const previous = properties.get(name);
+					if (previous === false || field === false) {
+						properties.set(name, false);
+						continue;
+					}
+					const left = fieldChoices(previous, root);
+					const right = fieldChoices(field, root);
+					if (
+						left &&
+						right &&
+						[...left, ...right].every((v) => v === null || typeof v !== 'object')
+					) {
+						const shared = left.filter((value) => right.includes(value));
+						properties.set(name, shared.length ? { enum: shared } : false);
+						continue;
+					}
 					properties.set(name, undefined);
 					detailsInDefinition.add(name);
 				}
@@ -273,7 +310,13 @@ function objectFields(schema: unknown, root: Schema) {
 				if (!properties.has(name)) properties.set(name, shared ? first : undefined);
 			}
 		}
-		if ('if' in node) {
+		if (typeof node.if === 'boolean') {
+			markConditionalFields(node.if ? node.then : node.else);
+		} else if ('if' in node) {
+			if ([node.then, node.else].some((branch) => branch !== undefined && branch !== true)) {
+				// A branch may be impossible, ruling out the values that select it.
+				markConditionalFields(node.if, true);
+			}
 			markConditionalFields(node.then);
 			markConditionalFields(node.else);
 		}
@@ -354,10 +397,14 @@ function ParameterFields({
 					.join(' / ');
 				const description =
 					typeof field.description === 'string' && field.description.trim();
+				const items = field.items === undefined ? undefined : arrayItemSchema(raw, root);
 				const needsDefinition =
-					parentNeedsDefinition || incomplete || fields.detailsInDefinition.has(name);
+					parentNeedsDefinition ||
+					incomplete ||
+					fields.detailsInDefinition.has(name) ||
+					(field.items !== undefined && items === undefined);
 				const options = needsDefinition ? undefined : fieldChoices(raw, root);
-				const nested = objectFields(field.items ?? raw, root);
+				const nested = objectFields(field.items === undefined ? raw : items, root);
 				const uncertain = parentNeedsDefinition || incomplete || possiblyRequired.has(name);
 				return (
 					<div key={name}>
@@ -365,11 +412,13 @@ function ParameterFields({
 							<code className="font-medium">{name}</code>
 							<span className="text-muted-foreground">
 								{t(
-									required.has(name)
-										? 'panel.mcp.parameters.required'
-										: uncertain
-											? 'panel.mcp.parameters.seeDefinition'
-											: 'panel.mcp.parameters.optional',
+									raw === false
+										? 'panel.mcp.parameters.prohibited'
+										: required.has(name)
+											? 'panel.mcp.parameters.required'
+											: uncertain
+												? 'panel.mcp.parameters.seeDefinition'
+												: 'panel.mcp.parameters.optional',
 								)}
 							</span>
 						</dt>
