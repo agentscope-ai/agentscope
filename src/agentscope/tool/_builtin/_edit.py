@@ -20,7 +20,7 @@ from ...permission import (
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
 from ...state import AgentState
-from ._backend import BackendBase, _normalize_newlines
+from ._backend import BackendBase, _normalize_newlines, _path_lock
 
 
 class Edit(ToolBase):
@@ -294,6 +294,30 @@ Usage:
                 is_last=True,
             )
 
+        # Serialize the read-check-then-write sequence per path. Without
+        # the lock, two concurrent edits both pass the read check before
+        # either writes, and the later write silently discards the
+        # first one's change (see #4316). Holding the lock until the
+        # write (and the cache refresh) lands makes the second caller
+        # re-check against the moved mtime and get rejected.
+        async with _path_lock(file_path):
+            return await self._edit_locked(
+                file_path=file_path,
+                old_string=old_string,
+                new_string=new_string,
+                replace_all=replace_all,
+                _agent_state=_agent_state,
+            )
+
+    async def _edit_locked(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+        _agent_state: AgentState | None = None,
+    ) -> ToolChunk:
+        """Run the edit while the per-path lock is held."""
         # Check file exists
         if not await self._backend.file_exists(file_path):
             return ToolChunk(
