@@ -38,6 +38,16 @@ def _extract_query_text(inputs: Any) -> str | None:
     return "\n".join(texts) if texts else None
 
 
+def _is_pending_add(raw: Any) -> bool:
+    """Recognize Mem0 Platform's receipt for an accepted extraction job."""
+    return (
+        isinstance(raw, dict)
+        and raw.get("status") == "PENDING"
+        and isinstance(raw.get("event_id"), str)
+        and bool(raw["event_id"])
+    )
+
+
 def _mem0_extracted_anything(raw: Any) -> bool:
     """Did mem0's add() actually extract any memories from the input?
 
