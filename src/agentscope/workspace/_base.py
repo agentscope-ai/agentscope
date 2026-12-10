@@ -1122,11 +1122,10 @@ class WorkspaceBase:
 
         payload = "\n".join(lines) + "\n"
 
-        existing = b""
         try:
             existing = await backend.read_file(path)
-        except (FileNotFoundError, OSError):
-            pass
+        except FileNotFoundError:
+            existing = b""
         await backend.write_file(path, existing + payload.encode("utf-8"))
         return path
 
