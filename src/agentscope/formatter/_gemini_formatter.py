@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """Google Gemini API formatter in agentscope."""
+import asyncio
 import base64
-import fnmatch
 from abc import ABC
 from typing import Any
-from urllib.request import url2pathname
 
-import requests
 from pydantic import Field
 
-from ._formatter_base import FormatterBase
+from ._formatter_base import (
+    FormatterBase,
+    _download_as_base64,
+    _parse_tool_call_dict,
+    _read_local_file_as_base64,
+    file_url_to_path,
+)
 from .._logging import logger
-from .._utils._common import _json_loads_with_repair
 from ..message import (
     Msg,
     TextBlock,
@@ -20,6 +23,7 @@ from ..message import (
     DataBlock,
     ToolCallBlock,
     ToolResultBlock,
+    ToolResultState,
     URLSource,
     Base64Source,
 )
@@ -29,7 +33,7 @@ class _GeminiFormatterBase(FormatterBase, ABC):
     """Base class for Gemini formatters, providing shared data block
     formatting logic."""
 
-    def _format_gemini_data_block(
+    async def _format_gemini_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
@@ -42,71 +46,70 @@ class _GeminiFormatterBase(FormatterBase, ABC):
         Returns:
             `dict[str, Any] | None`:
                 The formatted data block in Gemini ``inline_data`` format,
-                or None if the media type is not supported.
+                with extra fields placed beside ``inline_data``, or None if
+                the media type is not supported.
         """
-        source = block.source
-        media_type = source.media_type
-
-        # Check if media type is supported
-        if not any(
-            fnmatch.fnmatch(media_type, pattern)
-            for pattern in self.supported_input_media_types
-        ):
+        # Normalize the MIME type (lowercase, matched case-insensitively)
+        # before passing it to the inline_data payload.
+        supported = self._get_supported_tool_result_block(block)
+        if supported is None:
             logger.warning(
                 "Media type %s is not supported, skipped.",
-                media_type,
+                block.source.media_type,
             )
             return None
 
-        return self._format_media_source(source)
+        return await self._format_media_source(
+            supported.source,
+            supported.model_extra,
+        )
 
     @staticmethod
-    def _format_media_source(
+    async def _format_media_source(
         source: URLSource | Base64Source,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Format a media source into Gemini API ``inline_data`` format.
+
+        Extra fields are merged into the outer part object, at the same level
+        as ``inline_data`` (for example Gemini video metadata).
 
         Args:
             source (`URLSource | Base64Source`):
                 The media source to format.
+            extra (`dict[str, Any] | None`, optional):
+                Provider-specific media parameters to merge into the outer
+                part object, at the same level as ``inline_data``.
 
         Returns:
             `dict[str, Any]`:
                 The formatted media source.
         """
         if isinstance(source, Base64Source):
-            return {
-                "inline_data": {
-                    "data": source.data,
-                    "mime_type": source.media_type,
-                },
-            }
+            data = source.data
         elif isinstance(source, URLSource):
             url = str(source.url)
             if url.startswith("file://"):
                 # Local file - read and convert to base64
-                file_path = url2pathname(url.removeprefix("file://"))
-                with open(file_path, "rb") as f:
-                    data = base64.b64encode(f.read()).decode("utf-8")
-                return {
-                    "inline_data": {
-                        "data": data,
-                        "mime_type": source.media_type,
-                    },
-                }
+                data = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url),
+                )
             else:
                 # Remote URL - download and convert to base64
-                response = requests.get(url, timeout=30)
-                response.raise_for_status()
-                data = base64.b64encode(response.content).decode("utf-8")
-                return {
-                    "inline_data": {
-                        "data": data,
-                        "mime_type": source.media_type,
-                    },
-                }
+                data = await asyncio.to_thread(_download_as_base64, url)
         else:
             raise ValueError(f"Unsupported source type: {type(source)}")
+
+        result = {
+            "inline_data": {
+                "data": data,
+                "mime_type": source.media_type,
+            },
+        }
+        if extra:
+            result.update(extra)
+        return result
 
 
 class GeminiChatFormatter(_GeminiFormatterBase):
@@ -221,8 +224,10 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                                 if sub.text:
                                     hint_parts.append({"text": sub.text})
                             elif isinstance(sub, DataBlock):
-                                formatted_sub = self._format_gemini_data_block(
-                                    sub,
+                                formatted_sub = (
+                                    await self._format_gemini_data_block(
+                                        sub,
+                                    )
                                 )
                                 if formatted_sub:
                                     hint_parts.append(formatted_sub)
@@ -239,7 +244,7 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                         )
 
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_gemini_data_block(block)
+                    formatted = await self._format_gemini_data_block(block)
                     if formatted:
                         parts.append(formatted)
 
@@ -252,9 +257,7 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                             # (from interrupted streaming or context
                             # compression) degrades to {} instead of raising
                             # JSONDecodeError.
-                            "args": _json_loads_with_repair(
-                                block.input or "{}",
-                            ),
+                            "args": _parse_tool_call_dict(block.input),
                         },
                     }
                     # Ordinary IDs may also be valid Base64. Only decode
@@ -278,13 +281,20 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                         multimodal_data,
                     ) = self.convert_tool_result_to_string(block.output)
 
+                    # Gemini reads a failed call from the "error" key of the
+                    # response, and a successful one from "output".
+                    response_key = (
+                        "error"
+                        if block.state == ToolResultState.ERROR
+                        else "output"
+                    )
                     tool_result_parts.append(
                         {
                             "function_response": {
                                 "id": block.id,
                                 "name": block.name,
                                 "response": {
-                                    "output": textual_output,
+                                    response_key: textual_output,
                                 },
                             },
                         },
@@ -295,8 +305,10 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                             if isinstance(item, TextBlock):
                                 promoted_parts.append({"text": item.text})
                             elif isinstance(item, DataBlock):
-                                fmt_item = self._format_gemini_data_block(
-                                    item,
+                                fmt_item = (
+                                    await self._format_gemini_data_block(
+                                        item,
+                                    )
                                 )
                                 if fmt_item is not None:
                                     promoted_parts.append(fmt_item)
@@ -392,12 +404,16 @@ class GeminiMultiAgentFormatter(_GeminiFormatterBase):
                         await self._format_tool_sequence(group),
                     )
                 case "agent_message":
-                    formatted_group = await self._format_agent_message(
+                    (
+                        formatted_group,
+                        has_history,
+                    ) = await self._format_agent_message_with_hints(
                         group,
                         is_first_agent_message,
+                        self._format_agent_message,
                     )
                     formatted_msgs.extend(formatted_group)
-                    if formatted_group:
+                    if has_history:
                         is_first_agent_message = False
 
         return formatted_msgs
@@ -411,6 +427,22 @@ class GeminiMultiAgentFormatter(_GeminiFormatterBase):
         return await GeminiChatFormatter(
             input_types=self.input_types,
         ).format(msgs)
+
+    async def _format_hint_message(
+        self,
+        msgs: list[Msg],
+    ) -> list[dict[str, Any]]:
+        """Format hint messages with the Gemini chat formatter.
+
+        Args:
+            msgs (`list[Msg]`):
+                One message containing a single ``HintBlock``.
+
+        Returns:
+            `list[dict[str, Any]]`:
+                The Gemini user-message representation.
+        """
+        return await self._format_tool_sequence(msgs)
 
     async def _format_agent_message(
         self,
@@ -442,7 +474,7 @@ class GeminiMultiAgentFormatter(_GeminiFormatterBase):
                         )
                         accumulated_text = []
 
-                    formatted = self._format_gemini_data_block(block)
+                    formatted = await self._format_gemini_data_block(block)
                     if formatted:
                         conversation_parts.append(formatted)
 
@@ -486,7 +518,7 @@ class GeminiMultiAgentFormatter(_GeminiFormatterBase):
             "role": "user",
             "parts": [
                 {
-                    "text": msg.get_text_content() or "",
+                    "text": msg.get_text_content(),
                 },
             ],
         }

@@ -4,13 +4,19 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse
+from .._content_block import (
+    _normalize_openai_compatible_content_error,
+    _openai_compatible_response_block_error,
+)
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _chat_finish_reason, _iter_chat_choices
 from ..._utils._common import _generate_id
 from ...credential import MoonshotCredential
+from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, MoonshotChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -22,27 +28,46 @@ else:
     ChatCompletion = Any
     AsyncStream = Any
 
+_K3_MODELS = {"kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"}
+
 
 class MoonshotChatModel(ChatModelBase):
-    """The Moonshot AI chat model."""
+    """The Moonshot AI chat model.
 
-    class Parameters(BaseModel):
+    For the Kimi K3 series, thinking is always enabled. Fixed
+    sampling parameters (``temperature``, ``top_p``, ``n``,
+    ``presence_penalty``, ``frequency_penalty``) and ``thinking`` are
+    omitted, including values supplied through ``extra_body``. Call-level
+    reasoning and token budgets override :class:`Parameters`. Token budgets
+    in ``extra_body`` override top-level budgets; within each level,
+    ``max_completion_tokens`` takes precedence over ``max_tokens``.
+    """
+
+    _include_prefix_reasoning = True
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Moonshot AI chat model."""
 
         max_tokens: int | None = Field(
             default=None,
             title="Max Tokens",
-            description="The maximum number of tokens for the LLM output.",
+            description=(
+                "The maximum number of tokens for the LLM output. "
+                "Sent as max_completion_tokens for Kimi K3 and K3.1 Pro."
+            ),
             gt=0,
         )
 
-        thinking_enable: bool = Field(
-            default=False,
+        thinking_enable: bool | None = Field(
+            default=None,
             title="Thinking",
             description=(
                 "Whether to enable thinking mode. For kimi-k2-thinking, "
                 "thinking is always enabled. For kimi-k2.6, thinking is "
-                "enabled by default but can be disabled."
+                "enabled by default but can be disabled. When None, no "
+                "``thinking`` option is sent and the model's default "
+                "behavior applies. "
+                "Ignored for the Kimi K3 series, which always thinks."
             ),
         )
 
@@ -50,7 +75,7 @@ class MoonshotChatModel(ChatModelBase):
             default=None,
             title="Reasoning Effort",
             description=(
-                "The reasoning effort level for kimi-k3. "
+                "The reasoning effort level for Kimi K3 and K3.1 Pro. "
                 "Supports 'low', 'high', and 'max' "
                 "(default 'max')."
             ),
@@ -86,6 +111,9 @@ class MoonshotChatModel(ChatModelBase):
         context_size: int = 131072,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Moonshot AI chat model.
 
@@ -93,7 +121,8 @@ class MoonshotChatModel(ChatModelBase):
             credential (`MoonshotCredential`):
                 The Moonshot AI credential used to authenticate API calls.
             model (`str`):
-                The model name, e.g. ``moonshot-v1-8k``, ``kimi-k2.6``.
+                The model name, e.g. ``moonshot-v1-8k``, ``kimi-k3.1-pro``,
+                or ``kimi-k3.1-pro-highspeed``.
             parameters (`MoonshotChatModel.Parameters | None`, defaults to \
             `None`):
                 The API parameters. When ``None``, the default parameters
@@ -113,6 +142,13 @@ class MoonshotChatModel(ChatModelBase):
             client_kwargs (`dict[str, Any] | None`, defaults to `None`):
                 Extra keyword arguments forwarded to ``openai.AsyncClient``
                 (e.g. ``timeout``, ``default_headers``, ``http_client``).
+            raise_on_content_filter (`bool`, defaults to `False`):
+                Raise ``ContentBlockedError`` for supported filter signals.
+                Disabled by default. See ``ChatModelBase.__init__`` for
+                compatibility, structured-output, and stream retry limits.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
+                Zero disables automatic continuation.
         """
         super().__init__(
             credential=credential,
@@ -122,6 +158,8 @@ class MoonshotChatModel(ChatModelBase):
             max_retries=max_retries,
             retry_delay=retry_delay,
             context_size=context_size,
+            raise_on_content_filter=raise_on_content_filter,
+            max_continuations=max_continuations,
         )
         self.formatter = formatter or MoonshotChatFormatter()
         self.client_kwargs = client_kwargs or {}
@@ -153,12 +191,31 @@ class MoonshotChatModel(ChatModelBase):
 
         return (openai.BadRequestError,)
 
+    def _normalize_exception(self, error: Exception) -> Exception:
+        """Normalize explicit Moonshot content-filter errors."""
+        if not self.raise_on_content_filter:
+            return error
+        normalized = _normalize_openai_compatible_content_error(
+            error,
+            provider="moonshot",
+            blocked_codes={"content_filter"},
+            phase=ContentBlockedPhase.UNKNOWN,
+            code_field="type",
+        )
+        return normalized or error
+
+    def _native_prefix(self, kwargs: dict) -> dict:
+        """Moonshot uses partial assistant messages."""
+        return {"partial": True}
+
     async def _call_api(
         self,
         model_name: str,
         messages: list[Msg],
         tools: list[dict] | None = None,
         tool_choice: ToolChoice | None = None,
+        *,
+        _continuation: dict | None = None,
         **generate_kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the Moonshot AI chat API (OpenAI-compatible).
@@ -182,6 +239,8 @@ class MoonshotChatModel(ChatModelBase):
                 enabled.
         """
         formatted_messages = await self.formatter.format(messages)
+        if _continuation is not None:
+            formatted_messages = [*formatted_messages, _continuation]
 
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -189,13 +248,10 @@ class MoonshotChatModel(ChatModelBase):
             "stream": self.stream,
         }
 
-        is_k3 = model_name == "kimi-k3"
+        is_k3 = model_name in _K3_MODELS
 
         if self.parameters.max_tokens is not None:
-            if is_k3:
-                kwargs["max_completion_tokens"] = self.parameters.max_tokens
-            else:
-                kwargs["max_tokens"] = self.parameters.max_tokens
+            kwargs["max_tokens"] = self.parameters.max_tokens
 
         if self.parameters.temperature is not None:
             kwargs["temperature"] = self.parameters.temperature
@@ -203,12 +259,12 @@ class MoonshotChatModel(ChatModelBase):
         if self.parameters.top_p is not None:
             kwargs["top_p"] = self.parameters.top_p
 
+        if is_k3 and self.parameters.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.parameters.reasoning_effort
+
         kwargs.update(generate_kwargs)
 
-        if is_k3:
-            if self.parameters.reasoning_effort is not None:
-                kwargs["reasoning_effort"] = self.parameters.reasoning_effort
-        else:
+        if not is_k3 and self.parameters.thinking_enable is not None:
             thinking_type = (
                 "enabled" if self.parameters.thinking_enable else "disabled"
             )
@@ -221,6 +277,37 @@ class MoonshotChatModel(ChatModelBase):
                     **extra_body.get("thinking", {}),
                 },
             }
+
+        if is_k3:
+            if "max_tokens" in kwargs:
+                kwargs.setdefault(
+                    "max_completion_tokens",
+                    kwargs.pop("max_tokens"),
+                )
+            # The API fixes these settings. Copy extra_body before filtering
+            # so SDK-level overrides cannot reintroduce them or mutate input.
+            omitted = {
+                "temperature",
+                "top_p",
+                "n",
+                "presence_penalty",
+                "frequency_penalty",
+                "thinking",
+            }
+            for key in omitted:
+                kwargs.pop(key, None)
+            if isinstance(kwargs.get("extra_body"), dict):
+                kwargs["extra_body"] = {
+                    key: value
+                    for key, value in kwargs["extra_body"].items()
+                    if key not in omitted
+                }
+                extra_body = kwargs["extra_body"]
+                if "max_tokens" in extra_body:
+                    extra_body.setdefault(
+                        "max_completion_tokens",
+                        extra_body.pop("max_tokens"),
+                    )
 
         fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
 
@@ -265,9 +352,10 @@ class MoonshotChatModel(ChatModelBase):
         thinking_id: str = _generate_id()
         # The mapping from index to tool call id
         tool_call_mapping: dict = OrderedDict()
+        has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -295,7 +383,7 @@ class MoonshotChatModel(ChatModelBase):
                         else 0,
                     )
 
-                if not chunk.choices:
+                if choice is None:
                     # MoonShot emits a trailing usage-only chunk with no
                     # choices; forward it as an empty-content delta so the
                     # base class ``__call__`` can absorb ``usage`` into
@@ -306,7 +394,16 @@ class MoonshotChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                delta_res.finished_reason = _chat_finish_reason([choice])
+                blocked_error = _openai_compatible_response_block_error(
+                    choice,
+                    include_content_filter=self.raise_on_content_filter,
+                    provider="moonshot",
+                    request_id=response_id,
+                    partial_output=has_output,
+                )
+                if blocked_error is not None:
+                    raise blocked_error
                 delta = choice.delta
 
                 # Thinking
@@ -346,7 +443,12 @@ class MoonshotChatModel(ChatModelBase):
                         input=delta_args or "",
                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
+                    has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
 
@@ -371,6 +473,14 @@ class MoonshotChatModel(ChatModelBase):
 
         if response.choices:
             choice = response.choices[0]
+            blocked_error = _openai_compatible_response_block_error(
+                choice,
+                include_content_filter=self.raise_on_content_filter,
+                provider="moonshot",
+                request_id=getattr(response, "id", None),
+            )
+            if blocked_error is not None:
+                raise blocked_error
             reasoning = getattr(choice.message, "reasoning_content", None)
             if reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -406,6 +516,7 @@ class MoonshotChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "finished_reason": _chat_finish_reason(response.choices),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
@@ -426,8 +537,9 @@ class MoonshotChatModel(ChatModelBase):
 
         When ``tool_choice.tools`` is specified the schemas list is filtered
         to only those tools. When ``tool_choice.mode`` is a specific tool name
-        (str) the model is forced to call exactly that tool without needing to
-        filter the list, preserving prompt-cache efficiency.
+        (str), K3 models receive only that tool with ``required`` because
+        named tool choice is incompatible with always-on thinking. Other
+        models receive a named tool choice without filtering the list.
 
         Args:
             tools (`list[dict] | None`, optional):
@@ -451,12 +563,18 @@ class MoonshotChatModel(ChatModelBase):
         mode = tool_choice.mode
 
         if mode not in _TOOL_CHOICE_LITERAL_MODES:
+            if self.model in _K3_MODELS and tools:
+                return [
+                    tool for tool in tools if tool["function"]["name"] == mode
+                ], "required"
             return tools, {"type": "function", "function": {"name": mode}}
 
         return tools, mode
 
     def _get_disable_thinking_kwargs(self) -> dict:
-        """Moonshot uses ``thinking.type=disabled`` in extra_body."""
+        """Skip the disable-thinking fallback for the K3 series."""
+        if self.model in _K3_MODELS:
+            return {}
         return {
             "extra_body": {"thinking": {"type": "disabled"}},
         }
