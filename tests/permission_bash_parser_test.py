@@ -11,6 +11,65 @@ from agentscope.tool import Bash
 class BashPermissionSplitTest(unittest.TestCase):
     """Verify lossless permission boundaries without executing a shell."""
 
+    def test_windows_paths_keep_backslashes(self) -> None:
+        """Decode path operands according to the executing shell."""
+        parser = BashCommandParser(os_name="nt")
+        cases = [
+            (r"touch C:\work\notes.txt", [("touch", r"C:\work\notes.txt")]),
+            (
+                r'touch "C:\work space\notes.txt"',
+                [("touch", r"C:\work space\notes.txt")],
+            ),
+            (
+                r"touch \\server\share\notes.txt",
+                [("touch", r"\\server\share\notes.txt")],
+            ),
+            (
+                r"echo x > C:\Users\alice\.ssh\config",
+                [("redirect", r"C:\Users\alice\.ssh\config")],
+            ),
+            (
+                r"touch 'C:\work\notes.txt'",
+                [("touch", r"'C:\work\notes.txt'")],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(parser.extract_file_paths(command), expected)
+
+    def test_sed_ambiguous_suffixes_remain_path_candidates(self) -> None:
+        """Both GNU operands and possible BSD suffixes remain visible."""
+        parser = BashCommandParser()
+        cases = [
+            (
+                "sed -e 's/a/b/' -i .env notes.txt",
+                [("sed", ".env"), ("sed", "notes.txt")],
+            ),
+            (
+                "sed -e 's/a/b/' --in-place .env notes.txt",
+                [("sed", ".env"), ("sed", "notes.txt")],
+            ),
+            (
+                "sed -e 's/a/b/' -i \"$TARGET\" notes.txt",
+                [("sed", "$TARGET"), ("sed", "notes.txt")],
+            ),
+            (
+                "sed -i .env -e 's/a/b/' notes.txt",
+                [("sed", ".env"), ("sed", "notes.txt")],
+            ),
+            (
+                "sed -i .bak .env -e 's/a/b/' notes.txt",
+                [("sed", ".bak"), ("sed", ".env"), ("sed", "notes.txt")],
+            ),
+            (
+                "sed -e 's/a/b/' -i.orig .env notes.txt",
+                [("sed", ".env"), ("sed", "notes.txt")],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(parser.extract_file_paths(command), expected)
+
     def test_subshell_redirection_keeps_scope(self) -> None:
         """Keep a redirected subshell intact as a single operation."""
         command = "(cat public.txt && cat public.txt) > private.txt"
@@ -741,6 +800,15 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         test_cases = [
             ("sed -i 's/old/new/' file.txt", [("sed", "file.txt")]),
             ("sed 's/pattern/replacement/' input.txt", [("sed", "input.txt")]),
+            ("sed -i \"s/a/b/\" 'notes.txt'", [("sed", "notes.txt")]),
+            (
+                "sed -e 's/a/b/' -e 's/c/d/' 'notes.txt'",
+                [("sed", "notes.txt")],
+            ),
+            (
+                "sed -i '.bak' 's/a/b/' 'notes.txt'",
+                [("sed", ".bak"), ("sed", "notes.txt")],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -796,19 +864,32 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         A double-quoted argument is extracted, because the shell
         expands variables inside it just as it does unquoted — skipping
         it hid ``rm "$HOME/.env"`` from every check that judges paths.
-        A single-quoted one is not: nothing is expanded inside it, so
-        its text is the literal path (and a ``sed`` script is not a
-        path at all).
+        Single-quoted operands retain their literal values. Sed scripts
+        are separated from file operands using the command's options.
         """
         test_cases = [
             ('rm "file with spaces.txt"', [("rm", "file with spaces.txt")]),
-            ("rm 'file.txt'", []),  # Single quotes expand nothing
+            ("rm 'file.txt'", [("rm", "file.txt")]),
             (
                 'mv "old file.txt" "new file.txt"',
                 [("mv", "old file.txt"), ("mv", "new file.txt")],
             ),
             ('rm "$HOME/.env"', [("rm", "$HOME/.env")]),
-            ("rm '$HOME/.env'", []),
+            ("rm '$HOME/.env'", [("rm", "$HOME/.env")]),
+            ('touch ".en"v', [("touch", ".env")]),
+            ("touch '.en'v", [("touch", ".env")]),
+            (r"touch .en\v", [("touch", ".env")]),
+            (r'touch "\$HOME"', [("touch", "$HOME")]),
+            (r'touch "a\qb"', [("touch", r"a\qb")]),
+            ('cp "payload" 123', [("cp", "payload"), ("cp", "123")]),
+            ("echo x > 123", [("redirect", "123")]),
+            ('touch "~/notes"', [("touch", "./~/notes")]),
+            ('touch "中文" ".en"v', [("touch", "中文"), ("touch", ".env")]),
+            ('echo 中文 > ".en"v', [("redirect", ".env")]),
+            (
+                "cp \"payload\" '/etc/hosts'",
+                [("cp", "payload"), ("cp", "/etc/hosts")],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -1310,7 +1391,7 @@ class BashParserSedConstraintsTest(IsolatedAsyncioTestCase):
             ),
             (
                 "sed --in-place .bak 's/x/y/' notes.txt",
-                None,
+                "sed expression '.bak' not in allowlist",
             ),
             (
                 "sed -i .bak 's/x/y/' .env",

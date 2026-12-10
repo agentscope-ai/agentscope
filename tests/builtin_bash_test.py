@@ -14,6 +14,7 @@ from agentscope.permission import (
     AdditionalWorkingDirectory,
     PermissionBehavior,
     PermissionContext,
+    PermissionEngine,
     PermissionMode,
     PermissionRule,
 )
@@ -111,6 +112,202 @@ class _PosixSandboxBackend(BackendBase):
 
     async def write_file(self, path: str, data: bytes) -> None:
         raise NotImplementedError
+
+
+class BashPathSafetyTest(IsolatedAsyncioTestCase):
+    """Check path safety at tool and permission-engine entry points."""
+
+    async def test_non_path_variables_keep_normal_rule_matching(self) -> None:
+        """Variables outside file operands must not force a safety ASK."""
+        cases = (
+            ('git commit -m "$MSG"', "git commit -m message"),
+            ('python script.py "$ARG"', "python script.py argument"),
+            ('echo "$MSG" > notes.txt', "echo message > notes.txt"),
+            (
+                'git commit -m "$MSG" && touch notes.txt',
+                "git commit -m message && touch notes.txt",
+            ),
+            ("git commit -m $'message'", "git commit -m message"),
+            ('git commit -m $"message"', "git commit -m message"),
+        )
+        for mode in (
+            PermissionMode.DEFAULT,
+            PermissionMode.ACCEPT_EDITS,
+            PermissionMode.DONT_ASK,
+        ):
+            context = PermissionContext(mode=mode)
+            engine = PermissionEngine(context)
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=None,
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+            bash = Bash(backend=_PosixSandboxBackend())
+            for command, literal in cases:
+                with self.subTest(mode=mode, command=command):
+                    expected = await bash.check_permissions(
+                        {"command": literal},
+                        context,
+                    )
+                    actual = await bash.check_permissions(
+                        {"command": command},
+                        context,
+                    )
+                    self.assertEqual(
+                        (actual.behavior, actual.bypass_immune),
+                        (expected.behavior, expected.bypass_immune),
+                    )
+                    decision = await engine.check_permission(
+                        bash,
+                        {"command": command},
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (PermissionBehavior.ALLOW, False),
+                    )
+
+    async def test_variable_mutations_require_review(self) -> None:
+        """Undefined, split and remote variables cannot be auto-approved."""
+        commands = [
+            "rm -r $AS_MISSING/etc",
+            'touch "$AS_MISSING/etc/probe"',
+            "rm $AS_TARGETS",
+            'touch "$AS_TARGETS"',
+            'touch "中文" "$AS_TARGETS"',
+            "echo x > $AS_TARGETS",
+            "AS_TARGETS=/etc/hosts touch $AS_TARGETS",
+            "touch local && touch $AS_TARGETS",
+            'git commit -m "$MSG" && touch "$AS_TARGETS"',
+            'echo "$MSG" > "$AS_TARGETS"',
+            "sed -i 's/a/b/' \"$AS_TARGETS\"",
+            "sed -e 's/a/b/' \"$AS_TARGETS\" -e 's/c/d/'",
+            "sed -e 's/a/b/' -i \"$AS_TARGETS\" notes.txt",
+            "sed -e 's/a/b/' --in-place \"$AS_TARGETS\" notes.txt",
+            "cp 'payload' $'/etc/hosts'",
+            'touch $"notes"',
+            'echo x > $"notes"',
+            'touch ".en"[v]',
+            "touch {a,.env}",
+            r'touch ".en"\v',
+            r'echo x > ".en"\v',
+        ]
+        backends: list[BackendBase] = [_PosixSandboxBackend()]
+        if os.name == "posix":
+            backends.append(LocalBackend())
+        with patch.dict(os.environ, {"AS_TARGETS": "local /etc/hosts"}):
+            os.environ.pop("AS_MISSING", None)
+            for backend in backends:
+                for mode in (
+                    PermissionMode.DEFAULT,
+                    PermissionMode.ACCEPT_EDITS,
+                    PermissionMode.DONT_ASK,
+                ):
+                    context = PermissionContext(mode=mode)
+                    engine = PermissionEngine(context)
+                    engine.add_rule(
+                        PermissionRule(
+                            tool_name="Bash",
+                            rule_content=None,
+                            behavior=PermissionBehavior.ALLOW,
+                            source="test",
+                        ),
+                    )
+                    bash = Bash(backend=backend)
+                    for command in commands:
+                        with self.subTest(
+                            backend=type(backend).__name__,
+                            mode=mode,
+                            command=command,
+                        ):
+                            tool_input = {"command": command}
+                            decision = await bash.check_permissions(
+                                tool_input,
+                                context,
+                            )
+                            self.assertEqual(
+                                (decision.behavior, decision.bypass_immune),
+                                (PermissionBehavior.ASK, True),
+                            )
+                            decision = await engine.check_permission(
+                                bash,
+                                tool_input,
+                            )
+                            expected = (
+                                PermissionBehavior.DENY
+                                if mode == PermissionMode.DONT_ASK
+                                else PermissionBehavior.ASK
+                            )
+                            self.assertEqual(decision.behavior, expected)
+
+    async def test_static_sensitive_paths_require_review(self) -> None:
+        """Quote removal must expose sensitive filenames and directories."""
+        bash = Bash(backend=_PosixSandboxBackend())
+        for command in (
+            'touch ".en"v',
+            "touch '.en'v",
+            r"touch .en\v",
+            'touch "中文" ".en"v',
+            "cp 'payload' '.ssh/config'",
+            'echo 中文 > ".en"v',
+            "echo x > '.env'",
+            'rmdir "/e"tc',
+            "rmdir '/etc'",
+            "sed -e 's/a/b/' -i .env notes.txt",
+            "sed -e 's/a/b/' --in-place .env notes.txt",
+            "sed -i .bak .env -e 's/a/b/' notes.txt",
+        ):
+            with self.subTest(command=command):
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
+
+    async def test_single_quoted_destination_is_checked(self) -> None:
+        """Both cp operands must be inside the working directory."""
+        with tempfile.TemporaryDirectory() as workspace:
+            bash = Bash(cwd=workspace, backend=_PosixSandboxBackend())
+            decision = await bash.check_permissions(
+                {"command": "cp \"payload\" '/etc/hosts'"},
+                PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+            )
+            self.assertEqual(
+                (decision.behavior, decision.bypass_immune),
+                (PermissionBehavior.PASSTHROUGH, False),
+            )
+
+    async def test_literal_paths_remain_auto_allowed(self) -> None:
+        """Static quoting, literal dollars and sed scripts stay usable."""
+        commands = (
+            "mkdir -p out",
+            "cp \"a.txt\" 'b.txt'",
+            "touch 'file with spaces'",
+            "touch '$HOME/notes'",
+            r'touch "\$HOME/notes"',
+            'touch "~/notes"',
+            "sed -i 's/a/b/' 'notes.txt'",
+            'sed -i "s/a/b/" "notes.txt"',
+            "sed -e 's/a/b/' -e 's/c/d/' 'notes.txt'",
+            "cat $HOME/notes",
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            bash = Bash(cwd=workspace, backend=_PosixSandboxBackend())
+            for command in commands:
+                with self.subTest(command=command):
+                    decision = await bash.check_permissions(
+                        {"command": command},
+                        PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (PermissionBehavior.ALLOW, False),
+                    )
 
 
 class BashEffectiveCwdTest(IsolatedAsyncioTestCase):
@@ -241,6 +438,78 @@ class BashEffectiveCwdTest(IsolatedAsyncioTestCase):
 
 class BashShellSelectionTest(IsolatedAsyncioTestCase):
     """The shell wrapper must follow the backend OS, not the host OS."""
+
+    async def test_path_quoting_uses_backend_os(self) -> None:
+        """Preserve cmd paths and POSIX escapes across opposite host OSes."""
+        for host_os, backend_os, expected in (
+            ("posix", "nt", r"C:\Users\alice\.ssh\config"),
+            ("nt", "posix", "C:Usersalice.sshconfig"),
+        ):
+            backend = _PosixSandboxBackend()
+            backend.os_name = backend_os
+            with self.subTest(host=host_os, backend=backend_os):
+                with patch("os.name", host_os):
+                    bash = Bash(backend=backend)
+                # Verify that permission checks receive the same spelling.
+                with patch.object(
+                    bash,
+                    "_is_dangerous_path",
+                    return_value=True,
+                ) as check_path:
+                    decision = await bash.check_permissions(
+                        {"command": r"touch C:\Users\alice\.ssh\config"},
+                        PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+                    )
+                    check_path.assert_called_once_with(
+                        expected,
+                        base_dir="/workspace",
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (PermissionBehavior.ASK, True),
+                    )
+
+    async def test_cmd_dynamic_file_targets_require_review(self) -> None:
+        """Unresolved cmd variables cannot become literal relative paths."""
+        backend = _PosixSandboxBackend()
+        backend.os_name = "nt"
+        bash = Bash(backend=backend)
+        for command in (
+            r"echo x > %USERPROFILE%\.ssh\config",
+            r"echo x > !TARGET!",
+            r"touch C:\work\file^ name",
+        ):
+            with self.subTest(command=command):
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
+
+    async def test_cmd_dollar_file_targets_remain_literal(self) -> None:
+        """POSIX dollar variables are literal file targets under cmd."""
+        backend = _PosixSandboxBackend()
+        backend.os_name = "nt"
+        with tempfile.TemporaryDirectory() as workspace:
+            bash = Bash(cwd=workspace, backend=backend)
+            for command, expected in (
+                ("touch $AS_TARGETS", PermissionBehavior.ALLOW),
+                ('touch "$AS_TARGETS"', PermissionBehavior.ALLOW),
+                ("echo x > $AS_TARGETS", PermissionBehavior.PASSTHROUGH),
+                ('echo x > "$AS_TARGETS"', PermissionBehavior.PASSTHROUGH),
+            ):
+                with self.subTest(command=command):
+                    decision = await bash.check_permissions(
+                        {"command": command},
+                        PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (expected, False),
+                    )
 
     async def test_posix_backend_on_windows_host_uses_sh(self) -> None:
         """A Linux sandbox driven from a Windows host still gets /bin/sh."""
@@ -1020,8 +1289,7 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
                 )
 
     async def test_variable_spelled_paths_blocked(self) -> None:
-        """A critical path named through a shell variable is judged as
-        the path it resolves to, not as the literal text."""
+        """Dynamic removal targets always require explicit review."""
 
         test_cases = [
             "rm -r $HOME",
@@ -1035,15 +1303,12 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
                     {"command": cmd},
                     self.context,
                 )
-                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
-                self.assertTrue(decision.bypass_immune)
-                self.assertTrue(
-                    "Dangerous removal operation" in decision.message
-                    or "dangerous pattern" in decision.message,
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
                 )
 
-        # ``${...}`` never reaches the removal check: the injection check
-        # refuses it first, which is the same outcome.
+        # Braced expansions require explicit review as well.
         decision = await self.bash_tool.check_permissions(
             {"command": "rm -r ${HOME}"},
             self.context,
@@ -1070,7 +1335,7 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
                 self.assertTrue(decision.bypass_immune)
-                self.assertIn("sensitive paths", decision.message)
+                self.assertIn("simple_expansion", decision.message)
 
     async def test_variable_spelled_path_not_auto_allowed(self) -> None:
         """``ACCEPT_EDITS`` must not read ``$HOME`` as a relative path

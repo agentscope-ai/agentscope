@@ -153,30 +153,27 @@ _LITERAL_SHELL_TEXT = re.compile(
 )
 
 
-# AST node types an argument that names a path can take. ``word`` is a
-# plain literal; ``concatenation`` mixes literals with expansions
-# (``$HOME/.env``); ``string`` is the double-quoted form, which expands
-# variables just the same (``"$HOME/.env"``); ``simple_expansion`` /
-# ``expansion`` are a variable on its own (``rm -r $HOME``).  Leaving
-# any of them out hides the argument from every check that judges paths
-# — ``rm "$HOME/.bashrc"`` used to extract nothing at all.
-# ``raw_string`` (single quotes) is deliberately absent: the shell
-# expands nothing inside it, so its text is the literal path — and
-# skipping it also keeps a ``sed`` script from reading as a path.
+# Include quoted and concatenated operands so no target is silently lost.
+# Dynamic expansions remain visible, but require review before path checks.
 _PATH_ARG_TYPES = (
     "word",
+    "number",
+    "raw_string",
     "concatenation",
     "string",
     "simple_expansion",
     "expansion",
+    "ansi_c_string",
+    "translated_string",
 )
 
 
 class BashCommandParser:
     """Parse Bash commands using tree-sitter for accurate syntax analysis."""
 
-    def __init__(self) -> None:
-        """Initialize the parser with tree-sitter-bash language."""
+    def __init__(self, os_name: str = "posix") -> None:
+        """Initialize parsing with the execution backend's path quoting."""
+        self._os_name = os_name
         self.parser = Parser(Language(tsbash.language()))
 
     def is_read_only_command(self, command: str) -> bool:
@@ -347,50 +344,41 @@ class BashCommandParser:
             `List[Tuple[str, str]]`:
                 List of tuples (command_name, file_path)
         """
-        paths = []
-
         try:
             # Parse command to AST
             tree = self.parser.parse(bytes(command, "utf8"))
             root = tree.root_node
 
             # Extract paths from commands
-            self._extract_paths_from_node(root, paths)
+            path_nodes: List[Tuple[str, Node]] = []
+            self._extract_path_nodes(root, path_nodes)
+            return [
+                (name, self._path_argument(node)) for name, node in path_nodes
+            ]
 
         except Exception:
             # Fallback to simple token-based extraction
-            paths = self._extract_paths_fallback(command)
+            return self._extract_paths_fallback(command)
 
-        return paths
-
-    def _extract_paths_from_node(
+    def _extract_path_nodes(
         self,
         node: Node,
-        paths: List[Tuple[str, str]],
+        paths: List[Tuple[str, Node]],
     ) -> None:
-        """Recursively extract file paths from AST nodes.
-
-        An argument that mixes literal text with a shell variable —
-        ``$HOME/.env``, ``"$HOME/.env"``, ``${HOME}/x`` — parses as a
-        ``concatenation`` or ``string`` node rather than a ``word``, so
-        those are accepted too and their source text is taken verbatim.
-        The ``$VAR`` spelling is kept for the caller to expand: the
-        checks that judge a path decide what a variable means, and
-        dropping the argument instead would hide it from them.
+        """Collect path operands with their quoting and expansion nodes.
 
         Args:
             node (`Node`):
                 The AST node to process
-            paths (`List[Tuple[str, str]]`):
-                List to append (command_name, path) tuples
+            paths (`List[Tuple[str, Node]]`):
+                List to append (command_name, argument_node) tuples
         """
         # Check for redirections
         if node.type == "file_redirect":
             # Extract the target file
             for child in node.children:
                 if child.type in _PATH_ARG_TYPES:
-                    path = child.text.decode("utf8")
-                    paths.append(("redirect", path.strip("'\"")))
+                    paths.append(("redirect", child))
         # Check for commands
         if node.type == "command":
             # Extract command name and arguments
@@ -399,10 +387,15 @@ class BashCommandParser:
 
             for child in node.children:
                 if child.type == "command_name":
-                    cmd_name = child.text.decode("utf8")
+                    cmd_name = self._unquote_argument(child)
                 elif child.type in _PATH_ARG_TYPES and cmd_name:
-                    arg = child.text.decode("utf8")
-                    args.append(arg.strip("'\""))
+                    if child.type == "number" and cmd_name in (
+                        "chmod",
+                        "chown",
+                        "chgrp",
+                    ):
+                        continue
+                    args.append(child)
 
             # Check if this is a file-manipulating command
             if cmd_name in [
@@ -418,14 +411,48 @@ class BashCommandParser:
                 "mkdir",
                 "rmdir",
             ]:
+                if cmd_name == "sed":
+                    _, _, indices = self._parse_sed_args(
+                        [self._unquote_argument(arg) for arg in args],
+                    )
+                    args = [args[index] for index in indices]
                 # Extract file arguments (skip flags)
                 for arg in args:
-                    if not arg.startswith("-"):
+                    if not self._unquote_argument(arg).startswith("-"):
                         paths.append((cmd_name, arg))
 
         # Recursively process children
         for child in node.children:
-            self._extract_paths_from_node(child, paths)
+            self._extract_path_nodes(child, paths)
+
+    def _unquote_argument(self, node: Node) -> str:
+        """Decode literal shell fragments without evaluating expansions."""
+        text = node.text.decode("utf8")
+        if self._os_name == "nt":
+            # cmd.exe preserves backslashes and treats single quotes as
+            # literal characters. Only double quotes group path fragments.
+            return text.replace('"', "")
+        if node.type == "raw_string":
+            return text[1:-1]
+        if node.type in ("string", "concatenation", "command_name"):
+            return "".join(
+                self._unquote_argument(child) for child in node.named_children
+            )
+        text = text.replace("\\\n", "")
+        if node.type == "string_content":
+            return re.sub(r'\\([$`"\\])', r"\1", text)
+        if node.type == "word":
+            return re.sub(r"\\(.)", r"\1", text)
+        return text
+
+    def _path_argument(self, node: Node) -> str:
+        """Keep a quoted or escaped leading tilde literal during checks."""
+        path = self._unquote_argument(node)
+        if path.startswith("~") and (
+            self._os_name == "nt" or not node.text.startswith(b"~")
+        ):
+            return "./" + path
+        return path
 
     def _extract_paths_fallback(
         self,
@@ -443,6 +470,7 @@ class BashCommandParser:
         """
         paths = []
         tokens = command.split()
+        quotes = '"' if self._os_name == "nt" else "'\""
         i = 0
 
         while i < len(tokens):
@@ -451,7 +479,7 @@ class BashCommandParser:
             # Check for output redirections
             if token in [">", ">>", "2>", "&>"]:
                 if i + 1 < len(tokens):
-                    path = tokens[i + 1].strip("'\"")
+                    path = tokens[i + 1].strip(quotes)
                     paths.append(("redirect", path))
                 i += 2
                 continue
@@ -472,7 +500,7 @@ class BashCommandParser:
                 # Look for file arguments after this command
                 j = i + 1
                 while j < len(tokens):
-                    arg = tokens[j].strip("'\"")
+                    arg = tokens[j].strip(quotes)
                     # Skip flags
                     if arg.startswith("-"):
                         j += 1
@@ -830,93 +858,8 @@ class BashCommandParser:
 
         # Extract flags and expressions
         args = tokens[sed_idx + 1 :]
-        flags = []
-        expressions = []
-        file_args = []
-        i = 0
-        found_first_expr = False
-
-        while i < len(args):
-            arg = args[i]
-            # A GNU long option may carry its value right after '=', which
-            # keeps option name and value in one token. Split them, or the
-            # value -- a sed script, a backup suffix -- vanishes from the
-            # analysis together with the option that introduced it.
-            name, assigned, inline = (
-                arg.partition("=") if arg.startswith("--") else (arg, "", "")
-            )
-
-            # -e/--expression takes a sed script as its value, so it must be
-            # matched before the combined short flags below
-            if name in ("-e", "--expression"):
-                if assigned:
-                    expressions.append(inline)
-                    found_first_expr = True
-                elif i + 1 < len(args):
-                    expressions.append(args[i + 1])
-                    found_first_expr = True
-                    i += 1
-            # --file is the long spelling of -f, which the flag allowlist
-            # below rejects: an expression read from a file is never seen here.
-            elif name == "--file":
-                flags.append("f")
-            # Handle flags
-            elif name.startswith("-") and not name.startswith("--"):
-                # Parse combined flags while respecting options whose value
-                # may be attached to the same token, e.g. -ne'5p',
-                # -e's/a/b/' and -i.bak.
-                flag_chars = name[1:]
-                for index, char in enumerate(flag_chars):
-                    flags.append(char)
-                    remainder = flag_chars[index + 1 :]
-                    if char == "e":
-                        if remainder:
-                            expressions.append(remainder)
-                            found_first_expr = True
-                        elif i + 1 < len(args):
-                            expressions.append(args[i + 1])
-                            found_first_expr = True
-                            i += 1
-                        break
-                    if char in ("f", "i"):
-                        # -f consumes a script filename and -i consumes an
-                        # optional backup suffix. Neither remainder contains
-                        # more flags.
-                        break
-
-                # A separated -i backup suffix retains the existing
-                # platform-compatible handling. Attached suffixes were
-                # consumed as the remainder above.
-                if flag_chars.endswith("i") and i + 1 < len(args):
-                    next_arg = args[i + 1]
-                    # A sed script never starts with a dot, e.g. BSD ".bak"
-                    if (
-                        not next_arg.startswith("-")
-                        and not next_arg.startswith("s")
-                        and (next_arg.startswith(".") or "." not in next_arg)
-                    ):
-                        i += 1
-            elif name == "--in-place":
-                flags.append("i")
-                # Written with '=', the backup suffix already came along in
-                # this token; only the separated form can take the next one.
-                if not assigned and i + 1 < len(args):
-                    next_arg = args[i + 1]
-                    if (
-                        not next_arg.startswith("-")
-                        and not next_arg.startswith("s")
-                        and (next_arg.startswith(".") or "." not in next_arg)
-                    ):
-                        i += 1
-            elif not arg.startswith("-"):
-                # First non-flag, non-option arg is expression (if no -e used)
-                if not found_first_expr:
-                    expressions.append(arg)
-                    found_first_expr = True
-                else:
-                    file_args.append(arg)
-
-            i += 1
+        flags, expressions, indices = self._parse_sed_args(args)
+        file_args = [args[index] for index in indices]
 
         # If no expressions found, command is invalid
         if not expressions:
@@ -1006,6 +949,102 @@ class BashCommandParser:
         return None
 
     @staticmethod
+    def _parse_sed_args(
+        args: List[str],
+    ) -> Tuple[List[str], List[str], List[int]]:
+        """Keep ambiguous in-place suffixes among candidate file operands."""
+        flags = []
+        expressions = []
+        file_args = []
+        i = 0
+        found_first_expr = False
+        positional_expression = None
+
+        while i < len(args):
+            arg = args[i]
+            # A GNU long option may carry its value right after '=', which
+            # keeps option name and value in one token. Split them, or the
+            # value -- a sed script, a backup suffix -- vanishes from the
+            # analysis together with the option that introduced it.
+            name, assigned, inline = (
+                arg.partition("=") if arg.startswith("--") else (arg, "", "")
+            )
+
+            # -e/--expression takes a sed script as its value, so it must be
+            # matched before the combined short flags below
+            if name in ("-e", "--expression"):
+                if assigned:
+                    expressions.append(inline)
+                    found_first_expr = True
+                elif i + 1 < len(args):
+                    expressions.append(args[i + 1])
+                    found_first_expr = True
+                    i += 1
+            # --file is the long spelling of -f, which the flag allowlist
+            # below rejects: an expression read from a file is never seen here.
+            elif name == "--file":
+                flags.append("f")
+            # Handle flags
+            elif name.startswith("-") and not name.startswith("--"):
+                # Parse combined flags while respecting options whose value
+                # may be attached to the same token, e.g. -ne'5p',
+                # -e's/a/b/' and -i.bak.
+                flag_chars = name[1:]
+                separate_suffix = False
+                for index, char in enumerate(flag_chars):
+                    flags.append(char)
+                    remainder = flag_chars[index + 1 :]
+                    if char == "e":
+                        if remainder:
+                            expressions.append(remainder)
+                            found_first_expr = True
+                        elif i + 1 < len(args):
+                            expressions.append(args[i + 1])
+                            found_first_expr = True
+                            i += 1
+                        break
+                    if char in ("f", "i"):
+                        # -f consumes a script filename and -i consumes an
+                        # optional backup suffix. Neither remainder contains
+                        # more flags.
+                        separate_suffix = char == "i" and not remainder
+                        break
+
+                # A BSD suffix may be a real GNU file operand. Retain it
+                # for path checks even when selecting the following token
+                # as a possible BSD script.
+                if separate_suffix and i + 1 < len(args):
+                    next_arg = args[i + 1]
+                    # This only selects a possible BSD script; the skipped
+                    # token is still checked as a possible GNU file.
+                    if (
+                        not next_arg.startswith("-")
+                        and not next_arg.startswith("s")
+                        and (next_arg.startswith(".") or "." not in next_arg)
+                    ):
+                        file_args.append(i + 1)
+                        i += 1
+            elif name == "--in-place":
+                flags.append("i")
+                # This GNU option only accepts its suffix after '='.
+            elif not arg.startswith("-"):
+                # First non-flag, non-option arg is expression (if no -e used)
+                if not found_first_expr:
+                    expressions.append(arg)
+                    positional_expression = i
+                    found_first_expr = True
+                else:
+                    file_args.append(i)
+
+            i += 1
+
+        # A later -e makes the earlier positional "script" a file operand.
+        if positional_expression is not None and len(expressions) > 1:
+            expressions.pop(0)
+            file_args.append(positional_expression)
+        return flags, expressions, sorted(file_args)
+
+    @staticmethod
     def _split_sed_substitution(
         expr: str,
         delimiter: str,
@@ -1040,6 +1079,57 @@ class BashCommandParser:
                 continue
             current.append(ch)
             idx += 1
+        return None
+
+    def check_path_expansion_risk(self, command: str) -> Optional[str]:
+        """Require review for dynamic file operands and redirect targets."""
+        try:
+            tree = self.parser.parse(command.encode("utf8"))
+            if tree.root_node.has_error:
+                return "Command parsing failed, cannot verify file targets"
+            paths: List[Tuple[str, Node]] = []
+            self._extract_path_nodes(tree.root_node, paths)
+            for _, node in paths:
+                previous = node.prev_sibling
+                if (
+                    previous is not None
+                    and previous.end_byte == node.start_byte
+                    and previous.type in (*_PATH_ARG_TYPES, "$")
+                ):
+                    return "File target has ambiguous adjacent argument nodes"
+                reason = self._check_path_node(node)
+                if reason:
+                    return reason
+        except Exception:
+            return "File targets could not be statically analyzed"
+        return None
+
+    def _check_path_node(self, node: Node) -> Optional[str]:
+        """Check expansion semantics only within a selected file operand."""
+        if self._os_name == "nt":
+            text = node.text.decode("utf8")
+            if any(char in text for char in "%!^"):
+                return "File target contains cmd.exe expansion or escaping"
+            if node.type in ("word", "raw_string") and any(
+                char.isspace() for char in text
+            ):
+                return "File target has ambiguous cmd.exe word boundaries"
+            return None
+        if node.type in (
+            "simple_expansion",
+            "expansion",
+            "ansi_c_string",
+            "translated_string",
+        ):
+            return f"File target contains {node.type} requiring review"
+        for child in node.children:
+            reason = self._check_path_node(child)
+            if reason:
+                return reason
+        if node.type == "concatenation" and not _LITERAL_SHELL_TEXT.fullmatch(
+            node.text.decode("utf8")
+        ):
+            return "File target contains nonliteral argument concatenation"
         return None
 
     def check_injection_risk(self, command: str) -> Optional[str]:
