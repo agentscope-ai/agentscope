@@ -476,10 +476,16 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 f"DashScope multimodal embedding API error: {res}",
             )
 
+        # multimodal-embedding-one-peace-v1 predates the plural list and
+        # returns its single fused vector under the singular key; the
+        # dashscope v2 client normalizes that shape the same way.
+        raw = res.output.get("embeddings") or []
+        if not raw and res.output.get("embedding"):
+            raw = [{"embedding": res.output["embedding"]}]
         embeddings = [
             entry["embedding"]
             for _, entry in sorted(
-                enumerate(res.output["embeddings"]),
+                enumerate(raw),
                 key=lambda item: item[1].get("index", item[0]),
             )
         ]
