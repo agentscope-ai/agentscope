@@ -73,14 +73,15 @@ from abc import abstractmethod
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import AsyncIterator, Literal, Self
+from typing import AsyncIterator, Awaitable, Iterator, Literal, Self
 
 import anyio
-from pydantic import AnyUrl
+from pydantic import AnyUrl, TypeAdapter, ValidationError
 
 from .._logging import logger
 from .._utils._common import _generate_id, _normalize_local_path
 from ..mcp import MCPClient
+from ..mcp._config import MCPToolSummary
 from ..message import (
     Base64Source,
     ContentBlock,
@@ -414,6 +415,10 @@ class WorkspaceBase:
         self.max_live_stateful_mcps = max_live_stateful_mcps
 
         self._mcp_specs = {}
+        self._mcp_catalogs: dict[
+            tuple[str, str],
+            dict[str, list[MCPToolSummary]],
+        ] = {}
         self._mcp_instances = {}
         self._mcp_last_used = {}
         self._equipped_partitions = set()
@@ -677,6 +682,43 @@ class WorkspaceBase:
             for m in self.default_mcps
         ]
 
+    def list_mcp_specs(
+        self,
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> list[MCPClient]:
+        """Snapshot session declarations without opening any connections."""
+        return [
+            MCPClient.model_validate(spec.model_dump(mode="json"))
+            for spec in self._declared_specs(agent_id, session_id)
+        ]
+
+    def get_mcp_catalog(
+        self,
+        name: str,
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> list[MCPToolSummary] | None:
+        """Read the last management catalog without contacting the server."""
+        return self._mcp_catalogs.get((agent_id, session_id), {}).get(name)
+
+    async def remember_mcp_catalog(
+        self,
+        client: MCPClient,
+        catalog: list[MCPToolSummary],
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> None:
+        """Keep a successful discovery only for its original registration."""
+        key = (agent_id, session_id)
+        async with self._mcp_lock:
+            live = self._mcp_instances.get(key, {}).get(client.name)
+            if live is client and client.enabled:
+                self._mcp_catalogs.setdefault(key, {})[client.name] = catalog
+
     async def list_mcps(
         self,
         *,
@@ -703,6 +745,8 @@ class WorkspaceBase:
             self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
             clients = []
             for spec in self._declared_specs(agent_id, session_id):
+                if not spec.enabled:
+                    continue
                 client = await self._get_or_connect_mcp(
                     spec,
                     agent_id,
@@ -711,6 +755,63 @@ class WorkspaceBase:
                 if client is not None:
                     clients.append(client)
             return clients
+
+    def iter_mcp_management_lookups(
+        self,
+        *,
+        agent_id: str,
+        session_id: str,
+        fallback_timeout: float,
+    ) -> Iterator[Awaitable[tuple[MCPClient, Exception | None]]]:
+        """Yield independent lookups over one snapshot of the session."""
+        scope = (agent_id, session_id)
+        source = self._mcp_specs.get(scope, self.default_mcps)
+        specs = self._declared_specs(*scope)
+        current_specs = {spec.name: spec for spec in specs}
+
+        async def resolve(
+            spec: MCPClient,
+        ) -> tuple[MCPClient, Exception | None]:
+            nonlocal source, current_specs
+            if not spec.enabled:
+                return spec, None
+            try:
+                async with self._mcp_lookup_lock(fallback_timeout):
+                    # Mutations replace a session's declaration list. Refresh
+                    # the name index if a mutation beat us to the lock.
+                    latest = self._mcp_specs.get(scope, self.default_mcps)
+                    if latest is not source:
+                        source = latest
+                        current_specs = {item.name: item for item in latest}
+                    current = current_specs.get(spec.name)
+                    if current is None:
+                        raise RuntimeError(f"MCP {spec.name!r} was removed.")
+                    spec = current
+                    if not spec.enabled:
+                        return spec, None
+                    self._mcp_last_used[scope] = time.monotonic()
+                    client = await self._resolve_mcp_connection(
+                        spec,
+                        agent_id,
+                        session_id,
+                        fallback_timeout,
+                    )
+                    return client, None
+            except Exception as exc:
+                return spec, exc
+
+        return (resolve(spec) for spec in specs)
+
+    @asynccontextmanager
+    async def _mcp_lookup_lock(
+        self,
+        timeout: float | None,
+    ) -> AsyncIterator[None]:
+        """Bound the wait for the lock separately from the handshake."""
+        async with AsyncExitStack() as stack:
+            async with mcp_management_deadline(None, "MCP lookup", timeout):
+                await stack.enter_async_context(self._mcp_lock)
+            yield
 
     async def get_mcp_client(
         self,
@@ -731,17 +832,15 @@ class WorkspaceBase:
         """
         agent_id, session_id = agent_id or "", session_id or ""
         scope = (agent_id, session_id)
-        async with AsyncExitStack() as stack:
-            async with mcp_management_deadline(
-                None,
-                "MCP lookup",
-                fallback_timeout,
-            ):
-                await stack.enter_async_context(self._mcp_lock)
+        async with self._mcp_lookup_lock(fallback_timeout):
             self._mcp_last_used[scope] = time.monotonic()
             for spec in self._declared_specs(agent_id, session_id):
                 if spec.name != name:
                     continue
+                if not spec.enabled:
+                    raise MCPConcurrentMutationError(
+                        f"MCP {name!r} is disabled.",
+                    )
                 if not connect_if_missing:
                     cached = self._mcp_instances.get(scope, {}).get(name)
                     if cached is None:
@@ -750,22 +849,31 @@ class WorkspaceBase:
                             "Refresh the MCP list and retry.",
                         )
                     return cached
-                async with mcp_management_deadline(
+                return await self._resolve_mcp_connection(
                     spec,
-                    "MCP connection",
+                    agent_id,
+                    session_id,
                     fallback_timeout,
-                ):
-                    client = await self._get_or_connect_mcp(
-                        spec,
-                        agent_id,
-                        session_id,
-                    )
-                if client is None:
-                    raise RuntimeError(
-                        f"MCP {name!r} is currently unavailable.",
-                    )
-                return client
+                )
         return None
+
+    async def _resolve_mcp_connection(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+        fallback_timeout: float | None,
+    ) -> MCPClient:
+        """Resolve a management connection under the workspace lock."""
+        async with mcp_management_deadline(
+            spec,
+            "MCP connection",
+            fallback_timeout,
+        ):
+            client = await self._get_or_connect_mcp(spec, agent_id, session_id)
+        if client is None:
+            raise RuntimeError(f"MCP {spec.name!r} is currently unavailable.")
+        return client
 
     async def _get_or_connect_mcp(
         self,
@@ -807,6 +915,22 @@ class WorkspaceBase:
             await client.connect()
         return client
 
+    async def set_mcp_enabled(
+        self,
+        mcp_name: str,
+        enabled: bool,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Pause or resume a server without cancelling active calls."""
+        await self._update_mcp_enabled(
+            mcp_name,
+            enabled,
+            agent_id or "",
+            session_id or "",
+        )
+
     async def set_mcp_tool_enabled(
         self,
         mcp_name: str,
@@ -843,7 +967,26 @@ class WorkspaceBase:
             MCPPersistenceError:
                 The candidate declaration could not be atomically persisted.
         """
-        agent_id, session_id = agent_id or "", session_id or ""
+        await self._update_mcp_enabled(
+            mcp_name,
+            enabled,
+            agent_id or "",
+            session_id or "",
+            tool_name=tool_name,
+            expected_client=expected_client,
+        )
+
+    async def _update_mcp_enabled(
+        self,
+        mcp_name: str,
+        enabled: bool,
+        agent_id: str,
+        session_id: str,
+        *,
+        tool_name: str | None = None,
+        expected_client: MCPClient | None = None,
+    ) -> None:
+        """Commit one server or tool toggle before updating live handles."""
         key = (agent_id, session_id)
         async with self._mcp_lock:
             live = self._mcp_instances.get(key, {}).get(mcp_name)
@@ -859,16 +1002,33 @@ class WorkspaceBase:
                     candidate_spec = MCPClient.model_validate(
                         spec.model_dump(mode="json"),
                     )
-                    candidate_spec.set_tool_enabled(tool_name, enabled)
+                    if tool_name is None:
+                        if spec.enabled == enabled:
+                            return
+                        candidate_spec.enabled = enabled
+                    elif spec.enabled:
+                        candidate_spec.set_tool_enabled(tool_name, enabled)
+                    else:
+                        raise MCPConcurrentMutationError(
+                            f"MCP {mcp_name!r} is disabled.",
+                        )
                     candidate_session[index] = candidate_spec
                     break
             else:
+                if tool_name is None:
+                    raise KeyError(mcp_name)
                 raise MCPConcurrentMutationError(
                     f"MCP {mcp_name!r} was removed before the update.",
                 )
 
             candidate_mapping = dict(self._mcp_specs)
             candidate_mapping[key] = candidate_session
+            if tool_name is None and not enabled and live is not None:
+                catalogs = self._mcp_catalogs.setdefault(key, {})
+                if mcp_name not in catalogs:
+                    discovered = live.cached_tool_summaries()
+                    if discovered is not None:
+                        catalogs[mcp_name] = discovered
             write = asyncio.create_task(
                 self._persist_mcp_specs(
                     candidate_mapping,
@@ -889,10 +1049,13 @@ class WorkspaceBase:
 
             self._mcp_specs = candidate_mapping
             if live is not None:
-                live.set_tool_enabled(tool_name, enabled)
+                if tool_name is None:
+                    live.enabled = enabled
+                else:
+                    live.set_tool_enabled(tool_name, enabled)
 
             logger.info(
-                "MCP tool state updated: agent=%r session=%r mcp=%r "
+                "MCP state updated: agent=%r session=%r mcp=%r "
                 "tool=%r enabled=%r",
                 agent_id,
                 session_id,
@@ -995,6 +1158,7 @@ class WorkspaceBase:
             for instance in list(dropped.values()):
                 await self._close_mcp_instance(instance)
             self._mcp_last_used.pop((agent_id, session_id), None)
+            self._mcp_catalogs.pop((agent_id, session_id), None)
             forgotten = self._mcp_specs.pop((agent_id, session_id), None)
             if forgotten is not None:
                 await self._save_mcp_file()
@@ -1187,9 +1351,20 @@ class WorkspaceBase:
         # joined key, so no separator can collide with an id.
         mcps: dict[str, dict[str, list[dict]]] = {}
         for (agent_id, session_id), specs in specs_mapping.items():
-            mcps.setdefault(agent_id, {})[session_id] = [
-                m.model_dump(mode="json") for m in specs
-            ]
+            entries = []
+            for spec in specs:
+                entry = spec.model_dump(mode="json")
+                catalog = self.get_mcp_catalog(
+                    spec.name,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                )
+                if catalog is not None:
+                    entry["last_tool_catalog"] = [
+                        tool.model_dump() for tool in catalog
+                    ]
+                entries.append(entry)
+            mcps.setdefault(agent_id, {})[session_id] = entries
         payload = json.dumps(
             {"version": MCP_FILE_VERSION, "mcps": mcps},
             indent=2,
@@ -1229,6 +1404,7 @@ class WorkspaceBase:
         list) are read under the legacy empty ids; the next write emits
         v2.
         """
+        self._mcp_catalogs.clear()
         if not self.is_persistent:
             return {}
         backend = self._backend
@@ -1258,7 +1434,8 @@ class WorkspaceBase:
             parsed: list[MCPClient] = []
             for m in cfgs:
                 try:
-                    parsed.append(MCPClient.model_validate(m))
+                    spec = MCPClient.model_validate(m)
+                    parsed.append(spec)
                 except Exception as e:
                     name = m.get("name", "?") if isinstance(m, dict) else "?"
                     logger.warning(
@@ -1269,6 +1446,18 @@ class WorkspaceBase:
                         session_id,
                         e,
                     )
+                    continue
+                if "last_tool_catalog" in m:
+                    try:
+                        catalog = TypeAdapter(
+                            list[MCPToolSummary],
+                        ).validate_python(m["last_tool_catalog"])
+                    except ValidationError:
+                        continue
+                    self._mcp_catalogs.setdefault(
+                        (agent_id, session_id),
+                        {},
+                    )[spec.name] = catalog
             return parsed
 
         if isinstance(data, list):

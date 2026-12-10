@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from ....mcp import MCPClient
+from ....mcp._config import MCPToolSummary
 
 
 class AddFromLibraryRequest(BaseModel):
@@ -98,21 +99,26 @@ class DownloadTokenResponse(BaseModel):
     )
 
 
-class ToolInfo(BaseModel):
-    """The tool info."""
+class ToolInfo(MCPToolSummary):
+    """Display metadata and the session's selection for one tool."""
 
-    name: str
-    raw_name: str
-    description: str | None = None
-    input_schema: dict[str, Any]
+    input_schema: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=lambda schema: schema is None,
+    )
     enabled: bool = True
 
 
-class UpdateMCPToolRequest(BaseModel):
+class SetMCPEnabledRequest(BaseModel):
+    """Request to pause or resume one workspace MCP server."""
+
+    enabled: bool
+
+
+class UpdateMCPToolRequest(SetMCPEnabledRequest):
     """Request to change one raw MCP tool's effective state."""
 
     tool_name: str = Field(min_length=1)
-    enabled: bool
 
 
 class MCPClientStatus(MCPClient):
@@ -120,6 +126,7 @@ class MCPClientStatus(MCPClient):
 
     is_healthy: bool = False
     tool_catalog_read_only: bool = False
+    tool_catalog_available: bool = False
     tools: list[ToolInfo] = Field(default_factory=list)
     error: str | None = Field(
         default=None,

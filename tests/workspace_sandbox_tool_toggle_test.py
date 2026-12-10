@@ -112,6 +112,108 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
         updated = await self.host.get("/workspace/mcp", params=params)
         self.assertFalse(updated.json()[0]["tools"][0]["enabled"])
 
+    async def test_server_pause_and_resume(self) -> None:
+        """Cold and warm pauses suppress gateway discovery and dispatch."""
+        route = "/workspace/mcp/files"
+        management = {**self.scope, "include_disabled": "true"}
+        missing = await self.host.patch(
+            "/workspace/mcp/missing",
+            params=self.scope,
+            json={"enabled": False},
+        )
+        self.assertEqual(missing.status_code, 404)
+        for warm in (False, True):
+            if warm:
+                (proxy,) = await self.workspace.list_mcps(**self.scope)
+                (tool,) = await proxy.list_tools()
+            self.calls.clear()
+            paused = await self.host.patch(
+                route,
+                params=self.scope,
+                json={"enabled": False},
+            )
+            listed = await self.host.get("/workspace/mcp", params=management)
+            (row,) = listed.json()
+            conflict = await self.toggle("files")
+            active = await self.workspace.list_mcps(**self.scope)
+            if warm:
+                with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                    await tool()
+                self.assertEqual(await proxy.list_tools(), [])
+            self.assertEqual(
+                (
+                    paused.status_code,
+                    row["name"],
+                    row["enabled"],
+                    row["tool_catalog_available"],
+                    [(t["raw_name"], t["enabled"]) for t in row["tools"]],
+                    row["error"],
+                    conflict.status_code,
+                    active,
+                    self.calls,
+                ),
+                (
+                    204,
+                    "files",
+                    False,
+                    warm,
+                    [("read", True)] if warm else [],
+                    None,
+                    409,
+                    [],
+                    [],
+                ),
+            )
+            resumed = await self.host.patch(
+                route,
+                params=self.scope,
+                json={"enabled": True},
+            )
+            self.assertEqual((resumed.status_code, self.calls), (204, []))
+            listed = await self.host.get("/workspace/mcp", params=management)
+            (row,) = listed.json()
+            self.assertEqual(
+                (row["enabled"], [t["raw_name"] for t in row["tools"]]),
+                (True, ["read"]),
+            )
+
+    async def test_empty_catalog_and_replacement(self) -> None:
+        """An empty discovery belongs only to the original registration."""
+        route = "/workspace/mcp/files"
+        management = {**self.scope, "include_disabled": "true"}
+        with patch.object(MCPClient, "_discover_tools", return_value=[]):
+            response = await self.host.get(
+                "/workspace/mcp",
+                params=management,
+            )
+            self.assertEqual(response.json()[0]["tools"], [])
+        await self.host.patch(
+            route,
+            params=self.scope,
+            json={"enabled": False},
+        )
+
+        async def snapshot(scope: dict) -> tuple:
+            response = await self.host.get(
+                "/workspace/mcp",
+                params={**scope, "include_disabled": "true"},
+            )
+            (row,) = response.json()
+            return row["tool_catalog_available"], row["tools"]
+
+        other = {**self.scope, "session_id": "other"}
+        self.calls.clear()
+        await self.host.patch(route, params=other, json={"enabled": False})
+        self.assertEqual(await snapshot(other), (False, []))
+        self.assertEqual(await snapshot(self.scope), (True, []))
+        self.assertEqual(self.calls, [])
+        await self.workspace.remove_mcp("files", **self.scope)
+        replacement = self.workspace.default_mcps[0].model_copy(
+            update={"enabled": False},
+        )
+        await self.workspace.add_mcp(replacement, **self.scope)
+        self.assertEqual(await snapshot(self.scope), (False, []))
+
     async def test_remove_after_cold_patch(self) -> None:
         """Removing a cold declaration sends no requests to the gateway."""
         cold = await self.toggle("files")

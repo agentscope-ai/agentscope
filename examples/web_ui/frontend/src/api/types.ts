@@ -590,8 +590,10 @@ export interface ToolInfo {
 }
 
 export interface MCPClientStatus extends MCPClient {
+	enabled: boolean;
 	is_healthy: boolean;
 	tool_catalog_read_only?: boolean;
+	tool_catalog_available: boolean;
 	tools: ToolInfo[];
 	/**
 	 * Why listing this MCP's tools failed. `null` when healthy — a red dot

@@ -219,6 +219,13 @@ export const workspaceApi = {
 				include_disabled: 'true',
 			}),
 
+		setEnabled: (agentId: string, sessionId: string, mcpName: string, enabled: boolean) =>
+			client.patch<void>(
+				`/workspace/mcp/${mcpName}`,
+				{ enabled },
+				{ agent_id: agentId, session_id: sessionId },
+			),
+
 		setToolEnabled: (
 			agentId: string,
 			sessionId: string,

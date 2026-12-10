@@ -19,6 +19,7 @@ from dataclasses import asdict
 from urllib.parse import urlparse
 
 import aiofiles
+from mcp.types import CallToolResult, Tool
 from utils import AnyString, MockModel
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.model import ChatResponse, StructuredResponse
@@ -1972,6 +1973,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         "headers": None,
                         "timeout": 30.0,
                     },
+                    "enabled": True,
                     "enable_tools": None,
                     "disable_tools": ["hidden-tool"],
                     "execution_timeout": None,
@@ -1987,6 +1989,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         "headers": None,
                         "timeout": 30.0,
                     },
+                    "enabled": True,
                     "enable_tools": None,
                     "disable_tools": None,
                     "execution_timeout": None,
@@ -2007,6 +2010,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                                         "headers": None,
                                         "timeout": 30.0,
                                     },
+                                    "enabled": True,
                                     "enable_tools": None,
                                     "disable_tools": ["hidden-tool"],
                                     "execution_timeout": None,
@@ -2036,12 +2040,138 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                     "headers": None,
                     "timeout": 30.0,
                 },
+                "enabled": True,
                 "enable_tools": None,
                 "disable_tools": ["hidden-tool"],
                 "execution_timeout": None,
                 "stream_progress": False,
                 "trust_annotations": True,
             },
+        )
+
+    async def test_server_toggle_restores_selection_after_restart(
+        self,
+    ) -> None:
+        """A paused server keeps its filters and skips cold connections."""
+        seed = self._make_mcp("files")
+        seed.disable_tools = ["write"]
+        other = self._make_mcp("search")
+        scope = {"agent_id": "agent", "session_id": "chat"}
+        ws = await self._workspace(default_mcps=[seed, other])
+        await ws.set_mcp_enabled("files", False, **scope)
+        restored = await self._workspace(default_mcps=[seed, other])
+        with patch.object(
+            restored,
+            "_connect_mcp",
+            wraps=restored._connect_mcp,
+        ) as connect:
+            visible = await restored.list_mcps(**scope)
+            self.assertEqual([c.name for c in visible], ["search"])
+            self.assertEqual(connect.await_count, 1)
+        specs = restored.list_mcp_specs(**scope)
+        self.assertEqual(
+            [(s.name, s.enabled, s.disable_tools) for s in specs],
+            [("files", False, ["write"]), ("search", True, None)],
+        )
+        for agent, session in (("other", "chat"), ("agent", "other")):
+            clients = await restored.list_mcps(
+                agent_id=agent,
+                session_id=session,
+            )
+            self.assertEqual([c.name for c in clients], ["files", "search"])
+        await restored.set_mcp_enabled("files", True, **scope)
+        files, search = await restored.list_mcps(**scope)
+        self.assertEqual(
+            (files.enabled, files.disable_tools, search.name),
+            (True, ["write"], "search"),
+        )
+
+    async def test_management_lookups_recheck_concurrent_changes(self) -> None:
+        """Queued lookups cannot connect removed or newly paused servers."""
+        ws = await self._workspace(
+            default_mcps=[self._make_mcp(n) for n in ("a", "b", "c")],
+        )
+        scope = {"agent_id": "agent", "session_id": "session"}
+        lookups = ws.iter_mcp_management_lookups(**scope, fallback_timeout=3)
+        await ws.remove_mcp("a", **scope)
+        await ws.set_mcp_enabled("b", False, **scope)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            rows = await asyncio.gather(*lookups)
+        self.assertEqual(
+            [
+                (client.name, client.enabled, str(error) if error else None)
+                for client, error in rows
+            ],
+            [
+                ("a", True, "MCP 'a' was removed."),
+                ("b", False, None),
+                ("c", True, None),
+            ],
+        )
+        self.assertEqual(
+            [call.args[0].name for call in start.await_args_list],
+            ["c"],
+        )
+
+    async def test_same_client_added_to_two_sessions(self) -> None:
+        """Pausing one registration leaves the other live handle enabled."""
+        ws = await self._workspace()
+        seed = self._make_mcp("files")
+        await seed.set_runtime_headers({"X-Tenant": "first"})
+        first = await ws.add_mcp(seed, session_id="first")
+        second = await ws.add_mcp(seed, session_id="second")
+        self.assertEqual(second._runtime_headers, {"X-Tenant": "first"})
+        self.assertIsNot(first._runtime_headers, second._runtime_headers)
+        await second.set_runtime_headers({"X-Tenant": "second"})
+        self.assertEqual(
+            (first._runtime_headers, second._runtime_headers),
+            ({"X-Tenant": "first"}, {"X-Tenant": "second"}),
+        )
+        await ws.set_mcp_enabled("files", False, session_id="first")
+        self.assertEqual((first.enabled, second.enabled), (False, True))
+        self.assertEqual(await ws.list_mcps(session_id="second"), [second])
+        self.assertNotIn(
+            "X-Tenant",
+            Path(self.mcp_file).read_text(encoding="utf-8"),
+        )
+
+    async def test_pause_allows_dispatched_call_to_finish(self) -> None:
+        """A running call finishes, but retained tools reject new calls."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        (client,) = await ws.list_mcps()
+        toolkit = Toolkit(mcps=[client])
+        client._cached_tools = [Tool(name="read", inputSchema={})]
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def call(*_args: Any, **_kwargs: Any) -> CallToolResult:
+            started.set()
+            await finish.wait()
+            return CallToolResult(content=[])
+
+        transport = AsyncMock()
+        transport.__aenter__.return_value.call_tool.side_effect = call
+        with patch.object(
+            MCPClient,
+            "_get_client_gen",
+            return_value=transport,
+        ):
+            tool = await client.get_tool("read")
+            running = asyncio.create_task(tool())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await ws.set_mcp_enabled("seed", False)
+                with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                    await tool()
+                self.assertEqual(await client.list_tools(), [])
+                self.assertEqual(await toolkit.get_tool_schemas(), [])
+                self.assertIsNone(await toolkit.get_tool(tool.name))
+            finally:
+                finish.set()
+                result = await running
+        self.assertEqual(
+            (result.is_last, result.content, transport.__aenter__.await_count),
+            (True, [], 1),
         )
 
     async def test_toggle_reuses_other_session_declarations(self) -> None:
@@ -2164,6 +2294,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         "headers": None,
                         "timeout": 30.0,
                     },
+                    "enabled": True,
                     "enable_tools": None,
                     "disable_tools": None,
                     "execution_timeout": None,
@@ -2187,6 +2318,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                                         "headers": None,
                                         "timeout": 30.0,
                                     },
+                                    "enabled": True,
                                     "enable_tools": None,
                                     "disable_tools": ["hidden-tool"],
                                     "execution_timeout": None,
