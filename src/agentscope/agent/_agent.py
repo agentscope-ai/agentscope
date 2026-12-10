@@ -1184,10 +1184,14 @@ class Agent:
             #  - update the reply state as a new reply process
             # ===================================================================
             if is_awaiting:
-                await self._validate_external_results(event)
-                reply_active = True
+                # Keep the reply parked while applying external results.
+                reply_active = not isinstance(
+                    event,
+                    ExternalExecutionResultEvent,
+                )
                 async for evt in self._handle_incoming_event(event):
                     yield evt
+                reply_active = True
             else:
                 self._recover_interrupted_tool_calls()
                 await self._handle_incoming_messages(msgs)
@@ -2096,17 +2100,6 @@ class Agent:
 
         return event is not None
 
-    async def _validate_external_results(
-        self,
-        event: UserConfirmResultEvent | ExternalExecutionResultEvent | None,
-    ) -> None:
-        """Validate the whole callback before resuming the parked reply."""
-        if isinstance(event, ExternalExecutionResultEvent):
-            for result in event.execution_results:
-                tool = await self.toolkit.get_tool(result.name)
-                if tool is not None:
-                    await tool.check_external_result(result)
-
     async def _handle_incoming_event(
         self,
         event: UserConfirmResultEvent | ExternalExecutionResultEvent | None,
@@ -2185,6 +2178,10 @@ class Agent:
         elif isinstance(event, ExternalExecutionResultEvent):
             # Directly append the execution results into context
             for tool_result in event.execution_results:
+                tool = await self.toolkit.get_tool(tool_result.name)
+                if tool is not None:
+                    await tool.check_external_result(tool_result)
+
                 # Correlate requested receipts after validating tool metadata.
                 if event.metadata.get(_EXTERNAL_REQUEST_ID) == event.id:
                     tool_result = tool_result.model_copy(
