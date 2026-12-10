@@ -1481,7 +1481,8 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             [
                 call.id
                 for msg in agent.state.context
-                for call in msg.get_content_blocks("tool_call")
+                for call in msg.content
+                if isinstance(call, ToolCallBlock)
             ],
             ["new-write", "interrupted-write"],
         )
