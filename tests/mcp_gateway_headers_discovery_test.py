@@ -83,7 +83,11 @@ class _CatalogGateway(GatewayClient):
         """Handle scoped listing and header replacement like the gateway."""
         del include_auth
         expected = {"agent_id": "agent", "session_id": "session"}
-        if method == "GET" and path == "/mcps/remote/tools":
+        if (
+            path == "/mcps/remote/tools"
+            and params
+            and "include_disabled" in params
+        ):
             expected["include_disabled"] = "true"
         if params != expected:
             raise AssertionError(f"Unexpected scope: {params!r}")

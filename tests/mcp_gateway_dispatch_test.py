@@ -61,12 +61,18 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             Mock(exec_request=relay),
             agent_id="agent",
             session_id="session",
+            connected=True,
         )
         with patch.object(
             MCPClient,
             "_discover_tools",
             AsyncMock(return_value=raw),
         ):
+            self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+            self.assertEqual(
+                (await proxy.get_tool("write")).name,
+                "mcp__files__write",
+            )
             self.assertEqual(await proxy.list_all_raw_tools(), raw)
             proxy.set_tool_enabled("write", True)
             self.assertEqual(await proxy.list_raw_tools(), raw)
@@ -91,6 +97,60 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             ):
                 await proxy.list_all_raw_tools()
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+
+    async def test_runtime_transfers_only_registered_tools(self) -> None:
+        """Ordinary discovery stays small until a hidden tool is enabled."""
+        tools = [
+            mcp.types.Tool(name=f"tool_{i}", inputSchema={})
+            for i in range(100)
+        ]
+        sdk = AsyncMock()
+        sdk.list_tools.return_value = mcp.types.ListToolsResult(tools=tools)
+        sdk.call_tool.return_value = mcp.types.CallToolResult(
+            content=[mcp.types.TextContent(type="text", text="ok")],
+        )
+        transport = AsyncMock()
+        transport.__aenter__.return_value = sdk
+        self.enterContext(
+            patch.object(MCPClient, "_get_client_gen", return_value=transport),
+        )
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=_build_app(_State())),
+                base_url="http://gateway",
+            ),
+        )
+        sizes = []
+
+        async def relay(method: str, path: str, **kwargs: dict) -> tuple:
+            body = kwargs.pop("body", None)
+            response = await http.request(method, path, json=body, **kwargs)
+            if method == "GET":
+                sizes.append(len(response.json()))
+            return response.status_code, response.content
+
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            enable_tools=["tool_0"],
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        proxy.attach(Mock(exec_request=relay))
+        await proxy.connect()
+        self.assertEqual(
+            [tool.name for tool in await proxy.list_tools()],
+            ["mcp__files__tool_0"],
+        )
+        proxy.set_tool_enabled("tool_1", True)
+        exposed = await proxy.list_tools()
+        self.assertEqual(
+            [tool.name for tool in exposed],
+            ["mcp__files__tool_0", "mcp__files__tool_1"],
+        )
+        self.assertEqual((await exposed[1]()).content[0].text, "ok")
+        proxy.set_tool_enabled("tool_1", False)
+        self.assertEqual(await proxy.list_raw_tools(), tools[:1])
+        self.assertEqual(sizes, [1, 100, 1])
 
     async def test_gateway_listing_propagates_internal_errors(self) -> None:
         """An upstream 500 is reported once for either list operation."""
