@@ -1278,6 +1278,7 @@ class ImageParserTest(IsolatedAsyncioTestCase):
             await parser.parse("/no/such/file.png", "x.png")
 
 
+# pylint: disable-next=too-many-public-methods
 class PPTParserTest(IsolatedAsyncioTestCase):
     """Behavioural coverage for :class:`PPTParser`."""
 
@@ -1327,6 +1328,75 @@ class PPTParserTest(IsolatedAsyncioTestCase):
                     "metadata": {"slide": 1},
                 },
             ],
+        )
+
+    async def test_speaker_notes_are_opt_in(self) -> None:
+        """Append body notes after slide content only when requested."""
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation(io.BytesIO(_make_pptx_simple(["Visible title"])))
+        first = prs.slides[0]
+        first.shapes.add_picture(
+            io.BytesIO(_PNG_PIXEL),
+            Inches(1),
+            Inches(2),
+        )
+        frame = first.notes_slide.notes_text_frame
+        frame.text = "Maintenance procedure"
+        paragraph = frame.add_paragraph()
+        paragraph.add_run().text = "Replace the filter."
+        paragraph.add_line_break()
+        paragraph.add_run().text = "Record the date."
+        blank_layout = prs.slide_layouts[6]
+        notes_only = prs.slides.add_slide(blank_layout)
+        notes_only.notes_slide.notes_text_frame.text = "Notes-only slide"
+        empty_notes = prs.slides.add_slide(blank_layout)
+        empty_notes.notes_slide.notes_text_frame.text = "  \n "
+        prs.slides.add_slide(blank_layout)
+        no_body = prs.slides.add_slide(blank_layout)
+        placeholder = no_body.notes_slide.notes_placeholder
+        placeholder.element.getparent().remove(placeholder.element)
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        data = buffer.getvalue()
+        filename = "notes.pptx"
+
+        visible, picture = await PPTParser().parse(data, filename)
+        self.assertEqual(
+            visible.content.text,
+            "<slide index=1>\nVisible title\n</slide>",
+        )
+        self.assertEqual(visible.metadata, {"slide": 1})
+        self.assertEqual(picture.content.type, "data")
+        self.assertEqual(picture.metadata["slide"], 1)
+
+        sections = await PPTParser(include_speaker_notes=True).parse(
+            data,
+            filename,
+        )
+        self.assertEqual(len(sections), 4)
+        self.assertEqual(sections[0].content.text, visible.content.text)
+        self.assertEqual(sections[0].metadata, visible.metadata)
+        self.assertEqual(sections[1].content.type, "data")
+        self.assertEqual(sections[1].metadata, picture.metadata)
+        self.assertEqual(
+            [
+                (section.content.text, section.metadata)
+                for section in sections[2:]
+            ],
+            [
+                (
+                    "Maintenance procedure\nReplace the filter.\n"
+                    "Record the date.",
+                    {"slide": 1, "speaker_notes": True},
+                ),
+                ("Notes-only slide", {"slide": 2, "speaker_notes": True}),
+            ],
+        )
+        self.assertTrue(
+            all(section.source == filename for section in sections),
         )
 
     async def test_ordinary_newlines_are_preserved(self) -> None:
