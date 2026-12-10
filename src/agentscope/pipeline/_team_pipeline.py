@@ -103,6 +103,7 @@ class _TeamAssign(ToolBase):
 
 _RESULT_STATES = {
     ReplyFinishedReason.COMPLETED: ToolResultState.SUCCESS,
+    ReplyFinishedReason.LENGTH: ToolResultState.SUCCESS,
     ReplyFinishedReason.EXCEED_MAX_ITERS: ToolResultState.SUCCESS,
     ReplyFinishedReason.INTERRUPTED: ToolResultState.INTERRUPTED,
     ReplyFinishedReason.ERROR: ToolResultState.ERROR,

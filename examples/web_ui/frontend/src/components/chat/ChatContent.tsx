@@ -27,6 +27,7 @@ import { ManualClientToolCard } from '@/components/chat/ManualClientToolCard';
 import { QueuedMessages } from '@/components/chat/QueuedMessages.tsx';
 import { TextInput, type TextInputRef } from '@/components/chat/TextInput.tsx';
 import { DiffStats } from '@/components/chat/tool-renderers/_shared';
+import { TurnHistory } from '@/components/chat/TurnHistory';
 import { WorkingDirectoryDialog } from '@/components/dialog/WorkingDirectoryDialog';
 import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Button } from '@/components/ui/button';
@@ -365,8 +366,9 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 				</span>
 			) : (
 				<MessageScrollerProvider autoScroll={true} defaultScrollPosition={'end'}>
-					<MessageScroller>
-						<MessageScrollerViewport>
+					<MessageScroller className="flex-row">
+						<TurnHistory key={scope} messages={msgs} />
+						<MessageScrollerViewport className="flex-1">
 							<MessageScrollerContent>
 								{msgs.map((message, index) => {
 									const previous = msgs[index - 1];

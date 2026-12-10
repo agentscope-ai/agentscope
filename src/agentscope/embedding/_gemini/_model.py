@@ -132,8 +132,10 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`GeminiEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional text embedding options,
-                such as ``task_type``. Per-call options take precedence.
+                Provider-specific non-dimensional embedding options, such
+                as ``task_type`` for text models or ``document_ocr`` for
+                supported multimodal endpoints. Per-call options take
+                precedence.
             embedding_cache (`EmbeddingCacheBase | None`, defaults to \
             ``None``):
                 Optional embedding cache.
@@ -430,6 +432,7 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
 
         config_kwargs = {
             "output_dimensionality": self.dimensions,
+            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
         config = types.EmbedContentConfig(**config_kwargs)

@@ -5,6 +5,8 @@
 import asyncio
 import warnings
 from datetime import datetime, timedelta
+from random import uniform
+from time import monotonic
 from typing import Any, TYPE_CHECKING, Self
 
 from pydantic import BaseModel
@@ -1480,30 +1482,48 @@ class RedisStorage(StorageBase):
 
         Read-modify-write under ``WATCH`` on the list and id-index keys
         so two concurrent writers persisting the *same* message id
-        cannot both take the insert path and store it twice. Conflicts
-        allow up to four attempts. Connection failures propagate because
-        the server may already have committed a transaction.
+        cannot both take the insert path and store it twice. Conflicts use
+        jittered backoff with a one-second window for starting retries.
+        The window restarts once if another writer builds a missing index.
+        Connection failures propagate because the write may have committed.
         """
         key = self._message_key(user_id, session_id)
         index_key = self._message_index_key(user_id, session_id)
         payload = msg.model_dump_json()
-        max_attempts = 4
+        index = None
+        if await self._client.sismember(index_key, msg.id):
+            index = await self._find_message_index(key, msg.id)
+        deadline = monotonic() + 1.0
+        backoff = 0.01
+        resumed_after_backfill = False
 
         async with self._client.pipeline(transaction=True) as pipe:
-            for attempt in range(max_attempts):
+            while True:
                 await pipe.watch(key, index_key)
                 index_exists = await pipe.exists(index_key)
                 message_exists = await pipe.sismember(index_key, msg.id)
                 backfill_ids: set[str] = set()
                 if not index_exists:
-                    # Legacy list without an id index: rebuild it.
+                    # Locate the last matching entry while rebuilding the set.
+                    index = None
                     raw_messages = await pipe.lrange(key, 0, -1)
-                    backfill_ids = {
-                        Msg.model_validate_json(raw).id for raw in raw_messages
-                    }
-                    message_exists = msg.id in backfill_ids
-                index = None
-                if message_exists:
+                    for pos, raw in enumerate(raw_messages):
+                        stored_id = Msg.model_validate_json(raw).id
+                        backfill_ids.add(stored_id)
+                        if stored_id == msg.id:
+                            index = pos
+                elif not message_exists:
+                    index = None
+                elif index is not None:
+                    # Appends and replacements preserve positions. A delete
+                    # can shift them, so verify the hint under WATCH.
+                    entry = await pipe.lrange(key, index, index)
+                    if (
+                        not entry
+                        or Msg.model_validate_json(entry[0]).id != msg.id
+                    ):
+                        index = None
+                if index_exists and message_exists and index is None:
                     index = await self._find_message_index(
                         key,
                         msg.id,
@@ -1526,16 +1546,29 @@ class RedisStorage(StorageBase):
                 except _watch_error() as exc:
                     # redis-py chains transport errors when EXEC loses its
                     # reply. A watched-key conflict has no underlying error.
-                    if (
-                        exc.__cause__ is not None
-                        or (
-                            exc.__context__ is not None
-                            and not exc.__suppress_context__
-                        )
-                        or attempt + 1 == max_attempts
+                    if exc.__cause__ is not None or (
+                        exc.__context__ is not None
+                        and not exc.__suppress_context__
                     ):
                         raise
-                await asyncio.sleep(0.01 * 2**attempt)
+                    # Another writer may have completed the migration while
+                    # we scanned. Give the indexed write its usual window.
+                    if (
+                        backfill_ids
+                        and not resumed_after_backfill
+                        and await self._client.exists(index_key)
+                    ):
+                        resumed_after_backfill = True
+                        deadline = monotonic() + 1.0
+                        backoff = 0.01
+                        continue
+                    delay = uniform(0, backoff)
+                    if monotonic() + delay >= deadline:
+                        raise
+                    await asyncio.sleep(delay)
+                    if monotonic() >= deadline:
+                        raise
+                    backoff = min(backoff * 2, 0.1)
 
     async def delete_message(
         self,

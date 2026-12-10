@@ -1,0 +1,24 @@
+# Source: https://docs.bailian.console.aliyun.com/zh/model-studio/glm-5-4
+name: glm-5.4
+label: GLM 5.4
+status: active
+release_date: 2026-12-04
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/jpeg
+  - image/png
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1048576
+output_size: 131072
+
+parameter_overrides:
+  thinking_enable:
+    hidden: true
+  thinking_budget:
+    hidden: true

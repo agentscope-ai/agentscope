@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any, Dict, Callable
 
 from docstring_parser import parse
-from pydantic import Field, create_model, ConfigDict
+from pydantic import BaseModel, Field, create_model, ConfigDict
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -234,6 +234,7 @@ def _extract_input_schema(
     tool_func: Callable,
     include_var_positional: bool = False,
     include_var_keyword: bool = False,
+    skip_state_injected: bool = False,
 ) -> dict:
     """Extract input schema from the tool function's docstring
 
@@ -245,6 +246,8 @@ def _extract_input_schema(
             schema.
         include_var_keyword (`bool`):
             Whether to include variable keyword arguments in the JSON schema.
+        skip_state_injected (`bool`):
+            Whether to omit the toolkit-injected ``_agent_state`` parameter.
 
     Returns:
         `dict`:
@@ -263,15 +266,17 @@ def _extract_input_schema(
     all_names = set(signature.parameters)
     fields = {}
     for name, param in signature.parameters.items():
-        # Skip `self`, `cls` and the toolkit-injected `_agent_state`
-        if name in ["self", "cls", "_agent_state"]:
+        # Skip `self`, `cls`, and the parameter reserved for state injection.
+        if name in ["self", "cls"] or (
+            skip_state_injected and name == "_agent_state"
+        ):
             continue
 
         annotation = type_hints.get(name, param.annotation)
 
-        # Use a unique Pydantic field name and preserve the parameter as alias.
+        # Keep private names and BaseModel members out of the field namespace.
         model_name = name
-        if name.startswith("_"):
+        if name.startswith("_") or hasattr(BaseModel, name):
             model_name = f"arg{name}"
             while model_name in all_names or model_name in fields:
                 model_name += "_"

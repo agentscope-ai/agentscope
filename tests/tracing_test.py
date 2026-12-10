@@ -23,6 +23,7 @@ from agentscope.credential import (
     MiniMaxCredential,
     OpenAICredential,
     VolcengineCredential,
+    ZhipuCredential,
 )
 from agentscope.event import (
     ConfirmResult,
@@ -53,6 +54,7 @@ from agentscope.model import (
     MiniMaxChatModel,
     OpenAIChatModel,
     VolcengineChatModel,
+    ZhipuChatModel,
 )
 from agentscope.permission import (
     PermissionContext,
@@ -212,6 +214,36 @@ class TracingExtractorTest(TestCase):
 
         self.assertEqual(_get_provider_name(model), "minimax")
 
+    def test_minimax_provider_name_from_openai_base_url(self) -> None:
+        """MiniMax OpenAI-compatible endpoints map to MiniMax with host
+        boundaries."""
+        cases = [
+            ("https://api.minimax.io/v1", "minimax"),
+            ("https://minimax.io/v1", "minimax"),
+            ("https://API.MINIMAX.IO:443/v1", "minimax"),
+            ("https://minimax.io.example.org/v1", "openai"),
+            ("https://notminimax.io/v1", "openai"),
+            ("https://example.org/minimax.io/v1", "openai"),
+            ("https://minimax.io@example.org/v1", "openai"),
+            ("https://api.minimax.cn/v1", "minimax"),
+            ("https://minimax.cn/v1", "minimax"),
+            ("https://notminimax.cn/v1", "openai"),
+            ("https://api.minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com.example.org/v1", "openai"),
+            ("https://notminimaxi.com/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="MiniMax-M2.7",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
+
     def test_volcengine_provider_name_from_openai_base_url(self) -> None:
         """Ark's OpenAI-compatible endpoint should map to Volcengine."""
         model = OpenAIChatModel(
@@ -223,6 +255,46 @@ class TracingExtractorTest(TestCase):
         )
 
         self.assertEqual(_get_provider_name(model), "volcengine")
+
+    def test_zhipu_provider_name_from_model_class(self) -> None:
+        """Zhipu models should use the Zhipu provider name."""
+        model = ZhipuChatModel(
+            credential=ZhipuCredential(api_key="test"),
+            model="glm-5.3",
+        )
+
+        self.assertEqual(_get_provider_name(model), "zhipu")
+
+    def test_zhipu_provider_name_from_openai_base_url(self) -> None:
+        """BigModel and Z.ai endpoints map to Zhipu with host boundaries."""
+        cases = [
+            ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://open.bigmodel.cn/api/coding/paas/v4", "zhipu"),
+            ("https://bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://OPEN.BIGMODEL.CN/api/paas/v4", "zhipu"),
+            ("https://bigmodel.cn.example.org/v1", "openai"),
+            ("https://notbigmodel.cn/v1", "openai"),
+            ("https://example.org/bigmodel.cn/v1", "openai"),
+            ("https://bigmodel.cn@example.org/v1", "openai"),
+            ("https://api.z.ai/api/paas/v4/", "zhipu"),
+            ("https://api.z.ai/api/coding/paas/v4", "zhipu"),
+            ("https://z.ai/api/paas/v4", "zhipu"),
+            ("https://API.Z.AI:443/api/paas/v4", "zhipu"),
+            ("https://api.z.ai.example.org/v1", "openai"),
+            ("https://notz.ai/v1", "openai"),
+            ("https://example.org/api.z.ai/v1", "openai"),
+            ("https://api.z.ai@example.org/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="glm-5.3",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
 
     def test_llm_request_top_p_zero_is_not_dropped(self) -> None:
         """``p=0`` (greedy decoding) is a valid value and must reach the

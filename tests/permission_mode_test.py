@@ -713,7 +713,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
         """Report the second command's error independently of containment."""
         decision = await self.engine.check_permission(
             Bash(cwd="/tmp/project"),
-            {"command": "{ sed -n '1p' -- notes; sed; }"},
+            {"command": "{ sed -n -e '1p' -- notes; sed; }"},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
         self.assertTrue(decision.bypass_immune)

@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """The Ollama formatter module."""
-import base64
+import asyncio
 from abc import ABC
 from typing import Any
 
-import requests
 from pydantic import Field
 
 from ._formatter_base import (
     FormatterBase,
+    _download_as_base64,
     _parse_tool_call_dict,
+    _read_local_file_as_base64,
     file_url_to_path,
 )
 from .._logging import logger
@@ -24,13 +25,14 @@ from ..message import (
     URLSource,
     Base64Source,
 )
+from ..message._base import _join_text_blocks
 
 
 class _OllamaFormatterBase(FormatterBase, ABC):
     """Base class for Ollama formatters, providing shared data block
     formatting logic."""
 
-    def _format_ollama_data_block(
+    async def _format_ollama_data_block(
         self,
         block: DataBlock,
     ) -> str | None:
@@ -65,10 +67,10 @@ class _OllamaFormatterBase(FormatterBase, ABC):
             )
             return None
 
-        return self._format_image_source(source)
+        return await self._format_image_source(source)
 
     @staticmethod
-    def _format_image_source(source: URLSource | Base64Source) -> str:
+    async def _format_image_source(source: URLSource | Base64Source) -> str:
         """Format an image source into Ollama API format (base64 string).
 
         Args:
@@ -85,16 +87,12 @@ class _OllamaFormatterBase(FormatterBase, ABC):
             url = str(source.url)
             if url.startswith("file://"):
                 # Local file - read and convert to base64
-                file_path = file_url_to_path(url)
-                with open(file_path, "rb") as f:
-                    data = base64.b64encode(f.read()).decode("utf-8")
-                return data
-            else:
-                # Remote URL - download and convert to base64
-                response = requests.get(url, timeout=30)
-                response.raise_for_status()
-                data = base64.b64encode(response.content).decode("utf-8")
-                return data
+                return await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url),
+                )
+            # Remote URL - download and convert to base64
+            return await asyncio.to_thread(_download_as_base64, url)
         else:
             raise ValueError(f"Unsupported source type: {type(source)}")
 
@@ -146,13 +144,13 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     pending_media = []
 
                 if isinstance(block, TextBlock):
-                    content_parts.append(block.text)
+                    content_parts.append(block)
 
                 elif isinstance(block, HintBlock):
                     if content_parts or images:
                         msg_flush = {
                             "role": msg.role,
-                            "content": "\n".join(content_parts),
+                            "content": _join_text_blocks(content_parts),
                         }
                         if images:
                             msg_flush["images"] = images
@@ -171,8 +169,10 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             if isinstance(sub, TextBlock):
                                 hint_text_parts.append(sub.text)
                             elif isinstance(sub, DataBlock):
-                                formatted_sub = self._format_ollama_data_block(
-                                    sub,
+                                formatted_sub = (
+                                    await self._format_ollama_data_block(
+                                        sub,
+                                    )
                                 )
                                 if formatted_sub:
                                     hint_images.append(formatted_sub)
@@ -186,7 +186,9 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             messages.append(hint_msg)
 
                 elif isinstance(block, DataBlock):
-                    formatted_image = self._format_ollama_data_block(block)
+                    formatted_image = await self._format_ollama_data_block(
+                        block,
+                    )
                     if formatted_image:
                         images.append(formatted_image)
 
@@ -223,7 +225,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     if content_parts or images:
                         msg_flush = {
                             "role": msg.role,
-                            "content": "\n".join(content_parts),
+                            "content": _join_text_blocks(content_parts),
                         }
                         if images:
                             msg_flush["images"] = images
@@ -258,7 +260,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         for data_block in multimodal_data:
                             if isinstance(data_block, DataBlock):
                                 formatted_image = (
-                                    self._format_ollama_data_block(
+                                    await self._format_ollama_data_block(
                                         data_block,
                                     )
                                 )
@@ -289,9 +291,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
             if content_parts or images:
                 msg_ollama: dict[str, Any] = {
                     "role": msg.role,
-                    "content": "\n".join(content_parts)
-                    if content_parts
-                    else "",
+                    "content": _join_text_blocks(content_parts),
                 }
                 if images:
                     msg_ollama["images"] = images
@@ -302,7 +302,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
     def _format_tool_call_message(
         self,
         role: str,
-        content_parts: list[str],
+        content_parts: list[TextBlock],
         images: list[str],
         block: ToolCallBlock,
     ) -> dict[str, Any]:
@@ -317,7 +317,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         Args:
             role (`str`):
                 The role of the message.
-            content_parts (`list[str]`):
+            content_parts (`list[TextBlock]`):
                 Pending text blocks accumulated for this message.
             images (`list[str]`):
                 Pending formatted images accumulated for this message.
@@ -331,7 +331,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         """
         tool_call_msg: dict[str, Any] = {
             "role": role,
-            "content": "\n".join(content_parts) if content_parts else "",
+            "content": _join_text_blocks(content_parts),
             "tool_calls": [
                 {
                     "function": {
@@ -481,15 +481,15 @@ class OllamaMultiAgentFormatter(_OllamaFormatterBase):
         images: list[str] = []
 
         for msg in msgs:
-            msg_text_parts = []
-            if msg.name:
-                msg_text_parts.append(f"{msg.name}:")
+            text_blocks = []
 
             for block in msg.get_content_blocks():
                 if isinstance(block, TextBlock):
-                    msg_text_parts.append(block.text)
+                    text_blocks.append(block)
                 elif isinstance(block, DataBlock):
-                    formatted_image = self._format_ollama_data_block(block)
+                    formatted_image = await self._format_ollama_data_block(
+                        block,
+                    )
                     if formatted_image:
                         images.append(formatted_image)
                 elif isinstance(block, (HintBlock, ThinkingBlock)):
@@ -500,8 +500,10 @@ class OllamaMultiAgentFormatter(_OllamaFormatterBase):
                         type(block),
                     )
 
-            if msg_text_parts:
-                accumulated_text.append("\n".join(msg_text_parts))
+            if msg.name:
+                accumulated_text.append(f"{msg.name}:")
+            if text_blocks:
+                accumulated_text.append(_join_text_blocks(text_blocks))
 
         if accumulated_text:
             conversation_blocks.append(

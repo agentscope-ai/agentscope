@@ -75,13 +75,14 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # One tool response batch can span multiple messages.
+        pending_media: list[dict[str, Any]] = []
         for msg in msgs:
             content_blocks: list = []
             reasoning_content_blocks: list = []
             tool_calls = []
-            pending_media: list[dict[str, Any]] = []
 
-            for block in msg.get_content_blocks():
+            for block in self._merge_continued_text(msg).get_content_blocks():
                 if pending_media and not isinstance(block, ToolResultBlock):
                     messages.extend(pending_media)
                     pending_media = []
@@ -91,7 +92,7 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
 
                 # GLM only accepts images in user messages
                 elif isinstance(block, DataBlock) and msg.role == "user":
-                    formatted = self._format_openai_data_block(block)
+                    formatted = await self._format_openai_data_block(block)
                     if formatted is not None:
                         content_blocks.append(formatted)
 
@@ -134,7 +135,7 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                                 )
                             elif isinstance(sub, DataBlock):
                                 hint_parts.append(
-                                    self._format_openai_data_block(sub)
+                                    await self._format_openai_data_block(sub)
                                     or {
                                         "type": "text",
                                         "text": f"[{sub.source.media_type} "
@@ -208,8 +209,10 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                                     {"type": "text", "text": item.text},
                                 )
                             elif isinstance(item, DataBlock):
-                                formatted = self._format_openai_data_block(
-                                    item,
+                                formatted = (
+                                    await self._format_openai_data_block(
+                                        item,
+                                    )
                                 )
                                 if formatted is not None:
                                     promo_content.append(formatted)
@@ -226,8 +229,6 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                         "Unsupported block type %s in the message, skipped.",
                         type(block),
                     )
-
-            messages.extend(pending_media)
 
             content_msg = self._content_from_blocks(content_blocks)
 
@@ -249,6 +250,7 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
             ):
                 messages.append(msg_zhipu)
 
+        messages.extend(pending_media)
         return messages
 
 
@@ -366,7 +368,7 @@ class ZhipuMultiAgentFormatter(_OpenAIFormatterBase):
                     content_blocks[-1]["text"] += f"{msg.name}: {block.text}\n"
                     has_history = True
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_openai_data_block(block)
+                    formatted = await self._format_openai_data_block(block)
                     if formatted is not None:
                         content_blocks[-1]["text"] += f"{msg.name}: "
                         content_blocks.extend(

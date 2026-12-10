@@ -385,17 +385,18 @@ class OpenAILivePayloadTest(unittest.TestCase):
                     card.supports_tools,
                     classes[card.model_type].__name__,
                 )
-                for card in cards
+                for card in sorted(cards, key=lambda card: card.name)
             ],
             [
                 (
-                    "gpt-live-1",
+                    name,
                     "openai_live",
                     "full_duplex",
                     "session_chat",
                     False,
                     "OpenAILiveModel",
-                ),
+                )
+                for name in ("gpt-live-1", "gpt-live-1.1")
             ],
         )
         self.assertDictEqual(

@@ -15,7 +15,7 @@ The collection name is generated as ``kb_<uuid_hex>`` (no user id is
 encoded, since storage does the user-scoped authorisation).
 """
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
@@ -26,7 +26,22 @@ from ..._service._embedding import build_embedding_model
 from ...storage import KnowledgeBaseRecord, KnowledgeBaseData
 
 if TYPE_CHECKING:
+    from ....embedding import EmbeddingModelBase
     from ...storage import ChunkerConfig, EmbeddingModelConfig
+
+
+async def _get_lazy_knowledge(
+    manager: KnowledgeBaseManagerBase,
+    user_id: str,
+    knowledge_base_id: str,
+) -> KnowledgeBase:
+    """Opt in only when the manager uses the default runtime binding."""
+    resolve = manager.get_knowledge
+    default = CollectionPerKbManager.get_knowledge
+    if getattr(resolve, "__func__", None) is default:
+        bound = cast(CollectionPerKbManager, manager)
+        return await bound.get_knowledge(user_id, knowledge_base_id, lazy=True)
+    return await resolve(user_id, knowledge_base_id)
 
 
 class CollectionPerKbManager(KnowledgeBaseManagerBase):
@@ -149,24 +164,27 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         self,
         user_id: str,
         knowledge_base_id: str,
+        *,
+        lazy: bool = False,
     ) -> KnowledgeBase:
         """Resolve a :class:`KnowledgeBase` runtime for one knowledge base.
 
         Looks the record up in storage (raising
         :class:`KnowledgeBaseNotFoundError` for unknown / un-owned
-        ids), constructs the embedding model from the pinned
-        credential, and returns a ready-to-use handle bound to the
-        record's collection.
+        ids) and binds the stored collection and owner's model.
 
         Args:
             user_id (`str`):
                 The owner user id.
             knowledge_base_id (`str`):
                 The knowledge base id.
+            lazy (`bool`, optional):
+                Defer credential lookup and model construction until
+                search, indexing or explicit ``get_embedding_model()``.
 
         Returns:
             `KnowledgeBase`:
-                A runtime handle bound to this knowledge base.
+                A handle with a synchronously accessible model by default.
 
         Raises:
             `KnowledgeBaseNotFoundError`:
@@ -182,30 +200,30 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 f"Knowledge base {knowledge_base_id!r} not found.",
             )
 
-        # KB manager is an owner-internal path: the credential lives
-        # under the same owner as the knowledge base, so we read it
-        # directly from storage rather than routing through the access
-        # service (which is only relevant when the viewer differs from
-        # the owner).
-        credential_record = await self._storage.get_credential(
-            record.user_id,
-            record.data.embedding_model_config.credential_id,
-        )
-        if credential_record is None:
-            raise KnowledgeBaseNotFoundError(
-                f"Credential "
-                f"{record.data.embedding_model_config.credential_id!r} for "
-                f"knowledge base {knowledge_base_id!r} not found.",
+        config = record.data.embedding_model_config
+
+        async def load_model() -> "EmbeddingModelBase":
+            credential = await self._storage.get_credential(
+                record.user_id,
+                config.credential_id,
             )
-        embedding_model = build_embedding_model(
-            credential_record=credential_record,
-            config=record.data.embedding_model_config,
-        )
-        return KnowledgeBase(
+            if credential is None:
+                raise KnowledgeBaseNotFoundError(
+                    f"Credential {config.credential_id!r} for "
+                    f"knowledge base {knowledge_base_id!r} not found.",
+                )
+            return build_embedding_model(credential, config)
+
+        knowledge = KnowledgeBase(
             name=record.data.name,
             description=record.data.description,
-            embedding_model=embedding_model,
+            embedding_model=None,
+            model_loader=load_model,
+            dimensions=config.dimensions,
             vector_store=self._vector_store,
             collection=record.data.collection_name,
             metadata_filter=None,
         )
+        if not lazy:
+            await knowledge.get_embedding_model()
+        return knowledge
