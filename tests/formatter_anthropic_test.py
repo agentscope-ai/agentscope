@@ -1749,6 +1749,10 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
                 ),
                 ("empty message between", [[result_1], [], [result_2]]),
                 (
+                    "empty text message between",
+                    [[result_1], [empty_text], [result_2]],
+                ),
+                (
                     "empty hint message between",
                     [[result_1], [empty_hint], [result_2]],
                 ),

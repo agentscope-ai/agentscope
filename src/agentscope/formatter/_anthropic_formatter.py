@@ -510,7 +510,8 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
 
             for block in msg.get_content_blocks():
                 if isinstance(block, TextBlock):
-                    agent_text_parts.append(block.text)
+                    if block.text:
+                        agent_text_parts.append(block.text)
                 elif isinstance(block, DataBlock):
                     formatted_block = await self._format_anthropic_data_block(
                         block,
