@@ -1322,7 +1322,11 @@ class RedisStorage(StorageBase):
         )
         records = []
         for entry in entries:
-            user_id, schedule_id = entry.split(":", 1)
+            # Split from the right: a user id is caller-supplied and may
+            # itself contain ':', while the schedule id never does.  A
+            # left split would resolve such an owner to a nonexistent key
+            # and silently drop the record from every global sweep.
+            user_id, schedule_id = entry.rsplit(":", 1)
             raw = await self._client.get(
                 self._key(
                     self.key_config.schedule,
