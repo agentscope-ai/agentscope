@@ -177,19 +177,22 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # One tool response batch can span several messages, so promoted
+        # media waits until the next non-tool message (or the end).
+        pending_media: list[dict] = []
+
+        def append_non_tool_message(message: dict) -> None:
+            """Flush tool media before the next visible non-tool message."""
+            messages.extend(pending_media)
+            pending_media.clear()
+            messages.append(message)
+
         for msg in msgs:
             content_blocks: list = []
             reasoning_content_blocks: list = []
             tool_calls = []
 
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
-
             for block in msg.get_content_blocks():
-                if pending_media and not isinstance(block, ToolResultBlock):
-                    messages.extend(pending_media)
-                    pending_media = []
-
                 if isinstance(block, TextBlock):
                     content_blocks.append({"type": "text", "text": block.text})
 
@@ -220,13 +223,13 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                             )
                         if tool_calls:
                             msg_flush_hint["tool_calls"] = tool_calls
-                        messages.append(msg_flush_hint)
+                        append_non_tool_message(msg_flush_hint)
                         content_blocks = []
                         reasoning_content_blocks = []
                         tool_calls = []
 
                     if isinstance(block.hint, str):
-                        messages.append(
+                        append_non_tool_message(
                             {
                                 "role": "user",
                                 "content": [
@@ -250,7 +253,7 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                                 if formatted_sub is not None:
                                     hint_parts.append(formatted_sub)
                         if hint_parts:
-                            messages.append(
+                            append_non_tool_message(
                                 {"role": "user", "content": hint_parts},
                             )
 
@@ -285,7 +288,7 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                             )
                         if tool_calls:
                             msg_flush["tool_calls"] = tool_calls
-                        messages.append(msg_flush)
+                        append_non_tool_message(msg_flush)
                         content_blocks = []
                         reasoning_content_blocks = []
                         tool_calls = []
@@ -333,8 +336,6 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                         type(block),
                     )
 
-            messages.extend(pending_media)
-
             msg_volcengine: dict[str, Any] = {
                 "role": msg.role,
                 "content": content_blocks or None,
@@ -355,8 +356,9 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                 or msg_volcengine.get("tool_calls")
                 or reasoning_content_blocks
             ):
-                messages.append(msg_volcengine)
+                append_non_tool_message(msg_volcengine)
 
+        messages.extend(pending_media)
         return messages
 
 
@@ -402,12 +404,11 @@ class VolcengineMultiAgentFormatter(_VolcengineFormatterBase):
             start_index = 1
 
         is_first_agent_message = True
+        tool_msgs: list[Msg] = []
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
                 case "tool_sequence":
-                    formatted_msgs.extend(
-                        await self._format_tool_sequence(group),
-                    )
+                    tool_msgs.extend(group)
                 case "agent_message":
                     (
                         formatted_group,
@@ -418,10 +419,17 @@ class VolcengineMultiAgentFormatter(_VolcengineFormatterBase):
                         self._format_agent_message,
                         prompt_requires_text=True,
                     )
+                    if formatted_group and tool_msgs:
+                        formatted_msgs.extend(
+                            await self._format_tool_sequence(tool_msgs),
+                        )
+                        tool_msgs.clear()
                     formatted_msgs.extend(formatted_group)
                     if has_history:
                         is_first_agent_message = False
 
+        if tool_msgs:
+            formatted_msgs.extend(await self._format_tool_sequence(tool_msgs))
         return formatted_msgs
 
     async def _format_tool_sequence(
