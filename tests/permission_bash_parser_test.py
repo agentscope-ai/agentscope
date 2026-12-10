@@ -2,6 +2,7 @@
 """Test cases for BashCommandParser."""
 import sys
 import unittest
+from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from agentscope.tool._builtin._bash_parser import BashCommandParser
@@ -666,6 +667,210 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.parser = None
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
+class BashParserTransferOptionsTest(IsolatedAsyncioTestCase):
+    """Check how transfer options affect file path extraction."""
+
+    async def asyncSetUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    async def test_attached_target_directory_option(self) -> None:
+        """Test extraction of a target directory that rides along with the
+        option token, e.g. ``cp -tDIR`` or ``cp --target-directory=DIR``.
+
+        The separated spelling (``cp -t DIR``) always worked because the
+        value is a bare word, so the attached spelling must extract the
+        very same paths.
+        """
+        test_cases = [
+            (
+                "cp -t../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                'mv -t"team archive" "draft one"',
+                [("mv", "team archive"), ("mv", "draft one")],
+            ),
+            (
+                'cp -t "team archive" -- -tally',
+                [("cp", "team archive"), ("cp", "-tally")],
+            ),
+            (
+                'cp -dHt"team archive" "draft one"',
+                [("cp", "team archive"), ("cp", "draft one")],
+            ),
+            (
+                "mv -vft -reports 'draft one'",
+                [("mv", "-reports"), ("mv", "draft one")],
+            ),
+            (
+                "ln -Fst'link dir' 'source file'",
+                [("ln", "link dir"), ("ln", "source file")],
+            ),
+            (
+                "cp -- note -tally --target-directory=literal",
+                [
+                    ("cp", "note"),
+                    ("cp", "-tally"),
+                    ("cp", "--target-directory=literal"),
+                ],
+            ),
+            (
+                "cp -Stmp -t -tally 'draft one'",
+                [("cp", "-tally"), ("cp", "draft one")],
+            ),
+            (
+                "cp --suffix -- -tarchive note",
+                [("cp", "archive"), ("cp", "note")],
+            ),
+            (
+                "cp --target-directory=../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "mv -t../outside ./note.txt",
+                [("mv", "../outside"), ("mv", "./note.txt")],
+            ),
+            (
+                "ln -t../outside ./link.txt",
+                [("ln", "../outside"), ("ln", "./link.txt")],
+            ),
+            (
+                "cp -r -t../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp -t ../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp -t'../outside' ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target-directory='../outside' ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target-directory '../outside' ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target-d=../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target ../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        expected,
+                    )
+
+    def test_windows_target_directory_quoting(self) -> None:
+        """Keep Windows separators and literal apostrophes in both paths."""
+        parser = BashCommandParser(os_name="nt")
+        command = r'''ln -st"C:\work files" "team's draft"'''
+        expected = [("ln", r"C:\work files"), ("ln", "team's draft")]
+        self.assertEqual(parser.extract_file_paths(command), expected)
+        with mock.patch.object(parser, "parser", None):
+            self.assertEqual(parser.extract_file_paths(command), expected)
+
+    def test_transfer_long_option_values(self) -> None:
+        """Resolve exact names and unique prefixes within each command."""
+        for cmd, args, files, uncertain in (
+            ("cp", "--future-mode note copy", ["note", "copy"], True),
+            ("cp", "--s note copy", ["note", "copy"], True),
+            ("mv", "--archive note copy", ["note", "copy"], True),
+            ("ln", "--log note copy", ["note", "copy"], False),
+            ("cp", "--force=yes note copy", ["note", "copy"], True),
+            ("cp", "--preserve note copy", ["note", "copy"], False),
+            ("cp", "--preserve=mode note copy", ["note", "copy"], False),
+            ("mv", "--context=x note copy", ["note", "copy"], True),
+            ("cp", "--context=x note copy", ["note", "copy"], False),
+            ("cp", "--spar auto note copy", ["note", "copy"], False),
+            ("cp", "--suff .bak -t dest note", ["dest", "note"], False),
+            ("mv", "--suffix", [], True),
+            ("ln", "-- --unknown link", ["--unknown", "link"], False),
+        ):
+            command = f"{cmd} {args}"
+            with self.subTest(command=command):
+                self.assertEqual(
+                    (
+                        self.parser.extract_file_paths(command),
+                        self.parser.has_indeterminate_file_paths(command),
+                    ),
+                    ([(cmd, path) for path in files], uncertain),
+                )
+
+    def test_transfer_option_expansions(self) -> None:
+        """Inspect non-path option values using the backend's shell rules."""
+        cases = (
+            ("posix", "cp ~/draft.txt ./copy.txt", False),
+            ("posix", "cp ~/draft*.txt ./copy.txt", True),
+            ("posix", "cp ~/$DRAFT ./copy.txt", True),
+            ("posix", "cp -S '*.bak' note copy", False),
+            ("posix", "mv --suffix '*.bak' note copy", False),
+            ("posix", "mv --suffix *.bak note copy", True),
+            ("posix", "ln --suffix=$SUFFIX note copy", True),
+            ("posix", "cp note >log --suffix $SUFFIX copy", True),
+            ("nt", 'cp --suffix "my backup" note copy', False),
+            ("nt", "cp --suffix %SUFFIX% note copy", True),
+        )
+        for os_name, command, risky in cases:
+            with self.subTest(os_name=os_name, command=command):
+                parser = BashCommandParser(os_name=os_name)
+                reason = parser.check_path_expansion_risk(command)
+                self.assertEqual(reason is not None, risky)
+
+    def test_transfer_operand_order(self) -> None:
+        """Keep candidate paths for GNU and POSIX option ordering."""
+        cases = (
+            (
+                "cp",
+                "note --suffix backup copy",
+                ["note", "--suffix", "backup", "copy"],
+                True,
+            ),
+            ("mv", "note -tarchive", ["note", "-tarchive", "archive"], True),
+            ("ln", "note -- -tfile", ["note", "--", "-tfile"], True),
+            ("cp", "-t archive -- -source", ["archive", "-source"], False),
+            ("mv", "note copy", ["note", "copy"], False),
+            ("cp", "-S note copy", ["note", "copy"], False),
+            ("cp", "-pS note -v copy", ["note", "-v", "copy"], False),
+            ("cp", "-S -- -v copy", ["-v", "copy"], False),
+            ("cp", "-S -v note copy", ["note", "copy"], False),
+            ("cp", "--suffix .bak note copy", ["note", "copy"], False),
+            ("mv", "-S .bak note copy", ["note", "copy"], False),
+        )
+        for name, args, paths, uncertain in cases:
+            command = f"{name} {args}"
+            expected = [(name, path) for path in paths]
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+                self.assertEqual(
+                    self.parser.has_indeterminate_file_paths(command),
+                    uncertain,
+                )
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(command),
+                        expected,
+                    )
 
 
 @unittest.skipIf(

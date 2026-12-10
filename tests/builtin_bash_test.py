@@ -19,6 +19,7 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.tool import Bash, ToolChunk
+from agentscope.tool._builtin._bash_parser import _transfer_operands
 from agentscope.tool._builtin._backend import (
     BackendBase,
     ExecResult,
@@ -114,8 +115,89 @@ class _PosixSandboxBackend(BackendBase):
         raise NotImplementedError
 
 
+class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
+    """Test analysis reuse over the lifetime of a permission check."""
+
+    async def test_transfer_analysis_once_per_subcommand(self) -> None:
+        """Share operand analysis within each individual permission check."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        bash = Bash(backend=_PosixSandboxBackend())
+        single = "cp -v ./note ./copy"
+        for command, expected in (
+            (single, ["cp"]),
+            (f"{single} && mv ./copy >log ./saved", ["cp", "mv"]),
+            (f"{single} && {single}", ["cp", "cp"]),
+            (single, ["cp"]),
+        ):
+            with self.subTest(command=command), patch(
+                "agentscope.tool._builtin._bash_parser._transfer_operands",
+                wraps=_transfer_operands,
+            ) as analyze:
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        [call.args[0] for call in analyze.call_args_list],
+                    ),
+                    (PermissionBehavior.ALLOW, expected),
+                )
+
+
 class BashPathSafetyTest(IsolatedAsyncioTestCase):
     """Check path safety at tool and permission-engine entry points."""
+
+    async def test_verbose_copy_and_move_option_order(self) -> None:
+        """Both verbose spellings allow workspace transfers in either order."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.DONT_ASK),
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            bash = Bash(cwd=workspace)
+            for name in ("cp", "mv"):
+                for flag in ("-v", "--verbose"):
+                    for args in (f"{flag} note copy", f"note {flag} copy"):
+                        with self.subTest(name=name, args=args):
+                            decision = await engine.check_permission(
+                                bash,
+                                {"command": f"{name} {args}"},
+                            )
+                            self.assertEqual(
+                                decision.behavior,
+                                PermissionBehavior.ALLOW,
+                            )
+
+    async def test_trailing_verbose_checks_literal_path(self) -> None:
+        """A late verbose flag can name a symlink under POSIX ordering."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.DONT_ASK),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            os.mkdir(workspace)
+            bash = Bash(cwd=workspace)
+            for flag in ("-v", "--verbose"):
+                try:
+                    os.symlink(
+                        root,
+                        os.path.join(workspace, flag),
+                        target_is_directory=True,
+                    )
+                except OSError as exc:
+                    self.skipTest(f"symlink unavailable: {exc}")
+                for name in ("cp", "mv"):
+                    with self.subTest(name=name, flag=flag):
+                        for args, expected in (
+                            (f"{flag} note copy", PermissionBehavior.ALLOW),
+                            (f"note {flag} copy", PermissionBehavior.DENY),
+                        ):
+                            decision = await engine.check_permission(
+                                bash,
+                                {"command": f"{name} {args}"},
+                            )
+                            self.assertEqual(decision.behavior, expected)
 
     async def test_non_path_variables_keep_normal_rule_matching(self) -> None:
         """Variables outside file operands must not force a safety ASK."""
@@ -557,6 +639,240 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
                     (decision.behavior, decision.bypass_immune),
                     expected,
                 )
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
+class BashTransferPermissionTest(IsolatedAsyncioTestCase):
+    """Check permissions for file transfer commands."""
+
+    async def asyncSetUp(self) -> None:
+        self.bash_tool = Bash()
+
+    async def test_attached_target_directory_not_auto_allowed(self) -> None:
+        """A target directory attached to its option must not slip past the
+        working-directory check in ACCEPT_EDITS / DONT_ASK."""
+        commands = [
+            "cp -t../outside ./note.txt",
+            "cp --target-directory=../outside ./note.txt",
+            "mv -t../outside ./note.txt",
+            "cp -t'../outside' ./note.txt",
+            "cp --target-directory='../outside' ./note.txt",
+            "cp -t '../outside' ./note.txt",
+            "cp --target-d=../outside ./note.txt",
+            'mv -t./archive "../previous drafts/note"',
+        ]
+        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+            context = PermissionContext(mode=mode)
+            for command in commands:
+                with self.subTest(mode=mode, command=command):
+                    decision = await self.bash_tool.check_permissions(
+                        {"command": command},
+                        context,
+                    )
+                    self.assertNotEqual(
+                        decision.behavior,
+                        PermissionBehavior.ALLOW,
+                    )
+
+    async def test_attached_target_directory_inside_working_dir(self) -> None:
+        """A target directory inside the working directory stays
+        auto-allowed."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+
+        decision = await self.bash_tool.check_permissions(
+            {"command": "cp -t./sub ./note.txt"},
+            context,
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_unknown_copy_flag_requires_rule_evaluation(self) -> None:
+        """Only understood options qualify for working-directory grants."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        for command, expected in (
+            ("cp -Qvtarchive note", PermissionBehavior.PASSTHROUGH),
+            ("cp --future-mode note copy", PermissionBehavior.PASSTHROUGH),
+            ("cp --s note copy", PermissionBehavior.PASSTHROUGH),
+            ("mv -Htarchive note", PermissionBehavior.PASSTHROUGH),
+            ("cp -Hvdtarchive note", PermissionBehavior.ALLOW),
+            ("cp note -v -f copy", PermissionBehavior.PASSTHROUGH),
+            ("cp -- -Qvtarchive note", PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(command=command):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(decision.behavior, expected)
+
+    async def test_transfer_glob_permission_rules(self) -> None:
+        """A positional glob may use a rule when its role is unambiguous."""
+        context = PermissionContext(mode=PermissionMode.DONT_ASK)
+        engine = PermissionEngine(context)
+        verbose_first = "cp -v ./readme.txt ./reports/*.txt ./archive/"
+        verbose_later = "cp ./readme.txt ./reports/*.txt -v ./archive/"
+        for command in (
+            "cp ./reports/*.txt ./archive/",
+            verbose_first,
+            verbose_later,
+        ):
+            with self.subTest(command=command, allow_rule=False):
+                decision = await engine.check_permission(
+                    self.bash_tool,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content=None,
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+        for command, risky in (
+            ("cp ./reports/*.txt ./archive/", False),
+            (verbose_first, False),
+            (verbose_later, False),
+            ("cp ./readme.txt --verbose ./reports/*.txt ./archive/", False),
+            ("cp -R reports/file?.txt ./archive/", False),
+            ("mv -- *.txt ./archive/", False),
+            ("ln reports/*.txt ./archive/", False),
+            ("cp *.txt ./archive/", True),
+            ("cp --suffix ./reports/*.txt note copy", True),
+            ("cp -t ./reports/*.txt note", True),
+            ("cp note -t ./reports/*.txt", True),
+            ("cp note *.txt -v ./archive/", True),
+            ("cp --future ./reports/*.txt note", True),
+        ):
+            with self.subTest(command=command):
+                tool_input = {"command": command}
+                tool = await self.bash_tool.check_permissions(
+                    tool_input,
+                    context,
+                )
+                final = await engine.check_permission(
+                    self.bash_tool,
+                    tool_input,
+                )
+                expected = (
+                    PermissionBehavior.ASK
+                    if risky
+                    else PermissionBehavior.PASSTHROUGH
+                )
+                self.assertEqual(
+                    (tool.behavior, tool.bypass_immune, final.behavior),
+                    (
+                        expected,
+                        risky,
+                        PermissionBehavior.DENY
+                        if risky
+                        else PermissionBehavior.ALLOW,
+                    ),
+                )
+
+    async def test_macos_transfer_flags_in_workspace(self) -> None:
+        """Native macOS transfer flags preserve workspace and path checks."""
+        context = PermissionContext(mode=PermissionMode.DONT_ASK)
+        engine = PermissionEngine(context)
+        bash = Bash(dangerous_files=["protected.txt"])
+        for command, expected in (
+            ("cp -c ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -X ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -cX ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -X ./note ../copy", PermissionBehavior.DENY),
+            ("cp -S ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -S ./protected.txt ./copy", PermissionBehavior.DENY),
+            ("cp -N ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -pN ../note ./copy", PermissionBehavior.DENY),
+            ("mv -h ./note ./copy", PermissionBehavior.ALLOW),
+            ("mv -h ./note ./protected.txt", PermissionBehavior.DENY),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    bash,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, expected)
+
+    async def test_attached_target_directory_dangerous_path_asks(self) -> None:
+        """``cp -t<home>/.ssh`` must trigger the bypass-immune dangerous-path
+        ASK, just like the separated spelling does."""
+        dangerous_dir = os.path.join(os.path.expanduser("~"), ".ssh")
+        dangerous_dir = dangerous_dir.replace(os.sep, "/")
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+
+        decision = await self.bash_tool.check_permissions(
+            {"command": f"cp -t{dangerous_dir} ./note.txt"},
+            context,
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+
+    async def test_dynamic_transfer_option_value_requires_review(self) -> None:
+        """Filtering a non-path value must preserve the engine's safety ASK."""
+        tool_input = {"command": "cp --suffix $SUFFIX note copy"}
+        for mode, expected in (
+            (PermissionMode.DEFAULT, PermissionBehavior.ASK),
+            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ASK),
+            (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
+            (PermissionMode.BYPASS, PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(mode=mode):
+                context = PermissionContext(mode=mode)
+                engine = PermissionEngine(context)
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name="Bash",
+                        rule_content=None,
+                        behavior=PermissionBehavior.ALLOW,
+                        source="test",
+                    ),
+                )
+                bash = Bash(backend=_PosixSandboxBackend())
+                tool_result = await bash.check_permissions(tool_input, context)
+                result = await engine.check_permission(bash, tool_input)
+                self.assertEqual(
+                    (
+                        tool_result.behavior,
+                        tool_result.bypass_immune,
+                        result.behavior,
+                    ),
+                    (PermissionBehavior.ASK, True, expected),
+                )
+
+    async def test_transfer_order_and_home_permissions(self) -> None:
+        """Check both option orders and defer ordinary home path resolution."""
+        bash = Bash(
+            backend=_PosixSandboxBackend(),
+            dangerous_files=["protected.txt"],
+        )
+        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+            context = PermissionContext(mode=mode)
+            for command, expected in (
+                (
+                    "cp note --suffix backup copy",
+                    PermissionBehavior.PASSTHROUGH,
+                ),
+                (
+                    "cp note --suffix protected.txt copy",
+                    PermissionBehavior.ASK,
+                ),
+                ("cp note -tprotected.txt", PermissionBehavior.ASK),
+                ("cp ~/draft.txt ./copy.txt", PermissionBehavior.PASSTHROUGH),
+                ("cp ~/protected.txt ./copy.txt", PermissionBehavior.ASK),
+            ):
+                with self.subTest(mode=mode, command=command):
+                    decision = await bash.check_permissions(
+                        {"command": command},
+                        context,
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (expected, expected == PermissionBehavior.ASK),
+                    )
 
 
 @unittest.skipIf(
