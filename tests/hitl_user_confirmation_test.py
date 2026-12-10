@@ -557,6 +557,46 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
         ]
         self.assertListEqual(context_dicts, expected_context_final)
 
+    async def test_failure_after_approval_emits_one_result_start(self) -> None:
+        """Close the approved call once on either side of its result start."""
+        tool = MockUserConfirmSequentialTool()
+        self.agent.toolkit = Toolkit(tools=[tool])
+        for hook in ("_check_permission", "_acting"):
+            with self.subTest(hook=hook):
+                call = ToolCallBlock(
+                    id=hook,
+                    name=tool.name,
+                    input=self.tool_input_1,
+                )
+                self.model.set_responses(
+                    [ChatResponse(content=[call], is_last=True)],
+                )
+                await self.agent.reply(UserMsg(name="user", content="Run"))
+                approval = UserConfirmResultEvent(
+                    reply_id=self.agent.state.reply_id,
+                    confirm_results=[
+                        ConfirmResult(confirmed=True, tool_call=call),
+                    ],
+                )
+                events = []
+                with (
+                    patch.object(self.agent, hook, side_effect=RuntimeError),
+                    self.assertRaises(RuntimeError),
+                ):
+                    async for event in self.agent.reply_stream(approval):
+                        events.append(
+                            (event.type, getattr(event, "tool_call_id", None)),
+                        )
+                self.assertEqual(
+                    events,
+                    [
+                        ("TOOL_RESULT_START", call.id),
+                        ("TOOL_RESULT_TEXT_DELTA", call.id),
+                        ("TOOL_RESULT_END", call.id),
+                        ("REPLY_END", None),
+                    ],
+                )
+
     async def test_sequential_user_confirmation(self) -> None:
         """Test multiple user confirmation tool calls in sequential execution.
 

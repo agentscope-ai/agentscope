@@ -10,7 +10,7 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import List, Optional, Set, Tuple
+from typing import Iterator, List, Optional, Set, Tuple
 
 import re
 import shlex
@@ -33,6 +33,21 @@ SAFE_COMMANDS: Set[str] = {
     "false",
     "printf",
     "grep",
+}
+
+_FILE_COMMANDS = {
+    "rm",
+    "mv",
+    "cp",
+    "chmod",
+    "chown",
+    "chgrp",
+    "touch",
+    "ln",
+    "sed",
+    "tee",
+    "mkdir",
+    "rmdir",
 }
 
 # Safe environment variables that can be skipped when extracting command prefix
@@ -353,77 +368,42 @@ class BashCommandParser:
             path_nodes: List[Tuple[str, Node]] = []
             self._extract_path_nodes(root, path_nodes)
             return [
-                (name, self._path_argument(node)) for name, node in path_nodes
+                (name, self._path_argument(word)) for name, word in path_nodes
             ]
-
         except Exception:
-            # Fallback to simple token-based extraction
             return self._extract_paths_fallback(command)
 
     def _extract_path_nodes(
         self,
-        node: Node,
+        root: Node,
         paths: List[Tuple[str, Node]],
     ) -> None:
-        """Collect path operands with their quoting and expansion nodes.
-
-        Args:
-            node (`Node`):
-                The AST node to process
-            paths (`List[Tuple[str, Node]]`):
-                List to append (command_name, argument_node) tuples
-        """
-        # Check for redirections
-        if node.type == "file_redirect":
-            # Extract the target file
-            for child in node.children:
-                if child.type in _PATH_ARG_TYPES:
-                    paths.append(("redirect", child))
-        # Check for commands
-        if node.type == "command":
-            # Extract command name and arguments
-            cmd_name = None
-            args = []
-
-            for child in node.children:
-                if child.type == "command_name":
-                    cmd_name = self._unquote_argument(child)
-                elif child.type in _PATH_ARG_TYPES and cmd_name:
-                    if child.type == "number" and cmd_name in (
-                        "chmod",
-                        "chown",
-                        "chgrp",
-                    ):
+        """Collect file operands without losing their shell quoting."""
+        commands_after_double_dash = set()
+        for owner, word, redirected in self._path_words(root):
+            path = (
+                self._path_text(word)
+                if redirected
+                else self._path_argument(word)
+            )
+            if path is None:
+                continue
+            if owner == "redirect":
+                if self._is_fd_redirect(word, path):
+                    continue
+            elif (
+                path.startswith("-")
+                and word.parent.type == "command"
+                and not (owner == "sed" and redirected)
+            ):
+                # Arguments following a redirect may be option values.
+                parent = word.parent
+                if parent not in commands_after_double_dash:
+                    if path == "--":
+                        commands_after_double_dash.add(parent)
+                    if (owner, path) != ("tee", "-"):
                         continue
-                    args.append(child)
-
-            # Check if this is a file-manipulating command
-            if cmd_name in [
-                "rm",
-                "mv",
-                "cp",
-                "chmod",
-                "chown",
-                "chgrp",
-                "touch",
-                "ln",
-                "sed",
-                "mkdir",
-                "rmdir",
-            ]:
-                if cmd_name == "sed":
-                    _, _, indices = self._parse_sed_args(
-                        [self._unquote_argument(arg) for arg in args],
-                    )
-                    args = [args[index] for index in indices]
-                # Extract file arguments (skip flags)
-                for arg in args:
-                    if not self._unquote_argument(arg).startswith("-"):
-                        paths.append((cmd_name, arg))
-
-        # Recursively process children
-        for child in node.children:
-            self._extract_path_nodes(child, paths)
+            paths.append((owner, word))
 
     def _unquote_argument(self, node: Node) -> str:
         """Decode literal shell fragments without evaluating expansions."""
@@ -449,10 +429,158 @@ class BashCommandParser:
         """Keep a quoted or escaped leading tilde literal during checks."""
         path = self._unquote_argument(node)
         if path.startswith("~") and (
-            self._os_name == "nt" or not node.text.startswith(b"~")
+            self._os_name == "nt"
+            or node.text.decode("utf8").partition("/")[0]
+            != path.partition("/")[0]
         ):
             return "./" + path
         return path
+
+    def _path_words(
+        self,
+        node: Node,
+        redirected_command: Optional[Node] = None,
+    ) -> Iterator[tuple[str, Node, bool]]:
+        """Yield each path word with its owner and redirection context."""
+        owner = None
+        arguments = []
+        redirected = False
+        if node.type == "redirected_statement":
+            redirected_command = self._redirect_owner(node)
+        elif node.type == "file_redirect":
+            target, arguments = self._redirect_words(node)
+            if target is not None:
+                yield "redirect", target, True
+            if arguments:
+                owner = self._redirect_owner(node.parent)
+                redirected = True
+        elif node.type == "command":
+            owner = node
+            arguments = node.children_by_field_name("argument")
+            redirected = (
+                node == redirected_command
+                or node.child_by_field_name("redirect") is not None
+            )
+        if owner is not None:
+            name = owner.child_by_field_name("name")
+            command = self._unquote_argument(name) if name is not None else ""
+            if command in _FILE_COMMANDS:
+                if command == "sed":
+                    words, args = self._sed_argv(owner)
+                    _, _, files, _ = self._parse_sed_args(args)
+                    file_words = {words[i] for i in files}
+                    arguments = [w for w in arguments if w in file_words]
+                for word in arguments:
+                    if word.type == "number" and command in (
+                        "chmod",
+                        "chown",
+                        "chgrp",
+                    ):
+                        continue
+                    if redirected or word.type in _PATH_ARG_TYPES:
+                        yield command, word, redirected
+            elif node.type == "file_redirect" and command not in (
+                "echo",
+                "printf",
+            ):
+                # An unknown command can use any trailing bare word as a path.
+                for word in arguments:
+                    if word.type == "word":
+                        yield command, word, True
+        for child in node.named_children:
+            yield from self._path_words(child, redirected_command)
+
+    def has_variable_redirect(self, root: Node) -> bool:
+        """Check redirected file operands for runtime variable expansion."""
+
+        if self._os_name == "nt":
+            return False
+
+        def visit(node: Node) -> bool:
+            if node.type in (
+                "simple_expansion",
+                "expansion",
+                "arithmetic_expansion",
+            ):
+                return True
+            return any(visit(child) for child in node.named_children)
+
+        return any(
+            visit(word) for _, word, active in self._path_words(root) if active
+        )
+
+    @staticmethod
+    def _redirect_words(node: Node) -> tuple[Optional[Node], list[Node]]:
+        """Separate the redirect target from trailing command arguments."""
+        words = node.children_by_field_name("destination")
+        if not words:
+            return None, []
+        operator = words[0].prev_sibling
+        if operator is not None and operator.type in ("<&-", ">&-"):
+            return None, words
+        return words[0], words[1:]
+
+    @staticmethod
+    def _redirect_owner(parent: Optional[Node]) -> Optional[Node]:
+        """Find the command to which trailing redirect arguments belong."""
+        if parent is None:
+            return None
+        body = parent.child_by_field_name("body")
+        if parent.type == "command":
+            body = parent
+        while body is not None and body.type in ("list", "pipeline"):
+            body = body.named_children[-1]
+        if body is None or body.type != "command":
+            return None
+        return body
+
+    def _path_text(self, target: Node) -> Optional[str]:
+        """Read supported path spellings, leaving variables unexpanded."""
+        if self._os_name == "nt":
+            return self._path_argument(target)
+        parts = (
+            target.named_children
+            if target.type == "concatenation"
+            else [target]
+        )
+        fragments = []
+        for index, part in enumerate(parts):
+            text = part.text.decode("utf8")
+            if part.type == "word":
+                literal = text.removeprefix(r"\~") if index == 0 else text
+                if any(char in literal for char in "\\*?[{"):
+                    return None
+            elif part.type in ("string", "raw_string"):
+                if part.type == "string" and re.search(r'\\["$`\\\n]', text):
+                    return None
+                text = text[1:-1]
+            elif part.type not in (
+                "number",
+                "simple_expansion",
+                "expansion",
+                "arithmetic_expansion",
+            ):
+                return None
+            fragments.append(text)
+        path = "".join(fragments)
+        if path.startswith("~"):
+            # Quoting any part of the tilde prefix makes it literal in Bash.
+            prefix = target.text.decode("utf8").partition("/")[0]
+            if prefix != path.partition("/")[0]:
+                return "./" + path
+        elif parts[0].type == "word" and path.startswith(r"\~"):
+            return "./" + path[1:]
+        return path
+
+    @staticmethod
+    def _is_fd_redirect(target: Node, path: str) -> bool:
+        """Return whether the destination names a file descriptor."""
+        operator = target.prev_sibling
+        return (
+            operator is not None
+            and operator.type in ("<&", ">&")
+            and re.fullmatch(r"[0-9]+-?|-", path) is not None
+        )
 
     def _extract_paths_fallback(
         self,
@@ -840,28 +968,213 @@ class BashCommandParser:
         if "sed" not in command:
             return None
 
-        # Parse command using shlex
-        try:
-            tokens = shlex.split(command)
-        except ValueError:
-            return "sed command has invalid shell syntax"
+        for subcommand in self.split_into_subcommands(command):
+            error = self._check_sed_command(subcommand, dangerous_files)
+            if error:
+                return error
+        return None
 
-        # Find sed command position
-        sed_idx = None
-        for i, token in enumerate(tokens):
-            if token == "sed" or token.endswith("/sed"):
-                sed_idx = i
-                break
+    def _check_sed_command(
+        self,
+        command: str,
+        dangerous_files: List[str],
+    ) -> str | None:
+        words = None
+        if ">" in command or "<" in command:
+            root = self.parser.parse(command.encode("utf8")).root_node
+            if len(root.named_children) == 1:
+                statement = root.named_children[0]
+                owner = self._redirect_owner(statement)
+                if owner is not None and statement.child_by_field_name(
+                    "redirect",
+                ):
+                    name = owner.child_by_field_name("name")
+                    if name is not None and name.text == b"sed":
+                        words, args = self._sed_argv(owner)
+        if words is None:
+            try:
+                tokens = shlex.split(command)
+            except ValueError:
+                return "sed command has invalid shell syntax"
+            for i, token in enumerate(tokens):
+                if token == "sed" or token.endswith("/sed"):
+                    args = tokens[i + 1 :]
+                    break
+            else:
+                return None
+        flags, scripts, file_args, options_first = self._parse_sed_args(args)
+        if not options_first:
+            return "Place sed options before positional arguments"
+        if words is not None:
+            files = set(file_args)
+            if any(
+                self._literal_sed_arg(word) is None
+                for i, word in enumerate(words)
+                if i not in files or i in scripts
+            ):
+                return "Cannot statically analyze sed argument"
+        return self._validate_sed(
+            flags,
+            list(scripts.values()),
+            [args[i] for i in file_args],
+            dangerous_files,
+        )
 
-        if sed_idx is None:
+    @classmethod
+    def _literal_sed_arg(cls, word: Node) -> str | None:
+        """Remove shell quoting from a static sed argument."""
+        if word.type == "concatenation":
+            parts = []
+            for child in word.named_children:
+                part = cls._literal_sed_arg(child)
+                if part is None:
+                    return None
+                parts.append(part)
+            return "".join(parts)
+        text = word.text.decode("utf8")
+        if word.type == "raw_string":
+            return text[1:-1]
+        if word.type == "string" and all(
+            child.type == "string_content" for child in word.named_children
+        ):
+            text = text[1:-1]
+            escape = r'\\(["$`\\\n])'
+        elif word.type in ("word", "number"):
+            unescaped = re.sub(r"\\.", "", text, flags=re.S)
+            if re.search(r"[*?\[{~]", unescaped):
+                return None
+            escape = r"\\(.)"
+        else:
             return None
+        return re.sub(escape, lambda m: m[1].strip("\n"), text, flags=re.S)
 
-        # Extract flags and expressions
-        args = tokens[sed_idx + 1 :]
-        flags, expressions, indices = self._parse_sed_args(args)
-        file_args = [args[index] for index in indices]
+    def _sed_argv(self, owner: Node) -> tuple[list[Node], list[str]]:
+        """Collect sed arguments, including those following redirections."""
+        words = list(owner.children_by_field_name("argument"))
+        parent = owner.parent
+        while parent is not None and parent.type in (
+            "redirected_statement",
+            "list",
+            "pipeline",
+        ):
+            if self._redirect_owner(parent) == owner:
+                for redirect in parent.children_by_field_name("redirect"):
+                    _, trailing = self._redirect_words(redirect)
+                    words.extend(trailing)
+            parent = parent.parent
+        args = []
+        for word in words:
+            value = self._literal_sed_arg(word)
+            args.append(word.text.decode("utf8") if value is None else value)
+        return words, args
 
-        # If no expressions found, command is invalid
+    @staticmethod
+    def _parse_sed_args(
+        args: list[str],
+    ) -> tuple[list[str], dict[int, str], list[int], bool]:
+        """Classify sed arguments and check for portable option ordering."""
+        flags = []
+        expressions = {}
+        positional = []
+        possible_files = []
+        options_first = True
+        i = 0
+
+        while i < len(args):
+            arg = args[i]
+            is_option = arg.startswith("-") and arg != "-"
+            # POSIX option parsing stops at the first positional argument.
+            if (positional or possible_files) and is_option:
+                options_first = False
+            if arg == "--":
+                positional.extend(range(i + 1, len(args)))
+                break
+            # A GNU long option may carry its value right after '=', which
+            # keeps option name and value in one token. Split them, or the
+            # value -- a sed script, a backup suffix -- vanishes from the
+            # analysis together with the option that introduced it.
+            name, assigned, inline = (
+                arg.partition("=") if arg.startswith("--") else (arg, "", "")
+            )
+
+            # -e/--expression takes a sed script as its value, so it must be
+            # matched before the combined short flags below
+            if name in ("-e", "--expression"):
+                if assigned:
+                    expressions[i] = inline
+                elif i + 1 < len(args):
+                    i += 1
+                    expressions[i] = args[i]
+            # --file is the long spelling of -f, which the flag allowlist
+            # below rejects: an expression read from a file is never seen here.
+            elif name == "--file":
+                flags.append("f")
+            # Handle flags
+            elif is_option and not name.startswith("--"):
+                # Parse combined flags while respecting options whose value
+                # may be attached to the same token, e.g. -ne'5p',
+                # -e's/a/b/' and -i.bak.
+                flag_chars = name[1:]
+                separate_suffix = False
+                for index, char in enumerate(flag_chars):
+                    flags.append(char)
+                    remainder = flag_chars[index + 1 :]
+                    if char == "e":
+                        if remainder:
+                            expressions[i] = remainder
+                        elif i + 1 < len(args):
+                            i += 1
+                            expressions[i] = args[i]
+                        break
+                    if char in ("f", "i"):
+                        # -f consumes a script filename and -i consumes an
+                        # optional backup suffix. Neither remainder contains
+                        # more flags.
+                        separate_suffix = char == "i" and not remainder
+                        break
+
+                # A separated -i backup suffix retains the existing
+                # platform-compatible handling. Attached suffixes were
+                # consumed as the remainder above.
+                if separate_suffix and i + 1 < len(args):
+                    next_arg = args[i + 1]
+                    # A sed script never starts with a dot, e.g. BSD ".bak"
+                    if (
+                        not next_arg.startswith("-")
+                        and not next_arg.startswith("s")
+                        and (next_arg.startswith(".") or "." not in next_arg)
+                    ):
+                        i += 1
+                        possible_files.append(i)
+            elif name == "--in-place":
+                flags.append("i")
+                # This GNU option only accepts its suffix after '='.
+            elif not is_option:
+                positional.append(i)
+
+            i += 1
+
+        if positional and not expressions:
+            index = positional.pop(0)
+            expressions[index] = args[index]
+            # A separated backup suffix is ambiguous between GNU and BSD sed.
+            if possible_files:
+                possible_files.append(index)
+        return (
+            flags,
+            expressions,
+            sorted(positional + possible_files),
+            options_first,
+        )
+
+    def _validate_sed(
+        self,
+        flags: list[str],
+        expressions: list[str],
+        file_args: list[str],
+        dangerous_files: list[str],
+    ) -> str | None:
+        """Apply the sed flag, script, and in-place file checks."""
         if not expressions:
             return "sed command missing expression"
 
@@ -947,102 +1260,6 @@ class BashCommandParser:
                         return f"sed -i modifying dangerous file: {file_path}"
 
         return None
-
-    @staticmethod
-    def _parse_sed_args(
-        args: List[str],
-    ) -> Tuple[List[str], List[str], List[int]]:
-        """Keep ambiguous in-place suffixes among candidate file operands."""
-        flags = []
-        expressions = []
-        file_args = []
-        i = 0
-        found_first_expr = False
-        positional_expression = None
-
-        while i < len(args):
-            arg = args[i]
-            # A GNU long option may carry its value right after '=', which
-            # keeps option name and value in one token. Split them, or the
-            # value -- a sed script, a backup suffix -- vanishes from the
-            # analysis together with the option that introduced it.
-            name, assigned, inline = (
-                arg.partition("=") if arg.startswith("--") else (arg, "", "")
-            )
-
-            # -e/--expression takes a sed script as its value, so it must be
-            # matched before the combined short flags below
-            if name in ("-e", "--expression"):
-                if assigned:
-                    expressions.append(inline)
-                    found_first_expr = True
-                elif i + 1 < len(args):
-                    expressions.append(args[i + 1])
-                    found_first_expr = True
-                    i += 1
-            # --file is the long spelling of -f, which the flag allowlist
-            # below rejects: an expression read from a file is never seen here.
-            elif name == "--file":
-                flags.append("f")
-            # Handle flags
-            elif name.startswith("-") and not name.startswith("--"):
-                # Parse combined flags while respecting options whose value
-                # may be attached to the same token, e.g. -ne'5p',
-                # -e's/a/b/' and -i.bak.
-                flag_chars = name[1:]
-                separate_suffix = False
-                for index, char in enumerate(flag_chars):
-                    flags.append(char)
-                    remainder = flag_chars[index + 1 :]
-                    if char == "e":
-                        if remainder:
-                            expressions.append(remainder)
-                            found_first_expr = True
-                        elif i + 1 < len(args):
-                            expressions.append(args[i + 1])
-                            found_first_expr = True
-                            i += 1
-                        break
-                    if char in ("f", "i"):
-                        # -f consumes a script filename and -i consumes an
-                        # optional backup suffix. Neither remainder contains
-                        # more flags.
-                        separate_suffix = char == "i" and not remainder
-                        break
-
-                # A BSD suffix may be a real GNU file operand. Retain it
-                # for path checks even when selecting the following token
-                # as a possible BSD script.
-                if separate_suffix and i + 1 < len(args):
-                    next_arg = args[i + 1]
-                    # This only selects a possible BSD script; the skipped
-                    # token is still checked as a possible GNU file.
-                    if (
-                        not next_arg.startswith("-")
-                        and not next_arg.startswith("s")
-                        and (next_arg.startswith(".") or "." not in next_arg)
-                    ):
-                        file_args.append(i + 1)
-                        i += 1
-            elif name == "--in-place":
-                flags.append("i")
-                # This GNU option only accepts its suffix after '='.
-            elif not arg.startswith("-"):
-                # First non-flag, non-option arg is expression (if no -e used)
-                if not found_first_expr:
-                    expressions.append(arg)
-                    positional_expression = i
-                    found_first_expr = True
-                else:
-                    file_args.append(i)
-
-            i += 1
-
-        # A later -e makes the earlier positional "script" a file operand.
-        if positional_expression is not None and len(expressions) > 1:
-            expressions.pop(0)
-            file_args.append(positional_expression)
-        return flags, expressions, sorted(file_args)
 
     @staticmethod
     def _split_sed_substitution(
@@ -1165,7 +1382,12 @@ class BashCommandParser:
             tree = self.parser.parse(bytes(command, "utf8"))
             if tree.root_node.has_error:
                 return "Command parsing failed, cannot verify safety"
-            return self._walk_for_dangerous_nodes(tree.root_node)
+            risk = self._walk_for_dangerous_nodes(tree.root_node)
+            if risk is None and (">" in command or "<" in command):
+                for _, word, redirected in self._path_words(tree.root_node):
+                    if redirected and self._path_text(word) is None:
+                        return "Cannot determine the path in a redirection"
+            return risk
         except Exception:
             # If parsing fails, be conservative and require review
             return "Command parsing failed, cannot verify safety"
@@ -1183,6 +1405,16 @@ class BashCommandParser:
         """
 
         # Check if this node is a dangerous type
+        if node.type == "file_redirect":
+            target, arguments = self._redirect_words(node)
+            if (
+                target is not None
+                and arguments
+                and target.end_byte == arguments[0].start_byte
+            ):
+                return "Cannot determine the end of the redirect target"
+            if arguments and self._redirect_owner(node.parent) is None:
+                return "Cannot identify the command after a redirection"
         if node.type in DANGEROUS_NODE_TYPES:
             return (
                 f"Command contains {node.type} which cannot be "

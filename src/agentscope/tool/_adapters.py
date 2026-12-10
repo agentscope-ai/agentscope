@@ -119,10 +119,12 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
 
-        # Track positional-only parameters since the model uses named inputs.
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(func).parameters.values()
+            parameters = inspect.signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [
@@ -165,6 +167,13 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.

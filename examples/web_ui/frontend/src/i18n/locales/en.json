@@ -316,6 +316,13 @@
 		"copyMarkdown": "Copy Markdown source"
 	},
 	"chat": {
+		"history": {
+			"label": "Conversation history",
+			"turn": "Turn {{number}}",
+			"noText": "No message text",
+			"noReplyText": "No reply text yet",
+			"jump": "Jump to turn"
+		},
 		"ttsFailed": "Speech generation failed. Text replies will continue.",
 		"inputPlaceholder": "Type a message...",
 		"sendFailedInSession": "Message to “{{session}}” failed. You can resend it from the draft in that chat.",

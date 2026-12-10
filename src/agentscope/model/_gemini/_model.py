@@ -14,7 +14,7 @@ from ..._logging import logger
 from ..._utils._common import _generate_id, _flatten_json_schema
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import _enum_name
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ...credential import GeminiCredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
@@ -34,6 +34,7 @@ _GEMINI_PROMPT_BLOCK_REASONS = frozenset(
         "BLOCKLIST",
         "PROHIBITED_CONTENT",
         "IMAGE_SAFETY",
+        "MODEL_ARMOR",
     },
 )
 _GEMINI_OUTPUT_BLOCK_REASONS = frozenset(
@@ -43,8 +44,51 @@ _GEMINI_OUTPUT_BLOCK_REASONS = frozenset(
         "PROHIBITED_CONTENT",
         "SPII",
         "IMAGE_SAFETY",
+        "MODEL_ARMOR",
     },
 )
+
+
+def _first_candidate(response: Any) -> Any:
+    """Select the same generated candidate across stream chunks."""
+    return next(
+        (
+            c
+            for c in response.candidates or []
+            if getattr(c, "index", None) in (0, None)
+        ),
+        None,
+    )
+
+
+def _gemini_finish_reason(
+    response: Any,
+    candidate: Any,
+) -> FinishedReason | None:
+    """Return None until the prompt is blocked or candidate zero ends."""
+    from google.genai.types import BlockedReason
+
+    feedback = getattr(response, "prompt_feedback", None)
+    blocked = _enum_name(getattr(feedback, "block_reason", None))
+    if (
+        blocked in _GEMINI_PROMPT_BLOCK_REASONS
+        or blocked in BlockedReason.__members__
+    ) and blocked != "BLOCKED_REASON_UNSPECIFIED":
+        return FinishedReason.CONTENT_FILTER
+    reason = _enum_name(getattr(candidate, "finish_reason", None))
+    if reason in (None, "FINISH_REASON_UNSPECIFIED"):
+        return None
+    if reason == "STOP":
+        return FinishedReason.COMPLETED
+    if reason in ("MAX_TOKENS", "CONTINUATION"):
+        return FinishedReason.LENGTH
+    if reason in _GEMINI_OUTPUT_BLOCK_REASONS or reason in (
+        "RECITATION",
+        "IMAGE_RECITATION",
+        "IMAGE_PROHIBITED_CONTENT",
+    ):
+        return FinishedReason.CONTENT_FILTER
+    raise RuntimeError(f"Gemini generation failed: {reason}.")
 
 
 def _gemini_content_block_error(
@@ -80,10 +124,10 @@ def _gemini_content_block_error(
             partial_output=partial_output,
         )
 
-    candidates = getattr(response, "candidates", None) or []
-    if candidates:
+    candidate = _first_candidate(response)
+    if candidate is not None:
         finish_reason = _enum_name(
-            getattr(candidates[0], "finish_reason", None),
+            getattr(candidate, "finish_reason", None),
         )
         if finish_reason in _GEMINI_OUTPUT_BLOCK_REASONS:
             return ContentBlockedError(
@@ -403,7 +447,7 @@ class GeminiChatModel(ChatModelBase):
             default=None,
             title="Thinking Level",
             description="The reasoning effort for supported Gemini 4 models."
-            " Hydrogen defaults to high and also supports xhigh;"
+            " Hydrogen and Neon default to high and also support xhigh;"
             " Argon and Carbon default to medium and cap at high.",
         )
 
@@ -438,6 +482,8 @@ class GeminiChatModel(ChatModelBase):
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
         raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Gemini chat model.
 
@@ -450,6 +496,10 @@ class GeminiChatModel(ChatModelBase):
             `None`):
                 The Gemini API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra text continuation turns by AgentScope.
+                Google SDK cursor resumes are independent of this limit.
+                Pass automatic_continuation=False to disable SDK resumes.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -479,6 +529,7 @@ class GeminiChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             raise_on_content_filter=raise_on_content_filter,
@@ -488,10 +539,11 @@ class GeminiChatModel(ChatModelBase):
 
         from google import genai
 
+        http_options = genai.types.HttpOptions.model_validate(
+            self.client_kwargs.get("http_options") or {},
+        )
+        self._client_extra_body = http_options.extra_body
         if self._is_gemini_4(model):
-            http_options = genai.types.HttpOptions.model_validate(
-                self.client_kwargs.get("http_options") or {},
-            )
             # Preserve zero: the SDK uses it to disable client timeouts.
             if http_options.timeout is None:
                 http_options = http_options.model_copy(
@@ -502,6 +554,42 @@ class GeminiChatModel(ChatModelBase):
         self.client: genai.Client = genai.Client(
             api_key=self.credential.api_key.get_secret_value(),
             **self.client_kwargs,
+        )
+
+    def _effective_extra_body(self, body: dict | None) -> dict:
+        """A request body replaces the client default, even when empty."""
+        return body if body is not None else self._client_extra_body or {}
+
+    def _should_skip_continuation(self, kwargs: dict) -> bool:
+        """Inspect the effective Gemini request body before continuing."""
+        from google.genai.types import HttpOptions
+
+        options = kwargs.get("httpOptions", kwargs.get("http_options"))
+        body = self._effective_extra_body(
+            HttpOptions.model_validate(options or {}).extra_body,
+        )
+        # The SDK matches wire keys ignoring case and underscores.
+        overrides = {k.replace("_", "").lower(): v for k, v in body.items()}
+        token = overrides.get(
+            "continuationtoken",
+            kwargs.get("continuationToken", kwargs.get("continuation_token")),
+        )
+        if token is not None or "contents" in overrides:
+            return True
+        if not body:
+            return super()._should_skip_continuation(kwargs)
+        config = overrides.get("generationconfig", {})
+        if not isinstance(config, dict):
+            return False
+        effective = {
+            key.replace("_", "").lower(): value
+            for source in (kwargs, config)
+            for key, value in source.items()
+        }
+        return (
+            effective.get("responsemimetype") == "application/json"
+            or effective.get("responseschema") is not None
+            or effective.get("responsejsonschema") is not None
         )
 
     @classmethod
@@ -522,6 +610,7 @@ class GeminiChatModel(ChatModelBase):
             "gemini-4-argon",
             "gemini-4-carbon",
             "gemini-4-hydrogen",
+            "gemini-4-neon",
         )
 
     @staticmethod
@@ -547,7 +636,10 @@ class GeminiChatModel(ChatModelBase):
             if level is not None:
                 level = level.upper()
                 levels = ("low", "medium", "high")
-                if model_name.rsplit("/", 1)[-1] == "gemini-4-hydrogen":
+                if model_name.rsplit("/", 1)[-1] in (
+                    "gemini-4-hydrogen",
+                    "gemini-4-neon",
+                ):
                     levels += ("xhigh",)
                 if level not in tuple(item.upper() for item in levels):
                     raise ValueError(
@@ -627,7 +719,7 @@ class GeminiChatModel(ChatModelBase):
         elif self.parameters.thinking_level is not None:
             raise ValueError(
                 "The thinking_level parameter is currently supported only "
-                "for Gemini 4 Argon, Carbon, and Hydrogen in this adapter.",
+                "for supported Gemini 4 models in this adapter.",
             )
         elif self.parameters.thinking_enable is not None:
             if self.parameters.thinking_enable:
@@ -661,6 +753,25 @@ class GeminiChatModel(ChatModelBase):
         if is_gemini_4:
             self._prepare_gemini_4_config(config, model_name)
 
+        options_key = (
+            "httpOptions" if "httpOptions" in config else "http_options"
+        )
+        options = HttpOptions.model_validate(config.get(options_key) or {})
+        body = self._effective_extra_body(options.extra_body)
+        token_keys = [
+            key
+            for key in body
+            if key.replace("_", "").lower() == "continuationtoken"
+        ]
+        if token_keys:
+            # A wire override would overwrite every new SDK cursor.
+            config.pop("continuationToken", None)
+            config["continuation_token"] = body[token_keys[-1]]
+            remaining = {k: v for k, v in body.items() if k not in token_keys}
+            # An empty dict also masks a cursor inherited from the client.
+            options = options.model_copy(update={"extra_body": remaining})
+            config[options_key] = options
+
         # Preserve the pre-3.0 Developer API route without changing Vertex.
         if not self.client.vertexai and not os.getenv(
             "GOOGLE_GENAI_API_VERSION",
@@ -668,19 +779,10 @@ class GeminiChatModel(ChatModelBase):
             client_options = HttpOptions.model_validate(
                 self.client_kwargs.get("http_options") or {},
             )
-            if not client_options.api_version:
-                options_key = (
-                    "httpOptions"
-                    if "httpOptions" in config
-                    else "http_options"
+            if not client_options.api_version and not options.api_version:
+                config[options_key] = options.model_copy(
+                    update={"api_version": "v1beta"},
                 )
-                options = HttpOptions.model_validate(
-                    config.get(options_key) or {},
-                )
-                if not options.api_version:
-                    config[options_key] = options.model_copy(
-                        update={"api_version": "v1beta"},
-                    )
 
         fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
 
@@ -738,6 +840,7 @@ class GeminiChatModel(ChatModelBase):
         thinking_id: str = _generate_id()
         has_output = False
 
+        finished = False
         try:
             async for chunk in response:
                 # Capture response_id from the first chunk that carries it
@@ -763,12 +866,14 @@ class GeminiChatModel(ChatModelBase):
                             blocked_error.request_id = response_id
                         raise blocked_error
 
+                candidate = _first_candidate(chunk)
                 if (
-                    chunk.candidates
-                    and chunk.candidates[0].content
-                    and chunk.candidates[0].content.parts
+                    not finished
+                    and candidate
+                    and candidate.content
+                    and candidate.content.parts
                 ):
-                    for part in chunk.candidates[0].content.parts:
+                    for part in candidate.content.parts:
                         if part.text:
                             # Thinking
                             if part.thought:
@@ -810,11 +915,20 @@ class GeminiChatModel(ChatModelBase):
                     start_datetime,
                 )
 
-                if delta_res.content or usage:
+                if not finished:
+                    reason = _gemini_finish_reason(chunk, candidate)
+                    finished = reason is not None
+                    delta_res.finished_reason = (
+                        reason or FinishedReason.COMPLETED
+                    )
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
-
         finally:
             # Closing the parser does not implicitly close its delegated
             # SDK stream. Await its response cleanup before returning.
@@ -823,6 +937,11 @@ class GeminiChatModel(ChatModelBase):
                 result = aclose()
                 if inspect.isawaitable(result):
                     await result
+
+        if not finished:
+            raise EOFError(
+                "Gemini stream ended without a finish reason or prompt block.",
+            )
 
     def _parse_completion_response(
         self,
@@ -848,12 +967,12 @@ class GeminiChatModel(ChatModelBase):
 
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
-        if (
-            response.candidates
-            and response.candidates[0].content
-            and response.candidates[0].content.parts
-        ):
-            for part in response.candidates[0].content.parts:
+        candidate = _first_candidate(response)
+        reason = _gemini_finish_reason(response, candidate)
+        if candidate is not None and reason is None:
+            raise EOFError("Gemini response is missing its finish reason.")
+        if candidate and candidate.content and candidate.content.parts:
+            for part in candidate.content.parts:
                 if part.text:
                     if part.thought:
                         content_blocks.append(
@@ -883,6 +1002,7 @@ class GeminiChatModel(ChatModelBase):
 
         return ChatResponse(
             id=getattr(response, "response_id", None) or _generate_id(),
+            finished_reason=reason or FinishedReason.COMPLETED,
             content=content_blocks,
             is_last=True,
             usage=usage,

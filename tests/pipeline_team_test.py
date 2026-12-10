@@ -13,11 +13,12 @@ from agentscope.event import (
     AgentEvent,
     ConfirmResult,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
 from agentscope.message import TextBlock, ToolCallBlock, UserMsg
-from agentscope.model import ChatResponse
+from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
@@ -148,6 +149,37 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
         ]
         owners = {_.state.reply_id: _.name for _ in agents}
         return [(_.type.value, owners[_.reply_id]) for _ in events]
+
+    async def test_truncated_member_returns_success(self) -> None:
+        """Deliver partial text while retaining the member's end reason."""
+        self.leader.model.set_responses(
+            [
+                _tool_call("c1", '{"member":"researcher","prompt":"Find A"}'),
+                _text("Done."),
+            ],
+        )
+        partial = _text("Found A")
+        partial[-1].finished_reason = FinishedReason.LENGTH
+        self.researcher.model.set_responses([partial])
+        endings = [
+            (evt.reply_id, evt.finished_reason)
+            async for evt in self.pipeline.reply_stream(self.query)
+            if isinstance(evt, ReplyEndEvent)
+        ]
+        self.assertEqual(
+            endings,
+            [
+                (self.researcher.state.reply_id, "length"),
+                (self.leader.state.reply_id, "completed"),
+            ],
+        )
+        reply = self.leader.state.context[-1]
+        (result,) = reply.get_content_blocks("tool_result")
+        self.assertEqual(
+            (result.id, result.state, [b.text for b in result.output]),
+            ("c1", "success", ["Found A"]),
+        )
+        self.assertEqual(reply.get_text_content(), "Done.")
 
     async def test_delegation_round_trip(self) -> None:
         """The researcher's final reply becomes the leader's tool result,

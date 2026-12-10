@@ -5,7 +5,9 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  '@ricky0123/vad-web@0.0.31': 72c437fb1e0fe762440da343c3e6ae9daff161d3b9d8b491ab14f68f56afba4a
+  '@ricky0123/vad-web@0.0.31':
+    hash: 72c437fb1e0fe762440da343c3e6ae9daff161d3b9d8b491ab14f68f56afba4a
+    path: patches/@ricky0123__vad-web@0.0.31.patch
 
 importers:
 

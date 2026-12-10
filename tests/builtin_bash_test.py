@@ -182,6 +182,8 @@ class BashPathSafetyTest(IsolatedAsyncioTestCase):
             "touch local && touch $AS_TARGETS",
             'git commit -m "$MSG" && touch "$AS_TARGETS"',
             'echo "$MSG" > "$AS_TARGETS"',
+            'touch > log "$AS_TARGETS"',
+            "sed -e 's/a/b/' >log -i \"$AS_TARGETS\" notes.txt",
             "sed -i 's/a/b/' \"$AS_TARGETS\"",
             "sed -e 's/a/b/' \"$AS_TARGETS\" -e 's/c/d/'",
             "sed -e 's/a/b/' -i \"$AS_TARGETS\" notes.txt",
@@ -498,6 +500,9 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
             for command, expected in (
                 ("touch $AS_TARGETS", PermissionBehavior.ALLOW),
                 ('touch "$AS_TARGETS"', PermissionBehavior.ALLOW),
+                ("touch note > $AS_TARGETS", PermissionBehavior.ALLOW),
+                ('touch note > "$AS_TARGETS"', PermissionBehavior.ALLOW),
+                ('touch > log "$AS_TARGETS"', PermissionBehavior.ALLOW),
                 ("echo x > $AS_TARGETS", PermissionBehavior.PASSTHROUGH),
                 ('echo x > "$AS_TARGETS"', PermissionBehavior.PASSTHROUGH),
             ):
@@ -609,6 +614,195 @@ class BashToolTest(IsolatedAsyncioTestCase):
             context,
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_working_directory_redirect_variables(self) -> None:
+        """Only literal redirect paths qualify for working-directory grants."""
+        for mode, fallback in (
+            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ASK),
+            (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
+        ):
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            for command, expected in (
+                ('touch note > "$LOG_DIR/out.log"', fallback),
+                ("touch note > $LOG_DIR/out.log", fallback),
+                ("touch note > local.log 2>$ERR_LOG", fallback),
+                ("touch > local.log $REPORT", fallback),
+                ("touch note > run-$((index + 1)).log", fallback),
+                ("touch note > '$LOG_DIR/out.log'", PermissionBehavior.ALLOW),
+                ('touch note > "logs"/out.log', PermissionBehavior.ALLOW),
+            ):
+                with self.subTest(mode=mode, command=command):
+                    decision = await engine.check_permission(
+                        self.bash_tool,
+                        {"command": command},
+                    )
+                    self.assertEqual(decision.behavior, expected)
+
+    async def test_redirect_tilde_paths(self) -> None:
+        """Resolve quoted tildes in the workspace and bare tildes in HOME."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            home = os.path.join(root, "test-home")
+            os.makedirs(os.path.join(workspace, "~"))
+            os.mkdir(home)
+            with patch.dict(os.environ, {"HOME": home}):
+                bare = "touch note > ~/out"
+                quoted = 'touch note > "~/out"'
+                for command, sensitive, expected in (
+                    (bare, [], PermissionBehavior.PASSTHROUGH),
+                    (quoted, [], PermissionBehavior.ALLOW),
+                    (bare, ["test-home"], PermissionBehavior.ASK),
+                    (quoted, ["~"], PermissionBehavior.ASK),
+                ):
+                    with self.subTest(command=command, sensitive=sensitive):
+                        bash = Bash(
+                            cwd=workspace,
+                            dangerous_directories=sensitive,
+                        )
+                        decision = await bash.check_permissions(
+                            {"command": command},
+                            context,
+                        )
+                        self.assertEqual(decision.behavior, expected)
+
+    async def test_permissions_for_trailing_file_arguments(self) -> None:
+        """Both path checks include operands following a redirect."""
+        bash = Bash(
+            dangerous_files=["review.txt", "-report.log", "-"],
+            dangerous_directories=["-reports"],
+        )
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        for command, expected in (
+            ("touch >log notes.txt", (PermissionBehavior.ALLOW, False)),
+            ("touch >log ../notes", (PermissionBehavior.PASSTHROUGH, False)),
+            ("touch >log review.txt", (PermissionBehavior.ASK, True)),
+            ("touch -- >log -report.log", (PermissionBehavior.ASK, True)),
+            ("touch >log -- -report.log", (PermissionBehavior.ASK, True)),
+            ("cp -t >log -reports notes.txt", (PermissionBehavior.ASK, True)),
+            (
+                "cp -t >log -output notes.txt",
+                (PermissionBehavior.ALLOW, False),
+            ),
+            (
+                "cp notes.txt >log -t -dir/../../outside",
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
+            ("tee >log -", (PermissionBehavior.ASK, True)),
+            ('touch "review.txt" >log', (PermissionBehavior.ASK, True)),
+            ('touch >log "review.txt"', (PermissionBehavior.ASK, True)),
+            ('tee -a "review.txt" >log', (PermissionBehavior.ASK, True)),
+            ("tee >log notes.txt review.txt", (PermissionBehavior.ASK, True)),
+            ("custom-tool >log review.txt", (PermissionBehavior.ASK, True)),
+            ("tee >log notes.txt", (PermissionBehavior.PASSTHROUGH, False)),
+            (
+                "printf >log review.txt",
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
+            (
+                'echo "review.txt" >log',
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
+            (
+                'echo >log "review.txt"',
+                (PermissionBehavior.PASSTHROUGH, False),
+            ),
+        ):
+            with self.subTest(command=command):
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    expected,
+                )
+
+    async def test_redirected_sed_permissions(self) -> None:
+        """Check sed scripts and file paths according to their roles."""
+        bash = Bash(dangerous_files=["review.txt"])
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        for command, expected in (
+            (r'sed "s/price/\$5/" notes.txt >log', PermissionBehavior.ALLOW),
+            (
+                r'sed -e >log "s/price/\$5/" notes.txt',
+                PermissionBehavior.ALLOW,
+            ),
+            (r'sed "s/price/\$5/" review.txt >log', PermissionBehavior.ASK),
+            (
+                r'sed "s/price/\$5/" notes.txt >review.txt',
+                PermissionBehavior.ASK,
+            ),
+            (
+                r'sed "s/price/\$5/" ../notes.txt >log',
+                PermissionBehavior.PASSTHROUGH,
+            ),
+            (
+                r'sed "s/price/\$5/" >log "run\$log.txt"',
+                PermissionBehavior.ASK,
+            ),
+            ("sed -n >log 2d notes.txt", PermissionBehavior.ASK),
+            ("sed>log 2d notes.txt", PermissionBehavior.ASK),
+            ("sed -n 2p -e 1p notes.txt >log", PermissionBehavior.ASK),
+            ("sed -n -e 2p -e 1p notes.txt >log", PermissionBehavior.ALLOW),
+            (
+                r"sed -n s/draft\[0-9\]/final/p notes.txt >log",
+                PermissionBehavior.ALLOW,
+            ),
+            (
+                "sed -n 's/draft[0-9]/final/p' notes.txt >log",
+                PermissionBehavior.ALLOW,
+            ),
+            (
+                "sed -n s/draft[0-9]/final/p notes.txt >log",
+                PermissionBehavior.ASK,
+            ),
+            (
+                r"sed -n s/draft\\[0-9\]/final/p notes.txt >log",
+                PermissionBehavior.ASK,
+            ),
+            (
+                'sed "s/price/$replacement/" notes.txt >log',
+                PermissionBehavior.ASK,
+            ),
+        ):
+            with self.subTest(command=command):
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (expected, expected == PermissionBehavior.ASK),
+                )
+
+    async def test_unsupported_redirect_quoting(self) -> None:
+        """An allow rule only grants redirects with supported spelling."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.ACCEPT_EDITS),
+        )
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="touch:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+        for command, expected in (
+            (r"touch note > run\ log.txt", PermissionBehavior.ASK),
+            ("touch note > $'run log.txt'", PermissionBehavior.ASK),
+            ("touch note > logs/$'run log.txt'", PermissionBehavior.ASK),
+            (r'touch note > "run\$log.txt"', PermissionBehavior.ASK),
+            ('touch note > "run log.txt"', PermissionBehavior.ALLOW),
+            (r"touch note > 'run\ log.txt'", PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    self.bash_tool,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, expected)
 
     async def test_symlinked_target_outside_workspace_not_auto_allowed(
         self,
@@ -1225,6 +1419,24 @@ class BashToolDangerousRemovalTest(IsolatedAsyncioTestCase):
                     "Dangerous removal operation" in decision.message
                     or "dangerous pattern" in decision.message,
                 )
+
+    async def test_quoted_redirect_target_is_bypass_immune(self) -> None:
+        """Sensitive redirect targets require approval across spellings."""
+        commands = [
+            "echo x > ~/.zshrc",
+            'echo x > "~/.zshrc"',
+            "echo x > '$HOME/.zshrc'",
+            "echo x > $HOME/.zshrc",
+            'echo x > "~/.ssh/authorized_keys"',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": cmd},
+                    self.context,
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
 
     async def test_rmdir_dangerous_paths_blocked(self) -> None:
         """Test that rmdir on dangerous paths is blocked."""

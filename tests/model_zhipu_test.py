@@ -303,7 +303,7 @@ class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
                 "created_at": ANY,
                 "type": "chat_response",
                 "usage": None,
-                "finished_reason": "completed",
+                "finished_reason": "content_filter",
                 "metadata": {},
             },
         )

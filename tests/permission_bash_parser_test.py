@@ -807,7 +807,8 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             ),
             (
                 "sed -i '.bak' 's/a/b/' 'notes.txt'",
-                [("sed", ".bak"), ("sed", "notes.txt")],
+                # GNU and BSD sed disagree on both the suffix and script.
+                [("sed", ".bak"), ("sed", "s/a/b/"), ("sed", "notes.txt")],
             ),
         ]
         for cmd, expected in test_cases:
@@ -825,6 +826,191 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             ("cat file.txt > backup.txt", [("redirect", "backup.txt")]),
             ("cat 中文.txt > 备份.txt", [("redirect", "备份.txt")]),
             ("ls -la >> list.txt", [("redirect", "list.txt")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_redirected_sed_file_operands(self) -> None:
+        """Only sed input files and redirect targets are paths."""
+        cases = [
+            (
+                r'sed "s/price/\$5/" notes.txt > log',
+                [("sed", "notes.txt"), ("redirect", "log")],
+            ),
+            (
+                r'sed -e >log "s/price/\$5/" -e "s/a/b/" notes.txt',
+                [("redirect", "log"), ("sed", "notes.txt")],
+            ),
+            (
+                r'sed --expression="s/price/\$5/" >log "notes file"',
+                [("redirect", "log"), ("sed", "notes file")],
+            ),
+            (
+                "sed -n -e 1p >log 1p",
+                [("redirect", "log"), ("sed", "1p")],
+            ),
+            (
+                "sed -n notes.txt -e 1p -- -input >log",
+                [("sed", "notes.txt"), ("sed", "-input"), ("redirect", "log")],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+
+    async def test_file_arguments_after_redirections(self) -> None:
+        """Keep command arguments that share a redirect node."""
+        cases = [
+            (
+                "touch >build.log notes.txt",
+                [("redirect", "build.log"), ("touch", "notes.txt")],
+            ),
+            (
+                'cp input >log "first copy" 2>errors second',
+                [
+                    ("cp", "input"),
+                    ("redirect", "log"),
+                    ("cp", "first copy"),
+                    ("redirect", "errors"),
+                    ("cp", "second"),
+                ],
+            ),
+            (
+                "touch first && cp first >log second",
+                [
+                    ("touch", "first"),
+                    ("cp", "first"),
+                    ("redirect", "log"),
+                    ("cp", "second"),
+                ],
+            ),
+            ("touch 2>&- notes", [("touch", "notes")]),
+            (
+                'touch -c >log "--" -report.log && touch -c fresh.log',
+                [
+                    ("redirect", "log"),
+                    ("touch", "--"),
+                    ("touch", "-report.log"),
+                    ("touch", "fresh.log"),
+                ],
+            ),
+            (
+                "cp -- -source >log -dest",
+                [("cp", "-source"), ("redirect", "log"), ("cp", "-dest")],
+            ),
+            (
+                "cp -t >log -reports notes.txt",
+                [("redirect", "log"), ("cp", "-reports"), ("cp", "notes.txt")],
+            ),
+            (
+                "cp notes.txt >log -t -reports",
+                [
+                    ("cp", "notes.txt"),
+                    ("redirect", "log"),
+                    ("cp", "-t"),
+                    ("cp", "-reports"),
+                ],
+            ),
+            (
+                "touch >-- -c fresh.log",
+                [("redirect", "--"), ("touch", "-c"), ("touch", "fresh.log")],
+            ),
+            (
+                "tee -a - >log -",
+                [("tee", "-"), ("redirect", "log"), ("tee", "-")],
+            ),
+            (
+                'tee -a "first copy.log" >stream.log second.log third.log',
+                [
+                    ("tee", "first copy.log"),
+                    ("redirect", "stream.log"),
+                    ("tee", "second.log"),
+                    ("tee", "third.log"),
+                ],
+            ),
+            (
+                'tee >stream.log -a "copy log.txt"',
+                [
+                    ("redirect", "stream.log"),
+                    ("tee", "-a"),
+                    ("tee", "copy log.txt"),
+                ],
+            ),
+            (
+                "tee -- >stream.log -first -a && tee -a next.log",
+                [
+                    ("redirect", "stream.log"),
+                    ("tee", "-first"),
+                    ("tee", "-a"),
+                    ("tee", "next.log"),
+                ],
+            ),
+            (
+                'custom-tool before >log after "text" -suffix',
+                [
+                    ("redirect", "log"),
+                    ("custom-tool", "after"),
+                    ("custom-tool", "-suffix"),
+                ],
+            ),
+            ("echo >log notes.txt", [("redirect", "log")]),
+            ("printf >log notes.txt", [("redirect", "log")]),
+            ('echo "notes.txt" >log', [("redirect", "log")]),
+            ('echo >log "notes.txt"', [("redirect", "log")]),
+            (
+                'touch "notes.txt" >log',
+                [("touch", "notes.txt"), ("redirect", "log")],
+            ),
+            (
+                'touch >log "notes.txt"',
+                [("redirect", "log"), ("touch", "notes.txt")],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+
+    async def test_quoted_and_expanded_redirection_targets(self) -> None:
+        """Extract paths across quoting, expansion, and descriptor forms."""
+        test_cases = [
+            ("echo x > ~/.zshrc", [("redirect", "~/.zshrc")]),
+            ('echo x > "~/.zshrc"', [("redirect", "./~/.zshrc")]),
+            ("echo x > '~/out'", [("redirect", "./~/out")]),
+            ('echo x > "~"/out', [("redirect", "./~/out")]),
+            ('echo x > ~"/out"', [("redirect", "./~/out")]),
+            ('echo x > ~/"out"', [("redirect", "~/out")]),
+            (r"echo x > \~/out", [("redirect", "./~/out")]),
+            (r"echo x > run\ log.txt", []),
+            ("echo x > $'run log.txt'", []),
+            ("echo x > '$HOME/.zshrc'", [("redirect", "$HOME/.zshrc")]),
+            ("echo x > $HOME/.zshrc", [("redirect", "$HOME/.zshrc")]),
+            ('echo x > "$HOME/.zshrc"', [("redirect", "$HOME/.zshrc")]),
+            ("echo hi 2>errors.log", [("redirect", "errors.log")]),
+            ('echo hi 2>>"error log"', [("redirect", "error log")]),
+            ('echo 你好 > "运行.log"', [("redirect", "运行.log")]),
+            (
+                'echo hi > "build logs"/out.log',
+                [("redirect", "build logs/out.log")],
+            ),
+            ("echo hi > logs/'Q4'/out", [("redirect", "logs/Q4/out")]),
+            ("echo hi > 1 2>&1", [("redirect", "1")]),
+            ("echo hi 2>&-", []),
+            (
+                'ls > "file with spaces.log"',
+                [("redirect", "file with spaces.log")],
+            ),
+            (
+                'cat key > "~/.ssh/authorized_keys"',
+                [("redirect", "./~/.ssh/authorized_keys")],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -1154,6 +1340,22 @@ class BashParserSedConstraintsTest(IsolatedAsyncioTestCase):
                     self.dangerous_files,
                 )
                 self.assertEqual(result, expected)
+
+    async def test_sed_option_order(self) -> None:
+        """Options must precede operands within each sed invocation."""
+        ambiguous = "Place sed options before positional arguments"
+        for command, expected in (
+            ("sed -n 2p -e 1p notes.txt", ambiguous),
+            ("sed -n -e 1p - -e 2p", ambiguous),
+            ("sed -n -e 1p -e 2p notes.txt", None),
+            ("sed -n -- 2p -e 1p", None),
+            ("sed -n 2p notes.txt && echo -n ok", None),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(command, []),
+                    expected,
+                )
 
     async def test_allowlist_substitution(self) -> None:
         """Test allowlist Pattern 2: Substitution commands."""
