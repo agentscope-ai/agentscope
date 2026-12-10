@@ -3104,13 +3104,19 @@ class Agent:
         self,
         msgs_to_reserve: list[Msg],
     ) -> None:
-        """Clean Read caches not referenced by reserved Read or Write calls."""
+        """Keep caches referenced by reserved Reads or successful Writes."""
+        successful_writes = {
+            result.id
+            for msg in msgs_to_reserve
+            for result in msg.get_content_blocks("tool_result")
+            if result.name == "Write"
+            and result.state == ToolResultState.SUCCESS
+        }
         reserved_paths: set[str] = set()
         for msg in msgs_to_reserve:
             for block in msg.get_content_blocks("tool_call"):
-                if not (
-                    isinstance(block, ToolCallBlock)
-                    and block.name in ("Read", "Write")
+                if block.name != "Read" and not (
+                    block.name == "Write" and block.id in successful_writes
                 ):
                     continue
 

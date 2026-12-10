@@ -176,9 +176,8 @@ class ToolContext(BaseModel):
         """Drop read caches whose paths are not in ``reserved_file_paths``.
 
         Args:
-            reserved_file_paths: File paths from Read or Write calls that
-                remain in the context. Caches for these files are kept; all
-                others are evicted.
+            reserved_file_paths: Paths referenced by retained Read calls or
+                successful Write calls. All other cache entries are evicted.
         """
         reserved_file_paths = reserved_file_paths or set()
 
