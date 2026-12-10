@@ -17,7 +17,7 @@ from ..._utils._common import _generate_id
 from ...credential import DeepSeekCredential
 from ...formatter import FormatterBase, DeepSeekChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
