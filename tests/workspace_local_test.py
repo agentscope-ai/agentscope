@@ -2044,6 +2044,21 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_toggle_reuses_other_session_declarations(self) -> None:
+        """Only the target declaration in an existing session is replaced."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("first")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        await ws.add_mcp(self._make_mcp("second"), **scope)
+        before = ws._declared_specs(**scope)
+        await ws.set_mcp_tool_enabled("second", "read", False, **scope)
+        after = ws._declared_specs(**scope)
+        self.assertIs(after[0], before[0])
+        self.assertIsNot(after[1], before[1])
+        self.assertEqual(
+            [(spec.name, spec.disable_tools) for spec in after],
+            [("first", None), ("second", ["read"])],
+        )
+
     async def test_cancel_after_replace_commits_tool_state(self) -> None:
         """A cancelled writer finishes its commit before releasing the lock."""
         ws = await self._workspace(default_mcps=[self._make_mcp("seed")])

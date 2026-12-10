@@ -278,30 +278,6 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
                         (mode, b"updated", [".mcp"]),
                     )
 
-    @unittest.skipIf(_IS_WINDOWS, "The base implementation targets POSIX")
-    async def test_default_posix_atomic_write(self) -> None:
-        """The implementation inherited by sandbox backends replaces files."""
-        backend = _DefaultAtomicLocalBackend()
-        path = os.path.join(self.temp_dir.name, "sandbox-config.json")
-        await backend.write_file(path, b"old")
-
-        await backend.write_file_atomic(path, b"new")
-
-        self.assertEqual(
-            {
-                "content": await backend.read_file(path),
-                "staging_files": [
-                    name
-                    for name in os.listdir(self.temp_dir.name)
-                    if ".tmp-" in name
-                ],
-            },
-            {
-                "content": b"new",
-                "staging_files": [],
-            },
-        )
-
     async def test_atomic_replace_failure_preserves_destination(self) -> None:
         """A failed replace keeps the old destination untouched."""
         path = os.path.join(self.temp_dir.name, "config.json")

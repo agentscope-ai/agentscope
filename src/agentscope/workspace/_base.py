@@ -851,20 +851,21 @@ class WorkspaceBase:
                 raise MCPConcurrentMutationError(
                     f"MCP {mcp_name!r} changed during tool discovery.",
                 )
-            current_specs = self._declared_specs(agent_id, session_id)
-            if not any(spec.name == mcp_name for spec in current_specs):
+            candidate_session = list(
+                self._declared_specs(agent_id, session_id),
+            )
+            for index, spec in enumerate(candidate_session):
+                if spec.name == mcp_name:
+                    candidate_spec = MCPClient.model_validate(
+                        spec.model_dump(mode="json"),
+                    )
+                    candidate_spec.set_tool_enabled(tool_name, enabled)
+                    candidate_session[index] = candidate_spec
+                    break
+            else:
                 raise MCPConcurrentMutationError(
                     f"MCP {mcp_name!r} was removed before the update.",
                 )
-
-            candidate_session = [
-                MCPClient.model_validate(spec.model_dump(mode="json"))
-                for spec in current_specs
-            ]
-            candidate_spec = next(
-                spec for spec in candidate_session if spec.name == mcp_name
-            )
-            candidate_spec.set_tool_enabled(tool_name, enabled)
 
             candidate_mapping = dict(self._mcp_specs)
             candidate_mapping[key] = candidate_session

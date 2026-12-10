@@ -904,7 +904,6 @@
 			"add": "Add MCP",
 			"addDescription": "Reuse one you have already installed, or paste a configuration.",
 			"fromConfig": "From configuration",
-			"tools": "{{count}} tools",
 			"toolsCount": "{{enabled}} of {{total}} tools enabled",
 			"enableTool": "Enable tool {{name}}",
 			"disableTool": "Disable tool {{name}}",

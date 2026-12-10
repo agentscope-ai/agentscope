@@ -904,7 +904,6 @@
 			"add": "添加 MCP",
 			"addDescription": "复用已安装的 MCP，或粘贴一份配置。",
 			"fromConfig": "从 configuration 导入",
-			"tools": "{{count}} 个工具",
 			"toolsCount": "已启用 {{enabled}} / {{total}} 个工具",
 			"enableTool": "启用工具 {{name}}",
 			"disableTool": "关闭工具 {{name}}",
