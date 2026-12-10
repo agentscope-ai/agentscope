@@ -5,7 +5,11 @@ import type { MCPClient, MCPClientStatus, Skill } from '@/api';
 import { ApiError } from '@/api/client';
 import type { UploadOptions } from '@/api/workspace';
 
-export function useWorkspace(agentId: string | null, sessionId: string | null, mcpVisible: boolean) {
+export function useWorkspace(
+	agentId: string | null,
+	sessionId: string | null,
+	mcpVisible: boolean,
+) {
 	const [mcps, setMcps] = useState<MCPClientStatus[]>([]);
 	const [skills, setSkills] = useState<Skill[]>([]);
 	const [loading, setLoading] = useState(false);
