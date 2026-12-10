@@ -1183,6 +1183,16 @@ class ChatService:
             )
             return
 
+        # A run may have persisted a parked reply and released its lock
+        # since the initial lookup. Decide against the post-lock snapshot.
+        session = await self._storage.get_session(
+            user_id,
+            agent_id,
+            session_id,
+        )
+        if session is None:
+            raise LookupError(f"Session '{session_id}' not found.")
+
         # Idle session: no lock held and no awaiting tool calls to
         # clean up.  Skip the resume trigger entirely so the
         # ChatRunRegistry slot stays free for the caller's next

@@ -467,6 +467,58 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
 class IdleInterruptNoopTest(IsolatedAsyncioTestCase):
     """Interrupting an idle session must not spawn a resume-run."""
 
+    async def test_interrupt_during_transition_to_parked(self) -> None:
+        """A snapshot taken before the run parks must not hide its reply."""
+        state = AgentState(session_id="s")
+        read = asyncio.Event()
+        released = asyncio.Event()
+
+        async def get_session(*_args: str) -> object:
+            snapshot = state.model_copy(deep=True)
+            read.set()
+            await released.wait()
+            return SimpleNamespace(state=snapshot)
+
+        async with InMemoryMessageBus() as bus:
+            service = ChatService(
+                SimpleNamespace(get_session=get_session),
+                Mock(),
+                Mock(),
+                Mock(),
+                bus,
+                Mock(),
+            )
+            async with bus.acquire_lock(MessageBusKeys.session_lock("s")):
+                task = asyncio.create_task(
+                    service.interrupt("u", "s", "a", "A"),
+                )
+                await asyncio.wait_for(read.wait(), 2)
+                state.reply_id = "A"
+                state.context.append(
+                    AssistantMsg(
+                        name="a",
+                        id="A",
+                        content=[
+                            ToolCallBlock(
+                                id="tool",
+                                name="confirm",
+                                input="{}",
+                                state="asking",
+                            ),
+                        ],
+                    ),
+                )
+            released.set()
+            await asyncio.wait_for(task, 2)
+            queued = await bus.queue_drain(MessageBusKeys.wakeup_queue())
+            self.assertEqual(len(queued), 1, queued)
+            _, payload = queued[0]
+            self.assertEqual(
+                payload["kind"],
+                MessageBusKeys.WAKEUP_KIND_RESUME,
+            )
+            self.assertEqual(payload["input"]["reply_id"], "A")
+
     async def test_idle_interrupt_does_not_enqueue_trigger(self) -> None:
         """An interrupt on a session with no lock and no awaiting tool
         calls is a true no-op: no trigger is enqueued and no run is
