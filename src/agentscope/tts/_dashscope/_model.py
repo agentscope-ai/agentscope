@@ -14,7 +14,7 @@ from typing import (
 
 from pydantic import BaseModel, Field
 
-from ._endpoints import _qwen_http_url
+from ...credential._dashscope_endpoints import _qwen_http_url
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse, TTSUsage
 from ..._utils._audio import _build_streaming_wav_header
