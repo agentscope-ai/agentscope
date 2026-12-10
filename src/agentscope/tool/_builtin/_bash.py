@@ -407,7 +407,11 @@ easier to review tool calls and give permission.
                 sub.strip().split()[0] for sub in subcommands if sub.strip()
             }
 
-            if base_commands and base_commands <= filesystem_commands:
+            if (
+                base_commands
+                and base_commands <= filesystem_commands
+                and not self._bash_parser.has_variable_redirect(tree.root_node)
+            ):
                 # Collect every target path: file arguments AND output
                 # redirections. ``extract_file_paths`` includes both.
                 target_paths = [
