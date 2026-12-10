@@ -849,16 +849,28 @@ class RAGMiddleware(MiddlewareBase):
             ``{query}`` leaves the model with nothing to rank against,
             and an unknown placeholder breaks the prompt at search
             time."""
-            if "{query}" not in value:
+            has_query = False
+            for _, field_name, format_spec, conversion in Formatter().parse(
+                value,
+            ):
+                if field_name is None:
+                    continue
+                if field_name not in ("query", "top_k"):
+                    raise ValueError(
+                        "rerank_prompt has an unknown placeholder: "
+                        f"{field_name!r}.",
+                    )
+                if format_spec or conversion is not None:
+                    raise ValueError(
+                        "rerank_prompt must use '{query}' and '{top_k}' "
+                        "without a format specification or conversion.",
+                    )
+                if field_name == "query":
+                    has_query = True
+            if not has_query:
                 raise ValueError(
                     "rerank_prompt must contain a '{query}' placeholder.",
                 )
-            try:
-                value.format(query="", top_k=1)
-            except (IndexError, KeyError) as e:
-                raise ValueError(
-                    f"rerank_prompt has an unknown placeholder: {e}.",
-                ) from e
             return value
 
         @model_validator(mode="after")
