@@ -1077,6 +1077,8 @@ class BashPathOperandTest(unittest.TestCase):
             "-nf'rules file.sed'",
             "--file 'rules file.sed'",
             "--file='rules file.sed'",
+            "--fi 'rules file.sed'",
+            "--fil='rules file.sed'",
         ):
             with self.subTest(option=option):
                 cmd = f"sed -e '1p' {option} -f brief input.txt"
@@ -1102,6 +1104,56 @@ class BashPathOperandTest(unittest.TestCase):
             [("sed", "input.txt")],
         )
         self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_sed_long_option_boundaries(self) -> None:
+        """Check unique prefixes, ambiguous names and the option terminator."""
+        for opt in ("--file", "--fi"):
+            for separator in ("=", " "):
+                cmd = f"sed {opt}{separator}rules.sed input.txt"
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        [("sed", "rules.sed"), ("sed", "input.txt")],
+                    )
+                    self.assertEqual(
+                        self.parser.check_sed_constraints(cmd, []),
+                        "sed flag -f not allowed",
+                    )
+
+        for opt in ("--f", "--unknown"):
+            cmd = f"sed {opt} -e 's/a/b/' notes"
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+                self.assertIsNotNone(
+                    self.parser.check_sed_constraints(cmd, []),
+                )
+
+        cmd = "sed --in=.bak --exp='s/a/b/' -- --fi --unknown"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "--fi"), ("sed", "--unknown")],
+        )
+        self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+        self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
+        self.assertEqual(
+            self.parser.check_sed_constraints(cmd, ["--fi"]),
+            "sed -i modifying dangerous file: --fi",
+        )
+
+        # A terminator in one command does not end the next one's options.
+        self.assertEqual(
+            self.parser.check_sed_constraints(
+                "sed 's/a/b/' -- --fi && sed --fi=rules.sed notes",
+                [],
+            ),
+            "sed flag -f not allowed",
+        )
+        cmd = "sed --lin 80 -- 's/a/b/' --fi"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "--fi")],
+        )
+        self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
 
 
 @unittest.skipIf(

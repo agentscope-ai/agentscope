@@ -35,6 +35,38 @@ _DYNAMIC_NODE_TYPES = frozenset(
 )
 
 
+# GNU sed's long option table, including build-dependent options so a
+# prefix is only resolved when it is unambiguous across builds.
+_SED_LONG_OPTIONS = (
+    "--binary",
+    "--debug",
+    "--expression",
+    "--file",
+    "--follow-symlinks",
+    "--help",
+    "--in-place",
+    "--line-length",
+    "--null-data",
+    "--posix",
+    "--quiet",
+    "--regexp-extended",
+    "--sandbox",
+    "--separate",
+    "--silent",
+    "--unbuffered",
+    "--version",
+    "--zero-terminated",
+)
+
+
+def _sed_long_option(name: str) -> Optional[str]:
+    """Resolve an exact GNU sed option name or an unambiguous prefix."""
+    if name in _SED_LONG_OPTIONS:
+        return name
+    matches = [opt for opt in _SED_LONG_OPTIONS if opt.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _shell_path_value(node: Node) -> Optional[str]:
     """Return the shell argument's literal value, or None if unknown."""
     node_type = node.type
@@ -561,7 +593,7 @@ class BashCommandParser:
             ]:
                 # Inline sed expressions are not filesystem operands.
                 file_args = (
-                    self._sed_file_operands(operands)
+                    self._sed_file_operands(operands, indeterminate)
                     if cmd_name == "sed"
                     else [arg for arg in args if not arg.startswith("-")]
                 )
@@ -581,7 +613,10 @@ class BashCommandParser:
             self._extract_paths_from_node(child, paths, indeterminate)
 
     @staticmethod
-    def _sed_file_operands(args: List[Optional[str]]) -> List[str]:
+    def _sed_file_operands(
+        args: List[Optional[str]],
+        indeterminate: List[bool],
+    ) -> List[str]:
         """Collect script files and input files in command-line order."""
         files: List[Optional[str]] = []
         explicit_script = False
@@ -592,13 +627,18 @@ class BashCommandParser:
                 options = False
             elif options and arg is not None and arg.startswith("--"):
                 name, separator, value = arg.partition("=")
-                if name in ("--file", "--expression"):
+                option = _sed_long_option(name)
+                if option is None:
+                    indeterminate[0] = True
+                elif option in ("--file", "--expression"):
                     explicit_script = True
                     operand: Optional[str] = value
                     if not separator:
                         operand = next(remaining, None)
-                    if name == "--file":
+                    if option == "--file":
                         files.append(operand)
+                elif option == "--line-length" and not separator:
+                    next(remaining, None)
             elif options and arg is not None and arg.startswith("-"):
                 for index, flag in enumerate(arg[1:], start=1):
                     if flag in "iIl":
@@ -978,7 +1018,6 @@ class BashCommandParser:
 
         return None
 
-    # pylint: disable=too-many-return-statements, too-many-branches
     def check_sed_constraints(
         self,
         command: str,
@@ -1002,6 +1041,20 @@ class BashCommandParser:
         if "sed" not in command:
             return None
 
+        # Each sed invocation has its own end-of-options marker.
+        for subcommand in self.split_into_subcommands(command):
+            error = self._check_sed_subcommand(subcommand, dangerous_files)
+            if error:
+                return error
+        return None
+
+    # pylint: disable=too-many-return-statements, too-many-branches
+    def _check_sed_subcommand(
+        self,
+        command: str,
+        dangerous_files: List[str],
+    ) -> str | None:
+        """Check the options, expressions and file operands of one command."""
         # Parse command using shlex
         try:
             tokens = shlex.split(command)
@@ -1028,13 +1081,19 @@ class BashCommandParser:
 
         while i < len(args):
             arg = args[i]
-            # A GNU long option may carry its value right after '=', which
-            # keeps option name and value in one token. Split them, or the
-            # value -- a sed script, a backup suffix -- vanishes from the
-            # analysis together with the option that introduced it.
-            name, assigned, inline = (
-                arg.partition("=") if arg.startswith("--") else (arg, "", "")
-            )
+            if arg == "--":
+                rest = args[i + 1 :]
+                if rest and not found_first_expr:
+                    expressions.append(rest.pop(0))
+                file_args.extend(rest)
+                break
+            name, assigned, inline = arg, "", ""
+            if arg.startswith("--"):
+                prefix, assigned, inline = arg.partition("=")
+                option = _sed_long_option(prefix)
+                if option is None:
+                    return f"Unknown or ambiguous sed option: {prefix}"
+                name = option
 
             # -e/--expression takes a sed script as its value, so it must be
             # matched before the combined short flags below
@@ -1046,10 +1105,11 @@ class BashCommandParser:
                     expressions.append(args[i + 1])
                     found_first_expr = True
                     i += 1
-            # --file is the long spelling of -f, which the flag allowlist
-            # below rejects: an expression read from a file is never seen here.
+            # The contents of a script file cannot be inspected here.
             elif name == "--file":
-                flags.append("f")
+                return "sed flag -f not allowed"
+            elif name == "--line-length" and not assigned:
+                i += 1
             # Handle flags
             elif name.startswith("-") and not name.startswith("--"):
                 # Parse combined flags while respecting options whose value

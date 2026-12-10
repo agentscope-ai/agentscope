@@ -580,6 +580,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "cp /tmp/project/a /tmp/project/b",
             "cp 2026 archive",
             r'sed -i "s/\./_/g" notes',
+            "sed --exp='s/a/b/' -- --fi",
             "touch <<'END' notes\nbody text\nEND",
             r"touch release\ notes'.txt' > log extra",
             "mv /tmp/project/a /tmp/project/b",
@@ -695,6 +696,17 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             {"command": "mkdir"},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    @unittest.skipIf(sys.platform == "win32", "Bash requires a POSIX shell")
+    async def test_sed_long_options_require_review(self) -> None:
+        """Script file options and unresolved abbreviations require review."""
+        for arg in ("--file=rules.sed", "--fi rules.sed", "--f", "--unknown"):
+            with self.subTest(arg=arg):
+                decision = await self.engine.check_permission(
+                    Bash(cwd="/tmp/project"),
+                    {"command": f"sed {arg} -e 's/a/b/' notes"},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
 
 # ---------------------------------------------------------------------------
