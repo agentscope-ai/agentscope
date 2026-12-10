@@ -866,7 +866,7 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
     def _mock_synthesize_callback(self, model: Any) -> None:
         """Set up callback mocks so ``synthesize()`` doesn't block."""
         model._callback.finish_event = Mock()
-        model._callback.finish_event.wait = Mock()
+        model._callback.finish_event.wait = Mock(return_value=True)
         model._callback.has_audio_data = Mock(return_value=True)
         model._callback.get_audio_response = Mock(
             return_value=TTSResponse(content=None),
@@ -881,6 +881,45 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
             async with model:
                 self.assertTrue(model._connected)
             self.assertFalse(model._connected)
+
+    async def test_synthesize_finish_wait_timeout_retries(self) -> None:
+        """A timed-out finish wait reconnects and resends instead of
+        being silently ignored."""
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(max_retries=2) as model:
+                self._mock_synthesize_callback(model)
+                model._callback.finish_event.wait = Mock(
+                    side_effect=[False, True],
+                )
+                model._reconnect = AsyncMock()
+
+                res = await model.synthesize("Hello")
+                chunks = [chunk async for chunk in res]
+
+                self.assertTrue(chunks)
+                self.assertEqual(
+                    model._callback.finish_event.wait.call_count,
+                    2,
+                )
+                model._reconnect.assert_awaited_once()
+
+    async def test_synthesize_finish_wait_timeout_exhausts(self) -> None:
+        """Timeouts on every attempt raise RuntimeError instead of
+        hanging forever."""
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(max_retries=1) as model:
+                self._mock_synthesize_callback(model)
+                model._callback.finish_event.wait = Mock(return_value=False)
+                model._reconnect = AsyncMock()
+
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    await model.synthesize("Hello")
+
+                self.assertEqual(
+                    model._callback.finish_event.wait.call_args_list,
+                    [mock_call(30), mock_call(30)],
+                )
+                model._reconnect.assert_awaited_once()
 
     # -- push --
 
