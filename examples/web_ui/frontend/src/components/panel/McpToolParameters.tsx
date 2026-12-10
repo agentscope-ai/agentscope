@@ -30,13 +30,20 @@ const choiceKeywords = new Set([
 
 function acceptsChoice(schema: Schema, value: unknown) {
 	const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+	const type = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
 	return (
 		(!schema.type ||
-			types.includes(value === null ? 'null' : typeof value) ||
+			types.includes(type) ||
 			(types.includes('integer') && Number.isInteger(value))) &&
 		(!Object.hasOwn(schema, 'const') || schema.const === value) &&
 		(!Array.isArray(schema.enum) || schema.enum.includes(value))
 	);
+}
+
+function listedChoices(schema: Schema): unknown[] | undefined {
+	if (Array.isArray(schema.enum)) return schema.enum;
+	if (Object.hasOwn(schema, 'const')) return [schema.const];
+	if (schema.type === 'null') return [null];
 }
 
 // Infer choices only for finite scalar branches whose assertions we can evaluate.
@@ -47,11 +54,8 @@ function unionChoices(schema: Schema, keyword: 'anyOf' | 'oneOf', branches: unkn
 		if (branch === false) continue;
 		if (!isObject(branch) || Object.keys(branch).some((key) => !choiceKeywords.has(key)))
 			return;
-		let values: unknown[];
-		if (Array.isArray(branch.enum)) values = branch.enum;
-		else if (Object.hasOwn(branch, 'const')) values = [branch.const];
-		else if (branch.type === 'null') values = [null];
-		else return;
+		const values = listedChoices(branch);
+		if (!values) return;
 		for (const value of new Set(values)) {
 			if (value !== null && typeof value === 'object') return;
 			if (acceptsChoice(branch, value)) matches.set(value, (matches.get(value) ?? 0) + 1);
@@ -63,7 +67,40 @@ function unionChoices(schema: Schema, keyword: 'anyOf' | 'oneOf', branches: unkn
 	);
 }
 
-// Read display metadata separately from the constraints that determine presence.
+// References and their siblings all constrain the same value. Keep the
+// individual assertions intact until each candidate has been checked.
+function fieldChoices(raw: unknown, root: Schema): unknown[] | undefined {
+	const constraints: Schema[] = [];
+	const seen = new Set<unknown>();
+	let node = raw;
+	while (node !== true) {
+		if (!isObject(node) || seen.has(node)) return;
+		seen.add(node);
+		const { $ref, ...local } = node;
+		const keyword = Array.isArray(local.anyOf) ? 'anyOf' : 'oneOf';
+		const variants = local[keyword];
+		if (Array.isArray(variants)) {
+			const choices = unionChoices(local, keyword, variants);
+			if (!choices) return;
+			constraints.push({ enum: choices });
+		} else {
+			if (Object.keys(local).some((key) => !choiceKeywords.has(key))) return;
+			constraints.push(local);
+		}
+		if ($ref === undefined) break;
+		node = localTarget($ref, root);
+	}
+	const candidates = constraints.map(listedChoices).find((choices) => choices !== undefined);
+	if (!candidates) return;
+	// Object and array equality across independent constraints needs structural comparison.
+	if (constraints.length > 1 && candidates.some((v) => v !== null && typeof v === 'object'))
+		return;
+	return candidates.filter((v) =>
+		constraints.every((constraint) => acceptsChoice(constraint, v)),
+	);
+}
+
+// Read display metadata separately from choice and presence constraints.
 function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Schema {
 	if (!isObject(value) || seen.has(value)) return {};
 	seen.add(value);
@@ -78,10 +115,6 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 			variants.length === 1
 				? { ...readSchema(variants[0], root, seen), ...value }
 				: { ...value };
-		delete merged.const;
-		delete merged.enum;
-		const choices = unionChoices(value, keyword, variants);
-		if (choices) merged.enum = choices;
 		const nonNull = variants.filter(
 			(part) => !(isObject(part) && part.type === 'null' && Object.keys(part).length === 1),
 		);
@@ -252,7 +285,7 @@ function ParameterFields({
 					.join(' / ');
 				const description =
 					typeof field.description === 'string' && field.description.trim();
-				const options = Array.isArray(field.enum) ? field.enum : [];
+				const options = fieldChoices(raw, root);
 				const nested = objectFields(field.items ?? raw, root);
 				const uncertain = incomplete || possiblyRequired.has(name);
 				return (
@@ -273,17 +306,10 @@ function ParameterFields({
 							{(description || typeLabel) && (
 								<p className="whitespace-pre-wrap">{description || typeLabel}</p>
 							)}
-							{options.length > 0 && (
+							{options && options.length > 0 && (
 								<p>
 									{t('panel.mcp.parameters.choices', {
 										values: options.map(displayValue).join(', '),
-									})}
-								</p>
-							)}
-							{Object.hasOwn(field, 'const') && (
-								<p>
-									{t('panel.mcp.parameters.choices', {
-										values: displayValue(field.const),
 									})}
 								</p>
 							)}
@@ -295,6 +321,10 @@ function ParameterFields({
 								</p>
 							)}
 							{(fields.detailsInDefinition.has(name) ||
+								(!options?.length &&
+									(Object.hasOwn(field, '$ref') ||
+										Array.isArray(field.enum) ||
+										Object.hasOwn(field, 'const'))) ||
 								Array.isArray(field.anyOf) ||
 								Array.isArray(field.oneOf)) &&
 								(required.has(name) || !uncertain) && (

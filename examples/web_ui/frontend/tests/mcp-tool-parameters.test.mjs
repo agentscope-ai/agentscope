@@ -61,3 +61,26 @@ test('additional assertions fall back to the original definition', () => {
 	assert.doesNotMatch(html, /<p>Allowed values:/);
 	assert.match(html, /See the original definition for input requirements/);
 });
+
+test('referenced choices must satisfy every definition and its sibling constraints', () => {
+	const definitions = {
+		Format: { enum: ['csv', 'json', 'yaml'] },
+		Export: { $ref: '#/$defs/Format', enum: ['json', 'csv', 'xml'] },
+	};
+	const html = renderField({ $ref: '#/$defs/Export', enum: ['csv', 'xml', 'yaml'] }, definitions);
+	assert.match(html, /<p>Allowed values: csv<\/p>/);
+	const constant = renderField({ $ref: '#/$defs/Format', const: 'xml' }, definitions);
+	assert.doesNotMatch(constant, /<p>Allowed values:/);
+});
+
+test('unsupported or unresolved references cannot certify sibling choices', () => {
+	const definitions = {
+		Format: { type: 'string', pattern: '^c' },
+		Cycle: { $ref: '#/$defs/Cycle' },
+	};
+	for (const name of ['Format', 'Cycle', 'Missing']) {
+		const html = renderField({ $ref: `#/$defs/${name}`, enum: ['csv', 'xml'] }, definitions);
+		assert.doesNotMatch(html, /<p>Allowed values:/);
+		assert.match(html, /See the original definition for input requirements/);
+	}
+});

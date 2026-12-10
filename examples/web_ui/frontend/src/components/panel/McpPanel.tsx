@@ -110,7 +110,10 @@ function McpToolRow({
 
 	function hover(open: boolean, event: React.PointerEvent<HTMLDivElement>) {
 		const focused = event.currentTarget.ownerDocument.activeElement;
-		if (event.pointerType === 'mouse' && !focused?.closest('[data-mcp-tool-details]')) {
+		const focusOwnsDetails =
+			focused?.closest('[data-mcp-tool-details]') ||
+			focused?.matches('[data-mcp-tool-trigger][aria-expanded="true"]:focus-visible');
+		if (event.pointerType === 'mouse' && !focusOwnsDetails) {
 			setOpen(open);
 		}
 	}
@@ -138,6 +141,7 @@ function McpToolRow({
 			<Popover open={open} onOpenChange={setOpen}>
 				<PopoverTrigger
 					ref={triggerRef}
+					data-mcp-tool-trigger=""
 					type="button"
 					className={`${triggerClass} w-full`}
 					onFocus={() => setOpen(true)}
