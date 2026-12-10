@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-public-methods
 """Hub router test case — browse and install, without any network."""
+import asyncio
 import io
 import json
 import tempfile
@@ -9,12 +10,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
 import fakeredis.aioredis
+import mcp.types as mcp_types
 from fastapi.testclient import TestClient
 
 from agentscope.app import create_app
+from agentscope.app._router import _workspace as workspace_router
 from agentscope.app.hub import (
     MCPCard,
     MCPHubBase,
@@ -29,6 +32,7 @@ from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
 from agentscope.workspace import LocalWorkspace
+from agentscope.workspace._gateway_client import GatewayCatalogUnavailableError
 
 HEADERS = {"X-User-ID": "alice"}
 
@@ -948,6 +952,568 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         # The bare ExceptionGroup message says nothing useful; the leaf
         # cause is what has to come through.
         self.assertNotIn("TaskGroup", detail)
+
+    def test_workspace_tool_toggle_management_view(self) -> None:
+        """Disabled tools stay manageable but leave the default view."""
+        added = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json={
+                "name": "browser",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "https://browser.invalid/sse",
+                },
+            },
+            headers=HEADERS,
+        )
+        raw = mcp_types.Tool(
+            name="go.to:/page?#section",
+            description=None,
+            inputSchema={"type": "object"},
+        )
+        discovery = AsyncMock(return_value=[raw])
+
+        with patch.object(MCPClient, "list_all_raw_tools", discovery):
+            response = self._client.patch(
+                "/workspace/mcp/browser/tools",
+                params=self._scope,
+                json={"tool_name": raw.name, "enabled": False},
+                headers=HEADERS,
+            )
+
+            management = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            ).json()
+            default = self._client.get(
+                "/workspace/mcp",
+                params=self._scope,
+                headers=HEADERS,
+            )
+
+        self.assertEqual(
+            {
+                "added": {
+                    "status_code": added.status_code,
+                    "body": added.json(),
+                },
+                "updated": {
+                    "status_code": response.status_code,
+                    "body": response.content,
+                },
+                "management": management,
+                "default": {
+                    "status_code": default.status_code,
+                    "body": default.json(),
+                },
+                "discovery_calls": discovery.await_args_list,
+            },
+            {
+                "added": {
+                    "status_code": 201,
+                    "body": None,
+                },
+                "updated": {
+                    "status_code": 204,
+                    "body": b"",
+                },
+                "management": [
+                    {
+                        "name": "browser",
+                        "is_stateful": False,
+                        "mcp_config": {
+                            "type": "http_mcp",
+                            "url": "https://browser.invalid/sse",
+                            "headers": None,
+                            "timeout": 30.0,
+                        },
+                        "enable_tools": None,
+                        "disable_tools": [raw.name],
+                        "execution_timeout": None,
+                        "stream_progress": False,
+                        "trust_annotations": True,
+                        "is_healthy": True,
+                        "tool_catalog_read_only": False,
+                        "tools": [
+                            {
+                                "name": (
+                                    "mcp__browser__" "goxtoxxpagexxsection"
+                                ),
+                                "raw_name": raw.name,
+                                "description": "",
+                                "enabled": False,
+                            },
+                        ],
+                        "error": None,
+                    },
+                ],
+                "default": {
+                    "status_code": 200,
+                    "body": [
+                        {
+                            "name": "browser",
+                            "is_stateful": False,
+                            "mcp_config": {
+                                "type": "http_mcp",
+                                "url": "https://browser.invalid/sse",
+                                "headers": None,
+                                "timeout": 30.0,
+                            },
+                            "enable_tools": None,
+                            "disable_tools": [raw.name],
+                            "execution_timeout": None,
+                            "stream_progress": False,
+                            "trust_annotations": True,
+                            "is_healthy": True,
+                            "tool_catalog_read_only": False,
+                            "tools": [],
+                            "error": None,
+                        },
+                    ],
+                },
+                "discovery_calls": [call(), call(), call()],
+            },
+        )
+
+    def test_management_lists_enabled_tools_on_a_legacy_gateway(self) -> None:
+        """Visible tools remain usable when the full catalog is unavailable."""
+        registration = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json={
+                "name": "files",
+                "is_stateful": False,
+                "mcp_config": {"type": "http_mcp", "url": "https://mcp.test"},
+            },
+            headers=HEADERS,
+        )
+        self.assertEqual(registration.status_code, 201)
+        with (
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                AsyncMock(side_effect=GatewayCatalogUnavailableError("old")),
+            ),
+            patch.object(
+                MCPClient,
+                "list_raw_tools",
+                AsyncMock(
+                    return_value=[mcp_types.Tool(name="read", inputSchema={})],
+                ),
+            ),
+        ):
+            response = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            (item,) = response.json()
+            update = self._client.patch(
+                "/workspace/mcp/files/tools",
+                params=self._scope,
+                json={"tool_name": "read", "enabled": False},
+                headers=HEADERS,
+            )
+        self.assertEqual(
+            (
+                response.status_code,
+                item["is_healthy"],
+                item["tool_catalog_read_only"],
+                item["tools"],
+                update.status_code,
+            ),
+            (
+                200,
+                True,
+                True,
+                [
+                    {
+                        "name": "mcp__files__read",
+                        "raw_name": "read",
+                        "description": "",
+                        "enabled": True,
+                    },
+                ],
+                503,
+            ),
+        )
+
+    def test_cold_toggle_only_connects_target(self) -> None:
+        """A cold session connects only the target and bounds its handshake."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        clients = [
+            MCPClient(
+                name=name,
+                is_stateful=True,
+                mcp_config={
+                    "type": "stdio_mcp",
+                    "command": "unused",
+                },
+            )
+            for name in ("slow", "healthy")
+        ]
+        connections = []
+
+        async def connect(client: MCPClient) -> None:
+            connections.append(client.name)
+            if client.name == "slow":
+                await asyncio.sleep(1)
+                raise AssertionError("Slow handshake outlived the deadline")
+
+        discovery = AsyncMock(
+            return_value=[mcp_types.Tool(name="read", inputSchema={})],
+        )
+        with (
+            patch.object(workspace, "default_mcps", clients),
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.05),
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "list_all_raw_tools", discovery),
+        ):
+
+            def toggle(name: str) -> Any:
+                return self._client.patch(
+                    f"/workspace/mcp/{name}/tools",
+                    params=self._scope,
+                    json={"tool_name": "read", "enabled": False},
+                    headers=HEADERS,
+                )
+
+            healthy = toggle("healthy")
+            self.assertEqual(
+                (healthy.status_code, healthy.content, connections),
+                (204, b"", ["healthy"]),
+            )
+            slow = toggle("slow")
+            self.assertEqual(
+                (slow.status_code, slow.json(), connections),
+                (
+                    503,
+                    {
+                        "detail": (
+                            "MCP connection timed out after 0.05 seconds."
+                        ),
+                    },
+                    ["healthy", "slow"],
+                ),
+            )
+            discovery.assert_awaited_once_with()
+
+    def test_slow_mcp_has_separate_connection_and_discovery_deadlines(
+        self,
+    ) -> None:
+        """A healthy MCP can spend its HTTP timeout on each step."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        spec = MCPClient(
+            name="files",
+            is_stateful=True,
+            mcp_config={
+                "type": "http_mcp",
+                "url": "https://mcp.invalid",
+                "timeout": 0.3,
+            },
+        )
+
+        async def connect(_client: MCPClient) -> None:
+            await asyncio.sleep(0.18)
+
+        async def discover(_client: MCPClient) -> list[mcp_types.Tool]:
+            await asyncio.sleep(0.18)
+            return [mcp_types.Tool(name="read", inputSchema={})]
+
+        with (
+            patch.object(workspace, "default_mcps", [spec]),
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.03),
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "list_all_raw_tools", discover),
+        ):
+            toggle = self._client.patch(
+                "/workspace/mcp/files/tools",
+                params=self._scope,
+                json={"tool_name": "read", "enabled": False},
+                headers=HEADERS,
+            )
+            self.assertEqual((toggle.status_code, toggle.content), (204, b""))
+            for include_disabled in (False, True):
+                with self.subTest(include_disabled=include_disabled):
+                    response = self._client.get(
+                        "/workspace/mcp",
+                        params={
+                            **self._scope,
+                            "include_disabled": include_disabled,
+                        },
+                        headers=HEADERS,
+                    )
+                    (item,) = response.json()
+                    tools = [
+                        (t["raw_name"], t["enabled"]) for t in item["tools"]
+                    ]
+                    expected = [("read", False)] if include_disabled else []
+                    self.assertEqual(
+                        (response.status_code, item["is_healthy"], tools),
+                        (200, True, expected),
+                    )
+
+    def test_management_bounds_stalled_catalog(self) -> None:
+        """Bound management discovery even without a finite HTTP timeout."""
+
+        async def stalled(_client: MCPClient) -> list[mcp_types.Tool]:
+            await asyncio.sleep(1)
+            raise AssertionError("Catalog outlived its management deadline")
+
+        async def list_visible(_client: MCPClient) -> list[mcp_types.Tool]:
+            await asyncio.sleep(0.15)
+            return []
+
+        added = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json={
+                "name": "unbounded",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "https://mcp.invalid",
+                    "timeout": None,
+                },
+            },
+            headers=HEADERS,
+        )
+        self.assertEqual((added.status_code, added.json()), (201, None))
+        with (
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.08),
+            patch.object(MCPClient, "list_all_raw_tools", stalled),
+            patch.object(MCPClient, "list_raw_tools", list_visible),
+        ):
+            ordinary = self._client.get(
+                "/workspace/mcp",
+                params=self._scope,
+                headers=HEADERS,
+            )
+            self.assertEqual(
+                [(m["name"], m["is_healthy"]) for m in ordinary.json()],
+                [("unbounded", True)],
+            )
+            listed = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            items = listed.json()
+            self.assertEqual(
+                (listed.status_code, [item["name"] for item in items]),
+                (200, ["unbounded"]),
+            )
+            (item,) = items
+            error = "Tool discovery timed out after 0.08 seconds."
+            update = self._client.patch(
+                f"/workspace/mcp/{item['name']}/tools",
+                params=self._scope,
+                json={"tool_name": "read", "enabled": False},
+                headers=HEADERS,
+            )
+            self.assertEqual(
+                (
+                    item["is_healthy"],
+                    item["error"],
+                    update.status_code,
+                    update.json(),
+                ),
+                (False, error, 503, {"detail": error}),
+            )
+
+    async def test_mcp_lookup_bounds_workspace_lock_wait(self) -> None:
+        """A busy workspace lock has its own deadline before MCP lookup."""
+        with tempfile.TemporaryDirectory() as workdir:
+            workspace = LocalWorkspace(workdir=workdir)
+            async with workspace._mcp_lock:  # pylint: disable=protected-access
+                with self.assertRaisesRegex(
+                    TimeoutError,
+                    r"MCP lookup timed out after 0\.05 seconds\.",
+                ):
+                    await asyncio.wait_for(
+                        workspace.get_mcp_client(
+                            "files",
+                            fallback_timeout=0.05,
+                        ),
+                        timeout=1,
+                    )
+
+    def test_toggle_rejects_replacement_during_discovery(self) -> None:
+        """A patch validated on an old client cannot affect its successor."""
+        config = {
+            "name": "browser",
+            "is_stateful": False,
+            "mcp_config": {
+                "type": "http_mcp",
+                "url": "https://browser.invalid/mcp",
+            },
+        }
+        registered = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json=config,
+            headers=HEADERS,
+        )
+        self.assertEqual(registered.status_code, 201)
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+
+        async def replace_during_discovery() -> list[mcp_types.Tool]:
+            await workspace.remove_mcp("browser", **self._scope)
+            await workspace.add_mcp(
+                MCPClient.model_validate(config),
+                **self._scope,
+            )
+            return [mcp_types.Tool(name="first", inputSchema={})]
+
+        with patch.object(
+            MCPClient,
+            "list_all_raw_tools",
+            AsyncMock(side_effect=replace_during_discovery),
+        ):
+            response = self._client.patch(
+                "/workspace/mcp/browser/tools",
+                params=self._scope,
+                json={"tool_name": "first", "enabled": False},
+                headers=HEADERS,
+            )
+
+        (live,) = self._client.portal.call(
+            lambda: workspace.list_mcps(**self._scope),
+        )
+        saved = json.loads((Path(workspace.workdir) / ".mcp").read_bytes())
+        (declared,) = saved["mcps"][self._scope["agent_id"]][
+            self._scope["session_id"]
+        ]
+
+        self.assertEqual(
+            (
+                response.status_code,
+                response.json(),
+                (declared["disable_tools"], live.disable_tools),
+            ),
+            (
+                409,
+                {"detail": "MCP 'browser' changed during tool discovery."},
+                (None, None),
+            ),
+        )
+
+    def test_workspace_tool_toggle_errors(self) -> None:
+        """Unknown declarations/tools and discovery failures are distinct."""
+        missing_mcp = self._client.patch(
+            "/workspace/mcp/missing/tools",
+            params=self._scope,
+            json={"tool_name": "first", "enabled": False},
+            headers=HEADERS,
+        )
+        self.assertEqual(
+            {
+                "status_code": missing_mcp.status_code,
+                "body": missing_mcp.json(),
+            },
+            {
+                "status_code": 404,
+                "body": {
+                    "detail": (
+                        "MCP 'missing' is not configured in this session."
+                    ),
+                },
+            },
+        )
+
+        added = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json={
+                "name": "browser",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "https://browser.invalid/sse",
+                },
+            },
+            headers=HEADERS,
+        )
+        with patch.object(
+            MCPClient,
+            "list_all_raw_tools",
+            AsyncMock(
+                return_value=[mcp_types.Tool(name="first", inputSchema={})],
+            ),
+        ):
+            missing_tool = self._client.patch(
+                "/workspace/mcp/browser/tools",
+                params=self._scope,
+                json={"tool_name": "missing", "enabled": False},
+                headers=HEADERS,
+            )
+        self.assertEqual(
+            {
+                "added": {
+                    "status_code": added.status_code,
+                    "body": added.json(),
+                },
+                "missing_tool": {
+                    "status_code": missing_tool.status_code,
+                    "body": missing_tool.json(),
+                },
+            },
+            {
+                "added": {
+                    "status_code": 201,
+                    "body": None,
+                },
+                "missing_tool": {
+                    "status_code": 404,
+                    "body": {
+                        "detail": (
+                            "Tool 'missing' was not reported by MCP "
+                            "'browser'."
+                        ),
+                    },
+                },
+            },
+        )
+
+        with patch.object(
+            MCPClient,
+            "list_all_raw_tools",
+            AsyncMock(side_effect=OSError("connection failed")),
+        ):
+            unavailable = self._client.patch(
+                "/workspace/mcp/browser/tools",
+                params=self._scope,
+                json={"tool_name": "first", "enabled": False},
+                headers=HEADERS,
+            )
+        self.assertEqual(
+            {
+                "status_code": unavailable.status_code,
+                "body": unavailable.json(),
+            },
+            {
+                "status_code": 503,
+                "body": {"detail": "connection failed"},
+            },
+        )
 
     # ── install: skill ────────────────────────────────────────────
 

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Workspace router — manage MCP clients and skills on a workspace."""
+import asyncio
 import mimetypes
 from urllib.parse import quote
 
@@ -35,7 +36,15 @@ from .._service._workspace import (
 )
 from ..storage import MCPRecord, StorageBase
 from ...mcp import MCPClient
+from ...mcp._config import DEFAULT_HTTP_TIMEOUT
 from ...skill import Skill
+from ...workspace._base import (
+    MCPConcurrentMutationError,
+    MCPPersistenceError,
+    mcp_management_deadline,
+)
+from ...workspace._gateway_client import GatewayCatalogUnavailableError
+from ...workspace._sandboxed_base import SandboxedWorkspaceBase
 from ._media_types import WORKSPACE_INLINE_MEDIA_TYPES
 from ._schema import (
     AddFromLibraryRequest,
@@ -46,11 +55,11 @@ from ._schema import (
     DownloadTokenResponse,
     MCPClientStatus,
     ToolInfo,
+    UpdateMCPToolRequest,
 )
 from ..._utils._common import _describe_exception
 
 workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
-
 
 # ---------------------------------------------------------------------------
 # MCP endpoints
@@ -79,6 +88,7 @@ def _stdio_rejection_reason(
 async def list_mcps(
     agent_id: str = Query(...),
     session_id: str = Query(...),
+    include_disabled: bool = Query(False),
     user_id: str = Depends(get_current_user_id),
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> list[MCPClientStatus]:
@@ -93,32 +103,130 @@ async def list_mcps(
         session_id=session_id,
     )
 
-    results = []
-    for client in clients:
+    async def _collect(client: MCPClient) -> MCPClientStatus:
         base = client.model_dump()
         try:
-            mcp_tools = await client.list_tools()
+            read_only = False
+            if include_disabled:
+                try:
+                    async with mcp_management_deadline(
+                        client,
+                        "Tool discovery",
+                        DEFAULT_HTTP_TIMEOUT,
+                    ):
+                        raw_tools = await client.list_all_raw_tools()
+                except GatewayCatalogUnavailableError:
+                    async with mcp_management_deadline(
+                        client,
+                        "Tool discovery",
+                        DEFAULT_HTTP_TIMEOUT,
+                    ):
+                        raw_tools = await client.list_raw_tools()
+                    read_only = True
+            else:
+                raw_tools = await client.list_raw_tools()
             tools = [
-                ToolInfo(name=t.name, description=t.description)
-                for t in mcp_tools
+                ToolInfo(
+                    name=client.get_model_tool_name(tool.name),
+                    raw_name=tool.name,
+                    description=tool.description or "",
+                    enabled=client.is_tool_enabled(tool.name),
+                )
+                for tool in raw_tools
             ]
-            results.append(
-                MCPClientStatus(
-                    **base,
-                    is_healthy=True,
-                    tools=tools,
-                ),
+            return MCPClientStatus(
+                **base,
+                is_healthy=True,
+                tools=tools,
+                tool_catalog_read_only=read_only,
             )
         except Exception as e:
-            results.append(
-                MCPClientStatus(
-                    **base,
-                    is_healthy=False,
-                    error=_describe_exception(e),
-                ),
+            return MCPClientStatus(
+                **base,
+                is_healthy=False,
+                error=_describe_exception(e),
             )
 
-    return results
+    return list(
+        await asyncio.gather(*[_collect(client) for client in clients]),
+    )
+
+
+@workspace_router.patch(
+    "/mcp/{mcp_name}/tools",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def set_mcp_tool_enabled(
+    mcp_name: str,
+    body: UpdateMCPToolRequest,
+    agent_id: str = Query(...),
+    session_id: str = Query(...),
+    user_id: str = Depends(get_current_user_id),
+    workspace_service: WorkspaceService = Depends(get_workspace_service),
+) -> None:
+    """Update one raw MCP tool's state without rebuilding its connection."""
+    workspace = await workspace_service.resolve(
+        user_id,
+        agent_id,
+        session_id,
+    )
+    try:
+        client = await workspace.get_mcp_client(
+            mcp_name,
+            agent_id=agent_id,
+            session_id=session_id,
+            connect_if_missing=not isinstance(
+                workspace,
+                SandboxedWorkspaceBase,
+            ),
+            fallback_timeout=DEFAULT_HTTP_TIMEOUT,
+        )
+        if client is not None:
+            async with mcp_management_deadline(
+                client,
+                "Tool discovery",
+                DEFAULT_HTTP_TIMEOUT,
+            ):
+                tools = await client.list_all_raw_tools()
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_describe_exception(e),
+        ) from e
+
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MCP {mcp_name!r} is not configured in this session.",
+        )
+    if not any(tool.name == body.tool_name for tool in tools):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Tool {body.tool_name!r} was not reported by MCP "
+                f"{mcp_name!r}."
+            ),
+        )
+
+    try:
+        await workspace.set_mcp_tool_enabled(
+            mcp_name,
+            body.tool_name,
+            body.enabled,
+            expected_client=client,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+    except MCPConcurrentMutationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        ) from e
+    except MCPPersistenceError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist the MCP tool state.",
+        ) from e
 
 
 @workspace_router.post("/mcp", status_code=status.HTTP_201_CREATED)

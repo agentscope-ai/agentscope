@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from agentscope.workspace._utils import UV_VERSION
 from agentscope.workspace._docker._docker_workspace import DockerWorkspace
-
 from agentscope.workspace._docker._make_dockerfile import (
     prepare_build_context,
 )
@@ -16,6 +15,19 @@ from agentscope.workspace._docker._make_dockerfile import (
 
 class DockerGatewayInstallTest(unittest.TestCase):
     """The gateway image installs agentscope without its dependencies."""
+
+    def test_gateway_script_comes_from_installed_package(self) -> None:
+        """Take the gateway script from the installed AgentScope package."""
+        context, _, payloads = prepare_build_context()
+        self.addCleanup(shutil.rmtree, context)
+        dockerfile = (context / "Dockerfile").read_text("utf-8")
+        self.assertNotIn("_mcp_gateway_app.py", payloads)
+        self.assertIn(
+            "RUN cp .venv/lib/python*/site-packages/agentscope/"
+            "workspace/_mcp_gateway/_mcp_gateway_app.py "
+            "./_mcp_gateway_app.py",
+            dockerfile,
+        )
 
     def test_pip_install_lines(self) -> None:
         """Only requirements.txt is installed with dependencies."""
@@ -40,7 +52,7 @@ class DockerGatewayInstallTest(unittest.TestCase):
         try:
             self.assertEqual(
                 sorted(copy_files),
-                ["_glob_helper.py", "_mcp_gateway_app.py", "requirements.txt"],
+                ["_glob_helper.py", "requirements.txt"],
             )
             requirements = (ctx_dir / "requirements.txt").read_text(
                 encoding="utf-8",

@@ -18,7 +18,6 @@ add/remove routing, ``.mcp`` persistence, reset — lives here.
 
 import asyncio
 import shlex
-import time
 from abc import abstractmethod
 
 from .._logging import logger
@@ -285,35 +284,27 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         """
         if self._gateway is None:
             return []
-        agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
-            self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
-            live = self._mcp_instances.setdefault((agent_id, session_id), {})
-            specs = self._declared_specs(agent_id, session_id)
-            for spec in specs:
-                if spec.name in live:
-                    continue
-                await self._enforce_mcp_capacity(agent_id, session_id, spec)
-                try:
-                    client = self._gateway.make_client(
-                        spec.model_dump(mode="json"),
-                        agent_id=agent_id,
-                        session_id=session_id,
-                    )
-                    await client.connect()
-                    live[spec.name] = client
-                except Exception as e:
-                    logger.warning(
-                        "Failed to start MCP %r for agent=%r session=%r: "
-                        "%s, skipping.",
-                        spec.name,
-                        agent_id,
-                        session_id,
-                        e,
-                    )
-            # Declaration order: an MCP rebuilt after eviction must
-            # not jump to the end.
-            return [live[s.name] for s in specs if s.name in live]
+        return await super().list_mcps(
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+
+    async def _connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient:
+        """Register a session-scoped proxy on the sandbox gateway."""
+        if self._gateway is None:
+            raise RuntimeError("Workspace has no MCP gateway attached.")
+        client = self._gateway.make_client(
+            spec.model_dump(mode="json"),
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        await client.connect()
+        return client
 
     async def add_mcp(
         self,

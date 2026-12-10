@@ -577,15 +577,20 @@ export interface MCPClient {
 	/** Opt in to tool progress streaming; omitted means false. */
 	stream_progress?: boolean;
 	mcp_config: StdioMCPConfig | HttpMCPConfig;
+	enable_tools?: string[] | null;
+	disable_tools?: string[] | null;
 }
 
 export interface ToolInfo {
 	name: string;
+	raw_name: string;
 	description?: string | null;
+	enabled: boolean;
 }
 
 export interface MCPClientStatus extends MCPClient {
 	is_healthy: boolean;
+	tool_catalog_read_only?: boolean;
 	tools: ToolInfo[];
 	/**
 	 * Why listing this MCP's tools failed. `null` when healthy — a red dot

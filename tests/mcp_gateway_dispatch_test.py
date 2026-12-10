@@ -17,7 +17,11 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.tool import MCPTool, Toolkit
-from agentscope.workspace._gateway_client import GatewayMCPTool
+from agentscope.workspace._gateway_client import (
+    GatewayCatalogUnavailableError,
+    GatewayMCPClient,
+    GatewayMCPTool,
+)
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
     _State,
@@ -26,6 +30,194 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
     """Check the name and arguments received by the upstream SDK."""
+
+    async def test_catalog_requires_an_explicit_gateway_route(self) -> None:
+        """Management needs a complete catalog; normal listings stay usable."""
+        client = MCPClient(
+            name="files",
+            is_stateful=False,
+            disable_tools=["write"],
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        raw = [
+            mcp.types.Tool(name=n, inputSchema={}) for n in ("read", "write")
+        ]
+        state = _State()
+        state.clients[("agent", "session")] = {"files": client}
+        app = _build_app(state)
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://gateway",
+            ),
+        )
+
+        async def relay(method: str, path: str, **kwargs: dict) -> tuple:
+            response = await http.request(method, path, **kwargs)
+            return response.status_code, response.content
+
+        proxy = GatewayMCPClient.model_validate(client.model_dump())
+        proxy.attach(
+            Mock(exec_request=relay),
+            agent_id="agent",
+            session_id="session",
+            connected=True,
+        )
+        with patch.object(
+            MCPClient,
+            "_discover_tools",
+            AsyncMock(return_value=raw),
+        ):
+            self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+            self.assertEqual(
+                (await proxy.get_tool("write")).name,
+                "mcp__files__write",
+            )
+            self.assertEqual(await proxy.list_all_raw_tools(), raw)
+            proxy.set_tool_enabled("write", True)
+            self.assertEqual(await proxy.list_raw_tools(), raw)
+            legacy = Mock(spec=["list_raw_tools"])
+            legacy.list_raw_tools = AsyncMock(return_value=raw[:1])
+            state.clients[("agent", "session")]["files"] = legacy
+            self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+            with self.assertRaisesRegex(
+                GatewayCatalogUnavailableError,
+                "Update the sandbox",
+            ):
+                await proxy.list_all_raw_tools()
+            route = next(
+                r
+                for r in app.routes
+                if isinstance(r, APIRoute) and r.path.endswith("/tool-catalog")
+            )
+            app.router.routes.remove(route)
+            with self.assertRaisesRegex(
+                GatewayCatalogUnavailableError,
+                "Update the sandbox gateway",
+            ):
+                await proxy.list_all_raw_tools()
+            self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+
+    async def test_runtime_transfers_only_registered_tools(self) -> None:
+        """Ordinary discovery stays small until a hidden tool is enabled."""
+        tools = [
+            mcp.types.Tool(name=f"tool_{i}", inputSchema={})
+            for i in range(100)
+        ]
+        sdk = AsyncMock()
+        sdk.list_tools.return_value = mcp.types.ListToolsResult(tools=tools)
+        sdk.call_tool.return_value = mcp.types.CallToolResult(
+            content=[mcp.types.TextContent(type="text", text="ok")],
+        )
+        transport = AsyncMock()
+        transport.__aenter__.return_value = sdk
+        self.enterContext(
+            patch.object(MCPClient, "_get_client_gen", return_value=transport),
+        )
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=_build_app(_State())),
+                base_url="http://gateway",
+            ),
+        )
+        sizes = []
+
+        async def relay(method: str, path: str, **kwargs: dict) -> tuple:
+            body = kwargs.pop("body", None)
+            response = await http.request(method, path, json=body, **kwargs)
+            if method == "GET":
+                sizes.append(len(response.json()))
+            return response.status_code, response.content
+
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            enable_tools=["tool_0", "tool_1"],
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        proxy.attach(Mock(exec_request=relay))
+        await proxy.connect()
+        self.assertEqual(
+            [tool.name for tool in await proxy.list_tools()],
+            ["mcp__files__tool_0", "mcp__files__tool_1"],
+        )
+        proxy.set_tool_enabled("tool_1", False)
+        for _ in range(3):
+            self.assertEqual(await proxy.list_raw_tools(), tools[:1])
+        self.assertEqual(sizes, [2, 2, 2, 2])
+        proxy.set_tool_enabled("tool_1", True)
+        self.assertEqual(await proxy.list_raw_tools(), tools[:2])
+        proxy.set_tool_enabled("tool_2", True)
+        exposed = await proxy.list_tools()
+        self.assertEqual(
+            [tool.name for tool in exposed],
+            [
+                "mcp__files__tool_0",
+                "mcp__files__tool_1",
+                "mcp__files__tool_2",
+            ],
+        )
+        self.assertEqual((await exposed[2]()).content[0].text, "ok")
+        proxy.set_tool_enabled("tool_2", False)
+        self.assertEqual(await proxy.list_raw_tools(), tools[:2])
+        self.assertEqual(sizes, [2, 2, 2, 2, 2, 100, 2])
+
+    async def test_tool_enabled_during_filtered_response(self) -> None:
+        """Retry if the host enables a tool missing from an in-flight list."""
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            disable_tools=["write"],
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        queries = []
+
+        async def relay(
+            _method: str,
+            _path: str,
+            *,
+            params: dict[str, str],
+        ) -> tuple[int, bytes]:
+            queries.append(params.get("include_disabled"))
+            if "include_disabled" in params:
+                return 200, (
+                    b'[{"name":"read","inputSchema":{}},'
+                    b'{"name":"write","inputSchema":{}}]'
+                )
+            proxy.set_tool_enabled("write", True)
+            return 200, b'[{"name":"read","inputSchema":{}}]'
+
+        proxy.attach(Mock(exec_request=relay), connected=True)
+        proxy.set_tool_enabled("read", False)
+        result = await proxy.list_raw_tools()
+        self.assertEqual(
+            (queries, [tool.name for tool in result]),
+            ([None, "true"], ["write"]),
+        )
+
+    async def test_gateway_listing_propagates_internal_errors(self) -> None:
+        """An upstream 500 is reported once for either list operation."""
+        request = AsyncMock(return_value=(500, b'{"detail":"catalog failed"}'))
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        proxy.attach(Mock(exec_request=request))
+        for listing in (proxy.list_raw_tools, proxy.list_all_raw_tools):
+            with self.subTest(listing=listing.__name__):
+                request.reset_mock()
+                with self.assertRaises(RuntimeError) as raised:
+                    await listing()
+                self.assertEqual(
+                    (type(raised.exception), str(raised.exception)),
+                    (
+                        RuntimeError,
+                        "gateway failed to list tools for MCP "
+                        "'files': HTTP 500: catalog failed",
+                    ),
+                )
+                request.assert_awaited_once()
 
     async def test_older_gateway_does_not_retry_unsafe_name(self) -> None:
         """A gateway without JSON dispatch must never fall back to a URL."""
