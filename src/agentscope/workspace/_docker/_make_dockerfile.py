@@ -6,8 +6,8 @@ files COPYed into it. If the tag already exists locally the build is
 skipped; otherwise the caller builds with the prepared context.
 
 The gateway script and its client come from the same installed distribution.
-Release hosts select their own version. Development hosts include their
-local package as a wheel in the build context.
+Release hosts select their own version. Development hosts install the
+published package and cache images per host version.
 
 Public functions:
 
@@ -26,7 +26,6 @@ import tempfile
 from pathlib import Path
 
 from ..._version import __version__
-from ._dev_wheel import development_wheel
 from .._utils import (
     UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
@@ -150,7 +149,6 @@ def prepare_build_context(
     container_workdir: str = CONTAINER_WORKDIR,
     node_version: str | None = None,
     extra_pip: list[str] | None = None,
-    agentscope_wheel: Path | None = None,
 ) -> tuple[Path, str, dict[str, bytes]]:
     """Assemble a temporary build context directory.
 
@@ -168,21 +166,18 @@ def prepare_build_context(
         "requirements.txt": _render_requirements(extra_pip or []).encode(),
         "_glob_helper.py": _read_glob_helper_bytes(),
     }
-    if "dev" in __version__ or agentscope_wheel is not None:
-        if agentscope_wheel is None:
-            name, data = development_wheel(Path(__file__).resolve().parents[2])
-        else:
-            name, data = agentscope_wheel.name, agentscope_wheel.read_bytes()
-        copy_files[name] = data
-        install_block = (
-            f"COPY {name} /tmp/{name}\n"
-            f"RUN uv pip install --no-deps --reinstall /tmp/{name}"
+    if "dev" in __version__:
+        # Key both the image tag and the install layer by the host version.
+        package_args = (
+            f"ARG AGENTSCOPE_HOST_VERSION={__version__}\n"
+            "ARG AGENTSCOPE_PACKAGE=agentscope"
         )
     else:
-        install_block = (
-            f"ARG AGENTSCOPE_PACKAGE=agentscope=={__version__}\n"
-            'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
-        )
+        package_args = f"ARG AGENTSCOPE_PACKAGE=agentscope=={__version__}"
+    install_block = (
+        f"{package_args}\n"
+        'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
+    )
 
     dockerfile_text = render_dockerfile(
         base_image=base_image,

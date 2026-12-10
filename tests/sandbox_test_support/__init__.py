@@ -148,19 +148,25 @@ def wheel_build_context(
     **kwargs: Any,
 ) -> tuple[Path, str, dict[str, bytes]]:
     """Build with the checkout wheel and verify its installed contents."""
-    context, _, payloads = prepare(agentscope_wheel=wheel, **kwargs)
+    context, _, payloads = prepare(**kwargs)
     try:
         dockerfile = (context / "Dockerfile").read_text(encoding="utf-8")
+        original = 'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
+        if dockerfile.count(original) != 1:
+            raise RuntimeError("Expected one Docker AgentScope install")
+        payloads[wheel.name] = wheel.read_bytes()
         payloads[_VERIFY_SCRIPT.name] = _VERIFY_SCRIPT.read_bytes()
-        dockerfile += (
-            "\n"
+        install = (
+            f"COPY {wheel.name} /tmp/{wheel.name}\n"
             f"COPY {_VERIFY_SCRIPT.name} /tmp/{_VERIFY_SCRIPT.name}\n"
-            f"RUN python -I /tmp/{_VERIFY_SCRIPT.name} /tmp/{wheel.name}\n"
+            f"RUN uv pip install --no-deps --reinstall /tmp/{wheel.name}"
+            f" && python -I /tmp/{_VERIFY_SCRIPT.name} /tmp/{wheel.name}"
+            f" && rm /tmp/{wheel.name} /tmp/{_VERIFY_SCRIPT.name}"
         )
+        dockerfile = dockerfile.replace(original, install)
         (context / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-        (context / _VERIFY_SCRIPT.name).write_bytes(
-            payloads[_VERIFY_SCRIPT.name],
-        )
+        for name in (wheel.name, _VERIFY_SCRIPT.name):
+            (context / name).write_bytes(payloads[name])
         return context, compute_image_tag(dockerfile, payloads), payloads
     except BaseException:
         shutil.rmtree(context)
