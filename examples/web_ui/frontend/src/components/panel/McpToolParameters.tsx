@@ -285,7 +285,8 @@ function ParameterFields({
 					.join(' / ');
 				const description =
 					typeof field.description === 'string' && field.description.trim();
-				const options = fieldChoices(raw, root);
+				const needsDefinition = fields.detailsInDefinition.has(name);
+				const options = needsDefinition ? undefined : fieldChoices(raw, root);
 				const nested = objectFields(field.items ?? raw, root);
 				const uncertain = incomplete || possiblyRequired.has(name);
 				return (
@@ -320,7 +321,7 @@ function ParameterFields({
 									})}
 								</p>
 							)}
-							{(fields.detailsInDefinition.has(name) ||
+							{(needsDefinition ||
 								(!options?.length &&
 									(Object.hasOwn(field, '$ref') ||
 										Array.isArray(field.enum) ||

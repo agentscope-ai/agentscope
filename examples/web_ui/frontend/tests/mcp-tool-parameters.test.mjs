@@ -62,6 +62,29 @@ test('additional assertions fall back to the original definition', () => {
 	assert.match(html, /See the original definition for input requirements/);
 });
 
+for (const keyword of ['anyOf', 'oneOf']) {
+	test(`parent ${keyword} constraints hide choices only for the affected field`, () => {
+		const schema = {
+			type: 'object',
+			properties: {
+				format: { enum: ['csv', 'xml'] },
+				mode: { enum: ['compact', 'full'] },
+			},
+			required: ['format'],
+			[keyword]: ['csv', 'json'].map((value) => ({
+				properties: { format: { const: value } },
+			})),
+		};
+		const html = renderToStaticMarkup(createElement(McpToolParameters, { schema }));
+		const choices = [...html.matchAll(/<p>Allowed values: ([^<]*)<\/p>/g)];
+		assert.deepEqual(
+			choices.map((match) => match[1]),
+			['compact, full'],
+		);
+		assert.match(html, /See the original definition for input requirements/);
+	});
+}
+
 test('referenced choices must satisfy every definition and its sibling constraints', () => {
 	const definitions = {
 		Format: { enum: ['csv', 'json', 'yaml'] },
