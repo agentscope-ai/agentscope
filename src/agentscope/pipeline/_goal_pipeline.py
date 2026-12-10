@@ -119,6 +119,15 @@ class GoalPipeline:
                 f"{output_name} after {self.max_retries} retries.",
             )
 
+    def _reset_verifier_context(self) -> None:
+        """Drop the verifier's conversation after one judged iteration.
+
+        Only the conversation goes; tool and task state is kept.
+        """
+        if self.verifier_reset_context:
+            self.verifier.state.context.clear()
+            self.verifier.state.summary = ""
+
     def _verifier_retry_instruction(self) -> Msg:
         """Build the reminder used to ask the verifier for a valid verdict."""
         return UserMsg(
@@ -395,15 +404,13 @@ class GoalPipeline:
                             "The verifier judged the goal impossible: %s",
                             final_msg.structured_output.get("message"),
                         )
+                    self._reset_verifier_context()
                     # Settled either way, so the loop ends here.
                     break_loop = True
                 else:
                     self._verifier_retries = 0
                     self._iters += 1
-                    if self.verifier_reset_context:
-                        # Only the conversation, tool/task state stays
-                        self.verifier.state.context.clear()
-                        self.verifier.state.summary = ""
+                    self._reset_verifier_context()
                     if self._iters >= self.max_iters:
                         # Out of attempts; the work never passed
                         break_loop = True
