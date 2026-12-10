@@ -911,6 +911,7 @@
 			"allowlistMode": "白名单模式",
 			"allowlistModeDescription": "新工具默认关闭",
 			"allToolsDisabled": "所有工具已关闭，Agent 当前无法使用此 MCP。",
+			"readOnlyCatalog": "当前仅显示已启用的工具。如需更改工具开关，请检查沙箱网关版本。",
 			"refreshing": "正在刷新",
 			"unhealthy": "该 MCP 无法连接",
 			"healthy": "连接正常",

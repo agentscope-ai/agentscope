@@ -911,6 +911,7 @@
 			"allowlistMode": "Allowlist mode",
 			"allowlistModeDescription": "New tools are disabled by default",
 			"allToolsDisabled": "All tools are disabled. The agent cannot use this MCP.",
+			"readOnlyCatalog": "Showing enabled tools only. Check the sandbox gateway version to manage tool availability.",
 			"refreshing": "Refreshing",
 			"unhealthy": "This MCP could not be reached",
 			"healthy": "Connected",

@@ -30,6 +30,7 @@ from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
 from agentscope.workspace import LocalWorkspace
+from agentscope.workspace._gateway_client import GatewayCatalogUnavailableError
 
 HEADERS = {"X-User-ID": "alice"}
 
@@ -1033,6 +1034,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "stream_progress": False,
                         "trust_annotations": True,
                         "is_healthy": True,
+                        "tool_catalog_read_only": False,
                         "tools": [
                             {
                                 "name": (
@@ -1064,6 +1066,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                             "stream_progress": False,
                             "trust_annotations": True,
                             "is_healthy": True,
+                            "tool_catalog_read_only": False,
                             "tools": [],
                             "error": None,
                         },
@@ -1071,6 +1074,69 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 },
                 "discovery_calls": [call(), call(), call()],
             },
+        )
+
+    def test_management_lists_enabled_tools_on_a_legacy_gateway(self) -> None:
+        """Visible tools remain usable when the full catalog is unavailable."""
+        registration = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json={
+                "name": "files",
+                "is_stateful": False,
+                "mcp_config": {"type": "http_mcp", "url": "https://mcp.test"},
+            },
+            headers=HEADERS,
+        )
+        self.assertEqual(registration.status_code, 201)
+        with (
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                AsyncMock(side_effect=GatewayCatalogUnavailableError("old")),
+            ),
+            patch.object(
+                MCPClient,
+                "list_raw_tools",
+                AsyncMock(
+                    return_value=[mcp_types.Tool(name="read", inputSchema={})],
+                ),
+            ),
+        ):
+            response = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            (item,) = response.json()
+            update = self._client.patch(
+                "/workspace/mcp/files/tools",
+                params=self._scope,
+                json={"tool_name": "read", "enabled": False},
+                headers=HEADERS,
+            )
+        self.assertEqual(
+            (
+                response.status_code,
+                item["is_healthy"],
+                item["tool_catalog_read_only"],
+                item["tools"],
+                update.status_code,
+            ),
+            (
+                200,
+                True,
+                True,
+                [
+                    {
+                        "name": "mcp__files__read",
+                        "raw_name": "read",
+                        "description": "",
+                        "enabled": True,
+                    },
+                ],
+                503,
+            ),
         )
 
     def test_toggle_rejects_replacement_during_discovery(self) -> None:

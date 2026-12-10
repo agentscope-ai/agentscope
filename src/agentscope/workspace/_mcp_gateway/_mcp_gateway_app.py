@@ -210,8 +210,9 @@ def _build_app(
         include_disabled: bool = False,
     ) -> list[dict[str, Any]]:
         client = _lookup(agent_id, session_id, name)
-        if include_disabled:
-            raw = await client.list_all_raw_tools()
+        list_all = getattr(client, "list_all_raw_tools", None)
+        if include_disabled and list_all is not None:
+            raw = await list_all()
         else:
             raw = await client.list_raw_tools()
         return [t.model_dump(mode="json") for t in raw]
@@ -222,7 +223,15 @@ def _build_app(
         agent_id: str = "",
         session_id: str = "",
     ) -> list[dict[str, Any]]:
-        return await _list_tools(name, agent_id, session_id, True)
+        client = _lookup(agent_id, session_id, name)
+        list_all = getattr(client, "list_all_raw_tools", None)
+        if list_all is None:
+            raise HTTPException(
+                501,
+                "Update the sandbox AgentScope package and restart the "
+                "gateway to list disabled tools.",
+            )
+        return [t.model_dump(mode="json") for t in await list_all()]
 
     @app.post("/mcps/{name}/tools")
     async def _call_tool_by_name(

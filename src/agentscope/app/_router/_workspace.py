@@ -41,6 +41,7 @@ from ...workspace._base import (
     MCPConcurrentMutationError,
     MCPPersistenceError,
 )
+from ...workspace._gateway_client import GatewayCatalogUnavailableError
 from ._media_types import WORKSPACE_INLINE_MEDIA_TYPES
 from ._schema import (
     AddFromLibraryRequest,
@@ -106,16 +107,16 @@ async def list_mcps(
     async def _collect(client: MCPClient) -> MCPClientStatus:
         base = client.model_dump()
         try:
-            if include_disabled:
-                raw_tools = await asyncio.wait_for(
-                    client.list_all_raw_tools(),
-                    timeout=_MCP_DISCOVERY_TIMEOUT_SECONDS,
-                )
-            else:
-                raw_tools = await asyncio.wait_for(
-                    client.list_raw_tools(),
-                    timeout=_MCP_DISCOVERY_TIMEOUT_SECONDS,
-                )
+            read_only = False
+            async with asyncio.timeout(_MCP_DISCOVERY_TIMEOUT_SECONDS):
+                if include_disabled:
+                    try:
+                        raw_tools = await client.list_all_raw_tools()
+                    except GatewayCatalogUnavailableError:
+                        raw_tools = await client.list_raw_tools()
+                        read_only = True
+                else:
+                    raw_tools = await client.list_raw_tools()
             tools = [
                 ToolInfo(
                     name=client.get_model_tool_name(tool.name),
@@ -129,6 +130,7 @@ async def list_mcps(
                 **base,
                 is_healthy=True,
                 tools=tools,
+                tool_catalog_read_only=read_only,
             )
         except TimeoutError:
             logger.warning(

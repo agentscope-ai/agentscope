@@ -151,7 +151,7 @@ def wheel_build_context(
     context, _, payloads = prepare(**kwargs)
     try:
         dockerfile = (context / "Dockerfile").read_text(encoding="utf-8")
-        original = 'RUN uv pip install --no-deps "agentscope"'
+        original = 'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
         if dockerfile.count(original) != 1:
             raise RuntimeError("Expected one Docker AgentScope install")
         payloads[wheel.name] = wheel.read_bytes()

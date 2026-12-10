@@ -116,6 +116,7 @@ class MCPClientStatus(MCPClient):
     """MCPClient enriched with live tool list and health status."""
 
     is_healthy: bool = False
+    tool_catalog_read_only: bool = False
     tools: list[ToolInfo] = Field(default_factory=list)
     error: str | None = Field(
         default=None,

@@ -167,6 +167,11 @@ function McpRow({ mcp, installed, onDelete, onToolToggle, isToolPending }: McpRo
 							</Button>
 						</CollapsibleTrigger>
 						<CollapsibleContent className="flex w-full flex-col gap-y-1.5 px-3 py-2">
+							{mcp.tool_catalog_read_only && (
+								<p className="text-xs text-muted-foreground">
+									{t('panel.mcp.readOnlyCatalog')}
+								</p>
+							)}
 							{mcp.tools.length > 0 && enabledCount === 0 && (
 								<div className="flex items-start gap-2 rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
 									<CircleOff className="mt-0.5 size-3.5 shrink-0" />
@@ -198,7 +203,7 @@ function McpRow({ mcp, installed, onDelete, onToolToggle, isToolPending }: McpRo
 										<Switch
 											size="sm"
 											checked={tool.enabled}
-											disabled={pending}
+											disabled={pending || mcp.tool_catalog_read_only}
 											onCheckedChange={(enabled) =>
 												onToolToggle(tool.raw_name, enabled)
 											}

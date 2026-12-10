@@ -17,6 +17,31 @@ from agentscope.workspace._docker._make_dockerfile import (
 class DockerGatewayInstallTest(unittest.TestCase):
     """The gateway image installs agentscope without its dependencies."""
 
+    def test_gateway_script_comes_from_installed_package(self) -> None:
+        """Build release and development images with matching gateway code."""
+        for version, requirement in (
+            ("2.0.13", "agentscope==2.0.13"),
+            ("2.0.14dev", "agentscope"),
+        ):
+            with self.subTest(version=version), patch(
+                "agentscope.workspace._docker._make_dockerfile.__version__",
+                version,
+            ):
+                context, _, payloads = prepare_build_context()
+                self.addCleanup(shutil.rmtree, context)
+                dockerfile = (context / "Dockerfile").read_text("utf-8")
+                self.assertNotIn("_mcp_gateway_app.py", payloads)
+                self.assertIn(
+                    f"ARG AGENTSCOPE_PACKAGE={requirement}\n",
+                    dockerfile,
+                )
+                self.assertIn(
+                    "RUN cp .venv/lib/python*/site-packages/agentscope/"
+                    "workspace/_mcp_gateway/_mcp_gateway_app.py "
+                    "./_mcp_gateway_app.py",
+                    dockerfile,
+                )
+
     def test_pip_install_lines(self) -> None:
         """Only requirements.txt is installed with dependencies."""
         ctx_dir, _, _ = prepare_build_context()
@@ -30,7 +55,7 @@ class DockerGatewayInstallTest(unittest.TestCase):
             ],
             [
                 "RUN uv pip install -r /root/.agentscope/requirements.txt",
-                'RUN uv pip install --no-deps "agentscope"',
+                'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"',
             ],
         )
 
@@ -40,7 +65,7 @@ class DockerGatewayInstallTest(unittest.TestCase):
         try:
             self.assertEqual(
                 sorted(copy_files),
-                ["_glob_helper.py", "_mcp_gateway_app.py", "requirements.txt"],
+                ["_glob_helper.py", "requirements.txt"],
             )
             requirements = (ctx_dir / "requirements.txt").read_text(
                 encoding="utf-8",

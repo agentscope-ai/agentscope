@@ -5,8 +5,9 @@ The image is keyed by content hash of the Dockerfile text plus all
 files COPYed into it. If the tag already exists locally the build is
 skipped; otherwise the caller builds with the prepared context.
 
-The container installs the same ``agentscope`` version as the host via
-``uv pip install --no-deps`` inside the gateway venv.
+The gateway script and its client come from the same installed distribution.
+Release hosts select their own version. Development hosts can use a
+published package even before the development version is available.
 
 Public functions:
 
@@ -24,10 +25,10 @@ import importlib.resources as _res
 import tempfile
 from pathlib import Path
 
+from ..._version import __version__
 from .._utils import (
     UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
-    _read_gateway_script_bytes,
     _read_glob_helper_bytes,
 )
 
@@ -164,7 +165,13 @@ def prepare_build_context(
     extra_pip_list = list(extra_pip or [])
 
     # requirements.txt covers the gateway's imports, so skip agentscope's deps
-    install_block = 'RUN uv pip install --no-deps "agentscope"'
+    package = (
+        "agentscope" if "dev" in __version__ else f"agentscope=={__version__}"
+    )
+    install_block = (
+        f"ARG AGENTSCOPE_PACKAGE={package}\n"
+        'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
+    )
 
     dockerfile_text = render_dockerfile(
         base_image=base_image,
@@ -178,12 +185,10 @@ def prepare_build_context(
     # Read helper scripts once — we both hash them into the image tag
     # (so edits invalidate the image cache) and write them into the
     # build context so the Dockerfile can ``COPY`` them.
-    gateway_script_bytes = _read_gateway_script_bytes()
     glob_helper_bytes = _read_glob_helper_bytes()
 
     copy_files: dict[str, bytes] = {
         "requirements.txt": requirements_text.encode("utf-8"),
-        "_mcp_gateway_app.py": gateway_script_bytes,
         "_glob_helper.py": glob_helper_bytes,
     }
     tag = compute_image_tag(dockerfile_text, copy_files)
@@ -193,7 +198,6 @@ def prepare_build_context(
     (ctx_dir / "requirements.txt").write_bytes(
         copy_files["requirements.txt"],
     )
-    (ctx_dir / "_mcp_gateway_app.py").write_bytes(gateway_script_bytes)
     (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
 
     return ctx_dir, tag, copy_files

@@ -67,6 +67,14 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             AsyncMock(return_value=raw),
         ):
             self.assertEqual(await proxy.list_all_raw_tools(), raw)
+            proxy.set_tool_enabled("write", True)
+            self.assertEqual(await proxy.list_raw_tools(), raw)
+            legacy = Mock(spec=["list_raw_tools"])
+            legacy.list_raw_tools = AsyncMock(return_value=raw[:1])
+            state.clients[("agent", "session")]["files"] = legacy
+            self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+            with self.assertRaisesRegex(RuntimeError, "Update the sandbox"):
+                await proxy.list_all_raw_tools()
             route = next(
                 r
                 for r in app.routes
@@ -79,6 +87,44 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             ):
                 await proxy.list_all_raw_tools()
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
+
+    async def test_mixed_gateway_retries_enabled_listing_only(self) -> None:
+        """Existing mixed-version images can still serve agent tools."""
+        request = AsyncMock(
+            side_effect=[
+                (500, b"Internal Server Error"),
+                (200, b'[{"name":"read","inputSchema":{}}]'),
+            ],
+        )
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        proxy.attach(Mock(exec_request=request))
+        self.assertEqual(
+            [t.name for t in await proxy.list_tools()],
+            ["mcp__files__read"],
+        )
+        self.assertEqual(
+            [(c.args, c.kwargs) for c in request.await_args_list],
+            [
+                (
+                    ("GET", "/mcps/files/tools"),
+                    {
+                        "params": {
+                            "agent_id": "",
+                            "session_id": "",
+                            "include_disabled": "true",
+                        },
+                    },
+                ),
+                (
+                    ("GET", "/mcps/files/tools"),
+                    {"params": {"agent_id": "", "session_id": ""}},
+                ),
+            ],
+        )
 
     async def test_older_gateway_does_not_retry_unsafe_name(self) -> None:
         """A gateway without JSON dispatch must never fall back to a URL."""

@@ -357,7 +357,7 @@ class TestCheckoutWheelBuild(unittest.TestCase):
                     f"--no-deps --reinstall /tmp/{wheel.name}",
                     dockerfile,
                 )
-                self.assertNotIn('--no-deps "agentscope"', dockerfile)
+                self.assertNotIn('--no-deps "$AGENTSCOPE_PACKAGE"', dockerfile)
                 self.assertIn("python -I /tmp/_verify_wheel.py", dockerfile)
             self.assertNotEqual(tags[0], tags[1])
             self.assertEqual(tags[1], tags[2])
