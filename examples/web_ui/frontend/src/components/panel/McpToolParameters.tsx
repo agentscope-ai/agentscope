@@ -158,6 +158,34 @@ function objectFields(schema: unknown, root: Schema) {
 	let incomplete = false;
 	let conditionalScopeUnknown = false;
 
+	function markConditionalFields(branch: unknown, negated = false) {
+		if (branch === undefined || (negated ? branch === false : branch === true)) return;
+		if (
+			!isObject(branch) ||
+			Object.keys(branch).some(
+				(key) =>
+					!directBranchKeywords.has(key) && !(key === 'type' && branch.type === 'object'),
+			)
+		) {
+			conditionalScopeUnknown = true;
+			return;
+		}
+		const names = isObject(branch.properties) ? Object.keys(branch.properties) : [];
+		const required = Array.isArray(branch.required) ? branch.required : [];
+		// Negating an unconditional object schema can exclude the entire object.
+		if (negated && !names.length && !required.length) conditionalScopeUnknown = true;
+		for (const name of names) {
+			detailsInDefinition.add(name);
+			if (negated) possiblyRequired.add(name);
+		}
+		for (const name of required) {
+			if (typeof name !== 'string') continue;
+			possiblyRequired.add(name);
+			// Under "not", requiring a field can forbid supplying it with any value.
+			if (negated) detailsInDefinition.add(name);
+		}
+	}
+
 	function visit(node: unknown, path: Set<Schema>): ObjectConstraints {
 		const properties = new Map<string, unknown>();
 		const required = new Set<string>();
@@ -220,35 +248,18 @@ function objectFields(schema: unknown, root: Schema) {
 			}
 		}
 		if ('if' in node) {
-			for (const branch of [node.then, node.else]) {
-				if (branch === undefined || branch === true) continue;
-				// Only direct property and presence constraints have a known field scope.
-				if (
-					!isObject(branch) ||
-					Object.keys(branch).some(
-						(key) =>
-							!directBranchKeywords.has(key) &&
-							!(key === 'type' && branch.type === 'object'),
-					)
-				) {
-					conditionalScopeUnknown = true;
-					continue;
-				}
-				if (isObject(branch.properties)) {
-					for (const name of Object.keys(branch.properties)) {
-						detailsInDefinition.add(name);
-					}
-				}
-				for (const name of Array.isArray(branch.required) ? branch.required : []) {
-					if (typeof name === 'string') possiblyRequired.add(name);
-				}
+			markConditionalFields(node.then);
+			markConditionalFields(node.else);
+		}
+		if (isObject(node.dependentSchemas)) {
+			for (const branch of Object.values(node.dependentSchemas)) {
+				markConditionalFields(branch);
 			}
 		}
+		markConditionalFields(node.not, true);
 		const conditionalKeywords = [
-			'not',
 			'dependencies',
 			'dependentRequired',
-			'dependentSchemas',
 			'$dynamicRef',
 			'$recursiveRef',
 			'minProperties',
