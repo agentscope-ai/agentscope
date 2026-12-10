@@ -41,9 +41,11 @@ import os
 import posixpath
 import shlex
 import shutil
+import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+from stat import S_IMODE
 from types import ModuleType
 from typing import Any, AsyncIterator
 from uuid import uuid4
@@ -520,10 +522,9 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
     async def write_file_atomic(self, path: str, data: bytes) -> None:
         """Atomically replace one file with complete new contents.
 
-        The default implementation targets POSIX backends. It writes a
-        uniquely named sibling and then uses ``mv`` so the replacement stays
-        on the same filesystem. Backends with non-POSIX path or process
-        semantics must override this method.
+        A private staging directory protects uploads even when an archive
+        backend creates files with its own default mode. The replacement
+        keeps the destination's permission bits, or uses 0600 for new files.
 
         Args:
             path (`str`):
@@ -535,10 +536,36 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
             OSError:
                 The sibling file could not replace the destination.
         """
-        temporary = f"{path}.tmp-{uuid4().hex}"
+        staging = self.join_path(self.dirname(path), ".tmp-" + uuid4().hex)
+        temporary = self.join_path(staging, "contents")
+        result = await self.exec_shell(
+            [
+                "python3",
+                "-c",
+                "import os, sys; os.makedirs(sys.argv[1], mode=0o700)",
+                staging,
+            ],
+        )
+        if not result.ok():
+            raise OSError(result.stderr.decode("utf-8", errors="replace"))
         try:
             await self.write_file(temporary, data)
-            result = await self.exec_shell(["mv", "-f", temporary, path])
+            result = await self.exec_shell(
+                [
+                    "python3",
+                    "-c",
+                    "import os, stat, sys\n"
+                    "src, dst = sys.argv[1:]\n"
+                    "try:\n"
+                    "    mode = stat.S_IMODE(os.stat(dst).st_mode)\n"
+                    "except FileNotFoundError:\n"
+                    "    mode = 0o600\n"
+                    "os.chmod(src, mode)\n"
+                    "os.replace(src, dst)",
+                    temporary,
+                    path,
+                ],
+            )
             if not result.ok():
                 detail = result.stderr.decode("utf-8", errors="replace")
                 raise OSError(
@@ -546,7 +573,7 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
                 )
         finally:
             try:
-                await self.delete_path(temporary)
+                await self.delete_path(staging)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1138,9 +1165,18 @@ class LocalBackend(BackendBase):
             data (`bytes`):
                 The complete replacement contents.
         """
-        temporary = f"{path}.tmp-{uuid4().hex}"
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=parent, prefix=".tmp-")
         try:
-            await self.write_file(temporary, data)
+            async with aiofiles.open(fd, "wb") as file:
+                await file.write(data)
+            try:
+                mode = S_IMODE(os.stat(path).st_mode)
+            except FileNotFoundError:
+                pass
+            else:
+                os.chmod(temporary, mode)
             os.replace(temporary, path)
         finally:
             try:

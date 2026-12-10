@@ -15,6 +15,7 @@ rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -253,7 +254,31 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
             },
         )
 
-    @unittest.skipIf(_IS_WINDOWS, "The base atomic implementation uses mv")
+    @unittest.skipIf(_IS_WINDOWS, "POSIX mode bits are required")
+    async def test_atomic_write_preserves_permissions(self) -> None:
+        """Create private configs and retain explicit modes on replacement."""
+        for backend in (self.backend, _DefaultAtomicLocalBackend()):
+            directory = os.path.join(
+                self.temp_dir.name,
+                type(backend).__name__,
+            )
+            path = os.path.join(directory, ".mcp")
+            await backend.write_file_atomic(path, b"first")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            for mode in (0o600, 0o640):
+                with self.subTest(backend=type(backend).__name__, mode=mode):
+                    os.chmod(path, mode)
+                    await backend.write_file_atomic(path, b"updated")
+                    self.assertEqual(
+                        (
+                            stat.S_IMODE(os.stat(path).st_mode),
+                            await backend.read_file(path),
+                            os.listdir(directory),
+                        ),
+                        (mode, b"updated", [".mcp"]),
+                    )
+
+    @unittest.skipIf(_IS_WINDOWS, "The base implementation targets POSIX")
     async def test_default_posix_atomic_write(self) -> None:
         """The implementation inherited by sandbox backends replaces files."""
         backend = _DefaultAtomicLocalBackend()

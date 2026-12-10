@@ -18,6 +18,7 @@ Endpoints::
     DELETE /mcps/{name}
     PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
+    GET    /mcps/{name}/tool-catalog     # always includes disabled tools
     POST   /mcps/{name}/tools          # body: {tool: name, arguments: {...}}
     POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
@@ -214,6 +215,14 @@ def _build_app(
         else:
             raw = await client.list_raw_tools()
         return [t.model_dump(mode="json") for t in raw]
+
+    @app.get("/mcps/{name}/tool-catalog")
+    async def _tool_catalog(
+        name: str,
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        return await _list_tools(name, agent_id, session_id, True)
 
     @app.post("/mcps/{name}/tools")
     async def _call_tool_by_name(

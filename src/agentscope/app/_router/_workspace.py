@@ -229,6 +229,7 @@ async def set_mcp_tool_enabled(
             mcp_name,
             body.tool_name,
             body.enabled,
+            expected_client=client,
             agent_id=agent_id,
             session_id=session_id,
         )

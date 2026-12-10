@@ -458,6 +458,11 @@ class GatewayMCPClient(MCPClient):
         """Return the gateway alias advertised to the model."""
         return _gateway_tool_name(self.name, name)
 
+    async def list_raw_tools(self) -> list[mcp.types.Tool]:
+        """List enabled tools using the route available on older gateways."""
+        tools = await self._fetch_gateway_tools(require_catalog=False)
+        return [tool for tool in tools if self.is_tool_enabled(tool.name)]
+
     async def list_all_raw_tools(self) -> list[mcp.types.Tool]:
         """Fetch the unfiltered upstream tool list through the gateway.
 
@@ -469,22 +474,36 @@ class GatewayMCPClient(MCPClient):
             RuntimeError:
                 Gateway returned non-2xx.
         """
+        return await self._fetch_gateway_tools(require_catalog=True)
+
+    async def _fetch_gateway_tools(
+        self,
+        *,
+        require_catalog: bool,
+    ) -> list[mcp.types.Tool]:
+        """Fetch descriptors from a route with the requested guarantees."""
         assert self._gateway is not None
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        route = "tool-catalog" if require_catalog else "tools"
+        if not require_catalog:
+            params["include_disabled"] = "true"
         for _ in range(2):
             generation = self._runtime_headers_generation
             status, body = await self._gateway.exec_request(
                 "GET",
-                f"/mcps/{self.name}/tools",
-                params={
-                    "agent_id": self._agent_id,
-                    "session_id": self._session_id,
-                    "include_disabled": "true",
-                },
+                f"/mcps/{self.name}/{route}",
+                params=params,
             )
             if status >= 400:
+                detail = _safe_detail(status, body)
+                if require_catalog and detail == "HTTP 404: Not Found":
+                    raise RuntimeError(
+                        "This MCP gateway cannot list disabled tools. "
+                        "Update the sandbox gateway and restart it.",
+                    )
                 raise RuntimeError(
                     f"gateway failed to list tools for MCP {self.name!r}: "
-                    f"{_safe_detail(status, body)}",
+                    f"{detail}",
                 )
             # The gateway may have produced this response before a PUT
             # completed, even though its delivery finished afterwards.

@@ -745,6 +745,7 @@ class WorkspaceBase:
         tool_name: str,
         enabled: bool,
         *,
+        expected_client: MCPClient | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
     ) -> None:
@@ -761,6 +762,8 @@ class WorkspaceBase:
                 Raw MCP tool name.
             enabled (`bool`):
                 Whether the tool should be available.
+            expected_client (`MCPClient | None`):
+                Live client used for discovery, if validated by the caller.
             agent_id (`str | None`, optional):
                 Owning agent. ``None`` means the legacy ``""``.
             session_id (`str | None`, optional):
@@ -768,13 +771,18 @@ class WorkspaceBase:
 
         Raises:
             MCPConcurrentMutationError:
-                The MCP was removed before the update acquired the lock.
+                The MCP was removed or replaced during discovery.
             MCPPersistenceError:
                 The candidate declaration could not be atomically persisted.
         """
         agent_id, session_id = agent_id or "", session_id or ""
         key = (agent_id, session_id)
         async with self._mcp_lock:
+            live = self._mcp_instances.get(key, {}).get(mcp_name)
+            if expected_client is not None and live is not expected_client:
+                raise MCPConcurrentMutationError(
+                    f"MCP {mcp_name!r} changed during tool discovery.",
+                )
             current_specs = self._declared_specs(agent_id, session_id)
             if not any(spec.name == mcp_name for spec in current_specs):
                 raise MCPConcurrentMutationError(
@@ -798,7 +806,6 @@ class WorkspaceBase:
             )
 
             self._mcp_specs = candidate_mapping
-            live = self._mcp_instances.get(key, {}).get(mcp_name)
             if live is not None:
                 live.set_tool_enabled(tool_name, enabled)
 

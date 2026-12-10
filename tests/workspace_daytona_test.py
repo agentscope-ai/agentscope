@@ -106,8 +106,12 @@ class _FakeProcess:
         elif self.fs is not None and args[:2] == ["test", "-d"]:
             path = args[2]
             exit_code = 0 if path in self.fs.dirs else 1
-        elif self.fs is not None and args[:2] == ["mv", "-f"]:
-            source, target = args[2:4]
+        elif (
+            self.fs is not None
+            and args[:2] == ["python3", "-c"]
+            and "os.replace(src, dst)" in args[2]
+        ):
+            source, target = args[3:5]
             if source in self.fs.files:
                 self.fs.files[target] = self.fs.files.pop(source)
             else:

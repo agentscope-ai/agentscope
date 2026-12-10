@@ -17,7 +17,10 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.tool import MCPTool, Toolkit
-from agentscope.workspace._gateway_client import GatewayMCPTool
+from agentscope.workspace._gateway_client import (
+    GatewayMCPClient,
+    GatewayMCPTool,
+)
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
     _State,
@@ -26,6 +29,56 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
     """Check the name and arguments received by the upstream SDK."""
+
+    async def test_catalog_requires_an_explicit_gateway_route(self) -> None:
+        """Management needs a complete catalog; normal listings stay usable."""
+        client = MCPClient(
+            name="files",
+            is_stateful=False,
+            disable_tools=["write"],
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        raw = [
+            mcp.types.Tool(name=n, inputSchema={}) for n in ("read", "write")
+        ]
+        state = _State()
+        state.clients[("agent", "session")] = {"files": client}
+        app = _build_app(state)
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://gateway",
+            ),
+        )
+
+        async def relay(method: str, path: str, **kwargs: dict) -> tuple:
+            response = await http.request(method, path, **kwargs)
+            return response.status_code, response.content
+
+        proxy = GatewayMCPClient.model_validate(client.model_dump())
+        proxy.attach(
+            Mock(exec_request=relay),
+            agent_id="agent",
+            session_id="session",
+        )
+        with patch.object(
+            MCPClient,
+            "_discover_tools",
+            AsyncMock(return_value=raw),
+        ):
+            self.assertEqual(await proxy.list_all_raw_tools(), raw)
+            route = next(
+                r
+                for r in app.routes
+                if isinstance(r, APIRoute) and r.path.endswith("/tool-catalog")
+            )
+            app.router.routes.remove(route)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Update the sandbox gateway",
+            ):
+                await proxy.list_all_raw_tools()
+            self.assertEqual(await proxy.list_raw_tools(), raw[:1])
 
     async def test_older_gateway_does_not_retry_unsafe_name(self) -> None:
         """A gateway without JSON dispatch must never fall back to a URL."""

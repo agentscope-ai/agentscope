@@ -1073,6 +1073,68 @@ class HubRouterTest(_WorkspaceRouterTestCase):
             },
         )
 
+    def test_toggle_rejects_replacement_during_discovery(self) -> None:
+        """A patch validated on an old client cannot affect its successor."""
+        config = {
+            "name": "browser",
+            "is_stateful": False,
+            "mcp_config": {
+                "type": "http_mcp",
+                "url": "https://browser.invalid/mcp",
+            },
+        }
+        registered = self._client.post(
+            "/workspace/mcp",
+            params=self._scope,
+            json=config,
+            headers=HEADERS,
+        )
+        self.assertEqual(registered.status_code, 201)
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+
+        async def replace_during_discovery() -> list[mcp_types.Tool]:
+            await workspace.remove_mcp("browser", **self._scope)
+            await workspace.add_mcp(
+                MCPClient.model_validate(config),
+                **self._scope,
+            )
+            return [mcp_types.Tool(name="first", inputSchema={})]
+
+        with patch.object(
+            MCPClient,
+            "list_all_raw_tools",
+            AsyncMock(side_effect=replace_during_discovery),
+        ):
+            response = self._client.patch(
+                "/workspace/mcp/browser/tools",
+                params=self._scope,
+                json={"tool_name": "first", "enabled": False},
+                headers=HEADERS,
+            )
+
+        async def filters() -> tuple:
+            declared = await workspace.get_mcp_spec("browser", **self._scope)
+            (live,) = await workspace.list_mcps(**self._scope)
+            return declared.disable_tools, live.disable_tools
+
+        self.assertEqual(
+            (
+                response.status_code,
+                response.json(),
+                self._client.portal.call(filters),
+            ),
+            (
+                409,
+                {"detail": "MCP 'browser' changed during tool discovery."},
+                (None, None),
+            ),
+        )
+
     def test_workspace_tool_toggle_errors(self) -> None:
         """Unknown declarations/tools and discovery failures are distinct."""
         missing_mcp = self._client.patch(
