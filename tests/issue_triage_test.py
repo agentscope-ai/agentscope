@@ -219,7 +219,10 @@ class MissingOutputTest(IsolatedAsyncioTestCase):
                 f.write("I would like to work on this")
 
             with (
-                patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test"}),
+                patch(
+                    "os.environ",
+                    {**os.environ, "DASHSCOPE_API_KEY": "test"},
+                ),
                 patch.object(claim_intent, "DashScopeChatModel"),
                 patch.object(claim_intent, "Agent") as agent_cls,
                 patch.object(

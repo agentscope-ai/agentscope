@@ -33,6 +33,7 @@ from ..deps import (
     get_knowledge_parsers,
     get_resource_access_service,
 )
+from ._media_types import INLINE_MEDIA_TYPES
 from ._schema import (
     ChunkerInfo,
     DocumentDownloadTokenResponse,
@@ -426,6 +427,35 @@ async def update_knowledge_base(
     )
 
 
+@knowledge_base_router.post(
+    "/{knowledge_base_id}/documents/{document_id}/retry",
+    response_model=KnowledgeDocumentView,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Retry a failed document using its existing source",
+)
+async def retry_knowledge_document(
+    knowledge_base_id: str = Path(description="The knowledge base id."),
+    document_id: str = Path(description="The document id."),
+    user_id: str = Depends(get_current_user_id),
+    service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
+) -> KnowledgeDocumentView:
+    """Request manual retry; non-error documents are returned unchanged.
+
+    Requires EDIT permission on the knowledge base. Returns 404 for hidden or
+    missing resources, 409 for a missing source or any remaining lease
+    (including expired or incomplete leases on failed documents), and 503 when
+    a custom storage backend does not implement atomic retry. A 202 response
+    describes current state, not indexing completion.
+    """
+    return KnowledgeDocumentView.from_record(
+        await service.retry_document(
+            user_id,
+            knowledge_base_id,
+            document_id,
+        ),
+    )
+
+
 @knowledge_base_router.delete(
     "/{knowledge_base_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -723,25 +753,6 @@ async def search_knowledge_base(
     return SearchKnowledgeBaseResponse(results=results, total=len(results))
 
 
-# The media types a browser may render inline. Anything else (notably
-# text/html and image/svg+xml, which can run script) is forced to an
-# attachment so a crafted upload cannot XSS the app origin. Raster
-# image formats are enumerated rather than matched by ``image/``
-# prefix precisely so that SVG never slips through.
-_INLINE_MEDIA_TYPES = frozenset(
-    {
-        "text/plain",
-        "text/markdown",
-        "application/pdf",
-        "image/png",
-        "image/jpeg",
-        "image/gif",
-        "image/webp",
-        "image/bmp",
-    },
-)
-
-
 # Preview tokens outlive a download capability on purpose: a PDF
 # viewer embedded in an <iframe> re-requests the file as the reader
 # pages through it, and a 60-second window would 401 mid-read.
@@ -936,7 +947,7 @@ async def read_knowledge_document(
     media_type = (data.content_type or "").split(";")[
         0
     ].strip().lower() or "application/octet-stream"
-    inline = not download and media_type in _INLINE_MEDIA_TYPES
+    inline = not download and media_type in INLINE_MEDIA_TYPES
     disposition = "inline" if inline else "attachment"
     # Encode "/" too: it is not allowed in RFC 5987 filename* values.
     filename = quote(data.filename or "download", safe="")

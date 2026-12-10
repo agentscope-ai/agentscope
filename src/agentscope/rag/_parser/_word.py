@@ -41,7 +41,11 @@ _MC_ALTERNATE_CONTENT = (
 )
 
 
-def _extract_text_from_paragraph(para: DocxParagraph) -> str:
+def _extract_text_from_paragraph(
+    para: DocxParagraph,
+    *,
+    preserve_whitespace: bool = False,
+) -> str:
     """Extract text from a paragraph, including any text box anchored to it.
 
     The paragraph's own runs come first, then each text box once, as its own
@@ -58,6 +62,9 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
     Args:
         para (`DocxParagraph`):
             The python-docx paragraph to read.
+        preserve_whitespace (`bool`):
+            Keep leading and trailing whitespace in table cell text and
+            its text boxes, including blocks made up only of whitespace.
 
     Returns:
         `str`:
@@ -95,7 +102,8 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
                 texts = list(iter_text(branch))
                 # Separators alone must not hide a readable fallback.
                 if any(
-                    text.tag == text_tag and text.text and text.text.strip()
+                    text.tag == no_break_hyphen_tag
+                    or (text.tag == text_tag and (text.text or "").strip())
                     for text in texts
                 ):
                     break
@@ -139,22 +147,19 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
                 break
         parts.append(value)
 
-    own_text = "".join(own_parts)
-    if not own_text.strip() and not any(
-        "".join(parts).strip()
-        for paragraphs in text_boxes.values()
-        for parts in paragraphs.values()
-    ):
-        # Separator-only extraction must not hide other non-w:t content.
-        own_text = para.text
     blocks = [
-        own_text,
+        "".join(own_parts),
         *(
             "\n".join("".join(parts) for parts in paragraphs.values())
             for paragraphs in text_boxes.values()
         ),
     ]
-    return "\n".join(block.strip() for block in blocks if block.strip())
+    if not preserve_whitespace:
+        blocks = [block.strip() for block in blocks]
+        if not any(blocks):
+            # Separator-only extraction must not hide other non-w:t content.
+            return para.text.strip()
+    return "\n".join(block for block in blocks if block)
 
 
 def _is_blank_paragraph(para: DocxParagraph) -> bool:
@@ -169,6 +174,9 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
     from docx.oxml.ns import qn
 
     root = para._element
+    # A deleted paragraph mark joins this paragraph to the next one.
+    if root.xpath("./w:pPr/w:rPr/w:del"):
+        return False
     for tag in ("w:drawing", "w:pict", "w:object"):
         if root.findall(".//" + qn(tag)):
             return False
@@ -187,7 +195,14 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
         )
     }
     text_tag = qn("w:t")
+    removed_tags = {qn("w:del"), qn("w:moveFrom")}
     for run in root.findall(".//" + qn("w:r")):
+        if any(
+            ancestor.tag in removed_tags for ancestor in run.iterancestors()
+        ):
+            # Runs inside a tracked deletion / move-away are not part of
+            # the rendered paragraph, same as in the text extractor.
+            continue
         for child in run:
             if child.tag == text_tag:
                 if (child.text or "").strip():
@@ -208,8 +223,13 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     continuation cells (``w:vMerge`` without ``val="restart"``) are kept
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
+
+    A cell paragraph that anchors a visible text box keeps its own text
+    first, then each box once on a separate line. Leading and trailing
+    whitespace in each block is preserved.
     """
     from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
     tab_tag = qn("w:tab")
@@ -235,6 +255,19 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             # Include paragraphs of tables nested in this cell and those
             # wrapped in content controls, but not text-box paragraphs.
             for p_elem in tc.xpath(".//w:p[not(ancestor::w:p)]"):
+                if p_elem.xpath(
+                    ".//w:txbxContent[not(ancestor::w:del"
+                    " or ancestor::w:moveFrom)]",
+                ):
+                    # Reading every w:t here would splice the text box
+                    # into the sentence and read its mc:Fallback copy too.
+                    para_text = _extract_text_from_paragraph(
+                        Paragraph(p_elem, table),
+                        preserve_whitespace=True,
+                    )
+                    if para_text:
+                        paragraphs.append(para_text)
+                    continue
                 text_parts: list[str] = []
                 for element in p_elem.iter():
                     if any(
@@ -242,7 +275,14 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                         for ancestor in element.iterancestors()
                     ):
                         continue
-                    if element.tag == text_tag and element.text:
+                    if (
+                        element.tag == text_tag
+                        and element.text
+                        and not any(
+                            ancestor.tag == deleted_tag
+                            for ancestor in element.iterancestors()
+                        )
+                    ):
                         text_parts.append(element.text)
                     elif (
                         element.tag == tab_tag
@@ -259,8 +299,16 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                             for ancestor in element.iterancestors()
                         ):
                             text_parts.append("-")
-                    elif element.tag in break_tags:
-                        text_parts.append("\n")
+                    elif element.tag in break_tags and (
+                        element.tag == qn("w:cr")
+                        or element.get(qn("w:type"), "textWrapping")
+                        == "textWrapping"
+                    ):
+                        if not any(
+                            ancestor.tag == deleted_tag
+                            for ancestor in element.iterancestors()
+                        ):
+                            text_parts.append("\n")
                 para_text = "".join(text_parts)
                 if para_text:
                     paragraphs.append(para_text)
@@ -294,6 +342,7 @@ def _extract_image_blocks(
     ``mc:AlternateContent`` are copies of the same content (Word saves a
     text box both as DrawingML and as a VML fallback), so only the first
     branch that holds a picture is read, the choices before the fallback.
+    Pictures in tracked deletions or move sources are skipped.
     DrawingML pictures come before VML ones.
 
     Args:
@@ -312,6 +361,7 @@ def _extract_image_blocks(
     pict_tag = qn("w:pict")
     blip_tag = qn("a:blip")
     imagedata_tag = _VML_NS + "imagedata"
+    removed_tags = {qn("w:del"), qn("w:moveFrom")}
 
     def iter_pictures(
         element: Any,
@@ -319,6 +369,8 @@ def _extract_image_blocks(
         in_pict: bool = False,
     ) -> Iterator[Any]:
         """Visit the pictures of one readable branch, each once."""
+        if element.tag in removed_tags:
+            return
         if element.tag == blip_tag:
             if in_drawing and element.get(qn("r:embed")):
                 yield element
@@ -503,7 +555,6 @@ class WordParser(ParserBase):
             from docx.oxml import CT_P, CT_Tbl
             from docx.text.paragraph import Paragraph
             from docx.table import Table
-            from docx.oxml.ns import qn
         except ImportError as e:
             raise ImportError(
                 "Please install python-docx to use the Word parser. "
@@ -551,27 +602,21 @@ class WordParser(ParserBase):
                     # only spaces, or a run holding only <w:br/>/<w:cr/>.
                     text_buffer.append("")
 
-                if self.include_image:
-                    has_drawing = bool(
-                        para._element.findall(".//" + qn("w:drawing")),
-                    )
-                    has_pict = bool(
-                        para._element.findall(".//" + qn("w:pict")),
-                    )
-                    if has_drawing or has_pict:
-                        flush_text()
-                        for block in _extract_image_blocks(para, filename):
-                            sections.append(
-                                Section(
-                                    content=block,
-                                    source=filename,
-                                    metadata={
-                                        "media_type": (
-                                            block.source.media_type
-                                        ),
-                                    },
-                                ),
-                            )
+                if self.include_image and element.xpath(
+                    "(.//w:drawing | .//w:pict)"
+                    "[not(ancestor::w:del or ancestor::w:moveFrom)]",
+                ):
+                    flush_text()
+                    for block in _extract_image_blocks(para, filename):
+                        sections.append(
+                            Section(
+                                content=block,
+                                source=filename,
+                                metadata={
+                                    "media_type": block.source.media_type,
+                                },
+                            ),
+                        )
 
             elif isinstance(element, CT_Tbl):
                 table_data = _extract_table_data(Table(element, doc))
@@ -599,11 +644,12 @@ class WordParser(ParserBase):
                 # this pass they are silently dropped.
                 if self.include_image:
                     image_blocks: list[DataBlock] = []
-                    for p_elem in element.findall(".//" + qn("w:p")):
-                        # The outer paragraph scan already covers images in
-                        # nested text-box paragraphs.
-                        if p_elem.xpath("ancestor::w:p"):
-                            continue
+                    # Skip removed paragraphs and nested text boxes,
+                    # which are already covered by their outer paragraph.
+                    for p_elem in element.xpath(
+                        ".//w:p[not(ancestor::w:p or ancestor::w:del"
+                        " or ancestor::w:moveFrom)]",
+                    ):
                         image_blocks.extend(
                             _extract_image_blocks(
                                 Paragraph(p_elem, doc),

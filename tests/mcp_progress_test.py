@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 """Tests for local MCP progress and sandbox final-result compatibility."""
 import asyncio
+import gc
 import json
 import unittest
 import warnings
@@ -998,6 +999,16 @@ class MCPProgressTest(unittest.IsolatedAsyncioTestCase):
                     transport.__aexit__.assert_awaited_once()
                 if connection == "transport":
                     session.__aexit__.assert_awaited_once()
+
+    async def test_closing_local_stream_after_mcp_failure(self) -> None:
+        """Closing after a progress update retrieves the failed call."""
+        stream = await _make_tool(_FailingProgressClient())(value=3)
+        await anext(stream)
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "call_exception_handler") as handler:
+            await stream.aclose()
+            gc.collect()
+            handler.assert_not_called()
 
     async def test_closing_local_stream_cancels_mcp_call(self) -> None:
         """Closing a progress stream cancels its in-flight MCP request."""
