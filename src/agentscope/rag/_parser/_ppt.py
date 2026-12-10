@@ -167,6 +167,9 @@ class PPTParser(ParserBase):
     first text section, the suffix is appended to its last text
     section). Slides without text do not emit wrapper-only sections.
     Use ``None`` on either to disable wrapping.
+
+    Set ``include_speaker_notes=True`` to emit each slide's speaker
+    notes in a separate text section after its visible content.
     """
 
     supported_media_types: list[str] = [
@@ -187,6 +190,8 @@ class PPTParser(ParserBase):
         table_format: Literal["markdown", "json"] = "markdown",
         slide_prefix: str | None = "<slide index={index}>",
         slide_suffix: str | None = "</slide>",
+        *,
+        include_speaker_notes: bool = False,
     ) -> None:
         """Initialize the PowerPoint parser.
 
@@ -211,8 +216,11 @@ class PPTParser(ParserBase):
                 Supports the ``{index}`` placeholder (starting at 1).  Use
                 ``None`` to disable.
             slide_suffix (`str | None`, defaults to ``"</slide>"``):
-                Appended to the last text section of each slide.  Use
-                ``None`` to disable.
+                Appended to the last visible text section of each
+                slide. Use ``None`` to disable.
+            include_speaker_notes (`bool`, defaults to ``False``):
+                Emit nonblank speaker notes as separate text sections
+                after the corresponding slide content.
 
         Raises:
             `ValueError`: If ``table_format`` is not one of
@@ -228,6 +236,7 @@ class PPTParser(ParserBase):
         self.table_format = table_format
         self.slide_prefix = slide_prefix
         self.slide_suffix = slide_suffix
+        self.include_speaker_notes = include_speaker_notes
 
     async def parse(
         self,
@@ -248,7 +257,8 @@ class PPTParser(ParserBase):
             `list[Section]`:
                 Sections in deck order.  Text sections carry
                 ``{"slide": <starting at 1>}``; image sections add
-                ``{"media_type": "image/..."}``.
+                ``{"media_type": "image/..."}``. Speaker notes sections
+                add ``{"speaker_notes": True}``.
 
         Raises:
             `FileNotFoundError`: If ``file`` is a ``str`` pointing to
@@ -421,4 +431,19 @@ class PPTParser(ParserBase):
                 text_blocks[0].text = f"{prefix}\n{text_blocks[0].text}"
             if self.slide_suffix is not None:
                 text_blocks[-1].text += f"\n{self.slide_suffix}"
+        if self.include_speaker_notes and slide.has_notes_slide:
+            notes_frame = slide.notes_slide.notes_text_frame
+            notes = (
+                _normalise_breaks(notes_frame.text).strip()
+                if notes_frame is not None
+                else ""
+            )
+            if notes:
+                slide_sections.append(
+                    Section(
+                        content=TextBlock(text=notes),
+                        source=filename,
+                        metadata={"slide": slide_no, "speaker_notes": True},
+                    ),
+                )
         return slide_sections
