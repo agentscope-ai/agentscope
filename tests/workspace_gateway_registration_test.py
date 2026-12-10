@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -31,24 +32,39 @@ class GatewayRegistrationTest(IsolatedAsyncioTestCase):
         self.cleanup = asyncio.Event()
         self.release = asyncio.Event()
         self.posts: list[int] = []
+        self.registration_ids: list[str | None] = []
+        self.drop_request = False
+        self.drop_response = False
         files: dict[str, bytes] = {}
-        gateway = await self.enterAsyncContext(
+        self.gateway = await self.enterAsyncContext(
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(
                     app=_build_app(self.state),
                 ),
+                base_url="http://gateway",
             ),
         )
 
         async def relay(argv: list[str], **_: object) -> SimpleNamespace:
             method, url, path = argv[3:6]
-            response = await gateway.request(
+            if method == "POST":
+                params = parse_qs(urlsplit(url).query)
+                self.registration_ids.append(
+                    params.get("registration_id", [None])[0],
+                )
+                if self.drop_request:
+                    self.drop_request = False
+                    raise TimeoutError("Request did not reach gateway")
+            response = await self.gateway.request(
                 method,
                 url,
                 content=files.get(path),
             )
             if method == "POST":
                 self.posts.append(response.status_code)
+                if self.drop_response:
+                    self.drop_response = False
+                    raise TimeoutError("Gateway response was lost")
             envelope = {
                 "status": response.status_code,
                 "body": base64.b64encode(response.content).decode(),
@@ -135,6 +151,40 @@ class GatewayRegistrationTest(IsolatedAsyncioTestCase):
         self.assertIs(self.state.clients[("a", "s")]["files"], original)
         self.assertIs(listed[0], proxy)
 
+    async def test_lost_registration_response(self) -> None:
+        """Retry an acknowledged gateway POST without a second handshake."""
+        self.release.set()
+        self.drop_response = True
+        self.spec.is_stateful = True
+        with patch.object(MCPClient, "connect", AsyncMock()) as connect:
+            first = await self.toggle()
+            original = self.state.clients[("a", "s")]["files"]
+            retry = await self.toggle()
+            connect.assert_awaited_once_with()
+        self.assertEqual(
+            (first.status_code, retry.status_code, self.posts),
+            (503, 204, [200, 200]),
+        )
+        self.assertIs(self.state.clients[("a", "s")]["files"], original)
+        self.assertIsNotNone(self.registration_ids[0])
+        self.assertEqual(self.registration_ids, [self.registration_ids[0]] * 2)
+        (proxy,) = await self.ws.list_mcps(**self.scope)
+        self.assertEqual(
+            (proxy.name, proxy.disable_tools),
+            ("files", ["read"]),
+        )
+
+    async def test_lost_registration_request(self) -> None:
+        """The same retry also works when the first POST never arrived."""
+        self.release.set()
+        self.drop_request = True
+        first = await self.toggle()
+        self.assertEqual((first.status_code, self.state.clients), (503, {}))
+        retry = await self.toggle()
+        self.assertEqual((retry.status_code, self.posts), (204, [200]))
+        self.assertIsNotNone(self.registration_ids[0])
+        self.assertEqual(self.registration_ids, [self.registration_ids[0]] * 2)
+
     async def test_remove_then_replace_pending_registration(self) -> None:
         """Finish the old POST and DELETE before admitting its replacement."""
         await self.timeout_after_post()
@@ -156,6 +206,101 @@ class GatewayRegistrationTest(IsolatedAsyncioTestCase):
             (self.state.clients[("a", "s")]["files"].mcp_config, self.posts),
             (replacement.mcp_config, [200, 200]),
         )
+        self.assertNotEqual(self.registration_ids[0], self.registration_ids[1])
+
+    async def test_remove_unconfirmed_registration(self) -> None:
+        """Removal can retire its lost POST before a new registration."""
+        self.release.set()
+        self.drop_response = True
+        self.assertEqual((await self.toggle()).status_code, 503)
+        await self.ws.remove_mcp("files", **self.scope)
+        self.assertEqual(
+            (self.state.clients, self.state.registrations),
+            ({}, {}),
+        )
+        await self.ws.add_mcp(self.spec, **self.scope)
+        self.assertEqual(self.posts, [200, 200])
+        self.assertNotEqual(self.registration_ids[0], self.registration_ids[1])
+
+    async def test_remove_does_not_claim_another_registration(self) -> None:
+        """A lost request gives the host no rights to another registration."""
+        self.release.set()
+        self.state.clients[("a", "s")] = {"files": self.spec}
+        self.drop_request = True
+        self.assertEqual((await self.toggle()).status_code, 503)
+        await self.ws.remove_mcp("files", **self.scope)
+        self.assertIs(self.state.clients[("a", "s")]["files"], self.spec)
+        self.assertEqual(self.posts, [])
+
+    async def test_explicit_add_retries_and_replaces_config(self) -> None:
+        """An unpublished add reuses its ID only for the original config."""
+        self.ws.default_mcps = []
+        self.release.set()
+        other = self.spec.model_copy(
+            update={"mcp_config": HttpMCPConfig(url="https://other.invalid")},
+        )
+        for replacement in (self.spec, other):
+            change_config = replacement is other
+            with self.subTest(change_config=change_config):
+                self.drop_response = True
+                with self.assertRaises(TimeoutError):
+                    await self.ws.add_mcp(self.spec, **self.scope)
+                await self.ws.add_mcp(replacement, **self.scope)
+                client = self.state.clients[("a", "s")]["files"]
+                self.assertEqual(
+                    (
+                        client.mcp_config,
+                        self.registration_ids[-2] != self.registration_ids[-1],
+                    ),
+                    (replacement.mcp_config, change_config),
+                )
+                await self.ws.remove_mcp("files", **self.scope)
+
+    async def test_same_id_with_different_payload_conflicts(self) -> None:
+        """The idempotency key also binds the initial runtime headers."""
+        self.release.set()
+        self.drop_response = True
+        await self.toggle()
+        original = self.state.clients[("a", "s")]["files"]
+        response = await self.gateway.post(
+            "/mcps",
+            params={**self.scope, "registration_id": self.registration_ids[0]},
+            json={
+                **self.spec.model_dump(mode="json"),
+                "runtime_headers": {"X-Tenant": "other"},
+            },
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertIs(self.state.clients[("a", "s")]["files"], original)
+
+    async def test_gateway_ignoring_registration_id_keeps_conflicts(
+        self,
+    ) -> None:
+        """Older gateways accept an ordinary POST and reject its replay."""
+        self.release.set()
+        self.drop_response = True
+        backend = self.ws._gateway.backend
+        relay = backend.exec_shell
+
+        async def legacy_relay(
+            argv: list[str],
+            **kwargs: object,
+        ) -> SimpleNamespace:
+            argv = argv.copy()
+            argv[4] = str(
+                httpx.URL(argv[4]).copy_remove_param("registration_id"),
+            )
+            return await relay(argv, **kwargs)
+
+        with patch.object(backend, "exec_shell", legacy_relay):
+            first = await self.toggle()
+            original = self.state.clients[("a", "s")]["files"]
+            retry = await self.toggle()
+        self.assertEqual(
+            (first.status_code, retry.status_code, self.posts),
+            (503, 503, [200, 409]),
+        )
+        self.assertIs(self.state.clients[("a", "s")]["files"], original)
 
     async def test_conflict_is_not_adopted_and_can_be_retried(self) -> None:
         """A failed POST leaves the remote owner intact and frees the slot."""
