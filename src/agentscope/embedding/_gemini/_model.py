@@ -14,7 +14,6 @@ Text payloads may be passed either as bare ``str`` or as
 """
 from __future__ import annotations
 
-import asyncio
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -133,8 +132,10 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`GeminiEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional text embedding options,
-                such as ``task_type``. Per-call options take precedence.
+                Provider-specific non-dimensional embedding options, such
+                as ``task_type`` for text models or ``document_ocr`` for
+                supported multimodal endpoints. Per-call options take
+                precedence.
             embedding_cache (`EmbeddingCacheBase | None`, defaults to \
             ``None``):
                 Optional embedding cache.
@@ -216,11 +217,7 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 self.model,
             )
 
-        results: list[EmbeddingResponse] = await asyncio.gather(
-            *(self._call_with_retry(batch, **kwargs) for batch in batches),
-        )
-
-        return self._merge_responses(results)
+        return await self._call_batches(batches, **kwargs)
 
     def _split_multimodal_batches(
         self,
@@ -435,6 +432,7 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
 
         config_kwargs = {
             "output_dimensionality": self.dimensions,
+            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
         config = types.EmbedContentConfig(**config_kwargs)

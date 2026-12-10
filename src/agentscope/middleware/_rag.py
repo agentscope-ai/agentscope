@@ -32,6 +32,7 @@ service, to the knowledge-base manager) that constructs the
 import asyncio
 import json
 from copy import deepcopy
+from string import Formatter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -74,8 +75,7 @@ _DEFAULT_HINT_TEMPLATE = (
     "knowledge base(s) and may be helpful for the current "
     "request:\n<content>{context}</content></system-reminder>"
 )
-# Wrapper around the formatted search results.  Must contain a single
-# ``{context}`` placeholder — :func:`_wrap_hint` splits on it.
+# Wrapper around the formatted search results with one context field.
 
 _MAX_CANDIDATE_K = 50
 # Upper bound on the candidates handed to the reranker, both as the
@@ -431,11 +431,19 @@ async def _search_across(
         except Exception as error:
             return error
 
-    # One knowledge base must not erase the others' context.  Only
-    # ordinary exceptions are collected: ``CancelledError`` is a
-    # ``BaseException`` and stays uncaught so ``gather`` re-raises it at
-    # once instead of waiting for a slow sibling to finish.
-    per_kb = await asyncio.gather(*(_search_one(kb) for kb in knowledge_bases))
+    searches = [asyncio.create_task(_search_one(kb)) for kb in knowledge_bases]
+    group = asyncio.gather(*searches)
+    try:
+        per_kb = await asyncio.shield(group)
+    except asyncio.CancelledError as cancellation:
+        if group.done():
+            # A cancelled child leaves its siblings running.
+            for search in searches:
+                search.cancel()
+        else:
+            group.cancel(*cancellation.args)
+            await group
+        raise
 
     failures: list[tuple["KnowledgeBase", Exception]] = []
     successful: list[list["VectorSearchResult"]] = []
@@ -572,8 +580,9 @@ def _format_results(
 ) -> list[TextBlock | DataBlock]:
     """Render search results as a numbered, cited list of blocks.
 
-    Every result becomes ``[N] (source: ...)`` followed by its chunk
-    content (text inlined, multimodal blocks kept as standalone
+    Every result becomes a numbered source citation, including the page or
+    slide number when available, followed by its chunk content (text inlined,
+    multimodal blocks kept as standalone
     :class:`DataBlock` entries).  Adjacent text fragments are merged
     into a single :class:`TextBlock` so downstream consumers see one
     contiguous text block instead of many small ones.
@@ -590,7 +599,13 @@ def _format_results(
     entries: list[TextBlock | DataBlock] = []
     last = len(results)
     for index, result in enumerate(results, start=1):
-        prefix = f"[{index}] (source: {result.chunk.source})\n"
+        source = result.chunk.source
+        for location in ("page", "slide"):
+            number = result.chunk.metadata.get(location)
+            if type(number) is int and number > 0:
+                source = f"{source}, {location}: {number}"
+                break
+        prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):
             block.text = prefix + block.text
@@ -617,6 +632,49 @@ def _format_results(
     return merged
 
 
+def _split_hint_template(template: str) -> tuple[str, str]:
+    """Parse a hint template and return the text around its context field.
+
+    Args:
+        template (`str`):
+            Hint format string.
+
+    Returns:
+        `tuple[str, str]`:
+            The literal prefix and suffix with escaped braces resolved.
+
+    Raises:
+        ValueError: If the format string or its fields are invalid.
+    """
+    prefix: list[str] = []
+    suffix: list[str] = []
+    literals = prefix
+    count = 0
+    for literal, field_name, format_spec, conversion in Formatter().parse(
+        template,
+    ):
+        literals.append(literal)
+        if field_name is None:
+            continue
+        if field_name != "context":
+            raise ValueError(
+                f"hint_template has an unknown placeholder: {field_name!r}.",
+            )
+        if format_spec or conversion is not None:
+            raise ValueError(
+                "hint_template must use '{context}' without a format "
+                "specification or conversion.",
+            )
+        count += 1
+        literals = suffix
+    if count != 1:
+        raise ValueError(
+            "hint_template must contain exactly one '{context}' "
+            f"placeholder; found {count}.",
+        )
+    return "".join(prefix), "".join(suffix)
+
+
 def _wrap_hint(
     template: str,
     blocks: list[TextBlock | DataBlock],
@@ -624,11 +682,9 @@ def _wrap_hint(
     """Substitute ``{context}`` in ``template`` with the rendered blocks.
 
     When every block is a :class:`TextBlock` the result is a single
-    ``str`` (cheap, no block overhead).  When the blocks include
-    multimodal :class:`DataBlock` content the template is split on
-    ``{context}`` and the surrounding text is prepended / appended as
-    :class:`TextBlock` items, producing a ``list[TextBlock |
-    DataBlock]`` that preserves the binary payloads end-to-end.
+    ``str``. When the blocks include multimodal :class:`DataBlock`
+    content, the prefix and suffix are added as text around the blocks
+    to preserve the binary payloads.
 
     Args:
         template (`str`):
@@ -641,22 +697,22 @@ def _wrap_hint(
             A plain string for text-only payloads, or a list of blocks
             when binary payloads are involved.
     """
+    prefix, suffix = _split_hint_template(template)
     if all(isinstance(b, TextBlock) for b in blocks):
         joined = "\n".join(b.text for b in blocks)  # type: ignore[union-attr]
-        return template.format(context=joined)
+        return prefix + joined + suffix
 
-    prefix, _, end = template.partition("{context}")
     wrapped: list[TextBlock | DataBlock] = list(blocks)
     if prefix:
         if isinstance(wrapped[0], TextBlock):
             wrapped[0] = TextBlock(text=prefix + wrapped[0].text)
         else:
             wrapped.insert(0, TextBlock(text=prefix))
-    if end:
+    if suffix:
         if isinstance(wrapped[-1], TextBlock):
-            wrapped[-1] = TextBlock(text=wrapped[-1].text + end)
+            wrapped[-1] = TextBlock(text=wrapped[-1].text + suffix)
         else:
-            wrapped.append(TextBlock(text=end))
+            wrapped.append(TextBlock(text=suffix))
     return wrapped
 
 
@@ -822,22 +878,8 @@ class RAGMiddleware(MiddlewareBase):
         @field_validator("hint_template")
         @classmethod
         def _validate_hint_template(cls, value: str) -> str:
-            """Reject templates with anything other than exactly one
-            ``{context}`` placeholder — :func:`_wrap_hint` substitutes on
-            the first occurrence, so zero placeholders silently drop the
-            matched content and multiple placeholders duplicate it."""
-            count = value.count("{context}")
-            if count != 1:
-                raise ValueError(
-                    "hint_template must contain exactly one '{context}' "
-                    f"placeholder; found {count}.",
-                )
-            try:
-                value.format(context="")
-            except (IndexError, KeyError) as e:
-                raise ValueError(
-                    f"hint_template has an unknown placeholder: {e}.",
-                ) from e
+            """Require exactly one context field in the hint template."""
+            _split_hint_template(value)
             return value
 
     def __init__(
@@ -945,13 +987,12 @@ class RAGMiddleware(MiddlewareBase):
             # embedding API only does one vector per block for now.
             blocks: list[TextBlock | DataBlock] = []
             for msg in deepcopy(msgs):
-                # Blank text is not a query.  Dropping it — instead of
-                # labelling it — keeps an image-only message a pure
-                # multimodal query rather than a "{name}:" text search.
+                # Handoffs can include blocks that embedding models reject.
                 content = [
                     b
                     for b in msg.content
-                    if not isinstance(b, TextBlock) or b.text.strip()
+                    if (isinstance(b, TextBlock) and b.text.strip())
+                    or isinstance(b, DataBlock)
                 ]
                 first_text = next(
                     (b for b in content if isinstance(b, TextBlock)),
