@@ -478,24 +478,32 @@ class GatewayMCPClient(MCPClient):
 
     async def list_raw_tools(self) -> list[mcp.types.Tool]:
         """List enabled tools using the route available on older gateways."""
-        filtered = self._filters_match_registration()
+        filtered = self._gateway_covers_enabled_tools()
         tools = await self._fetch_gateway_tools(
             require_catalog=False,
             include_disabled=not filtered,
         )
         # A tool can be enabled while the filtered response is in flight.
-        if filtered and not self._filters_match_registration():
+        if filtered and not self._gateway_covers_enabled_tools():
             tools = await self._fetch_gateway_tools(
                 require_catalog=False,
                 include_disabled=True,
             )
         return [tool for tool in tools if self.is_tool_enabled(tool.name)]
 
-    def _filters_match_registration(self) -> bool:
-        """Whether the gateway can apply the current proxy filters."""
-        return self._registered_filters == (
-            self.enable_tools,
-            self.disable_tools,
+    def _gateway_covers_enabled_tools(self) -> bool:
+        """Whether every tool enabled here passes the registered filters."""
+        if self._registered_filters is None:
+            return False
+        allowed, denied = self._registered_filters
+        if self.enable_tools is None:
+            # An open-ended list may include tools added after registration.
+            return allowed is None and set(denied or ()).issubset(
+                self.disable_tools or (),
+            )
+        enabled = set(self.enable_tools).difference(self.disable_tools or ())
+        return enabled.isdisjoint(denied or ()) and (
+            allowed is None or enabled.issubset(allowed)
         )
 
     async def list_all_raw_tools(self) -> list[mcp.types.Tool]:

@@ -132,25 +132,68 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         proxy = GatewayMCPClient(
             name="files",
             is_stateful=False,
-            enable_tools=["tool_0"],
+            enable_tools=["tool_0", "tool_1"],
             mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
         )
         proxy.attach(Mock(exec_request=relay))
         await proxy.connect()
         self.assertEqual(
             [tool.name for tool in await proxy.list_tools()],
-            ["mcp__files__tool_0"],
+            ["mcp__files__tool_0", "mcp__files__tool_1"],
         )
+        proxy.set_tool_enabled("tool_1", False)
+        for _ in range(3):
+            self.assertEqual(await proxy.list_raw_tools(), tools[:1])
+        self.assertEqual(sizes, [2, 2, 2, 2])
         proxy.set_tool_enabled("tool_1", True)
+        self.assertEqual(await proxy.list_raw_tools(), tools[:2])
+        proxy.set_tool_enabled("tool_2", True)
         exposed = await proxy.list_tools()
         self.assertEqual(
             [tool.name for tool in exposed],
-            ["mcp__files__tool_0", "mcp__files__tool_1"],
+            [
+                "mcp__files__tool_0",
+                "mcp__files__tool_1",
+                "mcp__files__tool_2",
+            ],
         )
-        self.assertEqual((await exposed[1]()).content[0].text, "ok")
-        proxy.set_tool_enabled("tool_1", False)
-        self.assertEqual(await proxy.list_raw_tools(), tools[:1])
-        self.assertEqual(sizes, [1, 100, 1])
+        self.assertEqual((await exposed[2]()).content[0].text, "ok")
+        proxy.set_tool_enabled("tool_2", False)
+        self.assertEqual(await proxy.list_raw_tools(), tools[:2])
+        self.assertEqual(sizes, [2, 2, 2, 2, 2, 100, 2])
+
+    async def test_tool_enabled_during_filtered_response(self) -> None:
+        """Retry if the host enables a tool missing from an in-flight list."""
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            disable_tools=["write"],
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        queries = []
+
+        async def relay(
+            _method: str,
+            _path: str,
+            *,
+            params: dict[str, str],
+        ) -> tuple[int, bytes]:
+            queries.append(params.get("include_disabled"))
+            if "include_disabled" in params:
+                return 200, (
+                    b'[{"name":"read","inputSchema":{}},'
+                    b'{"name":"write","inputSchema":{}}]'
+                )
+            proxy.set_tool_enabled("write", True)
+            return 200, b'[{"name":"read","inputSchema":{}}]'
+
+        proxy.attach(Mock(exec_request=relay), connected=True)
+        proxy.set_tool_enabled("read", False)
+        result = await proxy.list_raw_tools()
+        self.assertEqual(
+            (queries, [tool.name for tool in result]),
+            ([None, "true"], ["write"]),
+        )
 
     async def test_gateway_listing_propagates_internal_errors(self) -> None:
         """An upstream 500 is reported once for either list operation."""
