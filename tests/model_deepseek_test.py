@@ -64,6 +64,7 @@ def _mock_completion(
 
     choice = MagicMock()
     choice.message = msg
+    choice.finish_reason = "tool_calls" if tool_calls else "stop"
 
     resp = MagicMock()
     resp.id = response_id
@@ -457,6 +458,27 @@ class TestDeepSeekNonStream(IsolatedAsyncioTestCase):
                 ],
             ),
         )
+
+    async def test_interrupted_generation_raises(self) -> None:
+        """An interrupted generation is not reported as completed."""
+        for reason in ("insufficient_system_resource", "aborted"):
+            with self.subTest(reason=reason):
+                completion = _mock_completion(
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "delete_files",
+                            "arguments": '{"path": "/tmp/a", "recursive": tr',
+                        },
+                    ],
+                )
+                completion.choices[0].finish_reason = reason
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=completion,
+                )
+
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    await self.model([])
 
 
 # ---------------------------------------------------------------------------
