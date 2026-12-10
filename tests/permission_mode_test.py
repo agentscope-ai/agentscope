@@ -1017,6 +1017,12 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(outside.behavior, PermissionBehavior.DENY)
 
+        redirect = await engine.check_permission(
+            Bash(cwd="/tmp/project"),
+            {"command": "touch notes > $REPORT"},
+        )
+        self.assertEqual(redirect.behavior, PermissionBehavior.DENY)
+
     async def test_dont_ask_ask_rule_returns_deny(self) -> None:
         """An ASK rule hit is converted to DENY (issue #3): the user is
         not available to answer the prompt, so the operation cannot

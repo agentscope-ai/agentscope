@@ -559,9 +559,7 @@ class BashCommandParser:
                 "mkdir",
                 "rmdir",
             ]:
-                # sed consumes its script as one argument that is not a
-                # file. Classify that position once; skipping every quoted
-                # operand would hide quoted input files from containment.
+                # Inline sed expressions are not filesystem operands.
                 file_args = (
                     self._sed_file_operands(operands)
                     if cmd_name == "sed"
@@ -584,68 +582,43 @@ class BashCommandParser:
 
     @staticmethod
     def _sed_file_operands(args: List[Optional[str]]) -> List[str]:
-        """Return sed's input files from its decoded arguments.
-
-        Design intent: sed reads its script from the first non-option
-        operand unless -e/-f supplied one. Only that position is a script;
-        every later non-option operand is an input file, regardless of
-        quoting. The previous 'skip all non-word operands' rule hid quoted
-        file names from the containment and dangerous-path checks.
-
-        Assumption: an option value is either attached to its flag
-        (``-e's/a/b/'``, ``--expression=...``) or is the next token
-        (``-e 's/a/b/'``). Both forms are consumed here so they cannot be
-        mistaken for the script operand or a file.
-
-        Args:
-            args (`List[str]`):
-                Decoded sed arguments, in source order
-
-        Returns:
-            `List[str]`:
-                Input-file operands only
-        """
-        files: List[str] = []
-        script_seen = False
-        index = 0
-        while index < len(args):
-            arg = args[index]
-            if arg is None:
-                # Keep the unknown operand's position. Later literal files
-                # must remain visible to the permission checks.
-                script_seen = True
-                index += 1
-                continue
-            name, separator, _inline = (
-                arg.partition("=") if arg.startswith("--") else (arg, "", "")
-            )
-
-            if name in ("-e", "--expression", "-f", "--file"):
-                # A separator means the value is inline; a longer token
-                # means the value is attached to a short flag. Otherwise
-                # the following token is the script and must be consumed.
-                script_seen = True
-                if not separator and len(arg) == len(name):
-                    if index + 1 < len(args):
-                        index += 1
-            elif name.startswith("-"):
-                # Only short-flag clusters carry -e/-f script options.
-                # Long options such as --regexp-extended merely contain
-                # those letters as text; treating them as script options
-                # would mis-record the real script as an input file.
-                if not name.startswith("--"):
-                    flags = name[1:]
-                    if "e" in flags or "f" in flags:
-                        script_seen = True
-                    # -ne '5p' / -ie 's/a/b/' keep the value in next token.
-                    if flags.endswith(("e", "f")) and index + 1 < len(args):
-                        index += 1
-            elif not script_seen:
-                script_seen = True
+        """Collect script files and input files in command-line order."""
+        files: List[Optional[str]] = []
+        explicit_script = False
+        options = True
+        remaining = iter(args)
+        for arg in remaining:
+            if options and arg == "--":
+                options = False
+            elif options and arg is not None and arg.startswith("--"):
+                name, separator, value = arg.partition("=")
+                if name in ("--file", "--expression"):
+                    explicit_script = True
+                    operand: Optional[str] = value
+                    if not separator:
+                        operand = next(remaining, None)
+                    if name == "--file":
+                        files.append(operand)
+            elif options and arg is not None and arg.startswith("-"):
+                for index, flag in enumerate(arg[1:], start=1):
+                    if flag in "iIl":
+                        # Any attached suffix or length belongs to this flag.
+                        break
+                    if flag in "ef":
+                        explicit_script = True
+                        operand = arg[index + 1 :]
+                        if not operand:
+                            operand = next(remaining, None)
+                        if flag == "f":
+                            files.append(operand)
+                        break
             else:
                 files.append(arg)
-            index += 1
-        return files
+
+        # Without -e/-f the first positional argument is the expression.
+        # Keep unknown values in position until this decision is made.
+        operands = files if explicit_script else files[1:]
+        return [path for path in operands if path is not None]
 
     def _extract_paths_fallback(
         self,

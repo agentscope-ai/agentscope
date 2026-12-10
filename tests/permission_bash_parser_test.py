@@ -949,7 +949,6 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             "sed -i --expression='s/a/b/' ./decoy '/tmp/outside'",
             "sed -e 's/a/b/' -e 's/c/d/' './decoy' '/tmp/outside'",
             "sed -ne'5p' './decoy' '/tmp/outside'",
-            "sed -f script.sed './decoy' '/tmp/outside'",
             # Long options containing 'e'/'f' as text must not be treated
             # as script-supplying flags; the script stays at one position.
             "sed --regexp-extended 's/a/b/' './decoy' '/tmp/outside'",
@@ -1068,6 +1067,41 @@ class BashPathOperandTest(unittest.TestCase):
                     self.parser.has_indeterminate_file_paths(cmd),
                     unknown,
                 )
+
+    def test_sed_script_file_options(self) -> None:
+        """Collect script files and inputs in their original order."""
+        for option in (
+            "-f 'rules file.sed'",
+            "-f'rules file.sed'",
+            "-nf 'rules file.sed'",
+            "-nf'rules file.sed'",
+            "--file 'rules file.sed'",
+            "--file='rules file.sed'",
+        ):
+            with self.subTest(option=option):
+                cmd = f"sed -e '1p' {option} -f brief input.txt"
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [
+                        ("sed", "rules file.sed"),
+                        ("sed", "brief"),
+                        ("sed", "input.txt"),
+                    ],
+                )
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+        cmd = "sed -e/brief/p notes --file=rules.sed -- -f"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "notes"), ("sed", "rules.sed"), ("sed", "-f")],
+        )
+
+        cmd = 'sed -f "$RULES" input.txt'
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "input.txt")],
+        )
+        self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
 
 
 @unittest.skipIf(
