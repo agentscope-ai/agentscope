@@ -172,7 +172,10 @@ def _transfer_operands(
             pending = None
             continue
         if options and after_operand and arg.startswith("-") and arg != "-":
-            mixed_order = True
+            # GNU cp/mv only change their output for these flags. The
+            # literal POSIX operand is already in paths for the same check.
+            if command not in ("cp", "mv") or arg not in ("-v", "--verbose"):
+                mixed_order = True
         if options and arg == "--":
             options = False
             continue
@@ -218,8 +221,8 @@ def _transfer_operands(
             paths[index] = (*paths.get(index, ()), target)
 
     understood = understood and pending is None
-    # Mixed ordering prevents a workspace grant, but a positional glob
-    # can still match explicit rules when option arities are known.
+    # Other late options require rule evaluation. Positional globs can
+    # still match explicit rules when option arities are known.
     return (
         paths,
         understood and not mixed_order,

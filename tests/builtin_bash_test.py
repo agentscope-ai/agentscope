@@ -149,6 +149,55 @@ class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
 class BashPathSafetyTest(IsolatedAsyncioTestCase):
     """Check path safety at tool and permission-engine entry points."""
 
+    async def test_verbose_copy_and_move_option_order(self) -> None:
+        """Both verbose spellings allow workspace transfers in either order."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.DONT_ASK)
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            bash = Bash(cwd=workspace)
+            for name in ("cp", "mv"):
+                for flag in ("-v", "--verbose"):
+                    for args in (f"{flag} note copy", f"note {flag} copy"):
+                        with self.subTest(name=name, args=args):
+                            decision = await engine.check_permission(
+                                bash,
+                                {"command": f"{name} {args}"},
+                            )
+                            self.assertEqual(
+                                decision.behavior, PermissionBehavior.ALLOW
+                            )
+
+    async def test_trailing_verbose_checks_literal_path(self) -> None:
+        """A late verbose flag can name a symlink under POSIX ordering."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.DONT_ASK)
+        )
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            os.mkdir(workspace)
+            bash = Bash(cwd=workspace)
+            for flag in ("-v", "--verbose"):
+                try:
+                    os.symlink(
+                        root,
+                        os.path.join(workspace, flag),
+                        target_is_directory=True,
+                    )
+                except OSError as exc:
+                    self.skipTest(f"symlink unavailable: {exc}")
+                for name in ("cp", "mv"):
+                    with self.subTest(name=name, flag=flag):
+                        for args, expected in (
+                            (f"{flag} note copy", PermissionBehavior.ALLOW),
+                            (f"note {flag} copy", PermissionBehavior.DENY),
+                        ):
+                            decision = await engine.check_permission(
+                                bash,
+                                {"command": f"{name} {args}"},
+                            )
+                            self.assertEqual(decision.behavior, expected)
+
     async def test_non_path_variables_keep_normal_rule_matching(self) -> None:
         """Variables outside file operands must not force a safety ASK."""
         cases = (
@@ -693,7 +742,7 @@ class BashToolTest(IsolatedAsyncioTestCase):
             ("cp --s note copy", PermissionBehavior.PASSTHROUGH),
             ("mv -Htarchive note", PermissionBehavior.PASSTHROUGH),
             ("cp -Hvdtarchive note", PermissionBehavior.ALLOW),
-            ("cp note -v copy", PermissionBehavior.PASSTHROUGH),
+            ("cp note -v -f copy", PermissionBehavior.PASSTHROUGH),
             ("cp -- -Qvtarchive note", PermissionBehavior.ALLOW),
         ):
             with self.subTest(command=command):
