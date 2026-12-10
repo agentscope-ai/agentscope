@@ -158,7 +158,7 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 				);
 			} catch (e) {
 				if (previous !== undefined) updateTool(previous);
-				if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
+				if (e instanceof ApiError && [404, 409, 503].includes(e.status)) {
 					await refetch();
 				}
 				throw e;
