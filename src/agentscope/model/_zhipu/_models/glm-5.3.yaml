@@ -1,0 +1,23 @@
+name: glm-5.3
+label: GLM-5.3
+status: active
+
+input_types:
+  - text/plain
+  - application/x-thinking
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+# 1M context window and 128K max output tokens, per
+# https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3
+context_size: 1000000
+output_size: 131072
+
+parameter_overrides:
+  max_tokens:
+    maximum: 131072
+  # GLM-5.3 always thinks; hiding the toggle keeps the card honest.
+  thinking_enable:
+    hidden: true
