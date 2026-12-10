@@ -1,0 +1,28 @@
+# Source: https://developers.openai.com/api/docs/models/gpt-6.2-sol
+name: gpt-6.2-sol
+label: GPT-6.2 Sol (Responses API)
+status: active
+release_date: 2026-11-17
+
+input_types:
+  - text/plain
+  - image/jpeg
+  - image/png
+  - image/gif
+  - image/webp
+  - application/pdf
+
+output_types:
+  - text/plain
+
+context_size: 1050000
+output_size: 128000
+
+parameter_overrides:
+  temperature:
+    hidden: true
+  reasoning_effort:
+    anyOf:
+      - enum: [low, medium, high, xhigh, max]
+        type: string
+      - type: "null"
