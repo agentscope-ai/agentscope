@@ -969,6 +969,79 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     sys.platform == "win32",
     "Bash tool is not supported on Windows",
 )
+class BashPathOperandTest(unittest.TestCase):
+    """Test shell operand decoding for filesystem permission checks."""
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    def test_static_filename_operands(self) -> None:
+        """Decode numeric names and unquoted escapes in shell words."""
+        cases = [
+            ("cp 2026 old", [("cp", "2026"), ("cp", "old")]),
+            ("touch 'report'2026", [("touch", "report2026")]),
+            ("chmod 644 2026", [("chmod", "2026")]),
+            (r"touch release\ notes'.txt'", [("touch", "release notes.txt")]),
+            (r"touch 'release'\ notes", [("touch", "release notes")]),
+            (r"touch 'release'\.txt", [("touch", "release.txt")]),
+            (r"touch \$price", [("touch", "$price")]),
+            ("touch release\\\nnotes", [("touch", "releasenotes")]),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_interleaved_redirect_operands(self) -> None:
+        """Keep redirect targets and the owning command's arguments."""
+        cases = [
+            (
+                "touch note > log 'extra file' 2>> errors 2026",
+                [
+                    ("touch", "note"),
+                    ("touch", "extra file"),
+                    ("touch", "2026"),
+                ],
+                ["log", "errors"],
+            ),
+            (
+                "touch first && sed > 2026 's/a/b/' notes",
+                [("touch", "first"), ("sed", "notes")],
+                ["2026"],
+            ),
+            (
+                "echo text | touch 2>&1 note >&- extra",
+                [("touch", "note"), ("touch", "extra")],
+                [],
+            ),
+        ]
+        for cmd, operands, redirects in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    operands + [("redirect", path) for path in redirects],
+                )
+                self.assertEqual(
+                    self.parser.extract_redirections(cmd),
+                    redirects,
+                )
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_dynamic_redirect_operand(self) -> None:
+        """Preserve literal arguments alongside an unresolved redirect."""
+        cmd = "touch note > $REPORT extra"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("touch", "note"), ("touch", "extra")],
+        )
+        self.assertEqual(self.parser.extract_redirections(cmd), [])
+        self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
 class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
     """Test extract_redirections() method."""
 

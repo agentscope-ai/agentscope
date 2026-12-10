@@ -21,13 +21,6 @@ from tree_sitter import Language, Parser, Node
 from .._constants import DANGEROUS_NODE_TYPES, DANGEROUS_COMMANDS
 
 
-# Node types that can carry a literal path argument. Quoting changes the
-# tree-sitter node type (``string``/``raw_string``), and adjacent pieces
-# become ``concatenation``; reading only ``word`` silently drops quoted
-# targets from the containment and dangerous-path checks.
-_PATH_ARG_NODE_TYPES = frozenset(
-    {"word", "string", "raw_string", "ansi_c_string", "concatenation"},
-)
 # Values resolved at runtime cannot be checked at parse time. They are
 # reported as indeterminate so the permission layer can fail closed
 # instead of treating an unlisted target as safe.
@@ -42,58 +35,119 @@ _DYNAMIC_NODE_TYPES = frozenset(
 )
 
 
-def _shell_path_value(node: Node) -> Tuple[Optional[str], bool]:
-    """Decode a shell argument node to ``(literal, indeterminate)``.
-
-    ``indeterminate`` is true when the value depends on runtime expansion or
-    on escape decoding we do not model. The caller must not treat such an
-    argument as an in-workspace literal path.
-
-    Args:
-        node (`Node`):
-            The argument node to decode
-
-    Returns:
-        `Tuple[Optional[str], bool]`:
-            The literal value (or ``None``) and whether it is indeterminate
-    """
+def _shell_path_value(node: Node) -> Optional[str]:
+    """Return the shell argument's literal value, or None if unknown."""
     node_type = node.type
     text = node.text.decode("utf8")
 
+    if node_type == "number":
+        return text
+
     if node_type == "word":
-        if "$" in text or "`" in text:
-            return None, True
-        return text, False
+        chars = iter(text)
+        result = []
+        for char in chars:
+            if char in "$`":
+                return None
+            if char == "\\":
+                char = next(chars, "")
+                if not char:
+                    return None
+                if char == "\n":
+                    continue
+            result.append(char)
+        return "".join(result)
 
     if node_type == "raw_string":
-        return text[1:-1], False
+        return text[1:-1]
 
     if node_type == "string":
         dynamic = any(
             child.type in _DYNAMIC_NODE_TYPES for child in node.children
         )
         inner = text[1:-1]
-        if dynamic or "\\" in inner:
-            return None, True
-        return inner, False
+        return None if dynamic or "\\" in inner else inner
 
     if node_type == "ansi_c_string":
         inner = text[2:-1]
-        if "\\" in inner:
-            return None, True
-        return inner, False
+        return None if "\\" in inner else inner
 
     if node_type == "concatenation":
         parts = []
         for child in node.children:
-            part, dynamic = _shell_path_value(child)
-            if dynamic:
-                return None, True
-            if part is not None:
-                parts.append(part)
-        return "".join(parts), False
+            part = _shell_path_value(child)
+            if part is None:
+                return None
+            parts.append(part)
+        return "".join(parts)
 
-    return None, True
+    return None
+
+
+def _field_values(node: Node, field: str) -> List[Optional[str]]:
+    """Decode argument pieces, including escaped gaps between AST nodes."""
+    values: List[Optional[str]] = []
+    source = node.text
+    previous = None
+    for child in node.children_by_field_name(field):
+        value = _shell_path_value(child)
+        sibling = child.prev_sibling
+        if sibling is not None:
+            gap = source[
+                sibling.end_byte
+                - node.start_byte : child.start_byte
+                - node.start_byte
+            ]
+            # The grammar can leave escaped whitespace outside word nodes.
+            escaped = re.search(rb"(?:\\[ \t\n])+\Z", gap)
+            if escaped and value is not None:
+                prefix = escaped[0].replace(b"\\\n", b"").replace(b"\\", b"")
+                value = prefix.decode() + value
+            joined = not gap or (escaped is not None and escaped.start() == 0)
+            if sibling == previous and joined:
+                left = values.pop()
+                value = None if left is None or value is None else left + value
+        values.append(value)
+        previous = child
+    return values
+
+
+def _redirect_operands(
+    node: Node,
+) -> Tuple[List[Optional[str]], List[Optional[str]]]:
+    """Split a redirect into file targets and subsequent command arguments."""
+    values = _field_values(node, "destination")
+    operator = next(
+        child.type for child in node.children if not child.is_named
+    )
+    if operator in (">&-", "<&-"):
+        return [], values
+    target, rest = values[:1], values[1:]
+    if operator in (">&", "<&") and target and target[0] is not None:
+        if re.fullmatch(r"[0-9]+-?|-", target[0]):
+            return [], rest
+    return target, rest
+
+
+def _command_operands(node: Node) -> List[Optional[str]]:
+    """Include trailing operands attached to redirects on this command."""
+    args = _field_values(node, "argument")
+    parent = node.parent
+    while parent is not None:
+        if parent.type == "redirected_statement":
+            if parent.child_by_field_name("body") != node:
+                break
+            for redirect in parent.children_by_field_name("redirect"):
+                if redirect.type == "file_redirect":
+                    _, rest = _redirect_operands(redirect)
+                    args.extend(rest)
+        elif (
+            parent.type not in ("list", "pipeline")
+            or node != parent.named_children[-1]
+        ):
+            break
+        node, parent = parent, parent.parent
+    return args
 
 
 # Commands that are considered safe and don't require permission rules,
@@ -444,23 +498,8 @@ class BashCommandParser:
                 indeterminate,
             )
         except Exception:
-            return False
+            return True
         return indeterminate[0]
-
-    @staticmethod
-    def _decode_path_node(node: Node) -> Optional[str]:
-        """Return the literal value of a shell node, if it is known.
-
-        Args:
-            node (`Node`):
-                The AST node to read
-
-        Returns:
-            `Optional[str]`:
-                The literal value, or ``None`` when it is not known
-        """
-        value, _ = _shell_path_value(node)
-        return value
 
     def _extract_paths_from_node(
         self,
@@ -481,35 +520,20 @@ class BashCommandParser:
         """
         # Check for redirections
         if node.type == "file_redirect":
-            # Extract the target file. The target follows the operator, so
-            # the last decodable child wins; the operator and any file
-            # descriptor decode to ``None``.
-            target = None
-            for child in node.children:
-                if child.type not in _PATH_ARG_NODE_TYPES:
-                    continue
-                path, dynamic = _shell_path_value(child)
-                if dynamic:
+            targets, _ = _redirect_operands(node)
+            for target in targets:
+                if target is None:
                     indeterminate[0] = True
-                elif path is not None:
-                    target = path
-            if target:
-                paths.append(("redirect", target))
+                elif target:
+                    paths.append(("redirect", target))
         # Check for commands
         if node.type == "command":
-            # Extract command name and arguments
-            cmd_name = None
-            args = []
-
-            for child in node.children:
-                if child.type == "command_name":
-                    cmd_name = child.text.decode("utf8")
-                elif cmd_name:
-                    arg, dynamic = _shell_path_value(child)
-                    if dynamic:
-                        indeterminate[0] = True
-                    elif arg is not None:
-                        args.append(arg)
+            name = node.child_by_field_name("name")
+            cmd_name = name.text.decode("utf8") if name else None
+            operands = _command_operands(node)
+            if None in operands:
+                indeterminate[0] = True
+            args = [arg for arg in operands if arg is not None]
 
             # Check if this is a file-manipulating command
             if cmd_name in [
@@ -533,6 +557,14 @@ class BashCommandParser:
                     if cmd_name == "sed"
                     else [arg for arg in args if not arg.startswith("-")]
                 )
+                # A numeric chmod mode precedes the actual path operands.
+                if (
+                    cmd_name == "chmod"
+                    and file_args
+                    and re.fullmatch(r"[0-7]+", file_args[0])
+                    and not any(arg.startswith("--reference") for arg in args)
+                ):
+                    file_args = file_args[1:]
                 for arg in file_args:
                     paths.append((cmd_name, arg))
 
@@ -703,16 +735,8 @@ class BashCommandParser:
                 List to append redirection targets to
         """
         if node.type == "file_redirect":
-            # Extract the target file. As in ``_extract_paths_from_node``,
-            # quoting changes the node type; the target follows the
-            # operator and file descriptor, which decode to ``None``.
-            target = None
-            for child in node.children:
-                decoded = self._decode_path_node(child)
-                if decoded:
-                    target = decoded
-            if target:
-                redirections.append(target)
+            targets, _ = _redirect_operands(node)
+            redirections.extend(target for target in targets if target)
 
         # Recursively process children
         for child in node.children:

@@ -578,13 +578,15 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "rm /tmp/project/old.txt",
             "rmdir /tmp/project/olddir",
             "cp /tmp/project/a /tmp/project/b",
+            "cp 2026 archive",
+            r"touch release\ notes'.txt' > log extra",
             "mv /tmp/project/a /tmp/project/b",
             "sed -i 's/x/y/g' /tmp/project/foo.txt",
             "sed -i 's/x/y/g' '/tmp/project/foo.txt'",
         ]
         for command in cases:
             decision = await self.engine.check_permission(
-                Bash(),
+                Bash(cwd="/tmp/project"),
                 {"command": command},
             )
             self.assertEqual(
@@ -668,6 +670,12 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
                 PermissionBehavior.ALLOW,
                 f"Dynamic target must not be auto-allowed: {command}",
             )
+
+        decision = await self.engine.check_permission(
+            Bash(cwd="/tmp/project"),
+            {"command": "touch notes > $REPORT"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
     @unittest.skipIf(
         sys.platform == "win32",
