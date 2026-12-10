@@ -1527,6 +1527,7 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
                                     "timeout": 30.0,
                                 },
                                 "is_stateful": False,
+                                "enabled": True,
                                 "enable_tools": None,
                                 "disable_tools": None,
                                 "execution_timeout": None,

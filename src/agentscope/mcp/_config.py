@@ -8,6 +8,14 @@ from pydantic import BaseModel, Field
 DEFAULT_HTTP_TIMEOUT = 30.0
 
 
+class MCPToolSummary(BaseModel):
+    """Display metadata for a tool as reported in one session."""
+
+    name: str
+    raw_name: str
+    description: str | None = None
+
+
 class StdioMCPConfig(BaseModel):
     """The STDIO MCP server configuration."""
 

@@ -29,7 +29,7 @@ import json
 import re
 import secrets
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import quote, urlencode
 
 import mcp.types
@@ -95,6 +95,7 @@ class GatewayMCPTool(ToolBase):
         agent_id: str = "",
         session_id: str = "",
         trust_annotations: bool = True,
+        check_enabled: Callable[[], None] | None = None,
     ) -> None:
         """Build a gateway-backed MCP tool.
 
@@ -122,8 +123,11 @@ class GatewayMCPTool(ToolBase):
                 upstream MCP server. If `False`, the ``readOnlyHint``
                 annotation is ignored and the tool is never treated as
                 read-only.
+            check_enabled:
+                Check the owning server before sending a new call.
         """
         self.mcp_name = mcp_name
+        self._check_enabled = check_enabled
         self._agent_id = agent_id
         self._session_id = session_id
         self.name = _gateway_tool_name(mcp_name, tool.name)
@@ -184,6 +188,8 @@ class GatewayMCPTool(ToolBase):
         :class:`RuntimeError` only if the gateway returns 2xx with no
         ``chunk`` payload (protocol violation).
         """
+        if self._check_enabled is not None:
+            self._check_enabled()
         name = self._tool.name
         path = f"/mcps/{self.mcp_name}/tools"
         payload: dict[str, Any] = {"arguments": kwargs}
@@ -311,6 +317,7 @@ class GatewayMCPClient(MCPClient):
                 Already connected, gateway unreachable, or gateway
                 returned 4xx/5xx.
         """
+        self._require_enabled()
         if self._is_connected:
             raise RuntimeError(
                 f"MCP {self.name!r} is already connected. "
@@ -478,6 +485,8 @@ class GatewayMCPClient(MCPClient):
 
     async def list_raw_tools(self) -> list[mcp.types.Tool]:
         """List enabled tools using the route available on older gateways."""
+        if not self.enabled:
+            return []
         filtered = self._gateway_covers_enabled_tools()
         tools = await self._fetch_gateway_tools(
             require_catalog=False,
@@ -517,6 +526,8 @@ class GatewayMCPClient(MCPClient):
             RuntimeError:
                 Gateway returned non-2xx.
         """
+        if not self.enabled:
+            return []
         return await self._fetch_gateway_tools(require_catalog=True)
 
     async def _fetch_gateway_tools(
@@ -583,6 +594,7 @@ class GatewayMCPClient(MCPClient):
             `ValueError`:
                 No tool with that upstream name exists on the gateway.
         """
+        self._require_enabled()
         if self._cached_tools is None:
             await self.list_raw_tools()
         for raw in self._cached_tools or []:
@@ -614,6 +626,7 @@ class GatewayMCPClient(MCPClient):
             agent_id=self._agent_id,
             session_id=self._session_id,
             trust_annotations=self.trust_annotations,
+            check_enabled=self._require_enabled,
         )
 
 

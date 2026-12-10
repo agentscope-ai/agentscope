@@ -439,6 +439,7 @@ class LocalWorkspace(WorkspaceBase):
         async with self._mcp_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
+            self._mcp_catalogs.clear()
             mcp_file = os.path.join(self.workdir, ".mcp")
             await self._backend.delete_path(mcp_file)
 
@@ -702,7 +703,8 @@ class LocalWorkspace(WorkspaceBase):
 
         Returns:
             `MCPClient`:
-                The input client, which is stored and used directly.
+                The session client. An already owned client is copied so
+                each session can change its own settings.
 
         Raises:
             `ValueError`:
@@ -718,17 +720,30 @@ class LocalWorkspace(WorkspaceBase):
                     f"MCP {mcp_client.name!r} already exists for "
                     f"agent={agent_id!r} session={session_id!r}.",
                 )
+            if any(m is mcp_client for m in self.default_mcps) or any(
+                clients.get(mcp_client.name) is mcp_client
+                for clients in self._mcp_instances.values()
+            ):
+                mcp_client = mcp_client.copy_for_session()
             live = self._mcp_instances.setdefault(
                 (agent_id, session_id),
                 {},
             )
-            await self._enforce_mcp_capacity(agent_id, session_id, mcp_client)
-            if mcp_client.is_stateful and not mcp_client.is_connected:
-                await mcp_client.connect()
-            live[mcp_client.name] = mcp_client
+            if mcp_client.enabled:
+                await self._enforce_mcp_capacity(
+                    agent_id,
+                    session_id,
+                    mcp_client,
+                )
+                if mcp_client.is_stateful and not mcp_client.is_connected:
+                    await mcp_client.connect()
+                live[mcp_client.name] = mcp_client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
-            self._mcp_specs[(agent_id, session_id)] = [*specs, mcp_client]
+            declaration = MCPClient.model_validate(
+                mcp_client.model_dump(mode="json"),
+            )
+            self._mcp_specs[(agent_id, session_id)] = [*specs, declaration]
             await self._save_mcp_file()
             return mcp_client
 
@@ -766,6 +781,7 @@ class LocalWorkspace(WorkspaceBase):
             ).pop(name, None)
             if instance is not None:
                 await self._close_mcp_instance(instance)
+            self._mcp_catalogs.get((agent_id, session_id), {}).pop(name, None)
             self._mcp_specs[(agent_id, session_id)] = [
                 m for m in specs if m.name != name
             ]

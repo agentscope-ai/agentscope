@@ -212,6 +212,35 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_shared_client_registration_copies_runtime_headers(
+        self,
+    ) -> None:
+        """Both sessions send the supplied headers and rotate independently."""
+        # enterContext releases the directory after the workspace closes.
+        # pylint: disable-next=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
+        workspace = LocalWorkspace(workdir=workdir)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        for stateful in (False, True):
+            with self.subTest(stateful=stateful):
+                self.tool_requests.clear()
+                seed = await self._client(stateful)
+                await seed.set_runtime_headers({"X-Tenant": "B"})
+                first = await workspace.add_mcp(
+                    seed,
+                    session_id=f"first-{stateful}",
+                )
+                second = await workspace.add_mcp(
+                    seed,
+                    session_id=f"second-{stateful}",
+                )
+                self._assert_catalogue(await second.list_all_raw_tools(), "B")
+                await second.set_runtime_headers({})
+                self._assert_catalogue(await second.list_all_raw_tools(), "A")
+                self._assert_catalogue(await first.list_all_raw_tools(), "B")
+                self.assertEqual(self.tool_requests, ["B", "A", "B"])
+
     async def test_management_allows_separate_http_requests(self) -> None:
         """Handshake and discovery each get the configured HTTP timeout."""
         host = await self._management_api()

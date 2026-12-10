@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 
-import type { MCPClient, MCPClientStatus, MCPView, ToolInfo } from '@/api';
+import type { MCPClient, MCPView, ToolInfo } from '@/api';
 import { AddMCPDialog } from '@/components/dialog/AddMCPDialog.tsx';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
 import { McpToolParameters } from '@/components/panel/McpToolParameters';
@@ -40,11 +40,12 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { useMCPs } from '@/hooks/useMCPs.ts';
+import type { WorkspaceMcpStatus } from '@/hooks/useWorkspace';
 import { useTranslation } from '@/i18n/useI18n.ts';
 
 interface McpPanelProps {
 	/** The MCP servers equipped in the workspace. */
-	mcps: MCPClientStatus[];
+	mcps: WorkspaceMcpStatus[];
 	/** Whether the MCP list is still loading. */
 	loading?: boolean;
 	/** Whether existing MCP data is being refreshed. */
@@ -62,6 +63,7 @@ interface McpPanelProps {
 	 * @param name - The MCP server name to remove.
 	 */
 	onRemove: (name: string) => Promise<void>;
+	onSetEnabled: (name: string, enabled: boolean) => Promise<void>;
 	/** Update one raw MCP tool without reconnecting its server. */
 	onSetToolEnabled: (mcpName: string, toolName: string, enabled: boolean) => Promise<void>;
 }
@@ -72,7 +74,8 @@ interface ToolSelection {
 }
 
 interface McpRowProps extends ToolSelection {
-	mcp: MCPClientStatus;
+	mcp: WorkspaceMcpStatus;
+	refreshing: boolean;
 	/**
 	 * The same MCP in the user's library, matched by name. The workspace
 	 * stores only what it needs to connect, so the icon, author and
@@ -81,6 +84,7 @@ interface McpRowProps extends ToolSelection {
 	 */
 	installed?: MCPView;
 	onDelete: () => void;
+	onToggle: (enabled: boolean) => Promise<void>;
 	onToolToggle: (toolName: string, enabled: boolean) => void;
 	isToolPending: (toolName: string) => boolean;
 }
@@ -240,7 +244,11 @@ function McpToolList({
 					<Switch
 						size="sm"
 						checked={tool.enabled}
-						disabled={isToolPending(tool.raw_name) || mcp.tool_catalog_read_only}
+						disabled={
+							!mcp.enabled ||
+							isToolPending(tool.raw_name) ||
+							mcp.tool_catalog_read_only
+						}
 						onCheckedChange={(enabled) => onToolToggle(tool.raw_name, enabled)}
 						aria-label={t(
 							tool.enabled ? 'panel.mcp.disableTool' : 'panel.mcp.enableTool',
@@ -268,11 +276,24 @@ function McpRow({
 	onDelete,
 	openTool,
 	onToolOpenChange,
+	refreshing,
+	onToggle,
 	onToolToggle,
 	isToolPending,
 }: McpRowProps) {
 	const { t } = useTranslation();
 	const [open, setOpen] = useState(false);
+	const [pendingServer, setPendingServer] = useState(false);
+	const toggleServer = async (enabled: boolean) => {
+		setPendingServer(true);
+		try {
+			await onToggle(enabled);
+		} catch {
+			// The API client displays the failed request.
+		} finally {
+			setPendingServer(false);
+		}
+	};
 	const enabledCount = mcp.tools.filter((tool) => tool.enabled).length;
 	const allowlistMode = mcp.enable_tools !== null && mcp.enable_tools !== undefined;
 
@@ -318,9 +339,26 @@ function McpRow({
 			</ItemContent>
 
 			<ItemActions>
-				<span
-					className={`size-2 shrink-0 rounded-full ${mcp.is_healthy ? 'bg-green-500' : 'bg-red-500'}`}
-					title={t(mcp.is_healthy ? 'panel.mcp.healthy' : 'panel.mcp.unhealthy')}
+				{!mcp.enabled ? (
+					<Badge variant="secondary">{t('panel.mcp.paused')}</Badge>
+				) : mcp.is_healthy === null ? (
+					<Badge variant="secondary" role="status">
+						{t(refreshing ? 'panel.mcp.checking' : 'panel.mcp.healthUnknown')}
+					</Badge>
+				) : (
+					<span
+						className={`size-2 shrink-0 rounded-full ${mcp.is_healthy ? 'bg-green-500' : 'bg-red-500'}`}
+						title={t(mcp.is_healthy ? 'panel.mcp.healthy' : 'panel.mcp.unhealthy')}
+					/>
+				)}
+				<Switch
+					size="sm"
+					aria-label={t('panel.mcp.serverSwitch', { name: mcp.name })}
+					checked={mcp.enabled}
+					disabled={
+						pendingServer || mcp.tools.some((tool) => isToolPending(tool.raw_name))
+					}
+					onCheckedChange={toggleServer}
 				/>
 				{/* Only on hover: deleting is rare, and a delete button on
 				    every row competes with the status for attention. */}
@@ -334,8 +372,10 @@ function McpRow({
 				</Button>
 			</ItemActions>
 
-			<ItemFooter className="min-w-0">
-				{mcp.is_healthy ? (
+			<ItemFooter className="min-w-0 empty:hidden">
+				{!mcp.enabled && !mcp.tool_catalog_available ? (
+					<p className="text-xs text-muted-foreground">{t('panel.mcp.noCatalogYet')}</p>
+				) : !mcp.enabled || mcp.is_healthy ? (
 					<Collapsible open={open} onOpenChange={setOpen} className="min-w-0 basis-full">
 						<CollapsibleTrigger asChild>
 							<Button
@@ -343,22 +383,30 @@ function McpRow({
 								className="w-full justify-between text-muted-foreground"
 								size="sm"
 							>
-								{t('panel.mcp.toolsCount', {
-									enabled: enabledCount,
-									total: mcp.tools.length,
-								})}
+								{mcp.enabled
+									? t('panel.mcp.toolsCount', {
+											enabled: enabledCount,
+											total: mcp.tools.length,
+										})
+									: t('common.disabled')}
 								<ChevronRight
 									className={`shrink-0 transition-transform ${open ? 'rotate-90' : ''}`}
 								/>
 							</Button>
 						</CollapsibleTrigger>
 						<CollapsibleContent className="flex w-full flex-col gap-y-1 px-3 py-2">
-							{mcp.tool_catalog_read_only && (
+							{!mcp.enabled ? (
 								<p className="text-xs text-muted-foreground">
-									{t('panel.mcp.readOnlyCatalog')}
+									{t('panel.mcp.pausedTools')}
 								</p>
+							) : (
+								mcp.tool_catalog_read_only && (
+									<p className="text-xs text-muted-foreground">
+										{t('panel.mcp.readOnlyCatalog')}
+									</p>
+								)
 							)}
-							{mcp.tools.length > 0 && enabledCount === 0 && (
+							{mcp.enabled && mcp.tools.length > 0 && enabledCount === 0 && (
 								<div className="flex items-start gap-2 rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
 									<CircleOff className="mt-0.5 size-3.5 shrink-0" />
 									<span>{t('panel.mcp.allToolsDisabled')}</span>
@@ -367,13 +415,13 @@ function McpRow({
 							<McpToolList
 								mcp={mcp}
 								onToolToggle={onToolToggle}
-								isToolPending={isToolPending}
+								isToolPending={(rawName) => pendingServer || isToolPending(rawName)}
 								openTool={openTool}
 								onToolOpenChange={onToolOpenChange}
 							/>
 						</CollapsibleContent>
 					</Collapsible>
-				) : (
+				) : mcp.is_healthy === false ? (
 					<Alert
 						variant="destructive"
 						className="basis-full border-red-200 bg-red-50 text-destructive dark:border-red-900 dark:bg-red-950 dark:text-red-50"
@@ -384,7 +432,7 @@ function McpRow({
 							<AlertDescription className="break-words">{mcp.error}</AlertDescription>
 						)}
 					</Alert>
-				)}
+				) : null}
 			</ItemFooter>
 		</Item>
 	);
@@ -413,6 +461,7 @@ export function McpPanel({
 	onAdd,
 	onAddFromLibrary,
 	onRemove,
+	onSetEnabled,
 	onSetToolEnabled,
 }: McpPanelProps) {
 	const { t } = useTranslation();
@@ -508,7 +557,9 @@ export function McpPanel({
 											: current,
 									);
 							}}
+							refreshing={refreshing}
 							installed={byName.get(mcp.name)}
+							onToggle={(enabled) => onSetEnabled(mcp.name, enabled)}
 							onDelete={() => {
 								setDeleteTarget(mcp.name);
 								setDeleteOpen(true);

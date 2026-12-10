@@ -251,6 +251,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         async with self._mcp_lock, self._skill_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
+            self._mcp_catalogs.clear()
             self._equipped_partitions.clear()
 
             for path in (
@@ -344,18 +345,23 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                     f"MCP {mcp_client.name!r} already exists for "
                     f"agent={agent_id!r} session={session_id!r}.",
                 )
-            live = self._mcp_instances.setdefault(
-                (agent_id, session_id),
-                {},
-            )
-            await self._enforce_mcp_capacity(agent_id, session_id, mcp_client)
-            client = self._gateway.make_client(
-                mcp_client.model_dump(mode="json"),
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-            await client.connect()
-            live[client.name] = client
+            client = mcp_client
+            if mcp_client.enabled:
+                await self._enforce_mcp_capacity(
+                    agent_id,
+                    session_id,
+                    mcp_client,
+                )
+                client = await self._connect_mcp(
+                    mcp_client,
+                    agent_id,
+                    session_id,
+                )
+                live = self._mcp_instances.setdefault(
+                    (agent_id, session_id),
+                    {},
+                )
+                live[client.name] = client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
             self._mcp_specs[(agent_id, session_id)] = [*specs, mcp_client]
@@ -411,6 +417,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
             if instance is not None and instance.is_connected:
                 await instance.close(ignore_errors=False)
             live.pop(name, None)
+            self._mcp_catalogs.get((agent_id, session_id), {}).pop(name, None)
             self._mcp_specs[(agent_id, session_id)] = [
                 m for m in specs if m.name != name
             ]

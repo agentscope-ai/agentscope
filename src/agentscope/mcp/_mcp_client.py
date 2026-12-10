@@ -22,7 +22,12 @@ from mcp.client.streamable_http import (
 )
 from pydantic import Field, BaseModel, PrivateAttr
 
-from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
+from ._config import (
+    DEFAULT_HTTP_TIMEOUT,
+    HttpMCPConfig,
+    MCPToolSummary,
+    StdioMCPConfig,
+)
 from ._utils import build_mcp_tool_name
 from .._logging import logger
 
@@ -118,6 +123,9 @@ class MCPClient(BaseModel):
         title="MCP Config",
         description="The MCP server configuration.",
     )
+
+    enabled: bool = True
+    """Whether this server is available for discovery and new tool calls."""
 
     enable_tools: list[str] | None = None
     """The tools enabled in this MCP, which will be returned in the
@@ -354,6 +362,13 @@ class MCPClient(BaseModel):
                 operation_error.add_note(str(timeout_error))
             raise timeout_error from operation_error
 
+    def copy_for_session(self) -> "MCPClient":
+        """Copy config and runtime headers into a disconnected client."""
+        client = MCPClient.model_validate(self.model_dump(mode="json"))
+        # pylint: disable-next=protected-access
+        client._runtime_headers = self._runtime_headers.copy()
+        return client
+
     async def set_runtime_headers(
         self,
         headers: dict[str, str],
@@ -443,6 +458,7 @@ class MCPClient(BaseModel):
             RuntimeError: If already connected, connecting, or closed during
                 the handshake.
         """
+        self._require_enabled()
         if not self.is_stateful:
             logger.debug(
                 "Stateless MCP '%s' does not require explicit connect.",
@@ -633,14 +649,45 @@ class MCPClient(BaseModel):
         Raises:
             RuntimeError: If not connected (for stateful connections).
         """
+        if not self.enabled:
+            return []
         return list(await self._discover_tools())
+
+    def _require_enabled(self) -> None:
+        """Reject a new operation on a paused MCP client."""
+        if not self.enabled:
+            raise RuntimeError(f"MCP {self.name!r} is disabled.")
 
     def get_model_tool_name(self, name: str) -> str:
         """Return the name advertised to the model for a raw tool."""
         return build_mcp_tool_name(self.name, name)
 
+    def summarize_tools(
+        self,
+        tools: list[mcp.types.Tool],
+    ) -> list[MCPToolSummary]:
+        """Keep display names and descriptions without executable schemas."""
+        return [
+            MCPToolSummary(
+                name=self.get_model_tool_name(tool.name),
+                raw_name=tool.name,
+                description=tool.description or "",
+            )
+            for tool in tools
+        ]
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Read tools already discovered by the agent without doing I/O."""
+        if self._cached_tools is None:
+            return None
+        return self.summarize_tools(self._cached_tools)
+
     def is_tool_enabled(self, name: str) -> bool:
         """Return whether a raw MCP tool name passes current filters."""
+        return self.enabled and self.is_tool_selected(name)
+
+    def is_tool_selected(self, name: str) -> bool:
+        """Return the saved tool selection even when the server is paused."""
         enable_tools = self.enable_tools
         disable_tools = self.disable_tools
         enabled = enable_tools is None or name in enable_tools
@@ -772,9 +819,11 @@ class MCPClient(BaseModel):
         # Avoid circular import by importing here
         from ..tool import MCPTool
 
+        self._require_enabled()
         tools = self._cached_tools
         if tools is None:
             tools = await self._discover_tools()
+            self._require_enabled()
         target_tool = next(
             (tool for tool in tools if tool.name == name),
             None,
@@ -791,6 +840,7 @@ class MCPClient(BaseModel):
                 mcp_name=self.name,
                 tool=target_tool,
                 client_gen=self._get_client_gen,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
@@ -802,6 +852,7 @@ class MCPClient(BaseModel):
                 mcp_name=self.name,
                 tool=target_tool,
                 session=self._client,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,

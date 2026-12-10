@@ -45,6 +45,7 @@ from ._workspace import (
     DirectoryListing,
     DownloadTokenResponse,
     MCPClientStatus,
+    SetMCPEnabledRequest,
     ToolInfo,
     UpdateMCPToolRequest,
 )
@@ -159,6 +160,7 @@ __all__ = [
     "DirectoryListing",
     "DownloadTokenResponse",
     "MCPClientStatus",
+    "SetMCPEnabledRequest",
     "ToolInfo",
     "UpdateMCPToolRequest",
     # Agent

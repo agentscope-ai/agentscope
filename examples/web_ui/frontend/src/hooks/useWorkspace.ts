@@ -5,12 +5,17 @@ import type { MCPClient, MCPClientStatus, Skill } from '@/api';
 import { ApiError } from '@/api/client';
 import type { UploadOptions } from '@/api/workspace';
 
+/** An enabled server has no health result until its first refresh finishes. */
+export type WorkspaceMcpStatus = Omit<MCPClientStatus, 'is_healthy'> & {
+	is_healthy: boolean | null;
+};
+
 export function useWorkspace(
 	agentId: string | null,
 	sessionId: string | null,
 	mcpVisible: boolean,
 ) {
-	const [mcps, setMcps] = useState<MCPClientStatus[]>([]);
+	const [mcps, setMcps] = useState<WorkspaceMcpStatus[]>([]);
 	const [skills, setSkills] = useState<Skill[]>([]);
 	const [loading, setLoading] = useState(false);
 	const [refreshing, setRefreshing] = useState(false);
@@ -125,6 +130,21 @@ export function useWorkspace(
 		[agentId, sessionId, refetch],
 	);
 
+	const setMcpEnabled = useCallback(
+		async (mcpName: string, enabled: boolean) => {
+			if (!agentId || !sessionId) throw new Error('No agent/session selected');
+			await workspaceApi.mcp.setEnabled(agentId, sessionId, mcpName, enabled);
+			if (activeSession.current !== session) return;
+			setMcps((current) =>
+				current.map((mcp) =>
+					mcp.name === mcpName ? { ...mcp, enabled, is_healthy: null, error: null } : mcp,
+				),
+			);
+			await refetch();
+		},
+		[agentId, sessionId, refetch, session],
+	);
+
 	const setMcpToolEnabled = useCallback(
 		async (mcpName: string, toolName: string, enabled: boolean) => {
 			if (!agentId || !sessionId) throw new Error('No agent/session selected');
@@ -213,6 +233,7 @@ export function useWorkspace(
 		addMcps,
 		addMcpsFromLibrary,
 		removeMcp,
+		setMcpEnabled,
 		setMcpToolEnabled,
 		skills,
 		skillsLoading,
