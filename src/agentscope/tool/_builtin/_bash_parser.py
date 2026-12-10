@@ -1154,66 +1154,9 @@ class BashCommandParser:
         has_i_flag = "i" in flags
 
         for expr in expressions:
-            # Denylist checks first - dangerous operations
-            # Check for write operations (w, W) - must be at end or followed
-            # by space/filename
-            if (
-                re.search(r"/[wW]\s+\S+", expr)
-                or expr.endswith("/w")
-                or expr.endswith("/W")
-            ):
-                return "sed write operation (w/W) not allowed"
-
-            # Check for execute operations (e, E) - must be at end or
-            # followed by space
-            if (
-                re.search(r"/[eE](?:\s|$)", expr)
-                or expr.endswith("/e")
-                or expr.endswith("/E")
-            ):
-                return "sed execute operation (e/E) not allowed"
-
-            # Check for dangerous patterns
-            if "{" in expr or "}" in expr:
-                return "sed curly braces not allowed"
-            if expr.startswith("!"):
-                return "sed negation (!) not allowed"
-            if "#" in expr and not expr.startswith("s#"):
-                return "sed comments not allowed"
-
-            # Pattern 1: Line printing with -n flag (sed -n 'Np' or 'N,Mp')
-            if has_n_flag:
-                # Match: number followed by 'p', or range 'N,Mp'
-                if re.match(
-                    r"^\d+p$",
-                    expr,
-                ) or re.match(
-                    r"^\d+,\d+p$",
-                    expr,
-                ):
-                    continue
-
-            # Pattern 2: Substitution command
-            # (sed 's/pattern/replacement/flags')
-            if (
-                expr.startswith("s/")
-                or expr.startswith("s|")
-                or expr.startswith("s#")
-            ):
-                delimiter = expr[1]
-                parsed = self._split_sed_substitution(expr, delimiter)
-                if parsed is not None:
-                    _, _, sub_flags = parsed
-                    # Allow common substitution flags
-                    if all(c in "gp0123456789" for c in sub_flags):
-                        continue
-                    if re.match(r"^[a-zA-Z0-9]*[wW]", sub_flags):
-                        return "sed write operation (w/W) not allowed"
-                    if re.match(r"^[a-zA-Z0-9]*[eE]", sub_flags):
-                        return "sed execute operation (e/E) not allowed"
-
-            # If we reach here, expression doesn't match allowlist
-            return f"sed expression '{expr}' not in allowlist"
+            error = self._validate_sed_expression(expr, has_n_flag)
+            if error is not None:
+                return error
 
         # Check -i flag with dangerous files
         if has_i_flag and file_args:
@@ -1225,6 +1168,73 @@ class BashCommandParser:
                         return f"sed -i modifying dangerous file: {file_path}"
 
         return None
+
+    def _validate_sed_expression(
+        self,
+        expr: str,
+        has_n_flag: bool,
+    ) -> str | None:
+        """Check a single sed expression against the permission rules."""
+        # Denylist checks first - dangerous operations
+        # Check for write operations (w, W) - must be at end or followed
+        # by space/filename
+        if (
+            re.search(r"/[wW]\s+\S+", expr)
+            or expr.endswith("/w")
+            or expr.endswith("/W")
+        ):
+            return "sed write operation (w/W) not allowed"
+
+        # Check for execute operations (e, E) - must be at end or
+        # followed by space
+        if (
+            re.search(r"/[eE](?:\s|$)", expr)
+            or expr.endswith("/e")
+            or expr.endswith("/E")
+        ):
+            return "sed execute operation (e/E) not allowed"
+
+        # Check for dangerous patterns
+        if "{" in expr or "}" in expr:
+            return "sed curly braces not allowed"
+        if expr.startswith("!"):
+            return "sed negation (!) not allowed"
+        if "#" in expr and not expr.startswith("s#"):
+            return "sed comments not allowed"
+
+        # Pattern 1: Line printing with -n flag (sed -n 'Np' or 'N,Mp')
+        if has_n_flag:
+            # Match: number followed by 'p', or range 'N,Mp'
+            if re.match(
+                r"^\d+p$",
+                expr,
+            ) or re.match(
+                r"^\d+,\d+p$",
+                expr,
+            ):
+                return None
+
+        # Pattern 2: Substitution command
+        # (sed 's/pattern/replacement/flags')
+        if (
+            expr.startswith("s/")
+            or expr.startswith("s|")
+            or expr.startswith("s#")
+        ):
+            delimiter = expr[1]
+            parsed = self._split_sed_substitution(expr, delimiter)
+            if parsed is not None:
+                _, _, sub_flags = parsed
+                # Allow common substitution flags
+                if all(c in "gp0123456789" for c in sub_flags):
+                    return None
+                if re.match(r"^[a-zA-Z0-9]*[wW]", sub_flags):
+                    return "sed write operation (w/W) not allowed"
+                if re.match(r"^[a-zA-Z0-9]*[eE]", sub_flags):
+                    return "sed execute operation (e/E) not allowed"
+
+        # If we reach here, expression doesn't match allowlist
+        return f"sed expression '{expr}' not in allowlist"
 
     @staticmethod
     def _split_sed_substitution(

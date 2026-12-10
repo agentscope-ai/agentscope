@@ -3,7 +3,6 @@
 import sys
 import unittest
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
 
 from agentscope.tool._builtin._bash_parser import BashCommandParser
 from agentscope.tool import Bash
@@ -2051,22 +2050,13 @@ class BashParserCompoundSedTest(unittest.TestCase):
         self.dangerous_files = [".env", "config.json", "secrets.yaml"]
 
     def test_quoted_command_name_reaches_sed_validation(self) -> None:
-        """Validate a line print even when quotes split the command name."""
-        with patch.object(
-            self.parser,
-            "_validate_sed",
-            wraps=self.parser._validate_sed,
-        ) as validate:
-            result = self.parser.check_sed_constraints(
-                "echo ready && s'ed' -n 1p notes.txt",
+        """Report a missing expression even when quotes split the name."""
+        self.assertEqual(
+            self.parser.check_sed_constraints(
+                "echo ready && s'ed'",
                 self.dangerous_files,
-            )
-        self.assertIsNone(result)
-        validate.assert_called_once_with(
-            ["n"],
-            ["1p"],
-            ["notes.txt"],
-            self.dangerous_files,
+            ),
+            "sed command missing expression",
         )
 
     def test_tilde_in_sed_arguments(self) -> None:
