@@ -5,7 +5,7 @@ import type { MCPClient, MCPClientStatus, Skill } from '@/api';
 import { ApiError } from '@/api/client';
 import type { UploadOptions } from '@/api/workspace';
 
-export function useWorkspace(agentId: string | null, sessionId: string | null) {
+export function useWorkspace(agentId: string | null, sessionId: string | null, mcpVisible: boolean) {
 	const [mcps, setMcps] = useState<MCPClientStatus[]>([]);
 	const [skills, setSkills] = useState<Skill[]>([]);
 	const [loading, setLoading] = useState(false);
@@ -60,15 +60,15 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 	}, [agentId, sessionId]);
 
 	useLayoutEffect(() => {
-		activeSession.current = session;
+		activeSession.current = mcpVisible ? session : null;
 		setMcps([]);
 		setRefreshing(false);
-		setLoading(Boolean(session.agentId && session.sessionId));
-		void fetchMcps(session, true);
+		setLoading(Boolean(mcpVisible && session.agentId && session.sessionId));
+		if (mcpVisible) void fetchMcps(session, true);
 		return () => {
 			activeSession.current = null;
 		};
-	}, [session, fetchMcps]);
+	}, [session, mcpVisible, fetchMcps]);
 	useEffect(() => {
 		refetchSkills();
 	}, [refetchSkills]);

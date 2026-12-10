@@ -245,7 +245,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	// Persisted so leaving and returning to /chat keeps the same panels.
 	const [panelLayout, setPanelLayout] = useState<PanelKey[][]>(loadPanelLayout);
 	const viewportRef = useRef<HTMLElement>(null);
-	const [panelsInSheet, setPanelsInSheet] = useState(false);
+	const [panelsInSheet, setPanelsInSheet] = useState<boolean | null>(null);
 	// Dismissing the narrow-screen overlay must preserve the desktop layout.
 	const [sheetOpen, setSheetOpen] = useState(true);
 	const [selectedSheetPanel, setSelectedSheetPanel] = useState<PanelKey | null>(null);
@@ -383,6 +383,13 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		sendRealtimeUserConfirm: realtimeVoice.userConfirm,
 		sendRealtimeExternalExecutionResult: realtimeVoice.externalExecutionResult,
 	});
+	const isPanelOpen = useCallback(
+		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
+		[panelLayout],
+	);
+	const mcpVisible =
+		panelsInSheet !== null &&
+		(panelsInSheet ? sheetOpen && activeSheetPanel === 'mcp' : isPanelOpen('mcp'));
 	const {
 		mcps,
 		loading: mcpsLoading,
@@ -396,7 +403,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		uploadSkill,
 		addSkillsFromLibrary,
 		removeSkill,
-	} = useWorkspace(agentId, sessionId);
+	} = useWorkspace(agentId, sessionId, mcpVisible);
 	const { knowledgeBases, loading: knowledgeBasesLoading } = useKnowledgeBases();
 	const { schema: kbMiddlewareSchema } = useKnowledgeBaseMiddlewareSchema();
 
@@ -414,10 +421,6 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		setPanelLayout((layout) => closePanelInLayout(layout, key));
 	}, []);
 
-	const isPanelOpen = useCallback(
-		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
-		[panelLayout],
-	);
 	const backgroundOpen = isPanelOpen('background');
 	const {
 		data: backgroundData,
