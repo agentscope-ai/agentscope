@@ -1164,6 +1164,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
                 for command in (
                     "sed -n 1p notes.txt && touch sed",
                     "sed s/foo~/bar/ notes.txt",
+                    "sed s/x/[/ notes.txt",
                 ):
                     with self.subTest(mode=mode, command=command):
                         decision = await engine.check_permission(

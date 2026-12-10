@@ -2091,6 +2091,28 @@ class BashParserCompoundSedTest(unittest.TestCase):
                     expected,
                 )
 
+    def test_brackets_in_sed_arguments(self) -> None:
+        """A bracket pattern must close within the same shell word."""
+        dynamic = "Cannot statically analyze sed argument"
+        cases = [
+            ("sed s/x/[/ notes.txt", None),
+            ('sed s/x/["ab"/ notes].txt', None),
+            ("sed s/x/][/ notes.txt", None),
+            (r"sed s/x/\[ab]/ notes.txt", None),
+            ('sed s/x/"[ab]"/ notes.txt', None),
+            ("sed s/x/[ab]/ notes.txt", dynamic),
+            ('sed s/x/["ab"]/ notes.txt', dynamic),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        command,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
     def test_sed_command_and_operand_positions(self) -> None:
         """Identify sed by its command name and keep redirected arguments."""
         expected_error = "sed expression '2p' not in allowlist"
