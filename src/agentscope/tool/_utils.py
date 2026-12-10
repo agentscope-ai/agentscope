@@ -215,18 +215,16 @@ def _extract_func_description(docstring: str) -> str:
 def _build_param_field(
     description: str | None,
     default: Any,
-    alias: str | None = None,
+    parameter_name: str,
 ) -> Any:
-    """Build the pydantic ``Field`` for a parameter, omitting an absent
-    description so it doesn't override metadata carried by
-    ``Annotated[..., Field(...)]`` annotations."""
-    if description is None and alias is None:
-        return Field(default=default)
-    kwargs = {}
+    """Publish the callable's parameter name as the schema key.
+
+    Omit an absent description to preserve metadata carried by
+    ``Annotated[..., Field(...)]`` annotations.
+    """
+    kwargs = {"validation_alias": parameter_name}
     if description is not None:
         kwargs["description"] = description
-    if alias is not None:
-        kwargs["alias"] = alias
     return Field(default=default, **kwargs)
 
 
@@ -280,7 +278,6 @@ def _extract_input_schema(
             model_name = f"arg{name}"
             while model_name in all_names or model_name in fields:
                 model_name += "_"
-        alias = name if model_name != name else None
 
         # Handle `**kwargs`
         if param.kind == inspect.Parameter.VAR_KEYWORD:
@@ -299,7 +296,7 @@ def _extract_input_schema(
                     default={}
                     if param.default is param.empty
                     else param.default,
-                    alias=alias,
+                    parameter_name=name,
                 ),
             )
 
@@ -319,7 +316,7 @@ def _extract_input_schema(
                     default=[]
                     if param.default is param.empty
                     else param.default,
-                    alias=alias,
+                    parameter_name=name,
                 ),
             )
 
@@ -331,7 +328,7 @@ def _extract_input_schema(
                     default=...
                     if param.default is param.empty
                     else param.default,
-                    alias=alias,
+                    parameter_name=name,
                 ),
             )
 
