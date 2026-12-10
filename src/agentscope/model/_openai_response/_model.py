@@ -724,7 +724,7 @@ class OpenAIResponseModel(ChatModelBase):
 
         Raises:
             `RuntimeError`:
-                If the response generation failed.
+                If the response generation does not complete successfully.
         """
         blocked_error = _openai_response_block_error(
             response,
@@ -748,6 +748,14 @@ class OpenAIResponseModel(ChatModelBase):
             )
 
         finish_reason = _response_finish_reason(response)
+        if response.status != "completed" and (
+            response.status != "incomplete"
+            or finish_reason == FinishedReason.COMPLETED
+        ):
+            raise RuntimeError(
+                f"OpenAI response '{response.id}' ended with status "
+                f"'{response.status}'.",
+            )
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         for item in response.output:
