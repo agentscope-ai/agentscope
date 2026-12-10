@@ -1891,6 +1891,33 @@ class Agent:
                 reply_id=self.state.reply_id,
                 tool_call_id=tool_call_id,
             )
+
+        # Emit URL attachments once from the completed model response.
+        if completed_response is not None:
+            for block in completed_response.content:
+                if not (
+                    isinstance(block, DataBlock)
+                    and isinstance(block.source, URLSource)
+                ):
+                    continue
+                if block.id not in block_ids["data"]:
+                    block_ids["data"].append(block.id)
+                    yield DataBlockStartEvent(
+                        reply_id=self.state.reply_id,
+                        block_id=block.id,
+                        media_type=block.source.media_type,
+                        **(
+                            {"name": block.name}
+                            if block.name is not None
+                            else {}
+                        ),
+                    )
+                yield DataBlockDeltaEvent(
+                    reply_id=self.state.reply_id,
+                    block_id=block.id,
+                    media_type=block.source.media_type,
+                    url=str(block.source.url),
+                )
         for data_block_id in block_ids["data"]:
             yield DataBlockEndEvent(
                 reply_id=self.state.reply_id,
@@ -4259,8 +4286,7 @@ class Agent:
         # emit delta events for subsequent chunks with the same id.
         for data_block in data_blocks:
             if not isinstance(data_block.source, Base64Source):
-                # Only Base64Source carries inline delta bytes; URLSource is
-                # one-shot and not part of the streaming protocol.
+                # URL attachments are emitted from the completed response.
                 continue
             if data_block.id not in block_ids["data"]:
                 block_ids["data"].append(data_block.id)
