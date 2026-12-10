@@ -14,6 +14,7 @@ from agentscope.event import (
     ConfirmResult,
     ExternalExecutionResultEvent,
     ReplyEndEvent,
+    ReplyStartEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
@@ -149,6 +150,79 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
         ]
         owners = {_.state.reply_id: _.name for _ in agents}
         return [(_.type.value, owners[_.reply_id]) for _ in events]
+
+    async def test_close_awaits_active_participant_cleanup(self) -> None:
+        """Wait for either a leader or an active assignment on close."""
+        for participant in (self.leader, self.researcher):
+            with self.subTest(participant=participant.name):
+                await self._check_participant_cleanup(participant)
+
+    async def _check_participant_cleanup(self, participant: Agent) -> None:
+        """Close a reply while the selected participant is active."""
+        self.leader.model.set_responses(
+            [
+                _tool_call(
+                    "assignment",
+                    '{"member":"researcher","prompt":"Find A"}',
+                ),
+            ],
+        )
+        cleaned = asyncio.Event()
+        marker = ReplyStartEvent(
+            session_id="session",
+            reply_id="participant-reply",
+            name=participant.name,
+        )
+
+        async def participant_stream(
+            event: ReplyStartEvent = marker,
+            finished: asyncio.Event = cleaned,
+        ) -> AsyncGenerator[ReplyStartEvent, None]:
+            """Yield one event and perform asynchronous cleanup."""
+            try:
+                yield event
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                finished.set()
+
+        inner = participant_stream()
+        outer = self.pipeline.reply_stream(self.query)
+        rounds: list[AsyncGenerator[AgentEvent, None]] = []
+        # pylint: disable-next=protected-access
+        run_assignments = self.pipeline._run_assignments
+
+        def retain_round(
+            *args: Any,
+            **kwargs: Any,
+        ) -> AsyncGenerator[AgentEvent, None]:
+            """Keep the assignment round available for test cleanup."""
+            stream = run_assignments(*args, **kwargs)
+            rounds.append(stream)
+            return stream
+
+        with (
+            patch.object(participant, "reply_stream", return_value=inner),
+            patch.object(
+                self.pipeline,
+                "_run_assignments",
+                side_effect=retain_round,
+            ),
+        ):
+            try:
+                async with asyncio.timeout(5):
+                    async for event in outer:
+                        if event is marker:
+                            break
+                    else:
+                        self.fail("Participant event was not forwarded")
+                    await outer.aclose()
+                self.assertTrue(cleaned.is_set())
+            finally:
+                await outer.aclose()
+                for stream in rounds:
+                    await stream.aclose()
+                await inner.aclose()
 
     async def test_truncated_member_returns_success(self) -> None:
         """Deliver partial text while retaining the member's end reason."""
