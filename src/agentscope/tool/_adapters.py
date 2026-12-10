@@ -392,6 +392,7 @@ class MCPTool(ToolBase):
 
     async def call(
         self,
+        /,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
         """Return the final result, or stream when ``stream_progress=True``.
