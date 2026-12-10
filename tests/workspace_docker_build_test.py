@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from agentscope.workspace._utils import UV_VERSION
 from agentscope.workspace._docker._docker_workspace import DockerWorkspace
-from agentscope.workspace._docker import _make_dockerfile
 from agentscope.workspace._docker._make_dockerfile import (
     prepare_build_context,
 )
@@ -17,48 +16,18 @@ from agentscope.workspace._docker._make_dockerfile import (
 class DockerGatewayInstallTest(unittest.TestCase):
     """The gateway image installs agentscope without its dependencies."""
 
-    def setUp(self) -> None:
-        self.enterContext(
-            patch.object(_make_dockerfile, "__version__", "2.0.13"),
-        )
-
     def test_gateway_script_comes_from_installed_package(self) -> None:
-        """Install the host release and take the gateway from that package."""
+        """Take the gateway script from the installed AgentScope package."""
         context, _, payloads = prepare_build_context()
         self.addCleanup(shutil.rmtree, context)
         dockerfile = (context / "Dockerfile").read_text("utf-8")
         self.assertNotIn("_mcp_gateway_app.py", payloads)
-        self.assertIn(
-            "ARG AGENTSCOPE_PACKAGE=agentscope==2.0.13\n",
-            dockerfile,
-        )
         self.assertIn(
             "RUN cp .venv/lib/python*/site-packages/agentscope/"
             "workspace/_mcp_gateway/_mcp_gateway_app.py "
             "./_mcp_gateway_app.py",
             dockerfile,
         )
-
-    def test_dev_image_tracks_host_version(self) -> None:
-        """Install the published package and cache per development version."""
-        tags = []
-        for version in ("2.0.14dev", "2.0.14dev", "2.0.15dev"):
-            with patch.object(_make_dockerfile, "__version__", version):
-                context, tag, payloads = prepare_build_context()
-            self.addCleanup(shutil.rmtree, context)
-            tags.append(tag)
-            dockerfile = (context / "Dockerfile").read_text(encoding="utf-8")
-            self.assertEqual(
-                sorted(payloads),
-                ["_glob_helper.py", "requirements.txt"],
-            )
-            self.assertIn(
-                "ARG AGENTSCOPE_PACKAGE=agentscope\n"
-                'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"',
-                dockerfile,
-            )
-        self.assertEqual(tags[0], tags[1])
-        self.assertNotEqual(tags[0], tags[2])
 
     def test_pip_install_lines(self) -> None:
         """Only requirements.txt is installed with dependencies."""
@@ -73,7 +42,7 @@ class DockerGatewayInstallTest(unittest.TestCase):
             ],
             [
                 "RUN uv pip install -r /root/.agentscope/requirements.txt",
-                'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"',
+                'RUN uv pip install --no-deps "agentscope"',
             ],
         )
 

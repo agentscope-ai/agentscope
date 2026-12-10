@@ -6,8 +6,6 @@ files COPYed into it. If the tag already exists locally the build is
 skipped; otherwise the caller builds with the prepared context.
 
 The gateway script and its client come from the same installed distribution.
-Release hosts select their own version. Development hosts install the
-published package and cache images per host version.
 
 Public functions:
 
@@ -25,7 +23,6 @@ import importlib.resources as _res
 import tempfile
 from pathlib import Path
 
-from ..._version import __version__
 from .._utils import (
     UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
@@ -166,25 +163,12 @@ def prepare_build_context(
         "requirements.txt": _render_requirements(extra_pip or []).encode(),
         "_glob_helper.py": _read_glob_helper_bytes(),
     }
-    if "dev" in __version__:
-        # Key both the image tag and the install layer by the host version.
-        package_args = (
-            f"ARG AGENTSCOPE_HOST_VERSION={__version__}\n"
-            "ARG AGENTSCOPE_PACKAGE=agentscope"
-        )
-    else:
-        package_args = f"ARG AGENTSCOPE_PACKAGE=agentscope=={__version__}"
-    install_block = (
-        f"{package_args}\n"
-        'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
-    )
-
     dockerfile_text = render_dockerfile(
         base_image=base_image,
         gateway_home=gateway_home,
         container_workdir=container_workdir,
         node_version=node_version,
-        install_agentscope_block=install_block,
+        install_agentscope_block='RUN uv pip install --no-deps "agentscope"',
     )
     tag = compute_image_tag(dockerfile_text, copy_files)
 

@@ -147,11 +147,11 @@ def wheel_build_context(
     wheel: Path,
     **kwargs: Any,
 ) -> tuple[Path, str, dict[str, bytes]]:
-    """Build with the checkout wheel and verify its installed contents."""
+    """Replace the index install and include wheel bytes in the image tag."""
     context, _, payloads = prepare(**kwargs)
     try:
         dockerfile = (context / "Dockerfile").read_text(encoding="utf-8")
-        original = 'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
+        original = 'RUN uv pip install --no-deps "agentscope"'
         if dockerfile.count(original) != 1:
             raise RuntimeError("Expected one Docker AgentScope install")
         payloads[wheel.name] = wheel.read_bytes()
@@ -165,8 +165,8 @@ def wheel_build_context(
         )
         dockerfile = dockerfile.replace(original, install)
         (context / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-        for name in (wheel.name, _VERIFY_SCRIPT.name):
-            (context / name).write_bytes(payloads[name])
+        for name, data in payloads.items():
+            (context / name).write_bytes(data)
         return context, compute_image_tag(dockerfile, payloads), payloads
     except BaseException:
         shutil.rmtree(context)
