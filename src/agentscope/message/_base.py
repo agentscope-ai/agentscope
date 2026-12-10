@@ -620,6 +620,10 @@ class Msg(BaseModel):
                     if isinstance(b, ToolResultBlock)
                 }
                 for result in event.execution_results:
+                    call_block = self._find_block("tool_call", result.id)
+                    if call_block is not None:
+                        assert isinstance(call_block, ToolCallBlock)
+                        call_block.state = ToolCallState.FINISHED
                     if result.id in existing_ids:
                         continue
                     if result.finished_at is None:
