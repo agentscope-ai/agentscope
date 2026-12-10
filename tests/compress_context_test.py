@@ -1402,6 +1402,104 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 await agent.state.tool_context.get_cache(file_path),
             )
 
+    async def test_context_compression_keeps_reserved_write_cache(
+        self,
+    ) -> None:
+        """Only a successful reserved Write preserves its file's cache."""
+        state = AgentState()
+
+        def file_call(
+            name: str,
+            path: str,
+            call_id: str,
+            result: ToolResultState = ToolResultState.SUCCESS,
+        ) -> list[ToolCallBlock | ToolResultBlock]:
+            args = {"file_path": path}
+            if name == "Write":
+                args["content"] = "new content"
+            return [
+                ToolCallBlock(id=call_id, name=name, input=json.dumps(args)),
+                ToolResultBlock(
+                    id=call_id,
+                    name=name,
+                    output="",
+                    state=result,
+                ),
+            ]
+
+        evicted, written, interrupted = (
+            os.path.abspath(name)
+            for name in ("evicted.txt", "written.txt", "interrupted.txt")
+        )
+        state.context = [
+            AssistantMsg(
+                "Friday",
+                [
+                    *file_call("Write", evicted, "old-write"),
+                    *file_call("Read", interrupted, "old-read"),
+                ],
+            ),
+            UserMsg("User", "x" * 1600),
+            AssistantMsg(
+                "Friday",
+                [
+                    *file_call("Write", written, "new-write"),
+                    *file_call(
+                        "Write",
+                        interrupted,
+                        "interrupted-write",
+                        ToolResultState.INTERRUPTED,
+                    ),
+                ],
+            ),
+        ]
+        for path, content in (
+            (evicted, "new content"),
+            (written, "new content"),
+            (interrupted, "original"),
+        ):
+            await state.tool_context.cache_file(path, [content], mtime=1.0)
+
+        model = MockModel(context_size=500)
+        agent = Agent(
+            name="Friday",
+            system_prompt="Compress the conversation.",
+            model=model,
+            context_config=ContextConfig(trigger_ratio=0.7, reserve_ratio=0.6),
+            state=state,
+            toolkit=Toolkit(),
+        )
+        model.set_structured_response(
+            StructuredResponse(
+                content={
+                    "task_overview": "1",
+                    "current_state": "2",
+                    "important_discoveries": "3",
+                    "next_steps": "4",
+                    "context_to_preserve": "5",
+                },
+            ),
+        )
+
+        await agent.compress_context()
+
+        self.assertEqual(
+            [
+                call.id
+                for msg in agent.state.context
+                for call in msg.content
+                if isinstance(call, ToolCallBlock)
+            ],
+            ["new-write", "interrupted-write"],
+        )
+        self.assertEqual(
+            [
+                (entry.file_path, entry.lines)
+                for entry in agent.state.tool_context.read_file_cache
+            ],
+            [(written, ["new content"])],
+        )
+
     async def test_context_compression_clears_unreferenced_read_cache(
         self,
     ) -> None:
