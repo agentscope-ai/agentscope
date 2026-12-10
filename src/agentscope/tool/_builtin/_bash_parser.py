@@ -10,7 +10,7 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import Iterator, List, Optional, Set, Tuple
+from typing import Collection, Iterator, List, Optional, Set, Tuple
 
 import re
 import shlex
@@ -84,6 +84,65 @@ _TRANSFER_FLAGS = {
     "ln": "bdFfiLnPrsTv",
 }
 
+# GNU long options, including aliases that affect prefix matching.
+_COMMON_TRANSFER_OPTIONS = {
+    "--force": "none",
+    "--help": "none",
+    "--interactive": "none",
+    "--no-target-directory": "none",
+    "--verbose": "none",
+    "--version": "none",
+    "--suffix": "required",
+    "--target-directory": "required",
+    "--backup": "optional",
+}
+_TRANSFER_LONG_OPTIONS = {
+    "cp": {
+        **_COMMON_TRANSFER_OPTIONS,
+        "--archive": "none",
+        "--attributes-only": "none",
+        "--copy-contents": "none",
+        "--debug": "none",
+        "--dereference": "none",
+        "--keep-directory-symlink": "none",
+        "--link": "none",
+        "--no-clobber": "none",
+        "--no-dereference": "none",
+        "--one-file-system": "none",
+        "--parents": "none",
+        "--path": "none",
+        "--recursive": "none",
+        "--remove-destination": "none",
+        "--strip-trailing-slashes": "none",
+        "--symbolic-link": "none",
+        "--no-preserve": "required",
+        "--sparse": "required",
+        "--context": "optional",
+        "--preserve": "optional",
+        "--reflink": "optional",
+        "--update": "optional",
+    },
+    "mv": {
+        **_COMMON_TRANSFER_OPTIONS,
+        "--context": "none",
+        "--debug": "none",
+        "--exchange": "none",
+        "--no-clobber": "none",
+        "--no-copy": "none",
+        "--strip-trailing-slashes": "none",
+        "--update": "optional",
+    },
+    "ln": {
+        **_COMMON_TRANSFER_OPTIONS,
+        "--directory": "none",
+        "--logical": "none",
+        "--no-dereference": "none",
+        "--physical": "none",
+        "--relative": "none",
+        "--symbolic": "none",
+    },
+}
+
 
 def _transfer_operands(
     command: str,
@@ -94,9 +153,7 @@ def _transfer_operands(
     understood = True
     options = True
     pending = None
-    value_options = ("--suffix",)
-    if command == "cp":
-        value_options += ("--sparse", "--no-preserve")
+    long_options = _TRANSFER_LONG_OPTIONS[command]
 
     for index, arg in enumerate(args):
         if pending is not None:
@@ -113,13 +170,16 @@ def _transfer_operands(
 
         if arg.startswith("--"):
             name, equals, value = arg.partition("=")
-            if len(name) > 2 and "--target-directory".startswith(name):
-                flag = "t"
-            elif any(option.startswith(name) for option in value_options):
-                # Like -S, these options consume a value other than a path.
-                flag = "S"
-            else:
+            option = _resolve_long_option(name, long_options)
+            if option is None:
+                understood = False
                 continue
+            arity = long_options[option]
+            if arity != "required":
+                if arity == "none" and equals:
+                    understood = False
+                continue
+            flag = "t" if option == "--target-directory" else "S"
             inline = value if equals else None
         else:
             # The first value-taking flag owns the remainder of the token.
@@ -271,11 +331,14 @@ _SED_LONG_OPTIONS = (
 )
 
 
-def _sed_long_option(name: str) -> Optional[str]:
-    """Resolve an exact GNU sed option name or an unambiguous prefix."""
-    if name in _SED_LONG_OPTIONS:
+def _resolve_long_option(
+    name: str,
+    options: Collection[str],
+) -> Optional[str]:
+    """Resolve an exact GNU option name or an unambiguous prefix."""
+    if name in options:
         return name
-    matches = [opt for opt in _SED_LONG_OPTIONS if opt.startswith(name)]
+    matches = [opt for opt in options if opt.startswith(name)]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -1185,15 +1248,21 @@ class BashCommandParser:
         if root.has_error:
             return "sed command has invalid shell syntax"
 
+        for node in self._command_nodes(root):
+            error = self._check_sed_command(node, dangerous_files)
+            if error is not None:
+                return error
+        return None
+
+    @staticmethod
+    def _command_nodes(root: Node) -> Iterator[Node]:
+        """Yield simple commands in source order, including nested ones."""
         pending = [root]
         while pending:
             node = pending.pop()
             if node.type == "command":
-                error = self._check_sed_command(node, dangerous_files)
-                if error is not None:
-                    return error
+                yield node
             pending.extend(reversed(node.named_children))
-        return None
 
     def _check_sed_command(
         self,
@@ -1349,7 +1418,7 @@ class BashCommandParser:
                 arg.partition("=") if arg.startswith("--") else (arg, "", "")
             )
             if name.startswith("--"):
-                option = _sed_long_option(name)
+                option = _resolve_long_option(name, _SED_LONG_OPTIONS)
                 if option is None:
                     flags.append(name)
                     i += 1
@@ -1594,6 +1663,23 @@ class BashCommandParser:
             tree = self.parser.parse(command.encode("utf8"))
             if tree.root_node.has_error:
                 return "Command parsing failed, cannot verify file targets"
+            # Expansion can change argv before an option consumes its value.
+            # Inspect the original words before selecting file operands.
+            for node in self._command_nodes(tree.root_node):
+                name = node.child_by_field_name("name")
+                if name is None:
+                    continue
+                if self._unquote_argument(name) not in _TRANSFER_FLAGS:
+                    continue
+                for word in self._command_arg_words(node):
+                    if self._os_name == "nt":
+                        reason = self._check_path_node(word)
+                        if reason:
+                            return reason
+                    elif self._literal_sed_arg(word) is None:
+                        return self._check_path_node(word) or (
+                            "Cannot determine transfer command arguments"
+                        )
             paths: List[Tuple[str, Node, str]] = []
             self._extract_path_nodes(tree.root_node, paths)
             for _, node, _ in paths:

@@ -653,10 +653,12 @@ class BashToolTest(IsolatedAsyncioTestCase):
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
 
     async def test_unknown_copy_flag_requires_rule_evaluation(self) -> None:
-        """Only understood short-option clusters qualify for auto-allow."""
+        """Only understood options qualify for working-directory grants."""
         context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
         for command, expected in (
             ("cp -Qvtarchive note", PermissionBehavior.PASSTHROUGH),
+            ("cp --future-mode note copy", PermissionBehavior.PASSTHROUGH),
+            ("cp --s note copy", PermissionBehavior.PASSTHROUGH),
             ("mv -Htarchive note", PermissionBehavior.PASSTHROUGH),
             ("cp -Hvdtarchive note", PermissionBehavior.ALLOW),
             ("cp -- -Qvtarchive note", PermissionBehavior.ALLOW),
@@ -681,6 +683,38 @@ class BashToolTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
         self.assertTrue(decision.bypass_immune)
+
+    async def test_dynamic_transfer_option_value_requires_review(self) -> None:
+        """Filtering a non-path value must preserve the engine's safety ASK."""
+        tool_input = {"command": "cp --suffix $SUFFIX note copy"}
+        for mode, expected in (
+            (PermissionMode.DEFAULT, PermissionBehavior.ASK),
+            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ASK),
+            (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
+            (PermissionMode.BYPASS, PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(mode=mode):
+                context = PermissionContext(mode=mode)
+                engine = PermissionEngine(context)
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name="Bash",
+                        rule_content=None,
+                        behavior=PermissionBehavior.ALLOW,
+                        source="test",
+                    ),
+                )
+                bash = Bash(backend=_PosixSandboxBackend())
+                tool_result = await bash.check_permissions(tool_input, context)
+                result = await engine.check_permission(bash, tool_input)
+                self.assertEqual(
+                    (
+                        tool_result.behavior,
+                        tool_result.bypass_immune,
+                        result.behavior,
+                    ),
+                    (PermissionBehavior.ASK, True, expected),
+                )
 
     async def test_working_directory_redirect_variables(self) -> None:
         """Only literal redirect paths qualify for working-directory grants."""

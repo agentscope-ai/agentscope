@@ -904,6 +904,50 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         with mock.patch.object(parser, "parser", None):
             self.assertEqual(parser.extract_file_paths(command), expected)
 
+    def test_transfer_long_option_values(self) -> None:
+        """Resolve exact names and unique prefixes within each command."""
+        for cmd, args, files, uncertain in (
+            ("cp", "--future-mode note copy", ["note", "copy"], True),
+            ("cp", "--s note copy", ["note", "copy"], True),
+            ("mv", "--archive note copy", ["note", "copy"], True),
+            ("ln", "--log note copy", ["note", "copy"], False),
+            ("cp", "--force=yes note copy", ["note", "copy"], True),
+            ("cp", "--preserve note copy", ["note", "copy"], False),
+            ("cp", "--preserve=mode note copy", ["note", "copy"], False),
+            ("mv", "--context=x note copy", ["note", "copy"], True),
+            ("cp", "--context=x note copy", ["note", "copy"], False),
+            ("cp", "--spar auto note copy", ["note", "copy"], False),
+            ("cp", "--suff .bak -t dest note", ["dest", "note"], False),
+            ("mv", "--suffix", [], True),
+            ("ln", "-- --unknown link", ["--unknown", "link"], False),
+        ):
+            command = f"{cmd} {args}"
+            with self.subTest(command=command):
+                self.assertEqual(
+                    (
+                        self.parser.extract_file_paths(command),
+                        self.parser.has_indeterminate_file_paths(command),
+                    ),
+                    ([(cmd, path) for path in files], uncertain),
+                )
+
+    def test_transfer_option_expansions(self) -> None:
+        """Inspect non-path option values using the backend's shell rules."""
+        cases = (
+            ("posix", "cp -S '*.bak' note copy", False),
+            ("posix", "mv --suffix '*.bak' note copy", False),
+            ("posix", "mv --suffix *.bak note copy", True),
+            ("posix", "ln --suffix=$SUFFIX note copy", True),
+            ("posix", "cp note >log --suffix $SUFFIX copy", True),
+            ("nt", 'cp --suffix "my backup" note copy', False),
+            ("nt", "cp --suffix %SUFFIX% note copy", True),
+        )
+        for os_name, command, risky in cases:
+            with self.subTest(os_name=os_name, command=command):
+                parser = BashCommandParser(os_name=os_name)
+                reason = parser.check_path_expansion_risk(command)
+                self.assertEqual(reason is not None, risky)
+
     async def test_sed_command(self) -> None:
         """Test file path extraction from sed commands."""
         test_cases = [
