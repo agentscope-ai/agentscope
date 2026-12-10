@@ -670,6 +670,76 @@ class BashToolTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(decision.behavior, expected)
 
+    async def test_transfer_glob_permission_rules(self) -> None:
+        """A positional glob may use a rule when its role is unambiguous."""
+        context = PermissionContext(mode=PermissionMode.DONT_ASK)
+        engine = PermissionEngine(context)
+        decision = await engine.check_permission(
+            self.bash_tool,
+            {"command": "cp ./reports/*.txt ./archive/"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content=None,
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+        for command, risky in (
+            ("cp ./reports/*.txt ./archive/", False),
+            ("cp -R reports/file?.txt ./archive/", False),
+            ("mv -- *.txt ./archive/", False),
+            ("ln reports/*.txt ./archive/", False),
+            ("cp *.txt ./archive/", True),
+            ("cp --suffix ./reports/*.txt note copy", True),
+            ("cp -t ./reports/*.txt note", True),
+            ("cp --future ./reports/*.txt note", True),
+        ):
+            with self.subTest(command=command):
+                tool_input = {"command": command}
+                tool = await self.bash_tool.check_permissions(
+                    tool_input,
+                    context,
+                )
+                final = await engine.check_permission(
+                    self.bash_tool,
+                    tool_input,
+                )
+                expected = (
+                    PermissionBehavior.ASK
+                    if risky
+                    else PermissionBehavior.PASSTHROUGH
+                )
+                self.assertEqual(
+                    (tool.behavior, tool.bypass_immune, final.behavior),
+                    (
+                        expected,
+                        risky,
+                        PermissionBehavior.DENY
+                        if risky
+                        else PermissionBehavior.ALLOW,
+                    ),
+                )
+
+    async def test_macos_copy_flags_in_workspace(self) -> None:
+        """Native macOS copy flags preserve workspace permission checks."""
+        context = PermissionContext(mode=PermissionMode.DONT_ASK)
+        engine = PermissionEngine(context)
+        for command, expected in (
+            ("cp -c ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -X ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -cX ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -X ./note ../copy", PermissionBehavior.DENY),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    self.bash_tool,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, expected)
+
     async def test_attached_target_directory_dangerous_path_asks(self) -> None:
         """``cp -t<home>/.ssh`` must trigger the bypass-immune dangerous-path
         ASK, just like the separated spelling does."""

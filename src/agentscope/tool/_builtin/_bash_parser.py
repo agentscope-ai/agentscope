@@ -77,9 +77,9 @@ SAFE_ENV_VARS = {
     "CLICOLOR_FORCE",
 }
 
-# GNU short options that can precede -t or -S without taking a value.
+# Short flags without values, including macOS cp's clone and xattr flags.
 _TRANSFER_FLAGS = {
-    "cp": "abdfHilLnPprRsTuvxZ",
+    "cp": "abcdfHilLnPprRsTuvxXZ",
     "mv": "bfinTuvZ",
     "ln": "bdFfiLnPrsTv",
 }
@@ -147,9 +147,10 @@ _TRANSFER_LONG_OPTIONS = {
 def _transfer_operands(
     command: str,
     args: list[str],
-) -> tuple[dict[int, tuple[str, ...]], bool]:
-    """Collect paths under both option orders and flag ambiguous commands."""
+) -> tuple[dict[int, tuple[str, ...]], bool, set[int]]:
+    """Return paths, option certainty, and globs eligible for rule matching."""
     paths: dict[int, tuple[str, ...]] = {}
+    glob_operands: set[int] = set()
     understood = True
     options = True
     after_operand = False
@@ -173,6 +174,10 @@ def _transfer_operands(
             continue
         if not options or arg == "-" or not arg.startswith("-"):
             paths[index] = (arg,)
+            # Past -- every match stays an operand. Otherwise a fixed first
+            # character must prevent a match from becoming a leading dash.
+            if not options or (arg and arg[0] not in "-*?[{~"):
+                glob_operands.add(index)
             if options:
                 after_operand = True
             continue
@@ -208,7 +213,8 @@ def _transfer_operands(
             target = "./" + inline if inline.startswith("~") else inline
             paths[index] = (*paths.get(index, ()), target)
 
-    return paths, understood and pending is None
+    understood = understood and pending is None
+    return paths, understood, glob_operands if understood else set()
 
 
 # Read-only git commands
@@ -586,7 +592,7 @@ class BashCommandParser:
                         ):
                             return True
                         if executable in _TRANSFER_FLAGS:
-                            _, understood = _transfer_operands(
+                            _, understood, _ = _transfer_operands(
                                 executable,
                                 [self._path_argument(w) for w in words],
                             )
@@ -705,7 +711,7 @@ class BashCommandParser:
                 file_words: dict[Node, tuple[Optional[str], ...]] = {}
                 if command in _TRANSFER_FLAGS:
                     words = self._command_arg_words(owner)
-                    candidates, _ = _transfer_operands(
+                    candidates, _, _ = _transfer_operands(
                         command,
                         [self._path_argument(w) for w in words],
                     )
@@ -916,7 +922,7 @@ class BashCommandParser:
                 cmd_name = token
                 args = tokens[i + 1 :]
                 if cmd_name in _TRANSFER_FLAGS:
-                    operands, _ = _transfer_operands(cmd_name, args)
+                    operands, _, _ = _transfer_operands(cmd_name, args)
                     for candidates in operands.values():
                         paths.extend((cmd_name, arg) for arg in candidates)
                 else:
@@ -1328,14 +1334,16 @@ class BashCommandParser:
         word: Node,
         *,
         allow_home_prefix: bool = False,
+        allow_glob: bool = False,
     ) -> str | None:
-        """Decode static shell text, optionally retaining an unexpanded ~/."""
+        """Decode a shell word while retaining the allowed expansions."""
         if word.type == "concatenation":
             parts = []
             for child in word.named_children:
                 part = cls._literal_sed_arg(
                     child,
                     allow_home_prefix=allow_home_prefix,
+                    allow_glob=allow_glob,
                 )
                 if part is None:
                     return None
@@ -1352,14 +1360,16 @@ class BashCommandParser:
         elif word.type in ("word", "number"):
             # Mask escape pairs without shifting character offsets.
             unescaped = re.sub(r"\\.", "  ", text, flags=re.S)
-            if re.search(r"[*?{]", unescaped):
+            if "{" in unescaped or (
+                not allow_glob and re.search(r"[*?]", unescaped)
+            ):
                 return None
             token = word
             parent = word.parent
             if parent is not None and parent.type == "concatenation":
                 token = parent
             opening = unescaped.find("[")
-            if opening >= 0:
+            if not allow_glob and opening >= 0:
                 # A potential closing bracket can occur in a later fragment
                 # of the same shell word, but never in the next argument.
                 offset = word.start_byte - token.start_byte
@@ -1697,15 +1707,25 @@ class BashCommandParser:
                 name = node.child_by_field_name("name")
                 if name is None:
                     continue
-                if self._unquote_argument(name) not in _TRANSFER_FLAGS:
+                executable = self._unquote_argument(name)
+                if executable not in _TRANSFER_FLAGS:
                     continue
-                for word in self._command_arg_words(node):
+                words = self._command_arg_words(node)
+                _, _, glob_operands = _transfer_operands(
+                    executable,
+                    [self._path_argument(word) for word in words],
+                )
+                for index, word in enumerate(words):
                     if self._os_name == "nt":
                         reason = self._check_path_node(word)
                         if reason:
                             return reason
                     elif (
-                        self._literal_sed_arg(word, allow_home_prefix=True)
+                        self._literal_sed_arg(
+                            word,
+                            allow_home_prefix=True,
+                            allow_glob=index in glob_operands,
+                        )
                         is None
                     ):
                         return self._check_path_node(word) or (
