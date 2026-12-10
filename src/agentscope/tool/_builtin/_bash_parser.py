@@ -944,15 +944,14 @@ class BashCommandParser:
 
         return None
 
-    # pylint: disable=too-many-return-statements, too-many-branches
     def check_sed_constraints(
         self,
         command: str,
         dangerous_files: List[str],
     ) -> str | None:
-        """Check if sed command violates safety constraints.
+        """Check if sed commands violate safety constraints.
 
-        Implements allowlist/denylist system:
+        Implements allowlist/denylist system across every ``sed`` subcommand:
         - Allowlist: Line printing (sed -n 'Np') and substitution (sed 's///')
         - Denylist: Dangerous operations (w/W/e/E), file writes, command
          execution
@@ -964,55 +963,60 @@ class BashCommandParser:
         Returns:
             Error message if dangerous sed operation found, None otherwise
         """
+        try:
+            root = self.parser.parse(command.encode("utf8")).root_node
+        except Exception:
+            return "sed command has invalid shell syntax"
+        if root.has_error:
+            return "sed command has invalid shell syntax"
 
-        if "sed" not in command:
-            return None
-
-        for subcommand in self.split_into_subcommands(command):
-            error = self._check_sed_command(subcommand, dangerous_files)
-            if error:
-                return error
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.type == "command":
+                error = self._check_sed_command(node, dangerous_files)
+                if error is not None:
+                    return error
+            pending.extend(reversed(node.named_children))
         return None
 
     def _check_sed_command(
         self,
-        command: str,
+        node: Node,
         dangerous_files: List[str],
     ) -> str | None:
-        words = None
-        if ">" in command or "<" in command:
-            root = self.parser.parse(command.encode("utf8")).root_node
-            if len(root.named_children) == 1:
-                statement = root.named_children[0]
-                owner = self._redirect_owner(statement)
-                if owner is not None and statement.child_by_field_name(
-                    "redirect",
-                ):
-                    name = owner.child_by_field_name("name")
-                    if name is not None and name.text == b"sed":
-                        words, args = self._sed_argv(owner)
-        if words is None:
-            try:
-                tokens = shlex.split(command)
-            except ValueError:
-                return "sed command has invalid shell syntax"
-            for i, token in enumerate(tokens):
-                if token == "sed" or token.endswith("/sed"):
-                    args = tokens[i + 1 :]
+        """Validate sed arguments belonging to this command node."""
+        name = node.child_by_field_name("name")
+        if name is None or not name.named_children:
+            return "Cannot statically analyze command name"
+        executable = self._literal_sed_arg(name.named_children[0])
+        direct_sed = (executable or "").rsplit("/", 1)[-1] == "sed"
+        if not direct_sed and (
+            executable in _FILE_COMMANDS or executable in SAFE_COMMANDS
+        ):
+            return None
+
+        words, args = self._sed_argv(node)
+        if not direct_sed:
+            # An unknown program may delegate to sed. Preserve the existing
+            # conservative check without mistaking redirect targets for argv.
+            for index, arg in enumerate(args):
+                if arg.rsplit("/", 1)[-1] == "sed":
+                    args = args[index + 1 :]
+                    words = words[index + 1 :]
                     break
             else:
                 return None
         flags, scripts, file_args, options_first = self._parse_sed_args(args)
         if not options_first:
             return "Place sed options before positional arguments"
-        if words is not None:
-            files = set(file_args)
-            if any(
-                self._literal_sed_arg(word) is None
-                for i, word in enumerate(words)
-                if i not in files or i in scripts
-            ):
-                return "Cannot statically analyze sed argument"
+        files = set(file_args)
+        if any(
+            self._literal_sed_arg(word) is None
+            for i, word in enumerate(words)
+            if i not in files or i in scripts
+        ):
+            return "Cannot statically analyze sed argument"
         return self._validate_sed(
             flags,
             list(scripts.values()),
@@ -1040,9 +1044,30 @@ class BashCommandParser:
             text = text[1:-1]
             escape = r'\\(["$`\\\n])'
         elif word.type in ("word", "number"):
-            unescaped = re.sub(r"\\.", "", text, flags=re.S)
-            if re.search(r"[*?\[{~]", unescaped):
+            # Mask escape pairs without shifting character offsets.
+            unescaped = re.sub(r"\\.", "  ", text, flags=re.S)
+            if re.search(r"[*?{]", unescaped):
                 return None
+            token = word
+            parent = word.parent
+            if parent is not None and parent.type == "concatenation":
+                token = parent
+            opening = unescaped.find("[")
+            if opening >= 0:
+                # A potential closing bracket can occur in a later fragment
+                # of the same shell word, but never in the next argument.
+                offset = word.start_byte - token.start_byte
+                tail = token.text[offset:].decode("utf8")
+                if "]" in tail[opening + 1 :]:
+                    return None
+            if "~" in unescaped:
+                raw = token.text.replace(b"\\\n", b"")
+                # Assignment words can also expand a tilde after '=' or ':'.
+                if raw.startswith(b"~") or (
+                    re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw)
+                    and re.search(rb"[=:]~", raw)
+                ):
+                    return None
             escape = r"\\(.)"
         else:
             return None
@@ -1189,66 +1214,9 @@ class BashCommandParser:
         has_i_flag = "i" in flags
 
         for expr in expressions:
-            # Denylist checks first - dangerous operations
-            # Check for write operations (w, W) - must be at end or followed
-            # by space/filename
-            if (
-                re.search(r"/[wW]\s+\S+", expr)
-                or expr.endswith("/w")
-                or expr.endswith("/W")
-            ):
-                return "sed write operation (w/W) not allowed"
-
-            # Check for execute operations (e, E) - must be at end or
-            # followed by space
-            if (
-                re.search(r"/[eE](?:\s|$)", expr)
-                or expr.endswith("/e")
-                or expr.endswith("/E")
-            ):
-                return "sed execute operation (e/E) not allowed"
-
-            # Check for dangerous patterns
-            if "{" in expr or "}" in expr:
-                return "sed curly braces not allowed"
-            if expr.startswith("!"):
-                return "sed negation (!) not allowed"
-            if "#" in expr and not expr.startswith("s#"):
-                return "sed comments not allowed"
-
-            # Pattern 1: Line printing with -n flag (sed -n 'Np' or 'N,Mp')
-            if has_n_flag:
-                # Match: number followed by 'p', or range 'N,Mp'
-                if re.match(
-                    r"^\d+p$",
-                    expr,
-                ) or re.match(
-                    r"^\d+,\d+p$",
-                    expr,
-                ):
-                    continue
-
-            # Pattern 2: Substitution command
-            # (sed 's/pattern/replacement/flags')
-            if (
-                expr.startswith("s/")
-                or expr.startswith("s|")
-                or expr.startswith("s#")
-            ):
-                delimiter = expr[1]
-                parsed = self._split_sed_substitution(expr, delimiter)
-                if parsed is not None:
-                    _, _, sub_flags = parsed
-                    # Allow common substitution flags
-                    if all(c in "gp0123456789" for c in sub_flags):
-                        continue
-                    if re.match(r"^[a-zA-Z0-9]*[wW]", sub_flags):
-                        return "sed write operation (w/W) not allowed"
-                    if re.match(r"^[a-zA-Z0-9]*[eE]", sub_flags):
-                        return "sed execute operation (e/E) not allowed"
-
-            # If we reach here, expression doesn't match allowlist
-            return f"sed expression '{expr}' not in allowlist"
+            error = self._validate_sed_expression(expr, has_n_flag)
+            if error is not None:
+                return error
 
         # Check -i flag with dangerous files
         if has_i_flag and file_args:
@@ -1260,6 +1228,73 @@ class BashCommandParser:
                         return f"sed -i modifying dangerous file: {file_path}"
 
         return None
+
+    def _validate_sed_expression(
+        self,
+        expr: str,
+        has_n_flag: bool,
+    ) -> str | None:
+        """Check a single sed expression against the permission rules."""
+        # Denylist checks first - dangerous operations
+        # Check for write operations (w, W) - must be at end or followed
+        # by space/filename
+        if (
+            re.search(r"/[wW]\s+\S+", expr)
+            or expr.endswith("/w")
+            or expr.endswith("/W")
+        ):
+            return "sed write operation (w/W) not allowed"
+
+        # Check for execute operations (e, E) - must be at end or
+        # followed by space
+        if (
+            re.search(r"/[eE](?:\s|$)", expr)
+            or expr.endswith("/e")
+            or expr.endswith("/E")
+        ):
+            return "sed execute operation (e/E) not allowed"
+
+        # Check for dangerous patterns
+        if "{" in expr or "}" in expr:
+            return "sed curly braces not allowed"
+        if expr.startswith("!"):
+            return "sed negation (!) not allowed"
+        if "#" in expr and not expr.startswith("s#"):
+            return "sed comments not allowed"
+
+        # Pattern 1: Line printing with -n flag (sed -n 'Np' or 'N,Mp')
+        if has_n_flag:
+            # Match: number followed by 'p', or range 'N,Mp'
+            if re.match(
+                r"^\d+p$",
+                expr,
+            ) or re.match(
+                r"^\d+,\d+p$",
+                expr,
+            ):
+                return None
+
+        # Pattern 2: Substitution command
+        # (sed 's/pattern/replacement/flags')
+        if (
+            expr.startswith("s/")
+            or expr.startswith("s|")
+            or expr.startswith("s#")
+        ):
+            delimiter = expr[1]
+            parsed = self._split_sed_substitution(expr, delimiter)
+            if parsed is not None:
+                _, _, sub_flags = parsed
+                # Allow common substitution flags
+                if all(c in "gp0123456789" for c in sub_flags):
+                    return None
+                if re.match(r"^[a-zA-Z0-9]*[wW]", sub_flags):
+                    return "sed write operation (w/W) not allowed"
+                if re.match(r"^[a-zA-Z0-9]*[eE]", sub_flags):
+                    return "sed execute operation (e/E) not allowed"
+
+        # If we reach here, expression doesn't match allowlist
+        return f"sed expression '{expr}' not in allowlist"
 
     @staticmethod
     def _split_sed_substitution(
