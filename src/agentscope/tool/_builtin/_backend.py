@@ -584,6 +584,42 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
             except Exception:  # noqa: BLE001
                 pass
 
+    async def create_file(self, path: str) -> bool:
+        """Create an empty file and its parents without replacing a path.
+
+        Args:
+            path (`str`):
+                Destination path inside the backend environment.
+
+        Returns:
+            `bool`:
+                ``True`` if the file was created, ``False`` if the
+                destination already exists.
+
+        Raises:
+            OSError:
+                The backend could not create the file.
+        """
+        result = await self.exec_shell(
+            [
+                "python3",
+                "-c",
+                "import os, sys\n"
+                "path = sys.argv[1]\n"
+                "os.makedirs(os.path.dirname(path) or '.', exist_ok=True)\n"
+                "try:\n"
+                "    with open(path, 'xb'):\n"
+                "        pass\n"
+                "except FileExistsError:\n"
+                "    print('exists')",
+                path,
+            ],
+        )
+        if not result.ok():
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise OSError(f"Failed to create file {path!r}: {detail}")
+        return result.stdout.strip() != b"exists"
+
     async def overwrite_file(self, path: str, data: bytes) -> None:
         """Edit a file in place. Archive-based writers override this."""
         await self.write_file(path, data)
@@ -1197,6 +1233,29 @@ class LocalBackend(BackendBase):
                 os.remove(temporary)
             except OSError:
                 pass
+
+    async def create_file(self, path: str) -> bool:
+        """Create a local file exclusively, including its parent dirs.
+
+        Args:
+            path (`str`):
+                Destination path on the local filesystem.
+
+        Returns:
+            `bool`:
+                Whether a new empty file was created.
+        """
+
+        def create() -> bool:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            try:
+                with open(path, mode="xb"):
+                    pass
+            except FileExistsError:
+                return False
+            return True
+
+        return await asyncio.to_thread(create)
 
     async def write_stream(
         self,

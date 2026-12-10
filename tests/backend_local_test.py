@@ -14,7 +14,9 @@ module runs on Windows too.  Only the handful of cases that genuinely
 rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
+import asyncio
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -33,6 +35,12 @@ class _DefaultAtomicLocalBackend(LocalBackend):
     """Exercise the POSIX base implementation against local files."""
 
     write_file_atomic = BackendBase.write_file_atomic
+
+
+class _DefaultCreateLocalBackend(LocalBackend):
+    """Run the default subprocess implementation against local files."""
+
+    create_file = BackendBase.create_file
 
 
 class TestNormalizeNewlines(unittest.TestCase):
@@ -231,6 +239,39 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
         payload = b"a\r\nb\x00\xffc"
         await self.backend.write_file(path, payload)
         self.assertEqual(await self.backend.read_file(path), payload)
+
+    async def test_create_file_does_not_replace_existing_data(self) -> None:
+        """Exactly one initialization wins and later calls keep the bytes."""
+        backends = [self.backend]
+        if shutil.which("python3"):
+            backends.append(_DefaultCreateLocalBackend())
+
+        for backend in backends:
+            with self.subTest(backend=type(backend).__name__):
+                path = os.path.join(
+                    self.temp_dir.name,
+                    type(backend).__name__,
+                    "file with spaces.txt",
+                )
+                created = await asyncio.gather(
+                    *(backend.create_file(path) for _ in range(4)),
+                )
+                self.assertEqual(
+                    (sum(created), await backend.read_file(path)),
+                    (1, b""),
+                )
+
+                payload = b"memory\r\n\x00"
+                await backend.write_file(path, payload)
+                self.assertEqual(
+                    (
+                        await backend.create_file(path),
+                        await backend.read_file(path),
+                    ),
+                    (False, payload),
+                )
+                with self.assertRaises(OSError):
+                    await backend.create_file(os.path.join(path, "child"))
 
     async def test_atomic_write_replaces_complete_file(self) -> None:
         """Atomic writes replace the destination and remove staging data."""
