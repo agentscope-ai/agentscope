@@ -110,7 +110,10 @@ otherwise stays out of the way (auto write-back still runs). Pass it
 into the agent's toolkit explicitly:
 
 ```python
-mw = ReMeMiddleware(..., mode="agent_control")
+mw = ReMeMiddleware(
+    ...,
+    parameters=ReMeMiddleware.Parameters(mode="agent_control"),
+)
 agent = Agent(
     ...,
     toolkit=Toolkit(tools=await mw.list_tools()),
@@ -157,9 +160,11 @@ and sessions — build it once and pass it to each agent:
 ```python
 mw = ReMeMiddleware(
     workspace_dir=".reme",
-    chat_model=chat_model,
-    embedding_model=embedding_model,
-    mode="both",
+    parameters=ReMeMiddleware.Parameters(
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        mode="both",
+    ),
 )
 agent_a = Agent(..., middlewares=[mw], state=AgentState(session_id="a"))
 agent_b = Agent(..., middlewares=[mw], state=AgentState(session_id="b"))
