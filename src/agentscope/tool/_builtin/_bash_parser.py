@@ -1344,7 +1344,7 @@ class BashCommandParser:
             if reason:
                 return reason
         if node.type == "concatenation" and not _LITERAL_SHELL_TEXT.fullmatch(
-            node.text.decode("utf8")
+            node.text.decode("utf8"),
         ):
             return "File target contains nonliteral argument concatenation"
         return None
