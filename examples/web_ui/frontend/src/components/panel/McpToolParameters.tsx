@@ -27,16 +27,18 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 	// Nullable parameters commonly wrap their useful metadata in a single branch.
 	const variants = value.anyOf ?? value.oneOf;
 	if (Array.isArray(variants)) {
-		const nonNull = variants.filter((part) => !(isObject(part) && part.type === 'null'));
+		const nonNull = variants.filter(
+			(part) => !(isObject(part) && part.type === 'null' && Object.keys(part).length === 1),
+		);
 		if (nonNull.length === 1 && isObject(nonNull[0])) {
 			const branch = readSchema(nonNull[0], root, seen);
-			const merged = { ...branch, ...value };
-			if (variants.length > 1) {
-				if (!value.type && typeof branch.type === 'string')
-					merged.type = [branch.type, 'null'];
-				if (!Object.hasOwn(value, 'enum') && Array.isArray(branch.enum)) {
-					merged.enum = [...new Set([...branch.enum, null])];
-				}
+			if (variants.length === 1) return { ...branch, ...value };
+			const merged = { ...value };
+			if (!value.type && typeof branch.type === 'string') merged.type = [branch.type, 'null'];
+			if (!Object.hasOwn(value, 'enum')) {
+				if (Array.isArray(branch.enum)) merged.enum = [...new Set([...branch.enum, null])];
+				else if (Object.hasOwn(branch, 'const'))
+					merged.enum = [...new Set([branch.const, null])];
 			}
 			return merged;
 		}
@@ -44,19 +46,27 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 	return value;
 }
 
+type ObjectConstraints = { properties: Map<string, unknown>; required: Set<string> };
+
+function sameDefinition(left: unknown, right: unknown) {
+	return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
 function objectFields(schema: unknown, root: Schema) {
-	const properties = new Map<string, unknown>();
 	const possiblyRequired = new Set<string>();
+	const detailsInDefinition = new Set<string>();
 	const sources = new Set<Schema>();
-	const visited = new Map<Schema, Set<string>>();
+	const visited = new Map<Schema, ObjectConstraints>();
 	let incomplete = false;
 
-	function visit(node: unknown, path: Set<Schema>): Set<string> {
+	function visit(node: unknown, path: Set<Schema>): ObjectConstraints {
+		const properties = new Map<string, unknown>();
 		const required = new Set<string>();
-		if (node === true) return required;
+		const constraints = { properties, required };
+		if (node === true) return constraints;
 		if (!isObject(node) || path.has(node)) {
 			incomplete = true;
-			return required;
+			return constraints;
 		}
 		const cached = visited.get(node);
 		if (cached) return cached;
@@ -64,9 +74,7 @@ function objectFields(schema: unknown, root: Schema) {
 		if (isObject(node.properties)) {
 			sources.add(node.properties);
 			for (const [name, field] of Object.entries(node.properties)) {
-				// Multiple definitions can impose different types, defaults or options.
-				if (!properties.has(name)) properties.set(name, field);
-				else if (properties.get(name) !== field) properties.set(name, undefined);
+				properties.set(name, field);
 			}
 		}
 		for (const name of Array.isArray(node.required) ? node.required : []) {
@@ -78,15 +86,38 @@ function objectFields(schema: unknown, root: Schema) {
 		const conjuncts = Array.isArray(node.allOf) ? [...node.allOf] : [];
 		if ('$ref' in node) conjuncts.push(localTarget(node.$ref, root));
 		for (const part of conjuncts) {
-			for (const name of visit(part, next)) required.add(name);
+			const conjunct = visit(part, next);
+			for (const name of conjunct.required) required.add(name);
+			for (const [name, field] of conjunct.properties) {
+				if (!properties.has(name)) properties.set(name, field);
+				else if (!sameDefinition(properties.get(name), field)) {
+					properties.set(name, undefined);
+					detailsInDefinition.add(name);
+				}
+			}
 		}
 		for (const variants of [node.anyOf, node.oneOf]) {
 			if (!Array.isArray(variants)) continue;
 			const branches = variants
 				.filter((part) => part !== false)
 				.map((part) => visit(part, next));
-			for (const name of branches[0] ?? []) {
-				if (branches.every((branch) => branch.has(name))) required.add(name);
+			for (const name of branches[0]?.required ?? []) {
+				if (branches.every((branch) => branch.required.has(name))) required.add(name);
+			}
+			// An alternative that omits a property imposes no value constraint on it.
+			const names = new Set(branches.flatMap((branch) => [...branch.properties.keys()]));
+			for (const name of names) {
+				const first = branches[0].properties.get(name);
+				const shared =
+					first !== undefined &&
+					branches.every((branch) => sameDefinition(first, branch.properties.get(name)));
+				if (
+					!shared ||
+					(properties.has(name) && !sameDefinition(properties.get(name), first))
+				) {
+					detailsInDefinition.add(name);
+				}
+				if (!properties.has(name)) properties.set(name, shared ? first : undefined);
 			}
 		}
 		const conditionalKeywords = [
@@ -102,13 +133,21 @@ function objectFields(schema: unknown, root: Schema) {
 		if (conditionalKeywords.some((key) => key in node)) {
 			incomplete = true;
 		}
-		visited.set(node, required);
-		return required;
+		visited.set(node, constraints);
+		return constraints;
 	}
 
-	const required = visit(schema, new Set());
+	const { properties, required } = visit(schema, new Set());
 	const names = new Set([...properties.keys(), ...possiblyRequired]);
-	return { properties, names, required, possiblyRequired, incomplete, sources };
+	return {
+		properties,
+		names,
+		required,
+		possiblyRequired,
+		detailsInDefinition,
+		incomplete,
+		sources,
+	};
 }
 
 function displayValue(value: unknown) {
@@ -119,7 +158,12 @@ function fieldTypes(field: Schema): string[] {
 	if (typeof field.type === 'string') return [field.type];
 	if (Array.isArray(field.type)) return field.type.filter((type) => typeof type === 'string');
 	const variants = field.anyOf ?? field.oneOf;
-	if (Array.isArray(variants)) return [...new Set(variants.filter(isObject).flatMap(fieldTypes))];
+	if (Array.isArray(variants)) {
+		const branches = variants
+			.filter((part) => part !== false)
+			.map((part) => (isObject(part) ? fieldTypes(part) : []));
+		return branches.every((types) => types.length > 0) ? [...new Set(branches.flat())] : [];
+	}
 	if (field.properties) return ['object'];
 	if (field.items) return ['array'];
 	return [];
@@ -195,9 +239,12 @@ function ParameterFields({
 									})}
 								</p>
 							)}
-							{properties.has(name) && raw === undefined && (
-								<p>{t('panel.mcp.parameters.seeDefinition')}</p>
-							)}
+							{(fields.detailsInDefinition.has(name) ||
+								Array.isArray(field.anyOf) ||
+								Array.isArray(field.oneOf)) &&
+								(required.has(name) || !uncertain) && (
+									<p>{t('panel.mcp.parameters.seeDefinition')}</p>
+								)}
 							{nested.names.size > 0 && (
 								<div className="mt-1 border-l pl-3">
 									<ParameterFields

@@ -108,6 +108,13 @@ function McpToolRow({
 	const triggerClass =
 		'flex min-w-0 flex-col gap-y-0.5 rounded-sm text-left focus-visible:outline-ring';
 
+	function hover(open: boolean, event: React.PointerEvent<HTMLDivElement>) {
+		const focused = event.currentTarget.ownerDocument.activeElement;
+		if (event.pointerType === 'mouse' && !focused?.closest('[data-mcp-tool-details]')) {
+			setOpen(open);
+		}
+	}
+
 	if (side === 'inline') {
 		return (
 			<details className="min-w-0">
@@ -125,12 +132,8 @@ function McpToolRow({
 
 	return (
 		<div
-			onPointerEnter={(event) => {
-				if (event.pointerType === 'mouse') setOpen(true);
-			}}
-			onPointerLeave={(event) => {
-				if (event.pointerType === 'mouse') setOpen(false);
-			}}
+			onPointerEnter={(event) => hover(true, event)}
+			onPointerLeave={(event) => hover(false, event)}
 		>
 			<Popover open={open} onOpenChange={setOpen}>
 				<PopoverTrigger
@@ -152,6 +155,7 @@ function McpToolRow({
 				</PopoverTrigger>
 				<PopoverContent
 					ref={contentRef}
+					data-mcp-tool-details=""
 					aria-label={tool.name}
 					side={side}
 					align="start"
