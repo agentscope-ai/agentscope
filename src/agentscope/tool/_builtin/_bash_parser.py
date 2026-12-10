@@ -900,9 +900,6 @@ class BashCommandParser:
         Returns:
             Error message if dangerous sed operation found, None otherwise
         """
-        if "sed" not in command:
-            return None
-
         try:
             root = self.parser.parse(command.encode("utf8")).root_node
         except Exception:
