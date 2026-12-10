@@ -254,6 +254,30 @@ class TestSchedulerFireStatefulMode(_SchedulerFireTestBase):
             ],
         )
 
+    async def test_reused_stateful_session_picks_up_edited_mode(self) -> None:
+        """An edited record's permission mode reaches the reused session."""
+        record = _make_record(stateful=True)
+        await self.manager._build_trigger(record)()
+
+        edited = record.model_copy(
+            update={
+                "data": record.data.model_copy(
+                    update={"permission_mode": PermissionMode.DEFAULT},
+                ),
+            },
+        )
+        await self.manager._build_trigger(edited)()
+
+        session = await self.storage.get_session(
+            record.user_id,
+            record.agent_id,
+            f"{record.id}_stateful",
+        )
+        self.assertEqual(
+            session.state.permission_context.mode,
+            PermissionMode.DEFAULT,
+        )
+
 
 class TestSchedulerFireNonStatefulMode(_SchedulerFireTestBase):
     """Non-stateful schedules create a fresh session every fire."""

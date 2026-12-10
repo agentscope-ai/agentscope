@@ -250,6 +250,29 @@ class SchedulerManager:
                             record.data.name,
                             session.id,
                         )
+                        # An edited record's ``permission_mode`` must
+                        # reach the reused session; otherwise it keeps
+                        # running with the mode it was created under.
+                        if (
+                            session.state.permission_context.mode
+                            != record.data.permission_mode
+                        ):
+                            context = session.state.permission_context
+                            mode = record.data.permission_mode
+                            new_state = session.state.model_copy(
+                                update={
+                                    "permission_context": context.model_copy(
+                                        update={"mode": mode},
+                                    ),
+                                },
+                            )
+                            session = await storage.upsert_session(
+                                user_id=record.user_id,
+                                agent_id=record.agent_id,
+                                config=session.config,
+                                state=new_state,
+                                session_id=session.id,
+                            )
                 else:
                     logger.info(
                         "[Schedule:%s(%s)] Non-stateful mode, "
