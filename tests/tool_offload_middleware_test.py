@@ -7,7 +7,7 @@ import json
 import weakref
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from pydantic import BaseModel
 
@@ -568,6 +568,51 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertEqual(payload["user_id"], "u")
         self.assertEqual(payload["session_id"], agent.state.session_id)
         self.assertEqual(payload["agent_id"], "a")
+
+    async def test_deleted_session_discards_background_result(self) -> None:
+        """A completion after deletion never writes an inbox or wakeup."""
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[SlowTool()]),
+            timeout_secs=0.01,
+        )
+        finish = asyncio.Event()
+        delivery_attempted = asyncio.Event()
+
+        async def handler(**_kwargs: Any) -> AsyncGenerator:
+            await finish.wait()
+            yield ToolResponse(id="call_deleted", content=[])
+
+        async def get_session(*_args: str) -> None:
+            delivery_attempted.set()
+            return None
+
+        async def record_push(*_args: Any, **_kwargs: Any) -> None:
+            delivery_attempted.set()
+
+        middleware._storage = Mock(
+            get_session=AsyncMock(side_effect=get_session),
+        )
+        middleware._message_bus.queue_push.side_effect = record_push
+        tool_call = ToolCallBlock(
+            id="call_deleted",
+            name="slow_tool",
+            input="{}",
+        )
+        async for _ in middleware.on_acting(
+            agent,
+            {"tool_call": tool_call},
+            handler,
+        ):
+            pass
+
+        finish.set()
+        await asyncio.wait_for(delivery_attempted.wait(), 2)
+        middleware._message_bus.queue_push.assert_not_awaited()
+        middleware._storage.get_session.assert_awaited_once_with(
+            "u",
+            "a",
+            agent.state.session_id,
+        )
 
     async def test_background_failures_retain_error_status(self) -> None:
         """Error responses and raised exceptions both retain failed state."""

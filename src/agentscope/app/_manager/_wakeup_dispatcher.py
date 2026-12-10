@@ -450,6 +450,8 @@ class WakeupDispatcher:
                 agent_id,
                 user_id,
             )
+            if kind == MessageBusKeys.WAKEUP_KIND_WAKE:
+                return
             # Surface an error on the event stream so collectors (e.g. the
             # channel gateway) fail fast instead of waiting for a timeout.
             await publish_session_event(
