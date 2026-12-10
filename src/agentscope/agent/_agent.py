@@ -305,9 +305,10 @@ class Agent:
                 The Pydantic model class that the reply's structured output
                 must conform to. See :meth:`reply` for details.
             yield_final_msg (`bool`, defaults to `False`):
-                If yield the final reply message. When requiring structured
-                output, use this option to get the final message, and access
-                it via the `structured_output` attribute.
+                Whether to yield the final reply message. Use this option to
+                access its `structured_output` attribute or to receive the
+                final message for a direct tool reply. Tool result events are
+                streamed in both modes.
 
         Yields:
             `AgentEvent | Msg`:
@@ -1049,6 +1050,7 @@ class Agent:
         reply_failed: bool = False,
     ) -> list[AgentEvent]:
         """Close the whole batch before a consumer can stop at an event."""
+        state.reply_context.direct_tool_outputs.clear()
         cause = "a failure" if reply_failed else "the user"
         interruption_message = (
             "<system-reminder>The tool call has been interrupted by "
@@ -1122,7 +1124,8 @@ class Agent:
             state=ToolResultState.INTERRUPTED,
         )
 
-    async def _reply_impl(  # pylint: disable=too-many-branches
+    # pylint: disable-next=too-many-branches,too-many-statements
+    async def _reply_impl(
         self,
         inputs: Msg
         | list[Msg]
@@ -1238,6 +1241,7 @@ class Agent:
                 # Step 3.1: Decide the next action based on the current state
                 # =============================================================
                 next_action = self._next_action(final_msg)
+                reply_context = self.state.reply_context
 
                 match next_action:
                     case Exit(exit_msg=exit_msg, exit_events=exit_events):
@@ -1247,6 +1251,9 @@ class Agent:
                             yield exit_msg
                             return
 
+                        # A middleware may swallow the end and continue the
+                        # loop. The same tool output should be used only once.
+                        reply_context.direct_tool_outputs.clear()
                         for exit_event in exit_events:
                             yield exit_event
 
@@ -1272,6 +1279,7 @@ class Agent:
                     case Reasoning(hint=hint, tool_choice=tool_choice):
                         made_progress = True
                         final_msg = None
+                        reply_context.direct_tool_outputs.clear()
                         if hint:
                             self.state.append_context(self.name, [hint])
 
@@ -2832,14 +2840,24 @@ class Agent:
             async for chunk in self._acting(tool_call):
                 # The ToolResponse is the last and completed tool result here
                 if isinstance(chunk, ToolResponse):
+                    output = (
+                        [TextBlock(text=chunk.content)]
+                        if isinstance(chunk.content, str)
+                        else chunk.content
+                    )
                     tool_result_block = ToolResultBlock(
                         id=tool_call.id,
                         name=tool_call.name,
-                        output=[TextBlock(text=chunk.content)]
-                        if isinstance(chunk.content, str)
-                        else chunk.content,
+                        output=output,
                         state=chunk.state,
                         metadata=chunk.metadata,
+                    )
+                    direct_output = (
+                        deepcopy(output)
+                        if chunk.return_direct
+                        and chunk.state == ToolResultState.SUCCESS
+                        and self.state.reply_context.structured_schema is None
+                        else None
                     )
 
                     # ========================================================
@@ -2903,6 +2921,10 @@ class Agent:
                         tool_call.id,
                         ToolCallState.FINISHED,
                     )
+                    if direct_output is not None:
+                        self.state.reply_context.direct_tool_outputs[
+                            tool_call.id
+                        ] = direct_output
                     # The ended event for the tool result
                     yield ToolResultEndEvent(
                         reply_id=self.state.reply_id,
@@ -4041,12 +4063,37 @@ class Agent:
         # Step 3: Exit with the final message, or continue reasoning
         # ===========================================================
 
-        # The last reasoning produced a text-only final message
+        ordered_outputs = []
+        direct_outputs = self.state.reply_context.direct_tool_outputs
+        if (
+            final_msg is None
+            and direct_outputs
+            and last_msg is not None
+            and not self.state.get_unfinished_tool_calls(self.name)
+        ):
+            # Tool results may arrive out of order during concurrent acting.
+            ordered_outputs = [
+                direct_outputs[call.id]
+                for call in last_msg.get_content_blocks("tool_call")
+                if call.id in direct_outputs
+            ]
+            if ordered_outputs:
+                final_msg = AssistantMsg(
+                    id=self.state.reply_id,
+                    name=self.name,
+                    content=[
+                        block for output in ordered_outputs for block in output
+                    ],
+                    usage=self._get_reply_usage(),
+                    finished_reason=ReplyFinishedReason.COMPLETED,
+                )
+
         if final_msg is not None:
             # In the normal flow, ``cur_iter == max_iters + 1`` here means
             # this text came from the one forced finalization call.
             exceeded_max_iters = (
-                self.state.cur_iter > self.react_config.max_iters
+                not ordered_outputs
+                and self.state.cur_iter > self.react_config.max_iters
             )
             finished_reason = (
                 ReplyFinishedReason.EXCEED_MAX_ITERS

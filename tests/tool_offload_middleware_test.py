@@ -335,7 +335,15 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
     async def test_slow_tool_offloaded_to_background(self) -> None:
         """A tool that exceeds timeout returns a synthetic result."""
 
-        toolkit = Toolkit(tools=[SlowTool()])
+        class SlowDirectTool(SlowTool):
+            """Request a direct reply when real execution completes."""
+
+            async def __call__(self, delay: float) -> ToolChunk:
+                chunk = await super().__call__(delay)
+                chunk.return_direct = True
+                return chunk
+
+        toolkit = Toolkit(tools=[SlowDirectTool()])
         # Set a very short timeout so the 0.5s tool is always offloaded
         agent, _ = self._make_agent(toolkit, timeout_secs=0.05)
 
@@ -384,6 +392,7 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
                 expected_response,
             ],
         )
+        self.assertFalse(results[1].return_direct)
         text = results[1].content[0].text  # type: ignore[union-attr]
         self.assertIn("background", text)
         self.assertIn("id=", text)

@@ -39,6 +39,15 @@ class ToolChunk(BaseModel):
     is_last: bool = True
     """Whether this is the last response in a stream tool execution."""
 
+    return_direct: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+    )
+    """Request a direct reply after a successful tool execution. Set this on
+    the final chunk to use the complete tool output as the agent's reply once
+    the current batch completes. A requested structured reply takes priority.
+    """
+
     metadata: dict = Field(default_factory=dict)
     """The metadata to be accessed within the agent, so that we don't need to
     parse the tool result block. The reserved ``mcp_progress`` key carries
@@ -63,6 +72,12 @@ class ToolResponse(BaseModel):
         ToolResultState.SUCCESS,
     ] = ToolResultState.SUCCESS
     """The execution state of the tool response."""
+
+    return_direct: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+    )
+    """Whether the final tool chunk requested a direct reply."""
 
     metadata: dict = Field(default_factory=dict)
     """The metadata to be accessed within the agent, so that we don't need to
@@ -102,7 +117,8 @@ class ToolResponse(BaseModel):
                     block.source.media_type or target.source.media_type
                 )
 
-        # Update id, state and metadata
+        self.return_direct = chunk.is_last and chunk.return_direct
+
         # Only reserve the failure state and keep the previous state if not
         # worse.
         if chunk.state == ToolResultState.ERROR:
