@@ -142,6 +142,8 @@ class SandboxedWorkspaceBase(WorkspaceBase):
             max_live_stateful_mcps=max_live_stateful_mcps,
         )
         self._gateway = None
+        # Proxies are unhashable. Each task belongs to one cached instance.
+        self._registrations: dict[int, asyncio.Task[None]] = {}
 
     # ── subclass hooks ────────────────────────────────────────────
 
@@ -221,16 +223,22 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         Idempotent — errors are swallowed so ``close`` is always
         safe to call.
         """
-        if self._gateway is not None:
+        gateway, self._gateway = self._gateway, None
+        registrations = list(self._registrations.values())
+        for task in registrations:
+            task.cancel()
+        if registrations:
+            await asyncio.gather(*registrations, return_exceptions=True)
+        if gateway is not None:
             try:
-                await self._gateway.aclose()
+                await gateway.aclose()
             except Exception:
                 pass
-            self._gateway = None
         # The gateway process dies with the sandbox, so the proxies
         # need no individual close — just drop them.
-        self._mcp_instances.clear()
-        self._mcp_last_used.clear()
+        async with self._mcp_lock:
+            self._mcp_instances.clear()
+            self._mcp_last_used.clear()
 
         try:
             await self._teardown_backend()
@@ -289,22 +297,52 @@ class SandboxedWorkspaceBase(WorkspaceBase):
             session_id=session_id,
         )
 
-    async def _connect_mcp(
+    async def _resolve_mcp(
         self,
         spec: MCPClient,
+        live: dict[str, MCPClient],
         agent_id: str,
         session_id: str,
     ) -> MCPClient:
-        """Register a session-scoped proxy on the sandbox gateway."""
+        """Share one gateway registration across cancelled lookup requests."""
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
-        client = self._gateway.make_client(
-            spec.model_dump(mode="json"),
-            agent_id=agent_id,
-            session_id=session_id,
-        )
-        await client.connect()
+        client = live.get(spec.name)
+        if client is None:
+            client = self._gateway.make_client(
+                spec.model_dump(mode="json"),
+                agent_id=agent_id,
+                session_id=session_id,
+            )
+            task = asyncio.create_task(client.connect())
+            live[spec.name] = client
+            self._registrations[id(client)] = task
+
+            def finished(registration: asyncio.Task[None]) -> None:
+                self._registrations.pop(id(client), None)
+                failed = (
+                    registration.cancelled()
+                    or registration.exception() is not None
+                )
+                if failed and live.get(spec.name) is client:
+                    del live[spec.name]
+
+            task.add_done_callback(finished)
+
+        task = self._registrations.get(id(client))
+        if task is not None:
+            await asyncio.shield(task)
         return client
+
+    async def _wait_before_removal(self, instance: MCPClient) -> None:
+        """Order DELETE after this proxy's POST, even if its waiter left."""
+        task = self._registrations.get(id(instance))
+        if task is not None:
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+    async def _close_mcp_instance(self, instance: MCPClient) -> None:
+        await self._wait_before_removal(instance)
+        await super()._close_mcp_instance(instance)
 
     async def add_mcp(
         self,
@@ -408,8 +446,10 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                 {},
             )
             instance = live.get(name)
-            if instance is not None and instance.is_connected:
-                await instance.close(ignore_errors=False)
+            if instance is not None:
+                await self._wait_before_removal(instance)
+                if instance.is_connected:
+                    await instance.close(ignore_errors=False)
             live.pop(name, None)
             self._mcp_specs[(agent_id, session_id)] = [
                 m for m in specs if m.name != name

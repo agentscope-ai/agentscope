@@ -724,35 +724,33 @@ class WorkspaceBase:
         live = self._mcp_instances.setdefault((agent_id, session_id), {})
         if spec.name not in live:
             await self._enforce_mcp_capacity(agent_id, session_id, spec)
-            try:
-                live[spec.name] = await self._connect_mcp(
-                    spec,
-                    agent_id,
-                    session_id,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to start MCP %r for agent=%r session=%r: %s",
-                    spec.name,
-                    agent_id,
-                    session_id,
-                    e,
-                )
-                return None
-        return live[spec.name]
+        try:
+            return await self._resolve_mcp(spec, live, agent_id, session_id)
+        except Exception as e:
+            logger.warning(
+                "Failed to start MCP %r for agent=%r session=%r: %s",
+                spec.name,
+                agent_id,
+                session_id,
+                e,
+            )
+            return None
 
-    async def _connect_mcp(
+    async def _resolve_mcp(
         self,
         spec: MCPClient,
+        live: dict[str, MCPClient],
         agent_id: str,
         session_id: str,
     ) -> MCPClient:
-        """Create an independent client for the requesting session."""
+        """Reuse or create an independent client for the requesting session."""
         del agent_id, session_id  # Only gateway-backed clients need the IDs.
-        client = MCPClient.model_validate(spec.model_dump(mode="json"))
-        if client.is_stateful:
-            await client.connect()
-        return client
+        if spec.name not in live:
+            client = MCPClient.model_validate(spec.model_dump(mode="json"))
+            if client.is_stateful:
+                await client.connect()
+            live[spec.name] = client
+        return live[spec.name]
 
     async def get_mcp_spec(
         self,
@@ -971,9 +969,11 @@ class WorkspaceBase:
                 The session being deleted.
         """
         async with self._mcp_lock:
-            dropped = self._mcp_instances.pop((agent_id, session_id), {})
-            for instance in list(dropped.values()):
+            dropped = self._mcp_instances.get((agent_id, session_id), {})
+            for name, instance in list(dropped.items()):
                 await self._close_mcp_instance(instance)
+                dropped.pop(name, None)
+            self._mcp_instances.pop((agent_id, session_id), None)
             self._mcp_last_used.pop((agent_id, session_id), None)
             forgotten = self._mcp_specs.pop((agent_id, session_id), None)
             if forgotten is not None:
@@ -1021,8 +1021,7 @@ class WorkspaceBase:
 
     # ── instance lifecycle ─────────────────────────────────────────
 
-    @staticmethod
-    async def _close_mcp_instance(instance: MCPClient) -> None:
+    async def _close_mcp_instance(self, instance: MCPClient) -> None:
         """Close one live handle, downgrading failures to warnings.
 
         Unconnected clients (e.g. local stateless ones) are skipped.
@@ -1104,7 +1103,8 @@ class WorkspaceBase:
                 victim_session,
                 self.max_live_stateful_mcps,
             )
-            await self._close_mcp_instance(by_name.pop(name))
+            await self._close_mcp_instance(by_name[name])
+            by_name.pop(name, None)
 
     async def _close_all_mcp_instances(self) -> None:
         """Close every live handle and drop the instance layer.
@@ -1112,8 +1112,9 @@ class WorkspaceBase:
         Declarations survive — a later :meth:`list_mcps` rebuilds.
         """
         for by_name in self._mcp_instances.values():
-            for instance in list(by_name.values()):
+            for name, instance in list(by_name.items()):
                 await self._close_mcp_instance(instance)
+                by_name.pop(name, None)
         self._mcp_instances.clear()
         self._mcp_last_used.clear()
 
