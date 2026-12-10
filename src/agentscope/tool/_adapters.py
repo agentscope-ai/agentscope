@@ -604,8 +604,10 @@ class MCPTool(ToolBase):
                 (mcp.types.ResourceLink, mcp.types.ResourceContents),
             ):
                 media_type = content.mime_type
+                name = None
                 if isinstance(content, mcp.types.ResourceLink):
                     media_type = media_type or "application/octet-stream"
+                    name = content.name
                 try:
                     url = AnyUrl(str(content.uri))
                 except ValidationError:
@@ -618,6 +620,7 @@ class MCPTool(ToolBase):
                 blocks.append(
                     DataBlock(
                         source=URLSource(media_type=media_type, url=url),
+                        name=name,
                     ),
                 )
             else:
