@@ -2,13 +2,19 @@
 # pylint: disable=protected-access
 """Tests for the Docker build context, which needs no Docker daemon."""
 import shutil
+import tempfile
 import unittest
 from collections.abc import AsyncIterator
+from importlib.metadata import Distribution
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from zipfile import ZipFile
 
 from agentscope.workspace._utils import UV_VERSION
 from agentscope.workspace._docker._docker_workspace import DockerWorkspace
-
+from agentscope.workspace._docker import _make_dockerfile
+from agentscope.workspace._docker._dev_wheel import development_wheel
 from agentscope.workspace._docker._make_dockerfile import (
     prepare_build_context,
 )
@@ -17,30 +23,119 @@ from agentscope.workspace._docker._make_dockerfile import (
 class DockerGatewayInstallTest(unittest.TestCase):
     """The gateway image installs agentscope without its dependencies."""
 
+    def setUp(self) -> None:
+        self.enterContext(
+            patch.object(_make_dockerfile, "__version__", "2.0.13"),
+        )
+
     def test_gateway_script_comes_from_installed_package(self) -> None:
-        """Build release and development images with matching gateway code."""
-        for version, requirement in (
-            ("2.0.13", "agentscope==2.0.13"),
-            ("2.0.14dev", "agentscope"),
+        """Install the host release and take the gateway from that package."""
+        context, _, payloads = prepare_build_context()
+        self.addCleanup(shutil.rmtree, context)
+        dockerfile = (context / "Dockerfile").read_text("utf-8")
+        self.assertNotIn("_mcp_gateway_app.py", payloads)
+        self.assertIn(
+            "ARG AGENTSCOPE_PACKAGE=agentscope==2.0.13\n",
+            dockerfile,
+        )
+        self.assertIn(
+            "RUN cp .venv/lib/python*/site-packages/agentscope/"
+            "workspace/_mcp_gateway/_mcp_gateway_app.py "
+            "./_mcp_gateway_app.py",
+            dockerfile,
+        )
+
+    def test_dev_image_tracks_version_and_source(self) -> None:
+        """Only identical development wheel inputs can reuse the image."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        repo = Path(__file__).resolve().parents[1]
+        for name in ("pyproject.toml", "README.md", "LICENSE"):
+            shutil.copy2(repo / name, root / name)
+        package = root / "src" / "agentscope"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        self.enterContext(
+            patch.object(
+                _make_dockerfile,
+                "development_wheel",
+                side_effect=lambda _: development_wheel(package),
+            ),
+        )
+        tags = []
+        for version, content in (
+            ("2.0.14dev", b"first"),
+            ("2.0.14dev", b"first"),
+            ("2.0.15dev", b"first"),
+            ("2.0.15dev", b"second"),
         ):
-            with self.subTest(version=version), patch(
-                "agentscope.workspace._docker._make_dockerfile.__version__",
-                version,
-            ):
-                context, _, payloads = prepare_build_context()
-                self.addCleanup(shutil.rmtree, context)
-                dockerfile = (context / "Dockerfile").read_text("utf-8")
-                self.assertNotIn("_mcp_gateway_app.py", payloads)
-                self.assertIn(
-                    f"ARG AGENTSCOPE_PACKAGE={requirement}\n",
-                    dockerfile,
+            (package / "_version.py").write_text(
+                f'__version__ = "{version}"\n',
+                encoding="utf-8",
+            )
+            (package / "gateway.py").write_bytes(content)
+            with patch.object(_make_dockerfile, "__version__", version):
+                context, tag, payloads = prepare_build_context()
+            self.addCleanup(shutil.rmtree, context)
+            tags.append(tag)
+            (wheel,) = context.glob("*.whl")
+            self.assertEqual(wheel.read_bytes(), payloads[wheel.name])
+            with ZipFile(wheel) as archive:
+                self.assertEqual(
+                    archive.read("agentscope/gateway.py"),
+                    content,
                 )
-                self.assertIn(
-                    "RUN cp .venv/lib/python*/site-packages/agentscope/"
-                    "workspace/_mcp_gateway/_mcp_gateway_app.py "
-                    "./_mcp_gateway_app.py",
-                    dockerfile,
-                )
+            dockerfile = (context / "Dockerfile").read_text("utf-8")
+            self.assertIn(
+                f"COPY {wheel.name} /tmp/{wheel.name}\n"
+                f"RUN uv pip install --no-deps --reinstall /tmp/{wheel.name}",
+                dockerfile,
+            )
+        self.assertEqual(tags[0], tags[1])
+        self.assertEqual(len(set(tags)), 3)
+
+    def test_installed_dev_wheel(self) -> None:
+        """An installed development package needs no source checkout."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        package = root / "agentscope"
+        package.mkdir()
+        (package / "__init__.py").write_bytes(b"# installed")
+        info = root / "agentscope-1.dev0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_bytes(b"Name: agentscope\nVersion: 1.dev0\n")
+        (info / "WHEEL").write_bytes(
+            b"Wheel-Version: 1.0\nTag: py3-none-any\n",
+        )
+        (info / "direct_url.json").write_bytes(b"{}")
+        entries = sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file()
+        )
+        (info / "RECORD").write_text(
+            "".join(f"{name},,\n" for name in entries),
+            encoding="utf-8",
+        )
+        with patch(
+            "agentscope.workspace._docker._dev_wheel.distribution",
+            return_value=Distribution.at(info),
+        ):
+            name, data = development_wheel(package)
+            self.assertEqual(development_wheel(package), (name, data))
+        self.assertEqual(name, "agentscope-1.dev0-py3-none-any.whl")
+        with ZipFile(BytesIO(data)) as archive:
+            self.assertEqual(
+                sorted(archive.namelist()),
+                sorted(
+                    [
+                        "agentscope/__init__.py",
+                        f"{info.name}/METADATA",
+                        f"{info.name}/RECORD",
+                        f"{info.name}/WHEEL",
+                    ],
+                ),
+            )
 
     def test_pip_install_lines(self) -> None:
         """Only requirements.txt is installed with dependencies."""

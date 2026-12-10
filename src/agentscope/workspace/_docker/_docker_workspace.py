@@ -16,6 +16,7 @@ On each :meth:`initialize`, MCPs are restored from ``<workdir>/.mcp``
 the file. The gateway reads ``.mcp`` directly as its config.
 """
 
+import asyncio
 import io
 import os
 import shutil
@@ -211,7 +212,8 @@ class DockerWorkspace(SandboxedWorkspaceBase):
             RuntimeError: If a build error message comes through the
                 docker stream.
         """
-        ctx_dir, tag, _ = prepare_build_context(
+        ctx_dir, tag, _ = await asyncio.to_thread(
+            prepare_build_context,
             base_image=self.base_image,
             gateway_home=GATEWAY_HOME,
             container_workdir=CONTAINER_WORKDIR,

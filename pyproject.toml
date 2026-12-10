@@ -90,7 +90,7 @@ channel = [
     "dingtalk-stream>=0.24.3",
 ]
 # ------------ Workspace (sandbox backends) ------------
-workspace-docker = ["aiodocker"]
+workspace-docker = ["aiodocker", "setuptools>=77.0.3", "wheel"]
 workspace-e2b = ["e2b"]
 # The workspace imports sandbox types from the 0.x SDK package root.
 workspace-daytona = ["daytona<1"]

@@ -17,34 +17,33 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 	const activeSession = useRef<typeof session | null>(null);
 	const mcpRequestGeneration = useRef(0);
 
-	const fetchMcps = useCallback(
-		async (initial: boolean) => {
-			if (activeSession.current !== session || !session.agentId || !session.sessionId) return;
-			const generation = ++mcpRequestGeneration.current;
-			const isCurrent = () =>
-				activeSession.current === session && generation === mcpRequestGeneration.current;
-			if (initial) setLoading(true);
-			else setRefreshing(true);
-			setError(null);
-			try {
-				const result = await workspaceApi.mcp.listForManagement(
-					session.agentId,
-					session.sessionId,
-				);
-				if (isCurrent()) setMcps(result);
-			} catch (e) {
-				if (isCurrent()) setError(e as Error);
-			} finally {
-				if (isCurrent()) {
-					setLoading(false);
-					setRefreshing(false);
-				}
+	const fetchMcps = useCallback(async (visit: typeof session, initial: boolean) => {
+		if (activeSession.current !== visit || !visit.agentId || !visit.sessionId) return;
+		const generation = ++mcpRequestGeneration.current;
+		const isCurrent = () =>
+			activeSession.current === visit && generation === mcpRequestGeneration.current;
+		if (initial) setLoading(true);
+		else setRefreshing(true);
+		setError(null);
+		try {
+			const result = await workspaceApi.mcp.listForManagement(visit.agentId, visit.sessionId);
+			if (isCurrent()) setMcps(result);
+		} catch (e) {
+			if (isCurrent()) setError(e as Error);
+		} finally {
+			if (isCurrent()) {
+				setLoading(false);
+				setRefreshing(false);
 			}
-		},
-		[session],
-	);
+		}
+	}, []);
 
-	const refetch = useCallback(() => fetchMcps(false), [fetchMcps]);
+	const refetch = useCallback(async () => {
+		const visit = activeSession.current;
+		if (visit && visit.agentId === agentId && visit.sessionId === sessionId) {
+			await fetchMcps(visit, false);
+		}
+	}, [agentId, sessionId, fetchMcps]);
 
 	const refetchSkills = useCallback(async () => {
 		if (!agentId || !sessionId) {
@@ -66,7 +65,7 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 		setMcps([]);
 		setRefreshing(false);
 		setLoading(Boolean(session.agentId && session.sessionId));
-		const timer = window.setTimeout(() => void fetchMcps(true), 300);
+		const timer = window.setTimeout(() => void fetchMcps(session, true), 300);
 		return () => {
 			activeSession.current = null;
 			window.clearTimeout(timer);

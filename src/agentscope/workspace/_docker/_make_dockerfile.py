@@ -6,8 +6,8 @@ files COPYed into it. If the tag already exists locally the build is
 skipped; otherwise the caller builds with the prepared context.
 
 The gateway script and its client come from the same installed distribution.
-Release hosts select their own version. Development hosts can use a
-published package even before the development version is available.
+Release hosts select their own version. Development hosts include their
+local package as a wheel in the build context.
 
 Public functions:
 
@@ -26,6 +26,7 @@ import tempfile
 from pathlib import Path
 
 from ..._version import __version__
+from ._dev_wheel import development_wheel
 from .._utils import (
     UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
@@ -149,6 +150,7 @@ def prepare_build_context(
     container_workdir: str = CONTAINER_WORKDIR,
     node_version: str | None = None,
     extra_pip: list[str] | None = None,
+    agentscope_wheel: Path | None = None,
 ) -> tuple[Path, str, dict[str, bytes]]:
     """Assemble a temporary build context directory.
 
@@ -162,16 +164,25 @@ def prepare_build_context(
         ``copy_files`` is the same mapping that was hashed into the
         tag (handy for callers that want to recompute / verify).
     """
-    extra_pip_list = list(extra_pip or [])
-
-    # requirements.txt covers the gateway's imports, so skip agentscope's deps
-    package = (
-        "agentscope" if "dev" in __version__ else f"agentscope=={__version__}"
-    )
-    install_block = (
-        f"ARG AGENTSCOPE_PACKAGE={package}\n"
-        'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
-    )
+    copy_files = {
+        "requirements.txt": _render_requirements(extra_pip or []).encode(),
+        "_glob_helper.py": _read_glob_helper_bytes(),
+    }
+    if "dev" in __version__ or agentscope_wheel is not None:
+        if agentscope_wheel is None:
+            name, data = development_wheel(Path(__file__).resolve().parents[2])
+        else:
+            name, data = agentscope_wheel.name, agentscope_wheel.read_bytes()
+        copy_files[name] = data
+        install_block = (
+            f"COPY {name} /tmp/{name}\n"
+            f"RUN uv pip install --no-deps --reinstall /tmp/{name}"
+        )
+    else:
+        install_block = (
+            f"ARG AGENTSCOPE_PACKAGE=agentscope=={__version__}\n"
+            'RUN uv pip install --no-deps "$AGENTSCOPE_PACKAGE"'
+        )
 
     dockerfile_text = render_dockerfile(
         base_image=base_image,
@@ -180,24 +191,11 @@ def prepare_build_context(
         node_version=node_version,
         install_agentscope_block=install_block,
     )
-    requirements_text = _render_requirements(extra_pip_list)
-
-    # Read helper scripts once — we both hash them into the image tag
-    # (so edits invalidate the image cache) and write them into the
-    # build context so the Dockerfile can ``COPY`` them.
-    glob_helper_bytes = _read_glob_helper_bytes()
-
-    copy_files: dict[str, bytes] = {
-        "requirements.txt": requirements_text.encode("utf-8"),
-        "_glob_helper.py": glob_helper_bytes,
-    }
     tag = compute_image_tag(dockerfile_text, copy_files)
 
     ctx_dir = Path(tempfile.mkdtemp(prefix="as-ws-build-"))
     (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
-    (ctx_dir / "requirements.txt").write_bytes(
-        copy_files["requirements.txt"],
-    )
-    (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+    for name, data in copy_files.items():
+        (ctx_dir / name).write_bytes(data)
 
     return ctx_dir, tag, copy_files
