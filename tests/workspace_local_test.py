@@ -366,6 +366,33 @@ class TestLocalWorkspaceOffload(IsolatedAsyncioTestCase):
             msg = Msg.model_validate_json(line)
             self.assertIsNotNone(msg)
 
+    async def test_offload_context_preserves_history_on_read_error(
+        self,
+    ) -> None:
+        """An unreadable archive must survive a failed append and retry."""
+        first = UserMsg(name="user", content="previous batch")
+        second = UserMsg(name="user", content="new batch")
+        session_id = "read-error"
+        path = Path(await self.workspace.offload_context(session_id, [first]))
+        original = path.read_bytes()
+        backend = self.workspace.get_backend()
+        for error in (PermissionError("busy"), OSError("read failed")):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(backend, "read_file", side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        await self.workspace.offload_context(
+                            session_id,
+                            [second],
+                        )
+                self.assertIs(caught.exception, error)
+                self.assertEqual(path.read_bytes(), original)
+
+        await self.workspace.offload_context(session_id, [second])
+        self.assertEqual(
+            path.read_bytes(),
+            original + second.model_dump_json().encode("utf-8") + b"\n",
+        )
+
     async def test_offload_context_empty_msgs_appends_nothing(self) -> None:
         """Offloading an empty batch must not append a blank JSONL line.
 
