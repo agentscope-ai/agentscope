@@ -1304,6 +1304,15 @@ class ChatService:
                 # Reject missing records up front with a clear error so the
                 # downstream assembly code can rely on non-None values.
                 #
+                session_record = await self._storage.get_session(
+                    user_id,
+                    agent_id,
+                    session_id,
+                )
+                if session_record is None and input_msg is None:
+                    # An idle wakeup can race deletion after dispatch.
+                    return
+
                 # ``resolve_agent`` covers own agents (including team workers,
                 # which the owner runs directly) and cross-owner shared agents
                 # (viewer runs a shared user-source agent). It raises 404 when
@@ -1320,11 +1329,6 @@ class ChatService:
                         detail=f"Agent {agent_id!r} not found.",
                     ) from exc
                 worker_name = agent_record.data.name
-                session_record = await self._storage.get_session(
-                    user_id,
-                    agent_id,
-                    session_id,
-                )
                 if session_record is None:
                     raise HTTPException(
                         status_code=404,
@@ -1508,6 +1512,7 @@ class ChatService:
                             user_id=user_id,
                             agent_id=agent_id,
                             timeout_secs=self._tool_offload_timeout_secs,
+                            storage=self._storage,
                         ),
                     )
                 # Equip the member middleware for loop control

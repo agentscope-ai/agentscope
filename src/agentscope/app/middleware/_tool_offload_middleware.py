@@ -25,8 +25,9 @@ bus/wakeup infrastructure, which works correctly across processes.
 import asyncio
 import json
 import time
+from contextlib import nullcontext
 from copy import deepcopy
-from typing import Any, AsyncGenerator, Callable
+from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
@@ -38,9 +39,12 @@ from ...message import (
     ToolResultState,
 )
 from ...agent import Agent
-from ..message_bus import MessageBus
+from ..message_bus import MessageBus, MessageBusKeys
 from .._bus_ops import deliver_to_inbox
 from ..._logging import logger
+
+if TYPE_CHECKING:
+    from ..storage import StorageBase
 
 
 # Sentinel object used to signal end-of-stream in the drain queue.
@@ -135,6 +139,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         timeout_secs (`float`, defaults to ``10.0``):
             Maximum seconds to wait for a tool execution before
             offloading it to the background.
+        storage (`StorageBase | None`, optional):
+            Session storage used to discard results after deletion.
     """
 
     def __init__(
@@ -144,6 +150,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         user_id: str,
         agent_id: str,
         timeout_secs: float = 10.0,
+        *,
+        storage: "StorageBase | None" = None,
     ) -> None:
         """Bind dependencies.
 
@@ -158,12 +166,15 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 Agent record id (not the display name).
             timeout_secs (`float`, defaults to ``10.0``):
                 Tool execution timeout before offloading to background.
+            storage (`StorageBase | None`, optional):
+                Session storage used to discard results after deletion.
         """
         self._bg_manager = bg_manager
         self._message_bus = message_bus
         self._user_id = user_id
         self._agent_id = agent_id
         self._timeout_secs = timeout_secs
+        self._storage = storage
 
     # ------------------------------------------------------------------
     # Middleware hooks
@@ -421,20 +432,37 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             # InboxMiddleware drains the inbox into context on the next
             # reasoning step, and WakeupDispatcher kicks an idle session
             # on whichever process picks up the wakeup.
-            logger.info(
-                "Background tool '%s' has %s, pushing result to inbox "
-                "and enqueueing wakeup: session_id=%s",
-                tool_name,
-                outcome,
-                session_id,
-            )
-            await deliver_to_inbox(
-                self._message_bus,
-                user_id=self._user_id,
-                session_id=session_id,
-                agent_id=self._agent_id,
-                payload=hint.model_dump(mode="json"),
-            )
+            # Serialize the existence check and inbox write with deletion.
+            async with (
+                self._message_bus.acquire_lock(
+                    MessageBusKeys.session_config_lock(session_id),
+                )
+                if self._storage is not None
+                else nullcontext()
+            ):
+                if self._storage is not None and (
+                    await self._storage.get_session(
+                        self._user_id,
+                        self._agent_id,
+                        session_id,
+                    )
+                    is None
+                ):
+                    return
+                logger.info(
+                    "Background tool '%s' has %s, pushing result to inbox "
+                    "and enqueueing wakeup: session_id=%s",
+                    tool_name,
+                    outcome,
+                    session_id,
+                )
+                await deliver_to_inbox(
+                    self._message_bus,
+                    user_id=self._user_id,
+                    session_id=session_id,
+                    agent_id=self._agent_id,
+                    payload=hint.model_dump(mode="json"),
+                )
 
         try:
             task_id = await self._bg_manager.register_task(

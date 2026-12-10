@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
@@ -233,6 +233,35 @@ async def _get_model(*_: object, **__: object) -> object:
 
 class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
     """Verify mutable session state is loaded after lock acquisition."""
+
+    async def test_idle_wakeup_after_deletion_does_not_write_events(
+        self,
+    ) -> None:
+        """Deletion between dispatch and run lock leaves no event log."""
+        bus = InMemoryMessageBus()
+        storage = Mock(
+            get_session=AsyncMock(return_value=None),
+            upsert_message=AsyncMock(),
+        )
+        service = ChatService(
+            storage,
+            object(),
+            object(),
+            object(),
+            bus,
+            _Access(
+                AgentRecord(
+                    id="agent-1",
+                    user_id="user-1",
+                    data=AgentData(name="agent"),
+                ),
+            ),
+        )
+        await service.run("user-1", "deleted", "agent-1")
+        self.assertEqual(
+            await bus.log_read(MessageBusKeys.session_events("deleted")),
+            [],
+        )
 
     async def test_service_binds_and_clears_each_reply_identity(self) -> None:
         """A service task processing A then B ignores an interrupt for A."""
