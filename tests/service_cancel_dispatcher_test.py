@@ -14,6 +14,7 @@ Verifies that on each incoming ``session_id`` the dispatcher:
 """
 import asyncio
 from contextlib import asynccontextmanager
+from inspect import CORO_CLOSED, getcoroutinestate
 from typing import AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
@@ -251,6 +252,59 @@ class _NeverEndingCoro:
     async def run() -> None:
         """The fake coroutine."""
         await asyncio.Event().wait()
+
+
+class TestChatRunRegistryShutdown(IsolatedAsyncioTestCase):
+    """The registry stops taking new runs before draining active ones."""
+
+    async def test_rejects_spawn_while_existing_run_cleans_up(self) -> None:
+        """A late task cannot escape the shutdown snapshot."""
+        registry = ChatRunRegistry()
+        started = asyncio.Event()
+        cleaning_up = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+
+        async def _run() -> None:
+            try:
+                started.set()
+                await asyncio.Future()
+            finally:
+                cleaning_up.set()
+                await finish_cleanup.wait()
+
+        active = registry.spawn(_run(), session_id="active")
+        await asyncio.wait_for(started.wait(), timeout=2)
+        shutdown = asyncio.create_task(registry.__aexit__())
+
+        try:
+            await asyncio.wait_for(cleaning_up.wait(), timeout=2)
+            late = asyncio.sleep(0)
+            with self.assertRaisesRegex(RuntimeError, "shutting down"):
+                registry.spawn(late, session_id="late")
+            self.assertEqual(getcoroutinestate(late), CORO_CLOSED)
+            self.assertIsNone(registry.get("late"))
+            self.assertFalse(shutdown.done())
+        finally:
+            finish_cleanup.set()
+            await shutdown
+
+        self.assertTrue(active.cancelled())
+        self.assertIsNone(registry.get("active"))
+
+    async def test_empty_registry_rejects_spawn_until_reentered(self) -> None:
+        """An empty shutdown closes admission for that context lifetime."""
+        registry = ChatRunRegistry()
+        async with registry:
+            pass
+
+        late = asyncio.sleep(0)
+        with self.assertRaisesRegex(RuntimeError, "shutting down"):
+            registry.spawn(late, session_id="late")
+        self.assertEqual(getcoroutinestate(late), CORO_CLOSED)
+
+        async with registry:
+            task = registry.spawn(asyncio.sleep(0), session_id="fresh")
+            await task
 
 
 class TestCancelDispatcher(IsolatedAsyncioTestCase):

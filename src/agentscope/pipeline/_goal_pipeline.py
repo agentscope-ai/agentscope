@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """The goal pipeline class."""
 
+from contextlib import aclosing
 from copy import deepcopy
-from typing import AsyncGenerator, Literal
+from typing import AsyncGenerator, Literal, TypeAlias
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +14,7 @@ from ..message import UserMsg, Msg, TextBlock, DataBlock
 from ..event import (
     UserConfirmResultEvent,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserInterruptEvent,
@@ -50,6 +52,14 @@ class _VerificationResult(BaseModel):
             "exactly find them (e.g., file paths, line numbers)."
         ),
     )
+
+
+_VerifierInstruction: TypeAlias = (
+    Msg
+    | UserConfirmResultEvent
+    | UserInterruptEvent
+    | ExternalExecutionResultEvent
+)
 
 
 class GoalPipeline:
@@ -117,6 +127,39 @@ class GoalPipeline:
         if self.verifier_reset_context:
             self.verifier.state.context.clear()
             self.verifier.state.summary = ""
+
+    def _verifier_retry_instruction(self) -> Msg:
+        """Build the reminder used to ask the verifier for a valid verdict."""
+        return UserMsg(
+            name="system",
+            content=[
+                TextBlock(
+                    text=(
+                        "<system-reminder>You have failed to "
+                        "generate valid verification result. "
+                        "You should call the "
+                        "'GenerateStructuredOutput' tool with "
+                        "a valid structured output that matches "
+                        "the schema. Recall the verification "
+                        "requirements as follows:\n<goal>"
+                    ),
+                ),
+                *(self._goal or []),
+                TextBlock(text="</goal></system-reminder>"),
+            ],
+        )
+
+    def _next_verifier_retry_instruction(
+        self,
+        instruction: _VerifierInstruction,
+    ) -> _VerifierInstruction:
+        """Replace a consumed HITL event with a retry reminder."""
+        if isinstance(
+            instruction,
+            (UserConfirmResultEvent, ExternalExecutionResultEvent),
+        ):
+            return self._verifier_retry_instruction()
+        return instruction
 
     async def reply_stream(
         self,
@@ -194,8 +237,11 @@ class GoalPipeline:
             parked = (
                 self.verifier if verifier_inputs is not None else self.executor
             )
-            async for _ in parked.reply_stream(inputs=inputs):
-                yield _
+            async with aclosing(
+                parked.reply_stream(inputs=inputs),
+            ) as stream:
+                async for _ in stream:
+                    yield _
             return
 
         # Start the pipeline loop
@@ -206,29 +252,32 @@ class GoalPipeline:
             if executor_inputs is not None:
                 while execution_report is None:
                     # Run the executor with the given inputs
-                    async for _ in self.executor.reply_stream(
-                        inputs=executor_inputs,
-                        structured_schema=_ExecutionReport,
-                        yield_final_msg=True,
-                    ):
-                        yield _
-                        if isinstance(
-                            _,
-                            (
-                                RequireExternalExecutionEvent,
-                                RequireUserConfirmEvent,
-                            ),
-                        ):
-                            break_loop = True
-                        elif (
-                            isinstance(_, Msg)
-                            and _.finished_reason
-                            == ReplyFinishedReason.COMPLETED
-                            and _.structured_output
-                        ):
-                            execution_report = _.structured_output.get(
-                                "report",
-                            )
+                    async with aclosing(
+                        self.executor.reply_stream(
+                            inputs=executor_inputs,
+                            structured_schema=_ExecutionReport,
+                            yield_final_msg=True,
+                        ),
+                    ) as stream:
+                        async for _ in stream:
+                            yield _
+                            if isinstance(
+                                _,
+                                (
+                                    RequireExternalExecutionEvent,
+                                    RequireUserConfirmEvent,
+                                ),
+                            ):
+                                break_loop = True
+                            elif (
+                                isinstance(_, Msg)
+                                and _.finished_reason
+                                == ReplyFinishedReason.COMPLETED
+                                and _.structured_output
+                            ):
+                                execution_report = _.structured_output.get(
+                                    "report",
+                                )
 
                     if break_loop:
                         # Break the loop for hitl events
@@ -284,37 +333,56 @@ class GoalPipeline:
             )
             verifier_inputs = None
             while final_msg is None:
-                async for _ in self.verifier.reply_stream(
-                    inputs=instruction,
-                    structured_schema=_VerificationResult,
-                    yield_final_msg=True,
-                ):
-                    if (
-                        isinstance(_, Msg)
-                        and _.finished_reason == ReplyFinishedReason.COMPLETED
-                    ):
-                        final_msg = _
-                    elif isinstance(
-                        _,
-                        (
-                            RequireExternalExecutionEvent,
-                            RequireUserConfirmEvent,
-                        ),
-                    ):
-                        break_loop = True
-                        yield _
-                    else:
-                        yield _
+                async with aclosing(
+                    self.verifier.reply_stream(
+                        inputs=instruction,
+                        structured_schema=_VerificationResult,
+                        yield_final_msg=True,
+                    ),
+                ) as stream:
+                    async for _ in stream:
+                        if (
+                            isinstance(_, Msg)
+                            and _.finished_reason
+                            == ReplyFinishedReason.COMPLETED
+                        ):
+                            final_msg = _
+                        elif isinstance(
+                            _,
+                            (
+                                RequireExternalExecutionEvent,
+                                RequireUserConfirmEvent,
+                            ),
+                        ) or (
+                            isinstance(_, (Msg, ReplyEndEvent))
+                            and _.finished_reason
+                            == ReplyFinishedReason.INTERRUPTED
+                        ):
+                            break_loop = True
+                            yield _
+                        else:
+                            yield _
 
-                if break_loop:
-                    # Escape the loop for hitl events
-                    break
+                # A partial HITL result can leave calls pending without
+                # emitting another request. Drain the stream before stopping.
+                if break_loop or (
+                    final_msg is None
+                    and self.verifier.state.has_awaiting_tool_calls(
+                        self.verifier.name,
+                    )
+                ):
+                    return
                 if final_msg is None:
-                    # Retry without changing the current instruction.
                     self._verifier_retries += 1
                     self._check_retry_budget(
                         self._verifier_retries,
                         "verifier",
+                    )
+                    # A HITL resumption event is consumed on the first call;
+                    # replaying it fails because the verifier is no longer
+                    # parked.
+                    instruction = self._next_verifier_retry_instruction(
+                        instruction,
                     )
                     continue
                 if final_msg.structured_output is None:
@@ -325,24 +393,7 @@ class GoalPipeline:
                     )
                     # Update the instruction for valid verification result
                     final_msg = None
-                    instruction = UserMsg(
-                        name="system",
-                        content=[
-                            TextBlock(
-                                text=(
-                                    "<system-reminder>You have failed to "
-                                    "generate valid verification result. "
-                                    "You should call the "
-                                    "'GenerateStructuredOutput' tool with "
-                                    "a valid structured output that matches "
-                                    "the schema. Recall the verification "
-                                    "requirements as follows:\n<goal>"
-                                ),
-                            ),
-                            *(self._goal or []),
-                            TextBlock(text="</goal></system-reminder>"),
-                        ],
-                    )
+                    instruction = self._verifier_retry_instruction()
                 elif final_msg.structured_output.get("result") in (
                     "pass",
                     "impossible",
