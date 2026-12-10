@@ -381,9 +381,27 @@ class SchedulerManager:
 
         # Standard cron counts weekdays from Sunday (0 or 7) while
         # APScheduler counts from Monday, so map numeric terms to names.
+        weekday_names = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+        named_weekday_order = weekday_names[1:] + weekday_names[:1]
         weekdays = []
         for term in day_of_week.split(","):
-            bounds, _, step = term.replace("*", "0-7").partition("/")
+            bounds, slash, step = term.replace("*", "0-7").partition("/")
+            first_name, _, last_name = bounds.lower().partition("-")
+            if (
+                slash
+                and first_name in weekday_names
+                and last_name in weekday_names
+            ):
+                # APScheduler accepts named ranges but discards their steps.
+                first = named_weekday_order.index(first_name)
+                last = named_weekday_order.index(last_name)
+                step_size = int(step) if step.isdecimal() else 0
+                if step_size == 0 or first > last:
+                    raise ValueError(f"Invalid day of week: {term!r}")
+                weekdays.extend(
+                    named_weekday_order[first : last + 1 : step_size],
+                )
+                continue
             if term == "*" or not bounds.replace("-", "").isdigit():
                 weekdays.append(term)
                 continue
@@ -392,10 +410,7 @@ class SchedulerManager:
             days = range(int(first), int(last) + 1, int(step or 1))
             if int(last) > 7 or not days:
                 raise ValueError(f"Invalid day of week: {term!r}")
-            weekdays.extend(
-                ("sun", "mon", "tue", "wed", "thu", "fri", "sat")[d % 7]
-                for d in days
-            )
+            weekdays.extend(weekday_names[d % 7] for d in days)
 
         # Standard cron ORs the two day fields only when both are restricted.
         # Wildcards, including stepped ones, retain intersection semantics.
