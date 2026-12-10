@@ -6,7 +6,7 @@ import asyncio
 import json
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from fractions import Fraction
 from itertools import count
 from types import SimpleNamespace
@@ -19,7 +19,7 @@ from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame as AVAudioFrame
 from fastapi import HTTPException
 
-from agentscope.agent import RealtimeAgent
+from agentscope.agent import RealtimeAgent, TurnAggregator
 from agentscope.credential import GeminiCredential
 from agentscope.app._router._realtime import _create_realtime_offer
 from agentscope.app._router._schema import (
@@ -1103,6 +1103,60 @@ class RealtimeOfferTest(unittest.IsolatedAsyncioTestCase):
 class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
     """Verify that a WebRTC run keeps the normal session contract."""
 
+    async def test_final_persistence_excludes_unfinished_transcription(
+        self,
+    ) -> None:
+        """Direct state persistence after close must not save fragments."""
+        agent = RealtimeAgent(
+            "Friday",
+            "",
+            MagicMock(
+                spec=RealtimeModelBase,
+                output_sample_rate=24000,
+                input_transcription_enabled=True,
+            ),
+            aggregator=TurnAggregator(min_chars=4),
+        )
+        storage = _FakeStorage()
+        session = _make_session(
+            agent_factory=AsyncMock(),
+            storage=storage,
+            message_bus=_FakeMessageBus(),
+            on_closed=lambda _: None,
+        )
+        session.agent = agent
+        await agent._on_model_event(
+            me.InputTranscriptionEvent(item_id="kept", text="accepted"),
+        )
+        accepted = agent.state.context[0].model_dump(mode="json")
+        await agent._on_model_event(
+            me.InputTranscriptionDeltaEvent(item_id="u1", delta="a"),
+        )
+        agent._retire_unbound_user_turns()
+        self.assertEqual(
+            [(msg.id, msg.get_text_content()) for msg in agent.state.context],
+            [("kept", "accepted"), ("u1", "a")],
+        )
+        await agent.close()
+        await session._persist_state()
+        self.assertEqual(
+            {
+                "messages": {
+                    key: value.model_dump(mode="json")
+                    for key, value in storage.messages.items()
+                },
+                "states": [
+                    [
+                        msg.model_dump(mode="json")
+                        for msg in call["state"].context
+                    ]
+                    for call in storage.calls
+                    if call["method"] == "update_session_state"
+                ],
+            },
+            {"messages": {"kept": accepted}, "states": [[accepted]]},
+        )
+
     async def test_sampled_live_checkpoint_persists_immediately(self) -> None:
         """Persist a sampled transcript snapshot at its published cursor."""
 
@@ -2085,6 +2139,8 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         """Owning the run lock does not make unfinished startup drainable."""
         entered = asyncio.Event()
         cancelled = asyncio.Event()
+        released = asyncio.Event()
+        lease = AsyncExitStack()
         transport = _FakeTransport()
         peer_connection = _FakePeerConnection()
         message_bus = _FakeMessageBus()
@@ -2092,6 +2148,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         closed_sessions: list[WebRTCSession] = []
 
         async def _create_agent() -> _FakeAgent:
+            lease.callback(released.set)
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -2099,7 +2156,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
             raise AssertionError("The blocked factory must be cancelled.")
 
-        session = _make_session(
+        session = WebRTCSession(
+            user_id="user-1",
+            agent_id="agent-1",
+            session_id="session-1",
+            workspace_lease=lease,
             transport=transport,
             peer_connection=peer_connection,
             agent_factory=_create_agent,
@@ -2115,6 +2176,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             close_task = asyncio.create_task(session.close())
             await asyncio.wait_for(asyncio.shield(close_task), timeout=1)
             self.assertTrue(cancelled.is_set())
+            self.assertTrue(released.is_set())
             self.assertTrue(transport.closed)
             self.assertTrue(peer_connection.closed)
             self.assertFalse(message_bus.held_locks)

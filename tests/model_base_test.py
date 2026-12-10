@@ -3,9 +3,11 @@
 retry / accumulation / interrupt wrapper around ``_call_api``."""
 import asyncio
 import base64
+import json
 import struct
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -19,12 +21,17 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.model import (
+    ChatModelBase,
     ChatResponse,
     ChatUsage,
     FinishedReason,
     StructuredResponse,
 )
-from agentscope.exception import StructuredOutputError
+from agentscope.exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    StructuredOutputError,
+)
 from agentscope.tool import ToolChoice
 
 
@@ -164,6 +171,37 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 is_last=True,
             ),
         )
+
+    async def test_non_stream_tool_input_repair(self) -> None:
+        """Repair partial objects and preserve unrecoverable input."""
+        for raw, expected in (
+            ('{"city":"Beijing"', {"city": "Beijing"}),
+            ("not json", "not json"),
+        ):
+            with self.subTest(raw=raw):
+                response = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="tool-1",
+                            name="get_weather",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=True,
+                )
+                self.model.set_responses([response])
+
+                result = await self.model(messages=self.messages)
+
+                self.assertIsInstance(result, ChatResponse)
+                assert isinstance(result, ChatResponse)
+                tool_call = result.content[0]
+                self.assertIsInstance(tool_call, ToolCallBlock)
+                assert isinstance(tool_call, ToolCallBlock)
+                if isinstance(expected, dict):
+                    self.assertDictEqual(json.loads(tool_call.input), expected)
+                else:
+                    self.assertEqual(tool_call.input, expected)
 
     # ------------------------------------------------------------------
     # 2) non-stream CancelledError raised from inside _call_api
@@ -509,9 +547,8 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                     ],
                     is_last=False,
                 ),
-                # accumulated final — thinking / text preserved,
-                # tool_call.input concatenated to the partial JSON
-                # received before the cancellation (no closing "}")
+                # accumulated final — thinking / text preserved and the
+                # partial tool input repaired before it is returned
                 _expected(
                     content=[
                         {
@@ -528,7 +565,7 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                             "type": "tool_call",
                             "id": "tool-1",
                             "name": "get_weather",
-                            "input": '{"city":"Beijing"',
+                            "input": '{"city": "Beijing"}',
                             "state": "pending",
                             "suggested_rules": [],
                         },
@@ -538,6 +575,28 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_stream_late_tool_named_unknown(self) -> None:
+        """An empty name can be filled by a tool literally named unknown."""
+        deltas = [
+            ChatResponse(
+                content=[ToolCallBlock(id="call-1", name=name, input=part)],
+                is_last=False,
+            )
+            for name, part in [("", "{"), ("unknown", "}")]
+        ]
+        self.model.set_responses([deltas])
+
+        stream = await self.model(messages=self.messages)
+        responses = [chunk async for chunk in stream]
+        expected = (
+            deltas[0]
+            .content[0]
+            .model_copy(
+                update={"name": "unknown", "input": "{}"},
+            )
+        )
+        self.assertEqual(responses[-1].content, [expected])
 
     # ------------------------------------------------------------------
     # 7) stream with large tool call arguments — O(n) accumulation
@@ -653,6 +712,32 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_stream_repairs_model_provided_final_chunk(self) -> None:
+        """Repair a partial tool call in a provider's final chunk."""
+        deltas = [
+            ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id="tool-1",
+                        name="get_weather",
+                        input='{"city":"Beijing"',
+                    ),
+                ],
+                is_last=True,
+                id="chunk-final",
+            ),
+        ]
+        self.model.set_responses([deltas])
+
+        gen = await self.model(messages=self.messages)
+        collected = [chunk async for chunk in gen]
+
+        self.assertEqual(len(collected), 1)
+        tool_call = collected[0].content[0]
+        self.assertIsInstance(tool_call, ToolCallBlock)
+        assert isinstance(tool_call, ToolCallBlock)
+        self.assertDictEqual(json.loads(tool_call.input), {"city": "Beijing"})
 
     # ------------------------------------------------------------------
     # 9) stream mixed block types — normal completion (happy path)
@@ -1208,6 +1293,59 @@ class StructuredOutputStrategyTest(IsolatedAsyncioTestCase):
         self.messages = [UserMsg(name="user", content="hi")]
         self.schema = {"type": "object"}
 
+    async def test_length_is_rejected_before_json_repair(self) -> None:
+        """Reject truncated values before schema validation."""
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        for stream in (False, True):
+
+            def response(
+                raw: str,
+                reason: FinishedReason,
+                stream: bool = stream,
+            ) -> ChatResponse | list[ChatResponse]:
+                part = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="t",
+                            name="generate_structured_output",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=not stream,
+                    finished_reason=reason,
+                )
+                return [part] if stream else part
+
+            model = MockModel()
+            partial = response('{"value":"Par', FinishedReason.LENGTH)
+            complete = response('{"value":"OK"}', FinishedReason.COMPLETED)
+            with self.subTest(stream=stream), patch.object(
+                MockModel,
+                "_call_api_with_structured_output",
+                # pylint: disable-next=protected-access
+                ChatModelBase._call_api_with_structured_output,
+            ):
+                model.set_responses([partial])
+                with self.assertRaises(StructuredOutputError):
+                    await model.generate_structured_output(
+                        self.messages,
+                        schema,
+                        tool_choice=ToolChoice(mode="auto"),
+                    )
+                model.set_responses([partial, complete])
+                result = await model.generate_structured_output(
+                    self.messages,
+                    schema,
+                )
+                self.assertEqual(
+                    (result.content, model.cnt),
+                    ({"value": "OK"}, 2),
+                )
+
     async def test_strategy_order(self) -> None:
         """Preserve thinking before falling back to disabling it."""
         model = StructuredOutputStrategyMockModel(
@@ -1287,6 +1425,83 @@ class StructuredOutputStrategyTest(IsolatedAsyncioTestCase):
                 expected,
                 [("generate_structured_output", {})],
             ),
+        )
+
+    async def test_content_block_is_normalized_before_fallback(self) -> None:
+        """A blocked request does not traverse output strategies."""
+
+        class _NormalizingStructuredModel(
+            StructuredOutputStrategyMockModel,
+        ):
+            """Normalize the simulated provider bad request."""
+
+            def _normalize_exception(self, error: Exception) -> Exception:
+                """Translate the provider error into a content block."""
+                return ContentBlockedError(
+                    "blocked",
+                    phase=ContentBlockedPhase.INPUT,
+                    provider="test",
+                    original_code="content_filter",
+                )
+
+        original = _BadRequestError("input blocked")
+        model = _NormalizingStructuredModel(responses=[original])
+
+        with self.assertRaises(ContentBlockedError) as raised:
+            await model.generate_structured_output(
+                self.messages,
+                self.schema,
+            )
+
+        self.assertIs(raised.exception.__cause__, original)
+        self.assertEqual(
+            model.structured_calls,
+            [("generate_structured_output", {})],
+        )
+
+    async def test_normalized_retryable_error_is_retried(self) -> None:
+        """Structured output classifies the normalized exception."""
+
+        class _RetryableError(Exception):
+            """A normalized transient provider error."""
+
+        class _NormalizingStructuredModel(
+            StructuredOutputStrategyMockModel,
+        ):
+            """Normalize a provider failure into a retryable error."""
+
+            @classmethod
+            def _get_retryable_exceptions(
+                cls,
+            ) -> tuple[type[Exception], ...]:
+                """Declare the normalized transient error retryable."""
+                return (_RetryableError,)
+
+            def _normalize_exception(self, error: Exception) -> Exception:
+                """Translate the provider error into a transient error."""
+                return _RetryableError(str(error))
+
+        model = _NormalizingStructuredModel(
+            responses=[
+                _BadRequestError("temporary provider failure"),
+                StructuredResponse(content={}),
+            ],
+        )
+        model.max_retries = 1
+        model.retry_delay = 0
+
+        result = await model.generate_structured_output(
+            self.messages,
+            self.schema,
+        )
+
+        self.assertDictEqual(result.content, {})
+        self.assertEqual(
+            model.structured_calls,
+            [
+                ("generate_structured_output", {}),
+                ("generate_structured_output", {}),
+            ],
         )
 
     async def test_final_error_is_chained_from_first_error(self) -> None:
