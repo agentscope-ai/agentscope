@@ -149,6 +149,130 @@ def _extract_image_data(shape: Any) -> tuple[bytes, str] | None:
     return image_bytes, media_type or _guess_image_media_type(image_bytes)
 
 
+def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
+    """Read scatter/bubble points in series order, aligned by cache index.
+
+    python-pptx exposes Y values but no public accessors for saved X values
+    or bubble sizes. Read those OOXML numeric caches directly, including
+    inline numeric data. Missing cells stay empty rather than shifting the
+    remaining coordinates or truncating them to the shortest column.
+
+    Args:
+        plot (`Any`):
+            The python-pptx scatter or bubble plot.
+        bubble (`bool`):
+            Whether to include the bubble size column.
+
+    Returns:
+        `list[list[str]]`:
+            A header followed by one row per point, in series/point order.
+    """
+    from pptx.oxml.ns import qn
+
+    fields = ["xVal", "yVal", "bubbleSize"] if bubble else ["xVal", "yVal"]
+    rows = [["Series", "X", "Y", "Size"] if bubble else ["Series", "X", "Y"]]
+    for series in plot.series:
+        columns: list[dict[int, str]] = []
+        count = 0
+        for field in fields:
+            # pylint: disable-next=protected-access
+            caches = series._element.xpath(
+                f"./c:{field}/c:numRef/c:numCache | ./c:{field}/c:numLit",
+            )
+            values: dict[int, str] = {}
+            for cache in caches:
+                declared_count = cache.find(qn("c:ptCount"))
+                if declared_count is not None:
+                    count = max(count, int(declared_count.get("val")))
+                for point in cache.findall(qn("c:pt")):
+                    index = int(point.get("idx"))
+                    value = point.find(qn("c:v"))
+                    values[index] = (
+                        str(float(value.text))
+                        if value is not None and value.text
+                        else ""
+                    )
+                    count = max(count, index + 1)
+            columns.append(values)
+        rows.extend(
+            [series.name, *(column.get(index, "") for column in columns)]
+            for index in range(count)
+        )
+    return rows
+
+
+def _extract_chart_text(chart: Any, table_format: str) -> str:
+    """Render a native chart's title and cached data as text.
+
+    Each plot uses its own categories and series, including in combination
+    charts. Hierarchical category levels become separate columns. Values
+    come from the saved chart cache; embedded workbooks are not evaluated.
+    XY and bubble plots use one row per point with its series name, X/Y
+    coordinates and, for bubbles, size.
+
+    Args:
+        chart (`Any`):
+            The python-pptx Chart object.
+        table_format (`str`):
+            The table rendering format, ``"markdown"`` or ``"json"``.
+
+    Returns:
+        `str`:
+            The chart title and rendered tables, or an empty string.
+    """
+    from pptx.chart.plot import BubblePlot, XyPlot
+
+    blocks: list[str] = []
+    if chart.has_title and chart.chart_title.has_text_frame:
+        title = _normalise_breaks(chart.chart_title.text_frame.text).strip()
+        if title:
+            blocks.append(title)
+
+    for plot in chart.plots:
+        if isinstance(plot, (BubblePlot, XyPlot)):
+            rows = _extract_xy_chart_rows(plot, isinstance(plot, BubblePlot))
+            if len(rows) > 1:
+                blocks.append(
+                    _table_to_markdown(rows)
+                    if table_format == "markdown"
+                    else _table_to_json(rows),
+                )
+            continue
+        series = list(plot.series)
+        if not series:
+            continue
+        categories = plot.categories
+        depth = max(1, categories.depth)
+        leaves = categories.levels[0] if depth > 1 else categories
+        # Empty category cells may be absent from the XML cache. Use their
+        # explicit indices so a gap cannot shift later labels onto values.
+        labels = dict(
+            zip(
+                (category.idx for category in leaves),
+                categories.flattened_labels,
+            ),
+        )
+        values = [item.values for item in series]
+        header = (
+            ["Category"]
+            if depth == 1
+            else [f"Category {level + 1}" for level in range(depth)]
+        )
+        rows = [header + [item.name for item in series]]
+        for index in range(max(len(categories), *(len(v) for v in values))):
+            row = list(labels.get(index, ("",) * depth))
+            for column in values:
+                value = column[index] if index < len(column) else None
+                row.append("" if value is None else str(value))
+            rows.append(row)
+        blocks.append(
+            _table_to_markdown(rows)
+            if table_format == "markdown"
+            else _table_to_json(rows),
+        )
+    return "\n".join(blocks)
+
+
 class PPTParser(ParserBase):
     """Parser for PowerPoint ``.pptx`` files.
 
@@ -158,6 +282,11 @@ class PPTParser(ParserBase):
     - **Text** shapes and **table** shapes contribute to one running
       text section.  When ``separate_table=True`` a table closes the
       running section and starts a new one of its own.
+    - **Charts** (such as column, bar, line, and pie charts)
+      contribute their title, category labels, series names and cached
+      numeric values as tables, using ``table_format`` and
+      ``separate_table``. Scatter/XY charts use series, X and Y columns;
+      bubble charts also include size. Point order is preserved per series.
     - **Picture** shapes emit a standalone :class:`Section` whose
       ``content`` is a :class:`DataBlock` holding the base64-encoded
       image bytes.
@@ -196,13 +325,13 @@ class PPTParser(ParserBase):
                 :class:`DataBlock` sections.  Set to ``False`` to keep
                 a text-only index.
             separate_table (`bool`, defaults to ``False``):
-                When ``True``, each table becomes its own text
+                When ``True``, each table or chart becomes its own text
                 section, never merged with surrounding text.
             table_format (`Literal["markdown", "json"]`, defaults to
                 ``"markdown"``):
-                How to render tables.  ``"markdown"`` uses pipe-table
-                syntax, escaping pipes and rendering cell line breaks
-                as ``<br>``; ``"json"`` emits a JSON array prefixed with
+                How to render tables and chart data. ``"markdown"`` uses
+                pipe-table syntax, escaping pipes and rendering cell line
+                breaks as ``<br>``; ``"json"`` emits a JSON array prefixed with
                 a ``<system-info>`` marker and preserves extracted cell
                 strings without Markdown rendering.
             slide_prefix (`str | None`, defaults to
@@ -353,25 +482,33 @@ class PPTParser(ParserBase):
                     )
                     return True
 
-            # 2. Tables — render to text; optionally flush around them.
-            if getattr(shape, "has_table", False):
+            # 2. Tables and charts — optionally flush around them.
+            has_chart = getattr(shape, "has_chart", False)
+            if has_chart or getattr(shape, "has_table", False):
                 try:
-                    rows = _extract_table_rows(
-                        shape.table,
-                        strip_cells=self.table_format == "markdown",
-                    )
+                    if has_chart:
+                        rendered = _extract_chart_text(
+                            shape.chart,
+                            self.table_format,
+                        )
+                    else:
+                        rows = _extract_table_rows(
+                            shape.table,
+                            strip_cells=self.table_format == "markdown",
+                        )
+                        rendered = (
+                            _table_to_markdown(rows)
+                            if self.table_format == "markdown"
+                            else _table_to_json(rows)
+                        )
                 except Exception as e:  # pylint: disable=broad-except
                     logger.warning(
-                        "Failed to extract table from slide %d: %s",
+                        "Failed to extract %s from slide %d: %s",
+                        "chart" if has_chart else "table",
                         slide_no,
                         e,
                     )
                     return False
-                rendered = (
-                    _table_to_markdown(rows)
-                    if self.table_format == "markdown"
-                    else _table_to_json(rows)
-                )
                 if not rendered:
                     return False
                 if self.separate_table:
