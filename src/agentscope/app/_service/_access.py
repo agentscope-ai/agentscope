@@ -632,7 +632,7 @@ class ResourceAccessService:
                 getattr(resolver, "__func__", None)
                 is ResourceAccessPolicyBase.resolve_accessible
             ):
-                return matches
+                return list(self._strongest_refs(matches).values())
 
         # Legacy policies and ambiguous index results use the same ordered
         # grants as the list endpoint, including each grant's permission.
@@ -650,7 +650,34 @@ class ResourceAccessService:
             kind,
             self._storage,
         )
-        return [ref for ref in refs if ref.kind == kind]
+        return list(
+            self._strongest_refs(
+                [ref for ref in refs if ref.kind == kind],
+            ).values(),
+        )
+
+    @staticmethod
+    def _strongest_refs(
+        refs: list[ResourceRef],
+    ) -> dict[tuple[str, str], ResourceRef]:
+        """Fold the refs of one resource into its strongest grant.
+
+        A policy may reach the same resource twice — say a group
+        grant at ``READ`` and a direct grant at ``EDIT`` — and
+        :meth:`ResourceAccessPolicyBase.can_edit` already treats
+        the resource as editable in that case. Folding first keeps
+        every reader of these refs on the same answer.
+        """
+        strongest: dict[tuple[str, str], ResourceRef] = {}
+        for ref in refs:
+            key = (ref.owner_id, ref.resource_id)
+            kept = strongest.get(key)
+            if kept is None or (
+                kept.permission != ResourcePermission.EDIT
+                and ref.permission == ResourcePermission.EDIT
+            ):
+                strongest[key] = ref
+        return strongest
 
     @staticmethod
     def _not_found(kind: ResourceKind, resource_id: str) -> HTTPException:
