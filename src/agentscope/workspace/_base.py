@@ -872,7 +872,7 @@ class WorkspaceBase:
             write = asyncio.create_task(
                 self._persist_mcp_specs(
                     candidate_mapping,
-                    raise_on_error=True,
+                    atomic=True,
                 ),
             )
             # The backend may already have replaced .mcp when cancelled.
@@ -1152,32 +1152,33 @@ class WorkspaceBase:
         """
         await self._persist_mcp_specs(
             self._mcp_specs,
-            raise_on_error=False,
+            atomic=False,
         )
 
     async def _persist_mcp_specs(
         self,
         specs_mapping: dict[tuple[str, str], list[MCPClient]],
         *,
-        raise_on_error: bool,
+        atomic: bool,
     ) -> None:
-        """Atomically persist a candidate MCP declaration mapping.
+        """Persist MCP declarations to the workspace.
 
         Args:
             specs_mapping (`dict[tuple[str, str], list[MCPClient]]`):
                 Complete candidate declaration state.
-            raise_on_error (`bool`):
-                Whether to surface failure as :class:`MCPPersistenceError`.
+            atomic (`bool`):
+                Tool toggles require an atomic write before updating memory.
+                Other operations write directly and log failures.
 
         Raises:
             MCPPersistenceError:
-                Persistence failed and ``raise_on_error`` is true.
+                Persistence failed and ``atomic`` is true.
         """
         if not self.is_persistent:
             return
         backend = self._backend
         if backend is None:
-            if raise_on_error:
+            if atomic:
                 raise MCPPersistenceError(
                     f"Workspace {self.workspace_id!r} has no backend.",
                 )
@@ -1195,9 +1196,12 @@ class WorkspaceBase:
             ensure_ascii=False,
         ).encode("utf-8")
         try:
-            await backend.write_file_atomic(self._mcp_file, payload)
+            if atomic:
+                await backend.write_file_atomic(self._mcp_file, payload)
+            else:
+                await backend.write_file(self._mcp_file, payload)
         except Exception as e:
-            if raise_on_error:
+            if atomic:
                 logger.error(
                     "Failed to save MCP file for workspace=%r at %s: %s",
                     self.workspace_id,

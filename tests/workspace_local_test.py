@@ -2111,13 +2111,13 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
         ws = await self._workspace()
         with patch.object(
             ws.get_backend(),
-            "write_file_atomic",
-            side_effect=OSError("replace failed"),
+            "write_file",
+            side_effect=OSError("write failed"),
         ), self.assertLogs("as", level="WARNING") as logs:
             await ws.add_mcp(self._make_mcp("seed"))
             await ws.remove_mcp("seed")
 
-        warning = f"Failed to save MCP file at {self.mcp_file}: replace failed"
+        warning = f"Failed to save MCP file at {self.mcp_file}: write failed"
         self.assertEqual(
             logs.output,
             [f"WARNING:as:{warning}", f"WARNING:as:{warning}"],

@@ -524,7 +524,8 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
 
         A private staging directory protects uploads even when an archive
         backend creates files with its own default mode. The replacement
-        keeps the destination's permission bits, or uses 0600 for new files.
+        keeps the destination's owner, group, and permission bits. New files
+        use mode 0600.
 
         Args:
             path (`str`):
@@ -557,9 +558,15 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
                     "import os, stat, sys\n"
                     "src, dst = sys.argv[1:]\n"
                     "try:\n"
-                    "    mode = stat.S_IMODE(os.stat(dst).st_mode)\n"
+                    "    target = os.stat(dst)\n"
                     "except FileNotFoundError:\n"
                     "    mode = 0o600\n"
+                    "else:\n"
+                    "    source = os.stat(src)\n"
+                    "    owner = (target.st_uid, target.st_gid)\n"
+                    "    if (source.st_uid, source.st_gid) != owner:\n"
+                    "        os.chown(src, *owner)\n"
+                    "    mode = stat.S_IMODE(target.st_mode)\n"
                     "os.chmod(src, mode)\n"
                     "os.replace(src, dst)",
                     temporary,
