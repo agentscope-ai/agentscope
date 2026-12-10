@@ -155,8 +155,41 @@ const knownObjectKeywords = new Set([
 	'writeOnly',
 ]);
 
-function sameDefinition(left: unknown, right: unknown) {
-	return left === right || JSON.stringify(left) === JSON.stringify(right);
+function sameDefinition(left: unknown, right: unknown): boolean {
+	if (left === right) return true;
+	if (Array.isArray(left)) {
+		return (
+			Array.isArray(right) &&
+			left.length === right.length &&
+			left.every((value, index) => sameDefinition(value, right[index]))
+		);
+	}
+	if (!isObject(left) || !isObject(right)) return false;
+	const keys = Object.keys(left);
+	return (
+		keys.length === Object.keys(right).length &&
+		keys.every((key) => Object.hasOwn(right, key) && sameDefinition(left[key], right[key]))
+	);
+}
+
+// Disjoint values of a required property distinguish the object branches.
+function haveDisjointTags(branches: ObjectConstraints[], root: Schema) {
+	for (const name of branches[0]?.required ?? []) {
+		const seen = new Set<unknown>();
+		const disjoint = branches.every((branch) => {
+			if (!branch.required.has(name)) return false;
+			const values = fieldChoices(branch.properties.get(name), root);
+			if (
+				!values?.length ||
+				values.some((v) => (v !== null && typeof v === 'object') || seen.has(v))
+			)
+				return false;
+			for (const value of values) seen.add(value);
+			return true;
+		});
+		if (disjoint) return true;
+	}
+	return false;
 }
 
 // Project array constraints onto a single element. An unresolved reference or a
@@ -180,6 +213,9 @@ function arrayItemSchema(raw: unknown, root: Schema): unknown {
 				if (!value.every((part) => collect(part, next))) return false;
 			} else if (key === 'type') {
 				if (value !== 'array' && !(Array.isArray(value) && value.includes('array')))
+					return false;
+			} else if (key === 'maxItems') {
+				if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0)
 					return false;
 			} else if (key !== 'minItems' && !arrayMetadata.has(key)) {
 				return false;
@@ -300,6 +336,14 @@ function objectFields(schema: unknown, root: Schema) {
 			const branches = variants
 				.filter((part) => part !== false)
 				.map((part) => visit(part, next));
+			if (
+				variants === node.oneOf &&
+				branches.length !== 1 &&
+				!haveDisjointTags(branches, root)
+			) {
+				// Matching more than one alternative can invalidate the whole object.
+				incomplete = true;
+			}
 			for (const name of branches[0]?.required ?? []) {
 				if (branches.every((branch) => branch.required.has(name))) required.add(name);
 			}
@@ -416,6 +460,10 @@ function ParameterFields({
 					fields.detailsInDefinition.has(name) ||
 					(field.items !== undefined && items === undefined);
 				const options = needsDefinition ? undefined : fieldChoices(raw, root);
+				const showDefault =
+					Object.hasOwn(field, 'default') &&
+					(options === undefined ||
+						options.some((value) => sameDefinition(value, field.default)));
 				const nested = objectFields(field.items === undefined ? raw : items, root);
 				const uncertain = parentNeedsDefinition || incomplete || possiblyRequired.has(name);
 				return (
@@ -445,7 +493,7 @@ function ParameterFields({
 									})}
 								</p>
 							)}
-							{Object.hasOwn(field, 'default') && (
+							{showDefault && (
 								<p>
 									{t('panel.mcp.parameters.default', {
 										value: displayValue(field.default),
