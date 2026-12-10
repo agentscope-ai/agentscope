@@ -2069,6 +2069,28 @@ class BashParserCompoundSedTest(unittest.TestCase):
             self.dangerous_files,
         )
 
+    def test_tilde_in_sed_arguments(self) -> None:
+        """Only a tilde in an expansion position needs further analysis."""
+        dynamic = "Cannot statically analyze sed argument"
+        cases = [
+            ("sed s/foo~/bar/ notes.txt", None),
+            ("sed s/foo:~/bar/ notes.txt", None),
+            ("sed s/foo=~/bar/ notes.txt", None),
+            ('sed s/"foo"~/bar/ notes.txt', None),
+            ("sed -e ~/notes", dynamic),
+            ("sed -e name=~/notes", dynamic),
+            ('sed -e name="one":~/notes', dynamic),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        command,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
     def test_sed_command_and_operand_positions(self) -> None:
         """Identify sed by its command name and keep redirected arguments."""
         expected_error = "sed expression '2p' not in allowlist"

@@ -982,8 +982,22 @@ class BashCommandParser:
             escape = r'\\(["$`\\\n])'
         elif word.type in ("word", "number"):
             unescaped = re.sub(r"\\.", "", text, flags=re.S)
-            if re.search(r"[*?\[{~]", unescaped):
+            if re.search(r"[*?\[{]", unescaped):
                 return None
+            if "~" in unescaped:
+                # Tilde expansion depends on the whole shell word, even
+                # when tree-sitter splits it at a change of quoting.
+                token = word
+                parent = word.parent
+                if parent is not None and parent.type == "concatenation":
+                    token = parent
+                raw = token.text.replace(b"\\\n", b"")
+                # Assignment words can also expand a tilde after '=' or ':'.
+                if raw.startswith(b"~") or (
+                    re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw)
+                    and re.search(rb"[=:]~", raw)
+                ):
+                    return None
             escape = r"\\(.)"
         else:
             return None

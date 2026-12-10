@@ -1147,29 +1147,33 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             )
             self.assertIn("not in allowlist", default_decision.message)
 
-    async def test_sed_filename_in_compound_command(self) -> None:
-        """A workspace file named sed remains a normal touch operand."""
+    async def test_literal_sed_operands_in_edit_modes(self) -> None:
+        """Literal operands in workspace commands remain auto-allowed."""
         with tempfile.TemporaryDirectory() as cwd:
             working_dirs = {
                 cwd: AdditionalWorkingDirectory(path=cwd, source="test"),
             }
             bash = Bash(cwd=cwd)
             for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
-                with self.subTest(mode=mode):
-                    engine = PermissionEngine(
-                        PermissionContext(
-                            mode=mode,
-                            working_directories=working_dirs,
-                        ),
-                    )
-                    decision = await engine.check_permission(
-                        bash,
-                        {"command": "sed -n 1p notes.txt && touch sed"},
-                    )
-                    self.assertEqual(
-                        decision.behavior,
-                        PermissionBehavior.ALLOW,
-                    )
+                engine = PermissionEngine(
+                    PermissionContext(
+                        mode=mode,
+                        working_directories=working_dirs,
+                    ),
+                )
+                for command in (
+                    "sed -n 1p notes.txt && touch sed",
+                    "sed s/foo~/bar/ notes.txt",
+                ):
+                    with self.subTest(mode=mode, command=command):
+                        decision = await engine.check_permission(
+                            bash,
+                            {"command": command},
+                        )
+                        self.assertEqual(
+                            decision.behavior,
+                            PermissionBehavior.ALLOW,
+                        )
 
 
 # ---------------------------------------------------------------------------
