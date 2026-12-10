@@ -807,40 +807,6 @@ class WorkspaceBase:
             await client.connect()
         return client
 
-    async def get_mcp_spec(
-        self,
-        name: str,
-        *,
-        agent_id: str | None = None,
-        session_id: str | None = None,
-    ) -> MCPClient | None:
-        """Return a detached declaration for one session MCP.
-
-        This query includes declarations whose live connection could not be
-        started, allowing management APIs to distinguish an unknown MCP from
-        a configured but currently unavailable one.
-
-        Args:
-            name (`str`):
-                MCP name to find.
-            agent_id (`str | None`, optional):
-                Owning agent. ``None`` means the legacy ``""``.
-            session_id (`str | None`, optional):
-                Owning session. ``None`` means the legacy ``""``.
-
-        Returns:
-            `MCPClient | None`:
-                A detached declaration, or ``None`` when not configured.
-        """
-        agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
-            for spec in self._declared_specs(agent_id, session_id):
-                if spec.name == name:
-                    return MCPClient.model_validate(
-                        spec.model_dump(mode="json"),
-                    )
-        return None
-
     async def set_mcp_tool_enabled(
         self,
         mcp_name: str,

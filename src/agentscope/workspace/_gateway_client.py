@@ -498,17 +498,6 @@ class GatewayMCPClient(MCPClient):
                 f"/mcps/{self.name}/{route}",
                 params=params,
             )
-            if not require_catalog and status == 500:
-                # An already deployed gateway script may request a full
-                # catalog from an older SDK which only has list_raw_tools.
-                status, body = await self._gateway.exec_request(
-                    "GET",
-                    f"/mcps/{self.name}/tools",
-                    params={
-                        "agent_id": self._agent_id,
-                        "session_id": self._session_id,
-                    },
-                )
             if status >= 400:
                 detail = _safe_detail(status, body)
                 if require_catalog and detail == "HTTP 404: Not Found":
@@ -516,7 +505,7 @@ class GatewayMCPClient(MCPClient):
                         "This MCP gateway cannot list disabled tools. "
                         "Update the sandbox gateway and restart it.",
                     )
-                if require_catalog and status in (500, 501):
+                if require_catalog and status == 501:
                     raise GatewayCatalogUnavailableError(detail)
                 raise RuntimeError(
                     f"gateway failed to list tools for MCP {self.name!r}: "

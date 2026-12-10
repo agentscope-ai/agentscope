@@ -2068,7 +2068,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                 update.cancel()
                 await asyncio.sleep(0)
                 update.cancel()
-                reader = asyncio.create_task(ws.get_mcp_spec("seed", **scope))
+                reader = asyncio.create_task(ws.list_mcps(**scope))
                 await asyncio.sleep(0)
                 self.assertFalse(reader.done())
             finally:
@@ -2076,7 +2076,9 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await update
 
-        declared = await reader
+        (visible,) = await reader
+        self.assertIs(visible, live)
+        (declared,) = ws._declared_specs(**scope)
         (disk,) = self._read_mcp_file()["mcps"]["agent"]["session"]
         expected = self._make_mcp("seed").model_dump(mode="json")
         expected["disable_tools"] = ["read"]

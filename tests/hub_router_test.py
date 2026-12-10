@@ -1395,16 +1395,19 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 headers=HEADERS,
             )
 
-        async def filters() -> tuple:
-            declared = await workspace.get_mcp_spec("browser", **self._scope)
-            (live,) = await workspace.list_mcps(**self._scope)
-            return declared.disable_tools, live.disable_tools
+        (live,) = self._client.portal.call(
+            lambda: workspace.list_mcps(**self._scope),
+        )
+        saved = json.loads((Path(workspace.workdir) / ".mcp").read_bytes())
+        (declared,) = saved["mcps"][self._scope["agent_id"]][
+            self._scope["session_id"]
+        ]
 
         self.assertEqual(
             (
                 response.status_code,
                 response.json(),
-                self._client.portal.call(filters),
+                (declared["disable_tools"], live.disable_tools),
             ),
             (
                 409,

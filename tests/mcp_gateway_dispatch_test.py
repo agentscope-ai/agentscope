@@ -18,6 +18,7 @@ from agentscope.permission import (
 )
 from agentscope.tool import MCPTool, Toolkit
 from agentscope.workspace._gateway_client import (
+    GatewayCatalogUnavailableError,
     GatewayMCPClient,
     GatewayMCPTool,
 )
@@ -73,7 +74,10 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             legacy.list_raw_tools = AsyncMock(return_value=raw[:1])
             state.clients[("agent", "session")]["files"] = legacy
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
-            with self.assertRaisesRegex(RuntimeError, "Update the sandbox"):
+            with self.assertRaisesRegex(
+                GatewayCatalogUnavailableError,
+                "Update the sandbox",
+            ):
                 await proxy.list_all_raw_tools()
             route = next(
                 r
@@ -82,49 +86,35 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             )
             app.router.routes.remove(route)
             with self.assertRaisesRegex(
-                RuntimeError,
+                GatewayCatalogUnavailableError,
                 "Update the sandbox gateway",
             ):
                 await proxy.list_all_raw_tools()
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
 
-    async def test_mixed_gateway_retries_enabled_listing_only(self) -> None:
-        """Existing mixed-version images can still serve agent tools."""
-        request = AsyncMock(
-            side_effect=[
-                (500, b"Internal Server Error"),
-                (200, b'[{"name":"read","inputSchema":{}}]'),
-            ],
-        )
+    async def test_gateway_listing_propagates_internal_errors(self) -> None:
+        """An upstream 500 is reported once for either list operation."""
+        request = AsyncMock(return_value=(500, b'{"detail":"catalog failed"}'))
         proxy = GatewayMCPClient(
             name="files",
             is_stateful=False,
             mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
         )
         proxy.attach(Mock(exec_request=request))
-        self.assertEqual(
-            [t.name for t in await proxy.list_tools()],
-            ["mcp__files__read"],
-        )
-        self.assertEqual(
-            [(c.args, c.kwargs) for c in request.await_args_list],
-            [
-                (
-                    ("GET", "/mcps/files/tools"),
-                    {
-                        "params": {
-                            "agent_id": "",
-                            "session_id": "",
-                            "include_disabled": "true",
-                        },
-                    },
-                ),
-                (
-                    ("GET", "/mcps/files/tools"),
-                    {"params": {"agent_id": "", "session_id": ""}},
-                ),
-            ],
-        )
+        for listing in (proxy.list_raw_tools, proxy.list_all_raw_tools):
+            with self.subTest(listing=listing.__name__):
+                request.reset_mock()
+                with self.assertRaises(RuntimeError) as raised:
+                    await listing()
+                self.assertEqual(
+                    (type(raised.exception), str(raised.exception)),
+                    (
+                        RuntimeError,
+                        "gateway failed to list tools for MCP "
+                        "'files': HTTP 500: catalog failed",
+                    ),
+                )
+                request.assert_awaited_once()
 
     async def test_older_gateway_does_not_retry_unsafe_name(self) -> None:
         """A gateway without JSON dispatch must never fall back to a URL."""

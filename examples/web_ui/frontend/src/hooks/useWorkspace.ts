@@ -65,10 +65,9 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 		setMcps([]);
 		setRefreshing(false);
 		setLoading(Boolean(session.agentId && session.sessionId));
-		const timer = window.setTimeout(() => void fetchMcps(session, true), 300);
+		void fetchMcps(session, true);
 		return () => {
 			activeSession.current = null;
-			window.clearTimeout(timer);
 		};
 	}, [session, fetchMcps]);
 	useEffect(() => {
