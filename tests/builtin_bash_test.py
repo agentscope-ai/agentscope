@@ -661,6 +661,7 @@ class BashToolTest(IsolatedAsyncioTestCase):
             ("cp --s note copy", PermissionBehavior.PASSTHROUGH),
             ("mv -Htarchive note", PermissionBehavior.PASSTHROUGH),
             ("cp -Hvdtarchive note", PermissionBehavior.ALLOW),
+            ("cp note -v copy", PermissionBehavior.PASSTHROUGH),
             ("cp -- -Qvtarchive note", PermissionBehavior.ALLOW),
         ):
             with self.subTest(command=command):
@@ -674,11 +675,19 @@ class BashToolTest(IsolatedAsyncioTestCase):
         """A positional glob may use a rule when its role is unambiguous."""
         context = PermissionContext(mode=PermissionMode.DONT_ASK)
         engine = PermissionEngine(context)
-        decision = await engine.check_permission(
-            self.bash_tool,
-            {"command": "cp ./reports/*.txt ./archive/"},
-        )
-        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+        verbose_first = "cp -v ./readme.txt ./reports/*.txt ./archive/"
+        verbose_later = "cp ./readme.txt ./reports/*.txt -v ./archive/"
+        for command in (
+            "cp ./reports/*.txt ./archive/",
+            verbose_first,
+            verbose_later,
+        ):
+            with self.subTest(command=command, allow_rule=False):
+                decision = await engine.check_permission(
+                    self.bash_tool,
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.DENY)
         engine.add_rule(
             PermissionRule(
                 tool_name="Bash",
@@ -689,12 +698,17 @@ class BashToolTest(IsolatedAsyncioTestCase):
         )
         for command, risky in (
             ("cp ./reports/*.txt ./archive/", False),
+            (verbose_first, False),
+            (verbose_later, False),
+            ("cp ./readme.txt --verbose ./reports/*.txt ./archive/", False),
             ("cp -R reports/file?.txt ./archive/", False),
             ("mv -- *.txt ./archive/", False),
             ("ln reports/*.txt ./archive/", False),
             ("cp *.txt ./archive/", True),
             ("cp --suffix ./reports/*.txt note copy", True),
             ("cp -t ./reports/*.txt note", True),
+            ("cp note -t ./reports/*.txt", True),
+            ("cp note *.txt -v ./archive/", True),
             ("cp --future ./reports/*.txt note", True),
         ):
             with self.subTest(command=command):

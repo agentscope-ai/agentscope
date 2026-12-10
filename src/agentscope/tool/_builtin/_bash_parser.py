@@ -154,6 +154,7 @@ def _transfer_operands(
     understood = True
     options = True
     after_operand = False
+    mixed_order = False
     pending = None
     long_options = _TRANSFER_LONG_OPTIONS[command]
 
@@ -168,7 +169,7 @@ def _transfer_operands(
             pending = None
             continue
         if options and after_operand and arg.startswith("-") and arg != "-":
-            understood = False
+            mixed_order = True
         if options and arg == "--":
             options = False
             continue
@@ -214,7 +215,13 @@ def _transfer_operands(
             paths[index] = (*paths.get(index, ()), target)
 
     understood = understood and pending is None
-    return paths, understood, glob_operands if understood else set()
+    # Mixed ordering prevents a workspace grant, but a positional glob
+    # can still match explicit rules when option arities are known.
+    return (
+        paths,
+        understood and not mixed_order,
+        glob_operands if understood else set(),
+    )
 
 
 # Read-only git commands
