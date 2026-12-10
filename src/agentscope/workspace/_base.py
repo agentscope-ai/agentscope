@@ -360,6 +360,7 @@ class WorkspaceBase:
                 Cap on concurrently live *stateful* MCP instances.
                 ``None`` derives ``max(40, 2 * <stateful defaults>)``
                 so one session can always start its own seeded set.
+                Any explicit value, including ``0``, is used as given.
         """
         self.workspace_id = workspace_id or _generate_id()
         self.is_alive = False
@@ -369,10 +370,12 @@ class WorkspaceBase:
         self.skill_paths = [
             _normalize_local_path(path) for path in skill_paths or []
         ]
-        self.max_live_stateful_mcps = max_live_stateful_mcps or max(
-            _DEFAULT_MAX_LIVE_STATEFUL_MCPS,
-            2 * len([m for m in self.default_mcps if m.is_stateful]),
-        )
+        if max_live_stateful_mcps is None:
+            max_live_stateful_mcps = max(
+                _DEFAULT_MAX_LIVE_STATEFUL_MCPS,
+                2 * len([m for m in self.default_mcps if m.is_stateful]),
+            )
+        self.max_live_stateful_mcps = max_live_stateful_mcps
 
         self._mcp_specs = {}
         self._mcp_instances = {}
@@ -1637,12 +1640,24 @@ class WorkspaceBase:
             return
 
         buf = io.BytesIO()
+        used: set[str] = set()
         with tarfile.open(fileobj=buf, mode="w") as tf:
             for path in self.skill_paths:
                 if not os.path.isfile(os.path.join(path, "SKILL.md")):
                     logger.warning("Skip skill %r: SKILL.md not found", path)
                     continue
-                tf.add(path, arcname=os.path.basename(os.path.abspath(path)))
+                # A tar entry is identified by its member name, so two
+                # source directories with the same basename (e.g. one
+                # copy per team) would overwrite each other on extract
+                # and the first skill would be silently lost. Give every
+                # later one the same suffix scheme as add_skill.
+                stem = os.path.basename(os.path.abspath(path))
+                arcname, counter = stem, 1
+                while arcname in used:
+                    arcname = f"{stem}-{counter}"
+                    counter += 1
+                used.add(arcname)
+                tf.add(path, arcname=arcname)
         tar_bytes = buf.getvalue()
 
         tmp_path = f"/tmp/skill-seed-{_generate_id()}.tar"

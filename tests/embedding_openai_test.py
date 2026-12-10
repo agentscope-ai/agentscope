@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Unit tests for OpenAIEmbeddingModel."""
+import binascii
 from dataclasses import asdict
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,7 +20,7 @@ A = AnyValue()
 
 
 def _make_response(
-    embeddings: list[list[float]],
+    embeddings: list[list[float]] | list[str],
     total_tokens: int = 10,
 ) -> MagicMock:
     """Build a mock ``openai.embeddings.create`` response."""
@@ -114,23 +117,26 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         self,
         mock_client_cls: Any,
     ) -> None:
-        """Unchanged requests must still hit cache keys from older versions."""
+        """Requests with extra arguments hit the endpoint-specific cache."""
         embeddings = [[0.1, 0.2]]
         mock_client = mock_client_cls.return_value
+        mock_client.base_url = "https://api.openai.com/v1/"
         mock_client.embeddings.create = AsyncMock(
             return_value=_make_response(embeddings, 1),
         )
         with TemporaryDirectory() as cache_dir:
             cache = FileEmbeddingCache(cache_dir=cache_dir)
-            # Older requests appended dimensions after per-call arguments.
             await cache.store(
                 embeddings=embeddings,
                 identifier={
-                    "input": ["hello"],
-                    "model": "text-embedding-3-small",
-                    "encoding_format": "float",
-                    "user": "test-user",
-                    "dimensions": 2,
+                    "base_url": "https://api.openai.com/v1/",
+                    "api_kwargs": {
+                        "input": ["hello"],
+                        "model": "text-embedding-3-small",
+                        "encoding_format": "float",
+                        "user": "test-user",
+                        "dimensions": 2,
+                    },
                 },
             )
             model = OpenAIEmbeddingModel(
@@ -265,6 +271,69 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         )
 
     @patch("openai.AsyncClient")
+    async def test_partial_response(self, mock_client_cls: Any) -> None:
+        """Each rejected batch leaves the cache empty."""
+        first = SimpleNamespace(index=0, embedding=[0.1])
+        outside = SimpleNamespace(index=7, embedding=[0.2])
+        absent = SimpleNamespace(index=1, embedding=None)
+        empty = SimpleNamespace(index=1, embedding=None, dense_embedding=[])
+        for name, items, missing in (
+            ("empty response", [], 2),
+            ("short response", [first], 1),
+            ("out of range", [first, outside], 1),
+            ("duplicate index", [first, first], 1),
+            ("missing vector", [first, absent], 1),
+            ("empty fallback", [first, empty], 1),
+        ):
+            with self.subTest(case=name), TemporaryDirectory() as cache_dir:
+                mock_client_cls.return_value.embeddings.create = AsyncMock(
+                    return_value=SimpleNamespace(data=items),
+                )
+                model = self._cached_model(cache_dir)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"no vector for {missing} of 2 inputs",
+                ):
+                    await model(["a", "b"])
+                self.assertEqual(list(Path(cache_dir).iterdir()), [])
+
+    @patch("openai.AsyncClient")
+    async def test_complete_response(self, mock_client_cls: Any) -> None:
+        """A valid batch retains input order on both API and cache hits."""
+        create = AsyncMock(
+            return_value=SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=1, embedding=[0.2]),
+                    SimpleNamespace(
+                        index=0,
+                        embedding=None,
+                        dense_embedding=[0.0],
+                    ),
+                ],
+                usage=SimpleNamespace(total_tokens=4),
+            ),
+        )
+        mock_client_cls.return_value.embeddings.create = create
+        with TemporaryDirectory() as cache_dir:
+            model = self._cached_model(cache_dir)
+            for source in ("api", "cache"):
+                result = await model(["a", "b"])
+                self.assertEqual(
+                    (result.source, result.embeddings),
+                    (source, [[0.0], [0.2]]),
+                )
+        create.assert_awaited_once()
+
+    @staticmethod
+    def _cached_model(cache_dir: str) -> OpenAIEmbeddingModel:
+        return OpenAIEmbeddingModel(
+            credential=OpenAICredential(api_key="k"),
+            model="text-embedding-3-small",
+            dimensions=1,
+            embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
+        )
+
+    @patch("openai.AsyncClient")
     async def test_multi_batch(self, mock_client_cls: Any) -> None:
         """Inputs exceeding batch_size are split and merged."""
         mock_client = MagicMock()
@@ -354,3 +423,296 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(result["embeddings"], [[0.1]])
         self.assertEqual(mock_client.embeddings.create.await_count, 2)
+
+    async def test_cache_isolated_by_base_url(self) -> None:
+        """Different endpoints do not share cached embedding vectors."""
+        import httpx
+        import openai
+
+        requests = []
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            self.assertEqual(request.url.path, "/v1/embeddings")
+            self.assertEqual(
+                json.loads(request.content),
+                {
+                    "input": ["hello"],
+                    "model": "shared-name",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                },
+            )
+            vector = (
+                [1.0, 0.0]
+                if request.url.host == "endpoint-a.test"
+                else [0.0, 1.0]
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "shared-name",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": 0,
+                            "embedding": vector,
+                        },
+                    ],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+
+        def create_client(**kwargs: Any) -> openai.AsyncOpenAI:
+            return openai.AsyncOpenAI(
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle_request),
+                ),
+                **kwargs,
+            )
+
+        cases = [
+            ("https://endpoint-a.test/v1", [[1.0, 0.0]], "api"),
+            ("https://endpoint-b.test/v1", [[0.0, 1.0]], "api"),
+            ("https://endpoint-a.test/v1/", [[1.0, 0.0]], "cache"),
+            ("https://endpoint-b.test/v1/", [[0.0, 1.0]], "cache"),
+        ]
+        with TemporaryDirectory() as cache_dir:
+            with patch("openai.AsyncClient", side_effect=create_client):
+                for base_url, vectors, source in cases:
+                    with self.subTest(base_url=base_url):
+                        model = OpenAIEmbeddingModel(
+                            credential=OpenAICredential(
+                                api_key="local-test-key",
+                                base_url=base_url,
+                            ),
+                            model="shared-name",
+                            dimensions=2,
+                            embedding_cache=FileEmbeddingCache(cache_dir),
+                        )
+                        async with model.client:
+                            result = await model(["hello"])
+                        self.assertEqual(result.embeddings, vectors)
+                        self.assertEqual(result.source, source)
+
+        self.assertEqual(len(requests), 2)
+
+    async def test_base64_encoding_returns_float_vectors(self) -> None:
+        """``encoding_format="base64"`` decodes to numeric vectors."""
+        import base64
+        import struct
+
+        import httpx
+        import openai
+
+        vector = [0.5, -0.25, 1.75]
+        encoded = base64.b64encode(
+            struct.pack(f"<{len(vector)}f", *vector),
+        ).decode()
+        requests = []
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "compatible-embedding",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": 0,
+                            "embedding": encoded,
+                        },
+                    ],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+
+        client = openai.AsyncClient(
+            api_key="test-key",
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(handle_request),
+            ),
+        )
+        with patch.object(openai, "AsyncClient", return_value=client):
+            model = OpenAIEmbeddingModel(
+                credential=OpenAICredential(api_key="test-key"),
+                model="compatible-embedding",
+                dimensions=len(vector),
+                max_retries=0,
+            )
+        async with model.client:
+            result = await model(["hello"], encoding_format="base64")
+
+        self.assertDictEqual(
+            json.loads(requests[0].content),
+            {
+                "input": ["hello"],
+                "model": "compatible-embedding",
+                "encoding_format": "base64",
+                "dimensions": len(vector),
+            },
+        )
+        self.assertDictEqual(
+            asdict(result),
+            {
+                "embeddings": [vector],
+                "id": A,
+                "created_at": A,
+                "type": "embedding",
+                "usage": {"tokens": 1, "time": A, "type": "embedding"},
+                "source": "api",
+            },
+        )
+        self.assertTrue(
+            all(isinstance(value, float) for value in result.embeddings[0]),
+        )
+
+    @patch("openai.AsyncClient")
+    async def test_invalid_base64_is_not_cached(
+        self,
+        mock_client: Any,
+    ) -> None:
+        """Reject non-alphabet characters before writing the batch to disk."""
+        client = mock_client.return_value
+        client.embeddings.create = AsyncMock(
+            return_value=_make_response(["AAAA!PwAAgL4="]),
+        )
+        with TemporaryDirectory() as cache_dir:
+            model = OpenAIEmbeddingModel(
+                credential=OpenAICredential(api_key="test-key"),
+                model="compatible-embedding",
+                dimensions=2,
+                embedding_cache=FileEmbeddingCache(cache_dir),
+            )
+            with self.assertRaises(binascii.Error):
+                await model(["hello"], encoding_format="base64")
+            self.assertEqual(list(Path(cache_dir).iterdir()), [])
+
+    async def test_base64_encoding_is_decoded_from_cache(self) -> None:
+        """A cached base64 response is returned as float vectors too."""
+        import base64
+        import struct
+
+        import httpx
+        import openai
+
+        vector = [0.5, 0.25]
+        encoded = base64.b64encode(
+            struct.pack(f"<{len(vector)}f", *vector),
+        ).decode()
+        requests = []
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "compatible-embedding",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": 0,
+                            "embedding": encoded,
+                        },
+                    ],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+
+        def create_client(**kwargs: Any) -> openai.AsyncOpenAI:
+            return openai.AsyncOpenAI(
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle_request),
+                ),
+                **kwargs,
+            )
+
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
+            with patch("openai.AsyncClient", side_effect=create_client):
+                model = OpenAIEmbeddingModel(
+                    credential=OpenAICredential(
+                        api_key="local-test-key",
+                        base_url="https://embedding.invalid/v1",
+                    ),
+                    model="compatible-embedding",
+                    dimensions=len(vector),
+                    embedding_cache=cache,
+                    max_retries=0,
+                )
+                async with model.client:
+                    first = await model(["hello"], encoding_format="base64")
+                    second = await model(["hello"], encoding_format="base64")
+                stored = await cache.retrieve(
+                    identifier={
+                        "base_url": str(model.client.base_url),
+                        "api_kwargs": json.loads(requests[0].content),
+                    },
+                )
+
+        self.assertEqual(stored, [vector])
+        for response, source, tokens, elapsed in (
+            (first, "api", 1, A),
+            (second, "cache", 0, 0),
+        ):
+            with self.subTest(source=source):
+                self.assertDictEqual(
+                    asdict(response),
+                    {
+                        "embeddings": [vector],
+                        "id": A,
+                        "created_at": A,
+                        "type": "embedding",
+                        "usage": {
+                            "tokens": tokens,
+                            "time": elapsed,
+                            "type": "embedding",
+                        },
+                        "source": source,
+                    },
+                )
+        self.assertEqual(len(requests), 1)
+
+    @patch("openai.AsyncClient")
+    async def test_legacy_base64_cache_hit(self, mock_client: Any) -> None:
+        """Read a batch written before base64 responses were decoded."""
+        client = mock_client.return_value
+        client.base_url = "https://embedding.invalid/v1/"
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
+            await cache.store(
+                embeddings=["AAAAPwAAgL4=", "AACAPwAAAEA="],
+                identifier={
+                    "base_url": client.base_url,
+                    "api_kwargs": {
+                        "input": ["hello", "world"],
+                        "model": "compatible-embedding",
+                        "dimensions": 2,
+                        "encoding_format": "base64",
+                    },
+                },
+            )
+            model = OpenAIEmbeddingModel(
+                credential=OpenAICredential(api_key="test-key"),
+                model="compatible-embedding",
+                dimensions=2,
+                embedding_cache=cache,
+            )
+            result = await model(["hello", "world"], encoding_format="base64")
+
+        client.embeddings.create.assert_not_called()
+        self.assertDictEqual(
+            asdict(result),
+            {
+                "embeddings": [[0.5, -0.25], [1.0, 2.0]],
+                "id": A,
+                "created_at": A,
+                "type": "embedding",
+                "usage": {"tokens": 0, "time": 0, "type": "embedding"},
+                "source": "cache",
+            },
+        )

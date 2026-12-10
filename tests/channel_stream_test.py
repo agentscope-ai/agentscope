@@ -120,6 +120,7 @@ class _BrokenSubscriptionBus(InMemoryMessageBus):
         on_ready: Callable[[], None] | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Raise before or after reporting that the subscription is live."""
+        del key
         if self.fail_before_ready:
             raise RuntimeError("subscription failed")
         if callable(on_ready):
@@ -173,6 +174,10 @@ class EventStreamTest(IsolatedAsyncioTestCase):
 
         async def _run() -> None:
             await asyncio.sleep(0.01)
+            await bus.publish(
+                MessageBusKeys.session_events("s-1"),
+                {MessageBusKeys.SESSION_BARRIER_FIELD: "other"},
+            )
             await _publish(bus, "s-1", _start())
             await _publish(bus, "s-1", _end())
 
@@ -254,11 +259,12 @@ class EventStreamTest(IsolatedAsyncioTestCase):
         bus = _SeamBus()
         await _publish(bus, "s-1", _start())
 
-        async def _finish() -> None:
-            await asyncio.sleep(0.02)
+        stream = await open_reply_stream(bus, "s-1")
+        async with aclosing(stream), asyncio.timeout(5):
+            # Let replay reach both starts before publishing the terminal.
+            drained = [(await anext(stream))["type"] for _ in range(2)]
             await _publish(bus, "s-1", _end())
-
-        drained, _ = await asyncio.gather(_drain(bus, "s-1"), _finish())
+            drained.extend([event["type"] async for event in stream])
         self.assertListEqual(
             drained,
             ["REPLY_START", "REPLY_START", "REPLY_END"],
