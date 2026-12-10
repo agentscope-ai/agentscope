@@ -1155,6 +1155,24 @@ class BashPathOperandTest(unittest.TestCase):
         )
         self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
 
+    def test_grouped_sed_constraints(self) -> None:
+        """Each grouped command has its own options and expressions."""
+        for start, end in (("{ ", "; }"), ("(", ")"), ("{ (", "); } > log")):
+            for second, expected in (
+                ("sed -n '2p' -- other", None),
+                ("sed", "sed command missing expression"),
+                (
+                    "command /usr/bin/sed --file=rules.sed other",
+                    "sed flag -f not allowed",
+                ),
+            ):
+                with self.subTest(start=start, second=second):
+                    cmd = f"{start}sed -n '1p' -- notes; {second}{end}"
+                    self.assertEqual(
+                        self.parser.check_sed_constraints(cmd, []),
+                        expected,
+                    )
+
 
 @unittest.skipIf(
     sys.platform == "win32",

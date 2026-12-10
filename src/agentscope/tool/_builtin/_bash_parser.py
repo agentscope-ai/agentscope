@@ -1041,38 +1041,45 @@ class BashCommandParser:
         if "sed" not in command:
             return None
 
-        # Each sed invocation has its own end-of-options marker.
-        for subcommand in self.split_into_subcommands(command):
-            error = self._check_sed_subcommand(subcommand, dangerous_files)
-            if error:
-                return error
+        root = self.parser.parse(command.encode("utf8")).root_node
+        if root.has_error:
+            return "sed command has invalid shell syntax"
+
+        # Rule matching preserves shell groups. Sed option parsing needs
+        # the individual command nodes inside those groups.
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.type == "command":
+                error = self._check_sed_subcommand(node, dangerous_files)
+                if error:
+                    return error
+            pending.extend(reversed(node.named_children))
         return None
 
     # pylint: disable=too-many-return-statements, too-many-branches
     def _check_sed_subcommand(
         self,
-        command: str,
+        node: Node,
         dangerous_files: List[str],
     ) -> str | None:
         """Check the options, expressions and file operands of one command."""
-        # Parse command using shlex
-        try:
-            tokens = shlex.split(command)
-        except ValueError:
-            return "sed command has invalid shell syntax"
-
-        # Find sed command position
-        sed_idx = None
+        name = node.child_by_field_name("name")
+        if name is None or not name.named_children:
+            return None
+        tokens = [_shell_path_value(name.named_children[0])]
+        tokens.extend(_command_operands(node))
         for i, token in enumerate(tokens):
-            if token == "sed" or token.endswith("/sed"):
-                sed_idx = i
+            if token is not None and token.rsplit("/", 1)[-1] == "sed":
                 break
-
-        if sed_idx is None:
+        else:
             return None
 
-        # Extract flags and expressions
-        args = tokens[sed_idx + 1 :]
+        args = []
+        for operand in tokens[i + 1 :]:
+            if operand is None:
+                return "sed command contains an unresolved argument"
+            args.append(operand)
         flags = []
         expressions = []
         file_args = []

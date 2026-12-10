@@ -708,6 +708,17 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
+    @unittest.skipIf(sys.platform == "win32", "Bash requires a POSIX shell")
+    async def test_grouped_sed_reports_its_own_safety_check(self) -> None:
+        """Report the second command's error independently of containment."""
+        decision = await self.engine.check_permission(
+            Bash(cwd="/tmp/project"),
+            {"command": "{ sed -n '1p' -- notes; sed; }"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("sed command missing expression", decision.message)
+
 
 # ---------------------------------------------------------------------------
 # BYPASS mode
