@@ -1230,6 +1230,174 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                     ),
                 )
 
+    async def test_stream_empty_content_preserves_usage_and_id(self) -> None:
+        """An empty-content stream must preserve upstream id and usage."""
+        start_usage = MagicMock(
+            input_tokens=1500,
+            output_tokens=1,
+            cache_creation_input_tokens=200,
+            cache_read_input_tokens=300,
+        )
+        delta_usage = MagicMock(
+            input_tokens=None,
+            output_tokens=12,
+            cache_creation_input_tokens=None,
+            cache_read_input_tokens=None,
+        )
+        cases = [
+            (
+                "with_delta_usage",
+                start_usage,
+                delta_usage,
+                ChatUsage(
+                    input_tokens=2000,
+                    output_tokens=12,
+                    time=4.0,
+                    cache_creation_input_tokens=200,
+                    cache_input_tokens=300,
+                ),
+            ),
+            (
+                "start_usage_only",
+                start_usage,
+                None,
+                ChatUsage(
+                    input_tokens=2000,
+                    output_tokens=1,
+                    time=1.0,
+                    cache_creation_input_tokens=200,
+                    cache_input_tokens=300,
+                ),
+            ),
+            ("id_only_no_usage", None, None, None),
+        ]
+        for label, msg_usage, ev_usage, expected_usage in cases:
+            with self.subTest(case=label):
+                message = MagicMock(id=f"msg-empty-{label}", usage=msg_usage)
+                events = [
+                    _make_event("message_start", message=message),
+                    _make_event(
+                        "message_delta",
+                        delta=MagicMock(stop_reason="end_turn"),
+                        usage=ev_usage,
+                    ),
+                    _make_event("message_stop"),
+                ]
+                self.mock_client.messages.create = AsyncMock(
+                    return_value=_MockAsyncEventStream(events),
+                )
+                start = datetime(2026, 10, 1, 10, 0, 0)
+                with patch(
+                    "agentscope.model._anthropic._model.datetime",
+                ) as mock_datetime:
+                    mock_datetime.now.side_effect = [
+                        start,
+                        start + timedelta(seconds=1),
+                        start + timedelta(seconds=4),
+                    ]
+                    responses = [r async for r in await self.model([])]
+
+                self.assertEqual(
+                    responses,
+                    [
+                        ChatResponse(
+                            id=f"msg-empty-{label}",
+                            created_at=A,
+                            content=[],
+                            is_last=True,
+                            usage=expected_usage,
+                        ),
+                    ],
+                )
+
+    async def test_stream_message_delta_does_not_mutate_prior_chunk_usage(
+        self,
+    ) -> None:
+        """Updating usage on message_delta must not mutate earlier chunks."""
+        start_usage = MagicMock(
+            input_tokens=100,
+            output_tokens=1,
+            cache_creation_input_tokens=0,
+            cache_read_input_tokens=0,
+        )
+        message = MagicMock(id="msg-immutable", usage=start_usage)
+        text_start = MagicMock(type="text")
+        text_delta = MagicMock(type="text_delta", text="Hello")
+        delta_usage = MagicMock(
+            input_tokens=None,
+            output_tokens=12,
+            cache_creation_input_tokens=None,
+            cache_read_input_tokens=None,
+        )
+        events = [
+            _make_event("message_start", message=message),
+            _make_event(
+                "content_block_start",
+                index=0,
+                content_block=text_start,
+            ),
+            _make_event("content_block_delta", index=0, delta=text_delta),
+            _make_event(
+                "message_delta",
+                delta=MagicMock(stop_reason="end_turn"),
+                usage=delta_usage,
+            ),
+            _make_event("message_stop"),
+        ]
+        self.mock_client.messages.create = AsyncMock(
+            return_value=_MockAsyncEventStream(events),
+        )
+        start = datetime(2026, 10, 1, 10, 0, 0)
+        with patch(
+            "agentscope.model._anthropic._model.datetime",
+        ) as mock_datetime:
+            mock_datetime.now.side_effect = [
+                start,
+                start + timedelta(seconds=1),
+                start + timedelta(seconds=10),
+            ]
+            responses = [r async for r in await self.model([])]
+
+        self.assertEqual(
+            responses,
+            [
+                ChatResponse(
+                    id="msg-immutable",
+                    created_at=A,
+                    content=[
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text="Hello",
+                        ),
+                    ],
+                    is_last=False,
+                    usage=ChatUsage(
+                        input_tokens=100,
+                        output_tokens=1,
+                        time=1.0,
+                    ),
+                ),
+                ChatResponse(
+                    id="msg-immutable",
+                    created_at=A,
+                    content=[
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text="Hello",
+                        ),
+                    ],
+                    is_last=True,
+                    usage=ChatUsage(
+                        input_tokens=100,
+                        output_tokens=12,
+                        time=10.0,
+                    ),
+                ),
+            ],
+        )
+
     async def test_stream_usage_from_message_delta_without_start_usage(
         self,
     ) -> None:

@@ -515,6 +515,7 @@ class AnthropicChatModel(ChatModelBase):
         usage = None
         uncached_input_tokens = 0
         response_id: str = _generate_id()
+        has_response_id = False
         # Keep text and thinking blocks distinct, including their signatures.
         block_id_mapping: dict[int, str] = {}
         # The mapping from index to tool call id
@@ -538,7 +539,10 @@ class AnthropicChatModel(ChatModelBase):
                     message = event.message
 
                     # Update the response ID if exists
-                    response_id = getattr(message, "id", None) or response_id
+                    upstream_id = getattr(message, "id", None)
+                    if upstream_id:
+                        response_id = upstream_id
+                        has_response_id = True
                     delta_res.id = response_id
 
                     if message.usage:
@@ -685,7 +689,6 @@ class AnthropicChatModel(ChatModelBase):
                         delta_res.usage = usage
 
                     elif event.usage:
-                        usage.output_tokens = event.usage.output_tokens or 0
                         # Update cumulative counts before adding cache tokens.
                         value = getattr(event.usage, "input_tokens", None)
                         if isinstance(value, int):
@@ -693,37 +696,55 @@ class AnthropicChatModel(ChatModelBase):
                                 uncached_input_tokens,
                                 value,
                             )
-                        for source, target in (
-                            (
-                                "cache_creation_input_tokens",
-                                "cache_creation_input_tokens",
-                            ),
-                            ("cache_read_input_tokens", "cache_input_tokens"),
-                        ):
-                            value = getattr(event.usage, source, None)
-                            if isinstance(value, int) and value > getattr(
-                                usage,
-                                target,
-                            ):
-                                setattr(usage, target, value)
-                        usage.input_tokens = (
-                            uncached_input_tokens
-                            + usage.cache_creation_input_tokens
-                            + usage.cache_input_tokens
+                        cache_creation = usage.cache_creation_input_tokens
+                        value = getattr(
+                            event.usage,
+                            "cache_creation_input_tokens",
+                            None,
                         )
-                        # ``usage`` was stamped when ``message_start``
-                        # arrived, i.e. at time-to-first-token. Refresh it
-                        # here so ``time`` spans the whole generation, as
-                        # every other provider (and this model's
-                        # non-streaming path) already does.
-                        usage.time = (
-                            datetime.now() - start_datetime
-                        ).total_seconds()
+                        if isinstance(value, int) and value > cache_creation:
+                            cache_creation = value
 
+                        cache_input = usage.cache_input_tokens
+                        value = getattr(
+                            event.usage,
+                            "cache_read_input_tokens",
+                            None,
+                        )
+                        if isinstance(value, int) and value > cache_input:
+                            cache_input = value
+
+                        # Build a fresh ChatUsage so previously yielded chunks
+                        # keep their snapshot intact, and attach it to
+                        # delta_res so empty-content streams forward final
+                        # usage and response_id to the stream accumulator.
+                        usage = ChatUsage(
+                            input_tokens=(
+                                uncached_input_tokens
+                                + cache_creation
+                                + cache_input
+                            ),
+                            output_tokens=event.usage.output_tokens or 0,
+                            time=(
+                                datetime.now() - start_datetime
+                            ).total_seconds(),
+                            cache_creation_input_tokens=cache_creation,
+                            cache_input_tokens=cache_input,
+                            metadata=usage.metadata,
+                        )
+                        delta_res.usage = usage
+
+                emit_empty_metadata = (
+                    event.type == "message_delta"
+                    and finished
+                    and not has_output
+                    and (usage is not None or has_response_id)
+                )
                 if (
                     delta_res.content
                     or delta_res.usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
+                    or emit_empty_metadata
                 ):
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
