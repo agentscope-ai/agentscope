@@ -19,6 +19,7 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.tool import Bash, ToolChunk
+from agentscope.tool._builtin._bash_parser import _transfer_operands
 from agentscope.tool._builtin._backend import (
     BackendBase,
     ExecResult,
@@ -112,6 +113,37 @@ class _PosixSandboxBackend(BackendBase):
 
     async def write_file(self, path: str, data: bytes) -> None:
         raise NotImplementedError
+
+
+class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
+    """Test analysis reuse over the lifetime of a permission check."""
+
+    async def test_transfer_analysis_once_per_subcommand(self) -> None:
+        """Share operand analysis within each individual permission check."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        bash = Bash(backend=_PosixSandboxBackend())
+        single = "cp -v ./note ./copy"
+        for command, expected in (
+            (single, ["cp"]),
+            (f"{single} && mv ./copy >log ./saved", ["cp", "mv"]),
+            (f"{single} && {single}", ["cp", "cp"]),
+            (single, ["cp"]),
+        ):
+            with self.subTest(command=command), patch(
+                "agentscope.tool._builtin._bash_parser._transfer_operands",
+                wraps=_transfer_operands,
+            ) as analyze:
+                decision = await bash.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        [call.args[0] for call in analyze.call_args_list],
+                    ),
+                    (PermissionBehavior.ALLOW, expected),
+                )
 
 
 class BashPathSafetyTest(IsolatedAsyncioTestCase):

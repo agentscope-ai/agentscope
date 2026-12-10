@@ -10,8 +10,11 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import Collection, Iterator, List, Optional, Set, Tuple
+from typing import Collection, Iterator, List, NamedTuple, Optional, Set, Tuple
 
+from collections.abc import Mapping
+from copy import copy
+from functools import cache
 import re
 import shlex
 
@@ -365,6 +368,15 @@ def _resolve_long_option(
     return matches[0] if len(matches) == 1 else None
 
 
+class _TransferAnalysis(NamedTuple):
+    """One command's operands bound to their original syntax nodes."""
+
+    words: list[Node]
+    paths: dict[Node, tuple[str, ...]]
+    understood: bool
+    glob_operands: set[int]
+
+
 class BashCommandParser:
     """Parse Bash commands using tree-sitter for accurate syntax analysis."""
 
@@ -372,6 +384,33 @@ class BashCommandParser:
         """Initialize parsing with the execution backend's path quoting."""
         self._os_name = os_name
         self.parser = Parser(Language(tsbash.language()))
+        self.file_root = self._parse_file_root
+        self.transfer_analysis = self._analyze_transfer
+
+    def for_permission_check(self) -> "BashCommandParser":
+        """Share file syntax nodes and their analysis for one check."""
+        scoped = copy(self)
+        scoped.file_root = cache(self._parse_file_root)
+        scoped.transfer_analysis = cache(self._analyze_transfer)
+        return scoped
+
+    def _parse_file_root(self, command: str) -> Node:
+        """Parse the command for checks that inspect file operands."""
+        return self.parser.parse(command.encode("utf8")).root_node
+
+    def _analyze_transfer(self, node: Node, command: str) -> _TransferAnalysis:
+        """Collect transfer arguments once, including those after redirects."""
+        words = self._command_arg_words(node)
+        candidates, understood, globs = _transfer_operands(
+            command,
+            [self._path_argument(word) for word in words],
+        )
+        return _TransferAnalysis(
+            words,
+            {words[i]: paths for i, paths in candidates.items()},
+            understood,
+            globs,
+        )
 
     def is_read_only_command(self, command: str) -> bool:
         """Check if a command is read-only (safe to auto-allow).
@@ -542,9 +581,7 @@ class BashCommandParser:
                 List of tuples (command_name, file_path)
         """
         try:
-            # Parse command to AST
-            tree = self.parser.parse(bytes(command, "utf8"))
-            root = tree.root_node
+            root = self.file_root(command)
 
             # Extract paths from commands
             path_nodes: List[Tuple[str, Node, str]] = []
@@ -580,7 +617,7 @@ class BashCommandParser:
     def has_indeterminate_file_paths(self, command: str) -> bool:
         """Check whether a filesystem command still has unknown operands."""
         try:
-            root = self.parser.parse(command.encode("utf8")).root_node
+            root = self.file_root(command)
             if root.has_error:
                 return True
             windows = self._os_name == "nt"
@@ -593,19 +630,18 @@ class BashCommandParser:
                     name = node.child_by_field_name("name")
                     executable = self._unquote_argument(name) if name else ""
                     if executable in _FILE_COMMANDS:
-                        words = self._command_arg_words(node)
+                        if executable in _TRANSFER_FLAGS:
+                            transfer = self.transfer_analysis(node, executable)
+                            if not transfer.understood:
+                                return True
+                            words = transfer.words
+                        else:
+                            words = self._command_arg_words(node)
                         if not windows and any(
                             self._literal_sed_arg(w) is None for w in words
                         ):
                             return True
-                        if executable in _TRANSFER_FLAGS:
-                            _, understood, _ = _transfer_operands(
-                                executable,
-                                [self._path_argument(w) for w in words],
-                            )
-                            if not understood:
-                                return True
-                        elif not windows and executable == "sed":
+                        if not windows and executable == "sed":
                             _, args = self._sed_argv(node)
                             flags, _, _, _ = self._parse_sed_args(args)
                             if any(flag.startswith("--") for flag in flags):
@@ -715,16 +751,9 @@ class BashCommandParser:
             name = owner.child_by_field_name("name")
             command = self._unquote_argument(name) if name is not None else ""
             if command in _FILE_COMMANDS:
-                file_words: dict[Node, tuple[Optional[str], ...]] = {}
+                file_words: Mapping[Node, tuple[Optional[str], ...]] = {}
                 if command in _TRANSFER_FLAGS:
-                    words = self._command_arg_words(owner)
-                    candidates, _, _ = _transfer_operands(
-                        command,
-                        [self._path_argument(w) for w in words],
-                    )
-                    file_words = {
-                        words[i]: paths for i, paths in candidates.items()
-                    }
+                    file_words = self.transfer_analysis(owner, command).paths
                     arguments = [w for w in arguments if w in file_words]
                 elif command == "sed":
                     words, args = self._sed_argv(owner)
@@ -1705,24 +1734,20 @@ class BashCommandParser:
     def check_path_expansion_risk(self, command: str) -> Optional[str]:
         """Require review for dynamic file operands and redirect targets."""
         try:
-            tree = self.parser.parse(command.encode("utf8"))
-            if tree.root_node.has_error:
+            root = self.file_root(command)
+            if root.has_error:
                 return "Command parsing failed, cannot verify file targets"
             # Expansion can change argv before an option consumes its value.
             # Inspect the original words before selecting file operands.
-            for node in self._command_nodes(tree.root_node):
+            for node in self._command_nodes(root):
                 name = node.child_by_field_name("name")
                 if name is None:
                     continue
                 executable = self._unquote_argument(name)
                 if executable not in _TRANSFER_FLAGS:
                     continue
-                words = self._command_arg_words(node)
-                _, _, glob_operands = _transfer_operands(
-                    executable,
-                    [self._path_argument(word) for word in words],
-                )
-                for index, word in enumerate(words):
+                transfer = self.transfer_analysis(node, executable)
+                for index, word in enumerate(transfer.words):
                     if self._os_name == "nt":
                         reason = self._check_path_node(word)
                         if reason:
@@ -1731,7 +1756,7 @@ class BashCommandParser:
                         self._literal_sed_arg(
                             word,
                             allow_home_prefix=True,
-                            allow_glob=index in glob_operands,
+                            allow_glob=index in transfer.glob_operands,
                         )
                         is None
                     ):
@@ -1739,7 +1764,7 @@ class BashCommandParser:
                             "Cannot determine transfer command arguments"
                         )
             paths: List[Tuple[str, Node, str]] = []
-            self._extract_path_nodes(tree.root_node, paths)
+            self._extract_path_nodes(root, paths)
             for _, node, _ in paths:
                 previous = node.prev_sibling
                 if (
@@ -1813,12 +1838,12 @@ class BashCommandParser:
         """
 
         try:
-            tree = self.parser.parse(bytes(command, "utf8"))
-            if tree.root_node.has_error:
+            root = self.file_root(command)
+            if root.has_error:
                 return "Command parsing failed, cannot verify safety"
-            risk = self._walk_for_dangerous_nodes(tree.root_node)
+            risk = self._walk_for_dangerous_nodes(root)
             if risk is None and (">" in command or "<" in command):
-                for _, word, redirected, _ in self._path_words(tree.root_node):
+                for _, word, redirected, _ in self._path_words(root):
                     if redirected and self._path_text(word) is None:
                         return "Cannot determine the path in a redirection"
             return risk
