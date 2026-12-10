@@ -934,6 +934,9 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     def test_transfer_option_expansions(self) -> None:
         """Inspect non-path option values using the backend's shell rules."""
         cases = (
+            ("posix", "cp ~/draft.txt ./copy.txt", False),
+            ("posix", "cp ~/draft*.txt ./copy.txt", True),
+            ("posix", "cp ~/$DRAFT ./copy.txt", True),
             ("posix", "cp -S '*.bak' note copy", False),
             ("posix", "mv --suffix '*.bak' note copy", False),
             ("posix", "mv --suffix *.bak note copy", True),
@@ -947,6 +950,37 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 parser = BashCommandParser(os_name=os_name)
                 reason = parser.check_path_expansion_risk(command)
                 self.assertEqual(reason is not None, risky)
+
+    def test_transfer_operand_order(self) -> None:
+        """Keep candidate paths for GNU and POSIX option ordering."""
+        cases = (
+            (
+                "cp",
+                "note --suffix backup copy",
+                ["note", "--suffix", "backup", "copy"],
+                True,
+            ),
+            ("mv", "note -tarchive", ["note", "-tarchive", "archive"], True),
+            ("ln", "note -- -tfile", ["note", "--", "-tfile"], True),
+            ("cp", "-t archive -- -source", ["archive", "-source"], False),
+            ("mv", "note copy", ["note", "copy"], False),
+        )
+        for name, args, paths, uncertain in cases:
+            command = f"{name} {args}"
+            expected = [(name, path) for path in paths]
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command), expected
+                )
+                self.assertEqual(
+                    self.parser.has_indeterminate_file_paths(command),
+                    uncertain,
+                )
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(command),
+                        expected,
+                    )
 
     async def test_sed_command(self) -> None:
         """Test file path extraction from sed commands."""
@@ -1065,6 +1099,7 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 [
                     ("cp", "notes.txt"),
                     ("redirect", "log"),
+                    ("cp", "-t"),
                     ("cp", "-reports"),
                 ],
             ),

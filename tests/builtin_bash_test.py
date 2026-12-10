@@ -716,6 +716,37 @@ class BashToolTest(IsolatedAsyncioTestCase):
                     (PermissionBehavior.ASK, True, expected),
                 )
 
+    async def test_transfer_order_and_home_permissions(self) -> None:
+        """Check both option orders and defer ordinary home path resolution."""
+        bash = Bash(
+            backend=_PosixSandboxBackend(),
+            dangerous_files=["protected.txt"],
+        )
+        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+            context = PermissionContext(mode=mode)
+            for command, expected in (
+                (
+                    "cp note --suffix backup copy",
+                    PermissionBehavior.PASSTHROUGH,
+                ),
+                (
+                    "cp note --suffix protected.txt copy",
+                    PermissionBehavior.ASK,
+                ),
+                ("cp note -tprotected.txt", PermissionBehavior.ASK),
+                ("cp ~/draft.txt ./copy.txt", PermissionBehavior.PASSTHROUGH),
+                ("cp ~/protected.txt ./copy.txt", PermissionBehavior.ASK),
+            ):
+                with self.subTest(mode=mode, command=command):
+                    decision = await bash.check_permissions(
+                        {"command": command},
+                        context,
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (expected, expected == PermissionBehavior.ASK),
+                    )
+
     async def test_working_directory_redirect_variables(self) -> None:
         """Only literal redirect paths qualify for working-directory grants."""
         for mode, fallback in (

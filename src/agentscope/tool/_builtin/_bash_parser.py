@@ -147,25 +147,34 @@ _TRANSFER_LONG_OPTIONS = {
 def _transfer_operands(
     command: str,
     args: list[str],
-) -> tuple[dict[int, str], bool]:
-    """Collect transfer paths and report whether all options are understood."""
-    paths = {}
+) -> tuple[dict[int, tuple[str, ...]], bool]:
+    """Collect paths under both option orders and flag ambiguous commands."""
+    paths: dict[int, tuple[str, ...]] = {}
     understood = True
     options = True
+    after_operand = False
     pending = None
     long_options = _TRANSFER_LONG_OPTIONS[command]
 
     for index, arg in enumerate(args):
+        # POSIX option parsing stops at the first operand. GNU can still
+        # consume options here, so keep the literal operand in either case.
+        if after_operand:
+            paths[index] = (arg,)
         if pending is not None:
             if pending == "t":
-                paths[index] = arg
+                paths[index] = (arg,)
             pending = None
             continue
+        if options and after_operand and arg.startswith("-") and arg != "-":
+            understood = False
         if options and arg == "--":
             options = False
             continue
         if not options or arg == "-" or not arg.startswith("-"):
-            paths[index] = arg
+            paths[index] = (arg,)
+            if options:
+                after_operand = True
             continue
 
         if arg.startswith("--"):
@@ -196,7 +205,8 @@ def _transfer_operands(
             pending = flag
         elif flag == "t":
             # A tilde inside an option token is literal.
-            paths[index] = "./" + inline if inline.startswith("~") else inline
+            target = "./" + inline if inline.startswith("~") else inline
+            paths[index] = (*paths.get(index, ()), target)
 
     return paths, understood and pending is None
 
@@ -692,20 +702,22 @@ class BashCommandParser:
             name = owner.child_by_field_name("name")
             command = self._unquote_argument(name) if name is not None else ""
             if command in _FILE_COMMANDS:
-                file_words = {}
+                file_words: dict[Node, tuple[Optional[str], ...]] = {}
                 if command in _TRANSFER_FLAGS:
                     words = self._command_arg_words(owner)
-                    files, _ = _transfer_operands(
+                    candidates, _ = _transfer_operands(
                         command,
                         [self._path_argument(w) for w in words],
                     )
-                    file_words = {words[i]: path for i, path in files.items()}
+                    file_words = {
+                        words[i]: paths for i, paths in candidates.items()
+                    }
                     arguments = [w for w in arguments if w in file_words]
                 elif command == "sed":
                     words, args = self._sed_argv(owner)
                     _, _, files, _ = self._parse_sed_args(args)
                     file_words = {
-                        words[i]: value for i, value in files.items()
+                        words[i]: (value,) for i, value in files.items()
                     }
                     arguments = [w for w in arguments if w in file_words]
                 elif node.type == "command" and command in (
@@ -733,7 +745,8 @@ class BashCommandParser:
                         arguments = [w for w in arguments if w != first]
                 for word in arguments:
                     if redirected or word.type in _PATH_ARG_TYPES:
-                        yield command, word, redirected, file_words.get(word)
+                        for value in file_words.get(word, (None,)):
+                            yield command, word, redirected, value
             elif node.type == "file_redirect" and command not in (
                 "echo",
                 "printf",
@@ -904,7 +917,8 @@ class BashCommandParser:
                 args = tokens[i + 1 :]
                 if cmd_name in _TRANSFER_FLAGS:
                     operands, _ = _transfer_operands(cmd_name, args)
-                    paths.extend((cmd_name, arg) for arg in operands.values())
+                    for candidates in operands.values():
+                        paths.extend((cmd_name, arg) for arg in candidates)
                 else:
                     paths.extend(
                         (cmd_name, arg)
@@ -1309,12 +1323,20 @@ class BashCommandParser:
         )
 
     @classmethod
-    def _literal_sed_arg(cls, word: Node) -> str | None:
-        """Remove shell quoting from a static sed argument."""
+    def _literal_sed_arg(
+        cls,
+        word: Node,
+        *,
+        allow_home_prefix: bool = False,
+    ) -> str | None:
+        """Decode static shell text, optionally retaining an unexpanded ~/."""
         if word.type == "concatenation":
             parts = []
             for child in word.named_children:
-                part = cls._literal_sed_arg(child)
+                part = cls._literal_sed_arg(
+                    child,
+                    allow_home_prefix=allow_home_prefix,
+                )
                 if part is None:
                     return None
                 parts.append(part)
@@ -1347,9 +1369,15 @@ class BashCommandParser:
             if "~" in unescaped:
                 raw = token.text.replace(b"\\\n", b"")
                 # Assignment words can also expand a tilde after '=' or ':'.
-                if raw.startswith(b"~") or (
-                    re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw)
-                    and re.search(rb"[=:]~", raw)
+                # A plain home prefix expands to one field. Only the
+                # transfer argv boundary check can leave it unresolved.
+                plain_home = raw == b"~" or raw.startswith(b"~/")
+                if raw.startswith(b"~") and not (
+                    allow_home_prefix and plain_home
+                ):
+                    return None
+                if re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw) and re.search(
+                    rb"[=:]~", raw
                 ):
                     return None
             escape = r"\\(.)"
@@ -1676,7 +1704,10 @@ class BashCommandParser:
                         reason = self._check_path_node(word)
                         if reason:
                             return reason
-                    elif self._literal_sed_arg(word) is None:
+                    elif (
+                        self._literal_sed_arg(word, allow_home_prefix=True)
+                        is None
+                    ):
                         return self._check_path_node(word) or (
                             "Cannot determine transfer command arguments"
                         )
