@@ -56,7 +56,12 @@ interface McpPanelProps {
 	onRemove: (name: string) => Promise<void>;
 }
 
-interface McpRowProps {
+interface ToolSelection {
+	openTool: ToolInfo | null;
+	onToolOpenChange: (tool: ToolInfo, open: boolean) => void;
+}
+
+interface McpRowProps extends ToolSelection {
 	mcp: MCPClientStatus;
 	/**
 	 * The same MCP in the user's library, matched by name. The workspace
@@ -70,8 +75,17 @@ interface McpRowProps {
 
 type ToolDetailSide = 'left' | 'right' | 'inline';
 
-function McpToolRow({ tool, side }: { tool: ToolInfo; side: ToolDetailSide }) {
-	const [open, setOpen] = useState(false);
+function McpToolRow({
+	tool,
+	side,
+	open,
+	setOpen,
+}: {
+	tool: ToolInfo;
+	side: ToolDetailSide;
+	open: boolean;
+	setOpen: (open: boolean) => void;
+}) {
 	const triggerRef = useRef<HTMLButtonElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
 	const summary = (
@@ -158,7 +172,7 @@ function McpToolRow({ tool, side }: { tool: ToolInfo; side: ToolDetailSide }) {
 	);
 }
 
-function McpToolList({ tools }: { tools: ToolInfo[] }) {
+function McpToolList({ tools, openTool, onToolOpenChange }: { tools: ToolInfo[] } & ToolSelection) {
 	const listRef = useRef<HTMLDivElement>(null);
 	const [side, setSide] = useState<ToolDetailSide>('inline');
 
@@ -183,7 +197,13 @@ function McpToolList({ tools }: { tools: ToolInfo[] }) {
 	return (
 		<div ref={listRef} className="flex min-w-0 flex-col gap-y-1">
 			{tools.map((tool) => (
-				<McpToolRow key={tool.name} tool={tool} side={side} />
+				<McpToolRow
+					key={tool.name}
+					tool={tool}
+					side={side}
+					open={openTool === tool}
+					setOpen={(open) => onToolOpenChange(tool, open)}
+				/>
 			))}
 		</div>
 	);
@@ -196,7 +216,7 @@ function McpToolList({ tools }: { tools: ToolInfo[] }) {
  * behind a count. A failed MCP has no tools to show, so it gets the
  * reason instead.
  */
-function McpRow({ mcp, installed, onDelete }: McpRowProps) {
+function McpRow({ mcp, installed, onDelete, openTool, onToolOpenChange }: McpRowProps) {
 	const { t } = useTranslation();
 	const [open, setOpen] = useState(false);
 
@@ -265,7 +285,11 @@ function McpRow({ mcp, installed, onDelete }: McpRowProps) {
 							</Button>
 						</CollapsibleTrigger>
 						<CollapsibleContent className="w-full px-3 py-2">
-							<McpToolList tools={mcp.tools} />
+							<McpToolList
+								tools={mcp.tools}
+								openTool={openTool}
+								onToolOpenChange={onToolOpenChange}
+							/>
 						</CollapsibleContent>
 					</Collapsible>
 				) : (
@@ -312,6 +336,12 @@ export function McpPanel({
 	const [search, setSearch] = useState('');
 	const [deleteOpen, setDeleteOpen] = useState(false);
 	const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+	const [openTool, setOpenTool] = useState<ToolInfo | null>(null);
+
+	function onToolOpenChange(tool: ToolInfo, open: boolean) {
+		if (open) setOpenTool(tool);
+		else setOpenTool((current) => (current === tool ? null : current));
+	}
 	// The workspace stores only what it takes to connect, so the display
 	// fields are looked up in the library, matched on the shared name.
 	const { mcps: library } = useMCPs();
@@ -355,6 +385,8 @@ export function McpPanel({
 						<McpRow
 							key={mcp.name}
 							mcp={mcp}
+							openTool={openTool}
+							onToolOpenChange={onToolOpenChange}
 							installed={byName.get(mcp.name)}
 							onDelete={() => {
 								setDeleteTarget(mcp.name);

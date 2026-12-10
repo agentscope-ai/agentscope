@@ -6,17 +6,23 @@ function isObject(value: unknown): value is Schema {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// Resolve local references only. Keep the original definition for the disclosure.
+function localTarget(ref: unknown, root: Schema): unknown {
+	if (ref === '#') return root;
+	if (typeof ref !== 'string' || !ref.startsWith('#/')) return undefined;
+	let target: unknown = root;
+	for (const token of ref.slice(2).split('/')) {
+		const key = token.replace(/~1/g, '/').replace(/~0/g, '~');
+		target = isObject(target) && Object.hasOwn(target, key) ? target[key] : undefined;
+	}
+	return target;
+}
+
+// Read display metadata separately from the constraints that determine presence.
 function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Schema {
 	if (!isObject(value) || seen.has(value)) return {};
 	seen.add(value);
 	if (typeof value.$ref === 'string' && value.$ref.startsWith('#/')) {
-		let target: unknown = root;
-		for (const token of value.$ref.slice(2).split('/')) {
-			const key = token.replace(/~1/g, '/').replace(/~0/g, '~');
-			target = isObject(target) && Object.hasOwn(target, key) ? target[key] : undefined;
-		}
-		return { ...readSchema(target, root, seen), ...value };
+		return { ...readSchema(localTarget(value.$ref, root), root, seen), ...value };
 	}
 	// Nullable parameters commonly wrap their useful metadata in a single branch.
 	const variants = value.anyOf ?? value.oneOf;
@@ -38,6 +44,73 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 	return value;
 }
 
+function objectFields(schema: unknown, root: Schema) {
+	const properties = new Map<string, unknown>();
+	const possiblyRequired = new Set<string>();
+	const sources = new Set<Schema>();
+	const visited = new Map<Schema, Set<string>>();
+	let incomplete = false;
+
+	function visit(node: unknown, path: Set<Schema>): Set<string> {
+		const required = new Set<string>();
+		if (node === true) return required;
+		if (!isObject(node) || path.has(node)) {
+			incomplete = true;
+			return required;
+		}
+		const cached = visited.get(node);
+		if (cached) return cached;
+		const next = new Set(path).add(node);
+		if (isObject(node.properties)) {
+			sources.add(node.properties);
+			for (const [name, field] of Object.entries(node.properties)) {
+				// Multiple definitions can impose different types, defaults or options.
+				if (!properties.has(name)) properties.set(name, field);
+				else if (properties.get(name) !== field) properties.set(name, undefined);
+			}
+		}
+		for (const name of Array.isArray(node.required) ? node.required : []) {
+			if (typeof name === 'string') {
+				required.add(name);
+				possiblyRequired.add(name);
+			}
+		}
+		const conjuncts = Array.isArray(node.allOf) ? [...node.allOf] : [];
+		if ('$ref' in node) conjuncts.push(localTarget(node.$ref, root));
+		for (const part of conjuncts) {
+			for (const name of visit(part, next)) required.add(name);
+		}
+		for (const variants of [node.anyOf, node.oneOf]) {
+			if (!Array.isArray(variants)) continue;
+			const branches = variants
+				.filter((part) => part !== false)
+				.map((part) => visit(part, next));
+			for (const name of branches[0] ?? []) {
+				if (branches.every((branch) => branch.has(name))) required.add(name);
+			}
+		}
+		const conditionalKeywords = [
+			'if',
+			'not',
+			'dependencies',
+			'dependentRequired',
+			'dependentSchemas',
+			'$dynamicRef',
+			'$recursiveRef',
+			'minProperties',
+		];
+		if (conditionalKeywords.some((key) => key in node)) {
+			incomplete = true;
+		}
+		visited.set(node, required);
+		return required;
+	}
+
+	const required = visit(schema, new Set());
+	const names = new Set([...properties.keys(), ...possiblyRequired]);
+	return { properties, names, required, possiblyRequired, incomplete, sources };
+}
+
 function displayValue(value: unknown) {
 	return typeof value === 'string' && value !== '' ? value : JSON.stringify(value);
 }
@@ -53,26 +126,23 @@ function fieldTypes(field: Schema): string[] {
 }
 
 function ParameterFields({
-	schema,
+	fields,
 	root,
 	ancestors,
 }: {
-	schema: Schema;
+	fields: ReturnType<typeof objectFields>;
 	root: Schema;
-	ancestors: unknown[];
+	ancestors: Schema[];
 }) {
 	const { t } = useTranslation();
-	const properties = isObject(schema.properties) ? schema.properties : {};
-	const required = Array.isArray(schema.required)
-		? schema.required.filter((value) => typeof value === 'string')
-		: [];
-	const names = new Set([...Object.keys(properties), ...required]);
-	if (!names.size || ancestors.includes(properties)) return null;
+	const { properties, names, required, possiblyRequired, incomplete, sources } = fields;
+	if (!names.size || ancestors.some((source) => sources.has(source))) return null;
 
 	return (
 		<dl className="space-y-2">
 			{Array.from(names, (name) => {
-				const field = readSchema(properties[name], root);
+				const raw = properties.get(name);
+				const field = readSchema(raw, root);
 				const typeLabel = fieldTypes(field)
 					.map((type) =>
 						t(`panel.mcp.parameters.types.${type}`, {
@@ -84,16 +154,19 @@ function ParameterFields({
 				const description =
 					typeof field.description === 'string' && field.description.trim();
 				const options = Array.isArray(field.enum) ? field.enum : [];
-				const nested = field.items ? readSchema(field.items, root) : field;
+				const nested = objectFields(field.items ?? raw, root);
+				const uncertain = incomplete || possiblyRequired.has(name);
 				return (
 					<div key={name}>
 						<dt className="flex flex-wrap items-baseline gap-x-2">
 							<code className="font-medium">{name}</code>
 							<span className="text-muted-foreground">
 								{t(
-									required.includes(name)
+									required.has(name)
 										? 'panel.mcp.parameters.required'
-										: 'panel.mcp.parameters.optional',
+										: uncertain
+											? 'panel.mcp.parameters.seeDefinition'
+											: 'panel.mcp.parameters.optional',
 								)}
 							</span>
 						</dt>
@@ -122,12 +195,15 @@ function ParameterFields({
 									})}
 								</p>
 							)}
-							{isObject(nested.properties) && (
+							{properties.has(name) && raw === undefined && (
+								<p>{t('panel.mcp.parameters.seeDefinition')}</p>
+							)}
+							{nested.names.size > 0 && (
 								<div className="mt-1 border-l pl-3">
 									<ParameterFields
-										schema={nested}
+										fields={nested}
 										root={root}
-										ancestors={[...ancestors, properties]}
+										ancestors={[...ancestors, ...sources]}
 									/>
 								</div>
 							)}
@@ -141,14 +217,11 @@ function ParameterFields({
 
 export function McpToolParameters({ schema }: { schema: Schema }) {
 	const { t } = useTranslation();
-	const root = readSchema(schema, schema);
-	const hasFields =
-		(isObject(root.properties) && Object.keys(root.properties).length > 0) ||
-		(Array.isArray(root.required) && root.required.length > 0);
+	const fields = objectFields(schema, schema);
 	const noInputs =
-		(isObject(root.properties) || root.additionalProperties === false) &&
-		!root.additionalProperties &&
-		Object.keys(root).every((key) =>
+		(isObject(schema.properties) || schema.additionalProperties === false) &&
+		!schema.additionalProperties &&
+		Object.keys(schema).every((key) =>
 			[
 				'type',
 				'properties',
@@ -167,8 +240,8 @@ export function McpToolParameters({ schema }: { schema: Schema }) {
 			<summary className="cursor-pointer font-medium">
 				{t('panel.mcp.parameters.title')}
 			</summary>
-			{hasFields ? (
-				<ParameterFields schema={root} root={schema} ancestors={[]} />
+			{fields.names.size ? (
+				<ParameterFields fields={fields} root={schema} ancestors={[]} />
 			) : (
 				<p>
 					{t(
