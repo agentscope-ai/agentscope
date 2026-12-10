@@ -2106,6 +2106,23 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             (expected, expected, expected),
         )
 
+    async def test_add_remove_warn_on_persistence_failure(self) -> None:
+        """Add and remove log a warning when persistence fails."""
+        ws = await self._workspace()
+        with patch.object(
+            ws.get_backend(),
+            "write_file_atomic",
+            side_effect=OSError("replace failed"),
+        ), self.assertLogs("as", level="WARNING") as logs:
+            await ws.add_mcp(self._make_mcp("seed"))
+            await ws.remove_mcp("seed")
+
+        warning = f"Failed to save MCP file at {self.mcp_file}: replace failed"
+        self.assertEqual(
+            logs.output,
+            [f"WARNING:as:{warning}", f"WARNING:as:{warning}"],
+        )
+
     async def test_tool_state_persistence_failure_does_not_commit(
         self,
     ) -> None:

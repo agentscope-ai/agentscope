@@ -22,8 +22,7 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 		const generation = ++mcpRequestGeneration.current;
 		const isCurrent = () =>
 			activeSession.current === visit && generation === mcpRequestGeneration.current;
-		if (initial) setLoading(true);
-		else setRefreshing(true);
+		if (!initial) setRefreshing(true);
 		setError(null);
 		try {
 			const result = await workspaceApi.mcp.listForManagement(visit.agentId, visit.sessionId);

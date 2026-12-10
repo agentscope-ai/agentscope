@@ -1197,17 +1197,22 @@ class WorkspaceBase:
         try:
             await backend.write_file_atomic(self._mcp_file, payload)
         except Exception as e:
-            logger.error(
-                "Failed to save MCP file for workspace=%r at %s: %s",
-                self.workspace_id,
-                self._mcp_file,
-                e,
-            )
             if raise_on_error:
+                logger.error(
+                    "Failed to save MCP file for workspace=%r at %s: %s",
+                    self.workspace_id,
+                    self._mcp_file,
+                    e,
+                )
                 raise MCPPersistenceError(
                     f"Failed to persist MCP configuration for workspace "
                     f"{self.workspace_id!r}.",
                 ) from e
+            logger.warning(
+                "Failed to save MCP file at %s: %s",
+                self._mcp_file,
+                e,
+            )
 
     async def _restore_mcp_specs(
         self,

@@ -159,22 +159,36 @@ def prepare_build_context(
         ``copy_files`` is the same mapping that was hashed into the
         tag (handy for callers that want to recompute / verify).
     """
-    copy_files = {
-        "requirements.txt": _render_requirements(extra_pip or []).encode(),
-        "_glob_helper.py": _read_glob_helper_bytes(),
-    }
+    extra_pip_list = list(extra_pip or [])
+
+    # requirements.txt covers the gateway's imports, so skip agentscope's deps
+    install_block = 'RUN uv pip install --no-deps "agentscope"'
+
     dockerfile_text = render_dockerfile(
         base_image=base_image,
         gateway_home=gateway_home,
         container_workdir=container_workdir,
         node_version=node_version,
-        install_agentscope_block='RUN uv pip install --no-deps "agentscope"',
+        install_agentscope_block=install_block,
     )
+    requirements_text = _render_requirements(extra_pip_list)
+
+    # Read helper scripts once — we both hash them into the image tag
+    # (so edits invalidate the image cache) and write them into the
+    # build context so the Dockerfile can ``COPY`` them.
+    glob_helper_bytes = _read_glob_helper_bytes()
+
+    copy_files: dict[str, bytes] = {
+        "requirements.txt": requirements_text.encode("utf-8"),
+        "_glob_helper.py": glob_helper_bytes,
+    }
     tag = compute_image_tag(dockerfile_text, copy_files)
 
     ctx_dir = Path(tempfile.mkdtemp(prefix="as-ws-build-"))
     (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
-    for name, data in copy_files.items():
-        (ctx_dir / name).write_bytes(data)
+    (ctx_dir / "requirements.txt").write_bytes(
+        copy_files["requirements.txt"],
+    )
+    (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
 
     return ctx_dir, tag, copy_files

@@ -166,7 +166,7 @@ function McpRow({ mcp, installed, onDelete, onToolToggle, isToolPending }: McpRo
 								/>
 							</Button>
 						</CollapsibleTrigger>
-						<CollapsibleContent className="flex w-full flex-col gap-y-1.5 px-3 py-2">
+						<CollapsibleContent className="flex w-full flex-col gap-y-1 px-3 py-2">
 							{mcp.tool_catalog_read_only && (
 								<p className="text-xs text-muted-foreground">
 									{t('panel.mcp.readOnlyCatalog')}
