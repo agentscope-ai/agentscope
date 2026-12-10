@@ -4,7 +4,10 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock
 
 from agentscope.credential import MiniMaxCredential
-from agentscope.formatter import MiniMaxChatFormatter
+from agentscope.formatter import (
+    MiniMaxChatFormatter,
+    MiniMaxMultiAgentFormatter,
+)
 from agentscope.message import (
     Base64Source,
     DataBlock,
@@ -159,6 +162,92 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_format_video_extra_params(self) -> None:
+        """DataBlock extra params are forwarded to video blocks, like the
+        image and PDF blocks inherited from the Anthropic formatter."""
+        formatter = MiniMaxChatFormatter()
+        msgs = [
+            Msg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="AAAA",
+                            media_type="video/mp4",
+                        ),
+                        cache_control={"type": "ephemeral"},
+                    ),
+                ],
+                role="user",
+            ),
+        ]
+
+        self.assertListEqual(
+            await formatter.format(msgs),
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "video/mp4",
+                                "data": "AAAA",
+                            },
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                    ],
+                },
+            ],
+        )
+
+        multi_agent_res = await MiniMaxMultiAgentFormatter().format(msgs)
+        self.assertIn(
+            {
+                "type": "video",
+                "source": {
+                    "type": "base64",
+                    "media_type": "video/mp4",
+                    "data": "AAAA",
+                },
+                "cache_control": {"type": "ephemeral"},
+            },
+            multi_agent_res[0]["content"],
+        )
+
+    async def test_format_uppercase_video_media_type(self) -> None:
+        """Both MiniMax formatters match uppercase video MIME types."""
+        msgs = [
+            Msg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="AAAA",
+                            media_type="VIDEO/MP4",
+                        ),
+                    ),
+                ],
+                role="user",
+            ),
+        ]
+        expected_block = {
+            "type": "video",
+            "source": {
+                "type": "base64",
+                "media_type": "video/mp4",
+                "data": "AAAA",
+            },
+        }
+        for formatter in (
+            MiniMaxChatFormatter(),
+            MiniMaxMultiAgentFormatter(),
+        ):
+            with self.subTest(formatter=type(formatter).__name__):
+                res = await formatter.format(msgs)
+                self.assertIn(expected_block, res[0]["content"])
+
     def test_model_cards(self) -> None:
         """The MiniMax model cards carry the documented limits."""
         cards = sorted(MiniMaxChatModel.list_models(), key=lambda _: _.name)
@@ -199,6 +288,23 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
                         "image/webp",
                         "video/mp4",
                         "video/x-msvideo",
+                        "video/x-matroska",
+                    ],
+                },
+                {
+                    "name": "MiniMax-M4",
+                    "context_size": 1000000,
+                    "output_size": 262144,
+                    "input_types": [
+                        "text/plain",
+                        "application/x-thinking",
+                        "image/jpeg",
+                        "image/png",
+                        "image/gif",
+                        "image/webp",
+                        "video/mp4",
+                        "video/x-msvideo",
+                        "video/quicktime",
                         "video/x-matroska",
                     ],
                 },
