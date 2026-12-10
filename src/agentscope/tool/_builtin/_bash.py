@@ -430,14 +430,22 @@ easier to review tool calls and give permission.
                 # directory. An empty list means the parser found nothing
                 # actionable (or the command has no args) — in that case
                 # we fall through to PASSTHROUGH rather than blindly
-                # allowing.
-                if target_paths and all(
-                    self._path_in_allowed_working_path(
-                        path,
-                        context,
-                        base_dir=effective_cwd,
+                # allowing. A runtime-expanded argument (e.g. $HOME/x)
+                # cannot be resolved at parse time; fail closed so dropping
+                # it cannot turn an outside target into an auto-allow.
+                if (
+                    target_paths
+                    and not self._bash_parser.has_indeterminate_file_paths(
+                        command,
                     )
-                    for path in target_paths
+                    and all(
+                        self._path_in_allowed_working_path(
+                            path,
+                            context,
+                            base_dir=effective_cwd,
+                        )
+                        for path in target_paths
+                    )
                 ):
                     return PermissionDecision(
                         behavior=PermissionBehavior.ALLOW,
@@ -542,9 +550,10 @@ easier to review tool calls and give permission.
         # Replace \* with placeholder
         pattern = pattern.replace("\\*", ESCAPED_STAR)
 
-        # Manually escape regex special characters (except *)
+        # Manually escape regex special characters (except *); escape
+        # backslashes first so remaining lone backslashes stay literal.
         # Don't use re.escape() as it escapes spaces too
-        special_chars = r".^$+?{}[]|()"
+        special_chars = r"\.^$+?{}[]|()"
         for char in special_chars:
             pattern = pattern.replace(char, "\\" + char)
 
@@ -555,18 +564,15 @@ easier to review tool calls and give permission.
         pattern = pattern.replace(ESCAPED_STAR, r"\*")
         pattern = pattern.replace(ESCAPED_BACKSLASH, r"\\")
 
-        # Special optimization: "git *" should match both "git" and "git add"
-        # Pattern: if ends with .*, make it optional
-        if pattern.endswith(".*"):
-            base_pattern = pattern[:-2]  # Remove .*
-            # Try exact match first (handles trailing space)
-            base_pattern = base_pattern.rstrip()
-            if re.fullmatch(base_pattern, command):
-                return True
-
-        # Full regex match
+        # Full regex match (DOTALL so * spans embedded/quoted newlines)
         try:
-            return bool(re.fullmatch(pattern, command))
+            # Special optimization: "git *" should match both "git" and
+            # "git add"
+            if pattern.endswith(".*"):
+                base_pattern = pattern[:-2].rstrip()
+                if re.fullmatch(base_pattern, command, re.DOTALL):
+                    return True
+            return bool(re.fullmatch(pattern, command, re.DOTALL))
         except re.error:
             # Invalid regex, fall back to substring matching
             return rule_content.replace("*", "") in command

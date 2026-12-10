@@ -82,7 +82,14 @@ class _CatalogGateway(GatewayClient):
     ) -> tuple[int, bytes]:
         """Handle scoped listing and header replacement like the gateway."""
         del include_auth
-        if params != {"agent_id": "agent", "session_id": "session"}:
+        expected = {"agent_id": "agent", "session_id": "session"}
+        if (
+            path == "/mcps/remote/tools"
+            and params
+            and "include_disabled" in params
+        ):
+            expected["include_disabled"] = "true"
+        if params != expected:
             raise AssertionError(f"Unexpected scope: {params!r}")
         self.requests.append((method, path, body))
         if method == "GET" and path == "/mcps":

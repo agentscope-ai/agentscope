@@ -904,7 +904,6 @@
 			"add": "Add MCP",
 			"addDescription": "Reuse one you have already installed, or paste a configuration.",
 			"fromConfig": "From configuration",
-			"tools": "{{count}} tools",
 			"parameters": {
 				"title": "Input parameters",
 				"required": "Required",
@@ -925,6 +924,14 @@
 					"null": "Null"
 				}
 			},
+			"toolsCount": "{{enabled}} of {{total}} tools enabled",
+			"enableTool": "Enable tool {{name}}",
+			"disableTool": "Disable tool {{name}}",
+			"allowlistMode": "Allowlist mode",
+			"allowlistModeDescription": "New tools are disabled by default",
+			"allToolsDisabled": "All tools are disabled. The agent cannot use this MCP.",
+			"readOnlyCatalog": "Showing enabled tools only. Check the sandbox gateway version to manage tool availability.",
+			"refreshing": "Refreshing",
 			"unhealthy": "This MCP could not be reached",
 			"healthy": "Connected",
 			"emptyTitle": "No MCP servers",

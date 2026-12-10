@@ -102,14 +102,24 @@ class ToolInfo(BaseModel):
     """The tool info."""
 
     name: str
+    raw_name: str
     description: str | None = None
     input_schema: dict[str, Any]
+    enabled: bool = True
+
+
+class UpdateMCPToolRequest(BaseModel):
+    """Request to change one raw MCP tool's effective state."""
+
+    tool_name: str = Field(min_length=1)
+    enabled: bool
 
 
 class MCPClientStatus(MCPClient):
     """MCPClient enriched with live tool list and health status."""
 
     is_healthy: bool = False
+    tool_catalog_read_only: bool = False
     tools: list[ToolInfo] = Field(default_factory=list)
     error: str | None = Field(
         default=None,

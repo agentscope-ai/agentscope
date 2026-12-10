@@ -7,6 +7,7 @@ Requires: Docker running locally.
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,8 @@ for line in sys.stdin:
     elif method == "notifications/initialized":
         pass
     elif method == "tools/list":
-        _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+        tool = {"name": "read", "inputSchema": {"type": "object"}}
+        _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [tool]}})
 """
 
 
@@ -245,6 +247,32 @@ class TestDockerPerScopeMCP(CheckoutWheelTestCase):
                 [m["name"] for m in saved["mcps"]["agent-B"]["sess-2"]],
                 ["b-tool"],
             )
+
+            # A host-edited private config stays readable after a toggle.
+            with tempfile.NamedTemporaryFile(
+                dir=self.tmpdir,
+                mode="w",
+                encoding="utf-8",
+                delete=False,
+            ) as edited:
+                json.dump(saved, edited)
+            os.replace(edited.name, mcp_file)
+            before = os.stat(mcp_file)
+            await ws.set_mcp_tool_enabled(
+                "a-tool",
+                "read",
+                False,
+                agent_id="agent-A",
+                session_id="sess-1",
+            )
+            after = os.stat(mcp_file)
+            self.assertEqual(
+                (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)),
+                (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode)),
+            )
+            saved["mcps"]["agent-A"]["sess-1"][0]["disable_tools"] = ["read"]
+            with open(mcp_file, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), saved)
 
             # purge_session forgets the scope entirely.
             await ws.purge_session(agent_id="agent-A", session_id="sess-1")

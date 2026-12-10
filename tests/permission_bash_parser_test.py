@@ -1144,6 +1144,330 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     sys.platform == "win32",
     "Bash tool is not supported on Windows",
 )
+class BashPathOperandTest(unittest.TestCase):
+    """Test shell operand decoding for filesystem permission checks."""
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    def test_quoted_and_concatenated_paths(self) -> None:
+        """Quoting does not hide a target from the containment check."""
+        cases = [
+            (
+                "cp '/tmp/outside/secret.txt' ./a.txt",
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./a.txt"),
+                ],
+            ),
+            (
+                'cp "/tmp/outside/secret.txt" ./b.txt',
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./b.txt"),
+                ],
+            ),
+            (
+                "cp /tmp/outside/secret'.txt' ./c.txt",
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./c.txt"),
+                ],
+            ),
+            (
+                "rm '/tmp/outside/victim.txt' ./decoy",
+                [
+                    ("rm", "/tmp/outside/victim.txt"),
+                    ("rm", "./decoy"),
+                ],
+            ),
+            (
+                "mv note.txt '.bashrc'",
+                [("mv", "note.txt"), ("mv", ".bashrc")],
+            ),
+            (
+                'cp x "/etc/passwd"',
+                [("cp", "x"), ("cp", "/etc/passwd")],
+            ),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+
+    def test_unresolvable_quoted_paths_are_not_guessed(self) -> None:
+        """Keep the source spelling and flag an unresolved file operand."""
+        for cmd, spelling in (
+            ('cp x "$HOME/y"', "$HOME/y"),
+            ('cp x "a`whoami`b"', "a`whoami`b"),
+            ("cp x $'a\\tb'", "$'a\\tb'"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [("cp", "x"), ("cp", spelling)],
+                )
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_dynamic_arguments_are_flagged(self) -> None:
+        """A runtime-expanded argument is reported as indeterminate."""
+        for cmd in (
+            'cp "$HOME/x" ./a',
+            "cp $(pwd)/x ./a",
+            "cp x$RANDOM ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+        for cmd in (
+            "cp '/tmp/x' ./a",
+            'cp "/tmp/x" ./a',
+            "cp /tmp/x ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                )
+
+    def test_sed_script_not_extracted_as_path(self) -> None:
+        """Only the sed script is skipped; quoted input files stay visible
+        to the containment check."""
+        for cmd in (
+            "sed -i 's/x/y/' file.txt",
+            "sed 's/pattern/repl/' input.txt",
+            "sed -e 's/a/b/' -e 's/c/d/' notes.txt",
+        ):
+            with self.subTest(cmd=cmd):
+                paths = self.parser.extract_file_paths(cmd)
+                self.assertTrue(paths)
+                self.assertTrue(
+                    all(not path.startswith("s/") for _cmd, path in paths),
+                )
+
+        expected = [("sed", "./decoy"), ("sed", "/tmp/outside")]
+        for cmd in (
+            "sed -i s/a/b/ ./decoy /tmp/outside",
+            "sed -i 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i 's/a/b/' './decoy' '/tmp/outside'",
+            "sed -i -e 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i --expression='s/a/b/' ./decoy '/tmp/outside'",
+            "sed -e 's/a/b/' -e 's/c/d/' './decoy' '/tmp/outside'",
+            "sed -ne'5p' './decoy' '/tmp/outside'",
+            # Long options containing 'e'/'f' as text must not be treated
+            # as script-supplying flags; the script stays at one position.
+            "sed --regexp-extended 's/a/b/' './decoy' '/tmp/outside'",
+            "sed --debug '1d' './decoy' '/tmp/outside'",
+            "sed --follow-symlinks 's/a/b/' './decoy' '/tmp/outside'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_static_filename_operands(self) -> None:
+        """Decode numeric names and unquoted escapes in shell words."""
+        cases = [
+            ("cp 2026 old", [("cp", "2026"), ("cp", "old")]),
+            ("touch 'report'2026", [("touch", "report2026")]),
+            ("chmod 644 2026", [("chmod", "2026")]),
+            (r"touch release\ notes'.txt'", [("touch", "release notes.txt")]),
+            (r"touch 'release'\ notes", [("touch", "release notes")]),
+            (r"touch 'release'\.txt", [("touch", "release.txt")]),
+            (r"touch \$price", [("touch", "$price")]),
+            (r'touch "file\.txt"', [("touch", r"file\.txt")]),
+            (r'touch "a\\b\$c\"d"', [("touch", 'a\\b$c"d')]),
+            ('touch "release\\\nnotes"', [("touch", "releasenotes")]),
+            ("touch release\\\nnotes", [("touch", "releasenotes")]),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_interleaved_redirect_operands(self) -> None:
+        """Keep redirect targets and the owning command's arguments."""
+        cases = [
+            (
+                "touch <<-'END' 'first file' 2026\n\tbody text\n\tEND",
+                [("touch", "first file"), ("touch", "2026")],
+                [],
+            ),
+            (
+                "touch <<END > log notes\nbody text\nEND",
+                [("redirect", "log"), ("touch", "notes")],
+                ["log"],
+            ),
+            (
+                "touch note > log 'extra file' 2>> errors 2026",
+                [
+                    ("touch", "note"),
+                    ("redirect", "log"),
+                    ("touch", "extra file"),
+                    ("redirect", "errors"),
+                    ("touch", "2026"),
+                ],
+                ["log", "errors"],
+            ),
+            (
+                "touch first && sed > 2026 's/a/b/' notes",
+                [("touch", "first"), ("redirect", "2026"), ("sed", "notes")],
+                ["2026"],
+            ),
+            (
+                "echo text | touch 2>&1 note >&- extra",
+                [("touch", "note"), ("touch", "extra")],
+                [],
+            ),
+        ]
+        for cmd, paths, redirects in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    paths,
+                )
+                self.assertEqual(
+                    self.parser.extract_redirections(cmd),
+                    redirects,
+                )
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_dynamic_redirect_operand(self) -> None:
+        """Preserve literal arguments alongside an unresolved redirect."""
+        cmd = "touch note > $REPORT extra"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("touch", "note"), ("redirect", "$REPORT"), ("touch", "extra")],
+        )
+        self.assertEqual(self.parser.extract_redirections(cmd), [])
+        self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_sed_script_position(self) -> None:
+        """Retain file operands when a sed expression contains escapes."""
+        for script, unknown in [
+            (r'"s/\./_/g"', False),
+            (r'-e "s/\./_/g"', False),
+            ('"$SCRIPT"', True),
+            ('-e "$SCRIPT"', True),
+        ]:
+            with self.subTest(script=script):
+                cmd = f"sed {script} notes archive"
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [("sed", "notes"), ("sed", "archive")],
+                )
+                self.assertEqual(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                    unknown,
+                )
+
+    def test_sed_script_file_options(self) -> None:
+        """Collect script files and inputs in their original order."""
+        for option in (
+            "-f 'rules file.sed'",
+            "-f'rules file.sed'",
+            "-nf 'rules file.sed'",
+            "-nf'rules file.sed'",
+            "--file 'rules file.sed'",
+            "--file='rules file.sed'",
+            "--fi 'rules file.sed'",
+            "--fil='rules file.sed'",
+        ):
+            with self.subTest(option=option):
+                cmd = f"sed -e '1p' {option} -f brief input.txt"
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [
+                        ("sed", "rules file.sed"),
+                        ("sed", "brief"),
+                        ("sed", "input.txt"),
+                    ],
+                )
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+        cmd = "sed -e/brief/p notes --file=rules.sed -- -f"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "notes"), ("sed", "rules.sed"), ("sed", "-f")],
+        )
+
+        cmd = 'sed -f "$RULES" input.txt'
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "$RULES"), ("sed", "input.txt")],
+        )
+        self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_sed_long_option_boundaries(self) -> None:
+        """Check unique prefixes, ambiguous names and the option terminator."""
+        for opt in ("--file", "--fi"):
+            for separator in ("=", " "):
+                cmd = f"sed {opt}{separator}rules.sed input.txt"
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        [("sed", "rules.sed"), ("sed", "input.txt")],
+                    )
+                    self.assertEqual(
+                        self.parser.check_sed_constraints(cmd, []),
+                        "sed flag -f not allowed",
+                    )
+
+        for opt in ("--f", "--unknown"):
+            cmd = f"sed {opt} -e 's/a/b/' notes"
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+                self.assertIsNotNone(
+                    self.parser.check_sed_constraints(cmd, []),
+                )
+
+        cmd = "sed --in=.bak --exp='s/a/b/' -- --fi --unknown"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "--fi"), ("sed", "--unknown")],
+        )
+        self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+        self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
+        self.assertEqual(
+            self.parser.check_sed_constraints(cmd, ["--fi"]),
+            "sed -i modifying dangerous file: --fi",
+        )
+
+        # A terminator in one command does not end the next one's options.
+        self.assertEqual(
+            self.parser.check_sed_constraints(
+                "sed -e 's/a/b/' -- --fi && sed --fi=rules.sed notes",
+                [],
+            ),
+            "sed flag -f not allowed",
+        )
+        cmd = "sed --lin 80 -- 's/a/b/' --fi"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "--fi")],
+        )
+        self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
+
+    def test_grouped_sed_constraints(self) -> None:
+        """Each grouped command has its own options and expressions."""
+        for start, end in (("{ ", "; }"), ("(", ")"), ("{ (", "); } > log")):
+            for second, expected in (
+                ("sed -n -e '2p' -- other", None),
+                ("sed", "sed command missing expression"),
+                (
+                    "command /usr/bin/sed --file=rules.sed other",
+                    "sed flag -f not allowed",
+                ),
+            ):
+                with self.subTest(start=start, second=second):
+                    cmd = f"{start}sed -n -e '1p' -- notes; {second}{end}"
+                    self.assertEqual(
+                        self.parser.check_sed_constraints(cmd, []),
+                        expected,
+                    )
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
 class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
     """Test extract_redirections() method."""
 
@@ -1238,16 +1562,16 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         test_cases = [
             (
                 'echo "hello" > "output file.txt"',
-                [],
-            ),  # Quoted redirections not extracted
+                ["output file.txt"],
+            ),
             (
                 "cat file.txt > 'backup.txt'",
-                [],
-            ),  # Quoted redirections not extracted
+                ["backup.txt"],
+            ),
             (
                 'ls > "file with spaces.log"',
-                [],
-            ),  # Quoted redirections not extracted
+                ["file with spaces.log"],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -1308,6 +1632,18 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         """Test empty command."""
         result = self.parser.extract_redirections("")
         self.assertEqual(result, [])
+
+    async def test_quoted_redirection_target(self) -> None:
+        """A quoted redirect target is still reported as a write."""
+        for cmd in ("echo hi > '.bashrc'", 'echo hi > "/tmp/outside.txt"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(len(self.parser.extract_redirections(cmd)), 1)
+                self.assertTrue(
+                    any(
+                        cmd_name == "redirect"
+                        for cmd_name, _ in self.parser.extract_file_paths(cmd)
+                    ),
+                )
 
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
@@ -2149,4 +2485,154 @@ class BashParserReadOnlyOptionTest(unittest.TestCase):
                 self.assertEqual(
                     self.parser.is_read_only_command(cmd),
                     read_only,
+                )
+
+
+class BashParserCompoundSedTest(unittest.TestCase):
+    """Compound ``sed`` checks exercise only the parser, so they run on
+    Windows as well as POSIX."""
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+        self.dangerous_files = [".env", "config.json", "secrets.yaml"]
+
+    def test_quoted_command_name_reaches_sed_validation(self) -> None:
+        """Report a missing expression even when quotes split the name."""
+        self.assertEqual(
+            self.parser.check_sed_constraints(
+                "echo ready && s'ed'",
+                self.dangerous_files,
+            ),
+            "sed command missing expression",
+        )
+
+    def test_tilde_in_sed_arguments(self) -> None:
+        """Only a tilde in an expansion position needs further analysis."""
+        dynamic = "Cannot statically analyze sed argument"
+        cases = [
+            ("sed s/foo~/bar/ notes.txt", None),
+            ("sed s/foo:~/bar/ notes.txt", None),
+            ("sed s/foo=~/bar/ notes.txt", None),
+            ('sed s/"foo"~/bar/ notes.txt', None),
+            ("sed -e ~/notes", dynamic),
+            ("sed -e name=~/notes", dynamic),
+            ('sed -e name="one":~/notes', dynamic),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        command,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+    def test_brackets_in_sed_arguments(self) -> None:
+        """A bracket pattern must close within the same shell word."""
+        dynamic = "Cannot statically analyze sed argument"
+        cases = [
+            ("sed s/x/[/ notes.txt", None),
+            ('sed s/x/["ab"/ notes].txt', None),
+            ("sed s/x/][/ notes.txt", None),
+            (r"sed s/x/\[ab]/ notes.txt", None),
+            ('sed s/x/"[ab]"/ notes.txt', None),
+            ("sed s/x/[ab]/ notes.txt", dynamic),
+            ('sed s/x/["ab"]/ notes.txt', dynamic),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        command,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+    def test_sed_command_and_operand_positions(self) -> None:
+        """Identify sed by its command name and keep redirected arguments."""
+        expected_error = "sed expression '2p' not in allowlist"
+        cases = [
+            ("LANG=C touch './sed' && echo sed", None),
+            ("touch sed && '/usr/bin/sed' -n >log 2p notes", None),
+            ("touch sed && '/usr/bin/sed' >log 2p notes", expected_error),
+            ("env LC_ALL=C sed 2p notes", expected_error),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        command,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+    def test_compound_commands_check_every_sed_invocation(self) -> None:
+        """Compound commands must validate every ``sed`` subcommand."""
+        rejected_cases = [
+            (
+                "sed 's/a/b/' safe.txt && sed '1e touch /tmp/pwned' safe.txt",
+                "sed expression '1e touch /tmp/pwned' not in allowlist",
+            ),
+            (
+                "sed 's/a/b/' safe.txt && sed 's/x/y/w /tmp/out' safe.txt",
+                "sed write operation (w/W) not allowed",
+            ),
+            (
+                "sed 's/a/b/' safe.txt || sed 's/x/y/e' safe.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed 's/a/b/' safe.txt; sed 's/x/y/e' safe.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "cat safe.txt | sed 's/a/b/' | sed '1e id'",
+                "sed expression '1e id' not in allowlist",
+            ),
+            (
+                "sed 's/a/b/' safe.txt\nsed '1e id' safe.txt",
+                "sed expression '1e id' not in allowlist",
+            ),
+            (
+                "{ sed 's/a/b/' safe.txt; sed '1e id' safe.txt; }",
+                "sed expression '1e id' not in allowlist",
+            ),
+            (
+                "echo sed 's/a/b/' && sed 's/x/y/e' safe.txt",
+                "sed execute operation (e/E) not allowed",
+            ),
+            (
+                "sed -n '5p' safe.txt && sed '10p' safe.txt",
+                "sed expression '10p' not in allowlist",
+            ),
+            (
+                "sed 's/a/b/' safe.txt && sed -i 's/c/d/' .env",
+                "sed -i modifying dangerous file: .env",
+            ),
+        ]
+        for cmd, expected in rejected_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
+                    expected,
+                )
+
+        allowed_cases = [
+            "sed 's/a/b/' safe.txt && sed 's/c/d/g' other.txt",
+            "sed -n '1,5p' a.txt && sed 's/foo/bar/g' b.txt",
+            "cat a.txt | sed 's/a/b/' | sed -n '1p'",
+        ]
+        for cmd in allowed_cases:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(
+                    self.parser.check_sed_constraints(
+                        cmd,
+                        self.dangerous_files,
+                    ),
                 )
