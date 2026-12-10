@@ -7,7 +7,11 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from pydantic import ValidationError
 from utils import AnyString
 
-from agentscope.event import TextBlockStartEvent
+from agentscope.event import (
+    TextBlockStartEvent,
+    ToolResultDataDeltaEvent,
+    ToolResultStartEvent,
+)
 from agentscope.formatter import DeepSeekChatFormatter
 from agentscope.message import (
     UserMsg,
@@ -56,6 +60,46 @@ class MessageTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             message.content,
             [TextBlock(id="block", text="", created_at=event.created_at)],
+        )
+
+    def test_legacy_tool_result_data_delta_event_pickle(self) -> None:
+        """Replay data delta events saved before they carried a name."""
+        message = AssistantMsg("agent", [])
+        message.append_event(
+            ToolResultStartEvent(
+                reply_id=message.id,
+                tool_call_id="call",
+                tool_call_name="screenshot",
+            ),
+        )
+        events = [
+            ToolResultDataDeltaEvent(
+                reply_id=message.id,
+                tool_call_id="call",
+                block_id="image",
+                media_type="image/png",
+                data=data,
+            )
+            for data in ("aGVs", "bG8=")
+        ]
+        for event in events:
+            del event.__dict__["name"]
+
+        # The first event adds the data block and the second merges into it
+        for event in pickle.loads(pickle.dumps(events)):
+            message.append_event(event)
+        self.assertEqual(
+            message.content[0].output,
+            [
+                DataBlock(
+                    id="image",
+                    source=Base64Source(
+                        data="aGVsbG8=",
+                        media_type="image/png",
+                    ),
+                    created_at=message.content[0].output[0].created_at,
+                ),
+            ],
         )
 
     def test_explicit_continuation_survives_pickle(self) -> None:

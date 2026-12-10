@@ -316,6 +316,13 @@
 		"copyMarkdown": "复制 Markdown 原文"
 	},
 	"chat": {
+		"history": {
+			"label": "对话历史",
+			"turn": "第 {{number}} 轮对话",
+			"noText": "暂无文字内容",
+			"noReplyText": "暂无文字回复",
+			"jump": "跳转到这一轮"
+		},
 		"ttsFailed": "语音生成失败，文字回复继续。",
 		"inputPlaceholder": "输入消息...",
 		"sendFailedInSession": "消息未能发送到「{{session}}」，可在该会话的草稿中重新发送。",

@@ -291,6 +291,23 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
                         "video/x-matroska",
                     ],
                 },
+                {
+                    "name": "MiniMax-M4",
+                    "context_size": 1000000,
+                    "output_size": 262144,
+                    "input_types": [
+                        "text/plain",
+                        "application/x-thinking",
+                        "image/jpeg",
+                        "image/png",
+                        "image/gif",
+                        "image/webp",
+                        "video/mp4",
+                        "video/x-msvideo",
+                        "video/quicktime",
+                        "video/x-matroska",
+                    ],
+                },
             ],
         )
 
