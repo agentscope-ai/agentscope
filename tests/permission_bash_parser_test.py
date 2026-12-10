@@ -985,6 +985,9 @@ class BashPathOperandTest(unittest.TestCase):
             (r"touch 'release'\ notes", [("touch", "release notes")]),
             (r"touch 'release'\.txt", [("touch", "release.txt")]),
             (r"touch \$price", [("touch", "$price")]),
+            (r'touch "file\.txt"', [("touch", r"file\.txt")]),
+            (r'touch "a\\b\$c\"d"', [("touch", 'a\\b$c"d')]),
+            ('touch "release\\\nnotes"', [("touch", "releasenotes")]),
             ("touch release\\\nnotes", [("touch", "releasenotes")]),
         ]
         for cmd, expected in cases:
@@ -995,6 +998,16 @@ class BashPathOperandTest(unittest.TestCase):
     def test_interleaved_redirect_operands(self) -> None:
         """Keep redirect targets and the owning command's arguments."""
         cases = [
+            (
+                "touch <<-'END' 'first file' 2026\n\tbody text\n\tEND",
+                [("touch", "first file"), ("touch", "2026")],
+                [],
+            ),
+            (
+                "touch <<END > log notes\nbody text\nEND",
+                [("touch", "notes")],
+                ["log"],
+            ),
             (
                 "touch note > log 'extra file' 2>> errors 2026",
                 [
@@ -1036,6 +1049,25 @@ class BashPathOperandTest(unittest.TestCase):
         )
         self.assertEqual(self.parser.extract_redirections(cmd), [])
         self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_sed_script_position(self) -> None:
+        """Retain file operands when a sed expression contains escapes."""
+        for script, unknown in [
+            (r'"s/\./_/g"', False),
+            (r'-e "s/\./_/g"', False),
+            ('"$SCRIPT"', True),
+            ('-e "$SCRIPT"', True),
+        ]:
+            with self.subTest(script=script):
+                cmd = f"sed -i {script} notes archive"
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [("sed", "notes"), ("sed", "archive")],
+                )
+                self.assertEqual(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                    unknown,
+                )
 
 
 @unittest.skipIf(

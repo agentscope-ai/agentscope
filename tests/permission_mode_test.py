@@ -579,6 +579,8 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "rmdir /tmp/project/olddir",
             "cp /tmp/project/a /tmp/project/b",
             "cp 2026 archive",
+            r'sed -i "s/\./_/g" notes',
+            "touch <<'END' notes\nbody text\nEND",
             r"touch release\ notes'.txt' > log extra",
             "mv /tmp/project/a /tmp/project/b",
             "sed -i 's/x/y/g' /tmp/project/foo.txt",

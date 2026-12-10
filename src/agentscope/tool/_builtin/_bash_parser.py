@@ -65,8 +65,12 @@ def _shell_path_value(node: Node) -> Optional[str]:
         dynamic = any(
             child.type in _DYNAMIC_NODE_TYPES for child in node.children
         )
-        inner = text[1:-1]
-        return None if dynamic or "\\" in inner else inner
+        # Bash preserves other double-quoted escapes, such as sed's \.
+        return (
+            None
+            if dynamic
+            else re.sub(r'\\(?:\n|(["$`\\]))', r"\1", text[1:-1])
+        )
 
     if node_type == "ansi_c_string":
         inner = text[2:-1]
@@ -141,6 +145,12 @@ def _command_operands(node: Node) -> List[Optional[str]]:
                 if redirect.type == "file_redirect":
                     _, rest = _redirect_operands(redirect)
                     args.extend(rest)
+                elif redirect.type == "heredoc_redirect":
+                    args.extend(_field_values(redirect, "argument"))
+                    for nested in redirect.children_by_field_name("redirect"):
+                        if nested.type == "file_redirect":
+                            _, rest = _redirect_operands(nested)
+                            args.extend(rest)
         elif (
             parent.type not in ("list", "pipeline")
             or node != parent.named_children[-1]
@@ -553,7 +563,7 @@ class BashCommandParser:
                 # file. Classify that position once; skipping every quoted
                 # operand would hide quoted input files from containment.
                 file_args = (
-                    self._sed_file_operands(args)
+                    self._sed_file_operands(operands)
                     if cmd_name == "sed"
                     else [arg for arg in args if not arg.startswith("-")]
                 )
@@ -573,7 +583,7 @@ class BashCommandParser:
             self._extract_paths_from_node(child, paths, indeterminate)
 
     @staticmethod
-    def _sed_file_operands(args: List[str]) -> List[str]:
+    def _sed_file_operands(args: List[Optional[str]]) -> List[str]:
         """Return sed's input files from its decoded arguments.
 
         Design intent: sed reads its script from the first non-option
@@ -600,6 +610,12 @@ class BashCommandParser:
         index = 0
         while index < len(args):
             arg = args[index]
+            if arg is None:
+                # Keep the unknown operand's position. Later literal files
+                # must remain visible to the permission checks.
+                script_seen = True
+                index += 1
+                continue
             name, separator, _inline = (
                 arg.partition("=") if arg.startswith("--") else (arg, "", "")
             )
