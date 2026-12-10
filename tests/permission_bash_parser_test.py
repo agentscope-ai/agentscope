@@ -397,6 +397,23 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
                     f"Expected '{cmd}' to be read-only",
                 )
 
+    async def test_find_literal_arguments_and_predicate_arity(self) -> None:
+        """Only known predicates with static arguments qualify as read-only."""
+        cases = {
+            "find -L src tests -type f -print0": True,
+            "find . -printf '-delete'": True,
+            "find . -printf '-name' -print": True,
+            "find . -printf '-name' -unknown": False,
+            "find . -name": False,
+            "find . -newer-unknown reference": False,
+            r"find . -name $'ex\x61mple'": False,
+            "find . -name $PATTERN": False,
+        }
+        self.assertEqual(
+            {cmd: self.parser.is_read_only_command(cmd) for cmd in cases},
+            cases,
+        )
+
     async def test_tee_writes_through_are_not_read_only(self) -> None:
         """Test commands writing through ``tee`` are not read-only."""
         writing_commands = [
