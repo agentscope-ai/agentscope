@@ -1,3 +1,4 @@
+import { LazyDetails } from '@/components/ui/lazy-details';
 import { useTranslation } from '@/i18n/useI18n';
 
 type Schema = Record<string, unknown>;
@@ -564,14 +565,16 @@ export function McpToolParameters({ schema }: { schema: Schema }) {
 					)}
 				</p>
 			)}
-			<details>
-				<summary className="w-fit cursor-pointer text-muted-foreground">
-					{t('panel.mcp.parameters.raw')}
-				</summary>
-				<pre className="mt-1 rounded bg-muted p-2 whitespace-pre-wrap">
-					{JSON.stringify(schema, null, 2)}
-				</pre>
-			</details>
+			<LazyDetails
+				summaryClassName="w-fit cursor-pointer text-muted-foreground"
+				summary={t('panel.mcp.parameters.raw')}
+			>
+				{() => (
+					<pre className="mt-1 rounded bg-muted p-2 whitespace-pre-wrap">
+						{JSON.stringify(schema, null, 2)}
+					</pre>
+				)}
+			</LazyDetails>
 		</details>
 	);
 }

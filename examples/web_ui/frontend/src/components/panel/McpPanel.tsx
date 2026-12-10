@@ -32,6 +32,7 @@ import {
 	ItemMedia,
 	ItemTitle,
 } from '@/components/ui/item';
+import { LazyDetails } from '@/components/ui/lazy-details';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useMCPs } from '@/hooks/useMCPs.ts';
 import { useTranslation } from '@/i18n/useI18n.ts';
@@ -120,16 +121,17 @@ function McpToolRow({
 
 	if (side === 'inline') {
 		return (
-			<details className="min-w-0">
-				<summary
-					className={`${triggerClass} cursor-pointer [&::-webkit-details-marker]:hidden`}
-				>
-					{summary}
-				</summary>
-				<div className="mt-1 max-h-[min(14rem,35dvh)] space-y-2 overflow-y-auto overscroll-contain rounded-md bg-muted p-3 text-xs wrap-anywhere">
-					{details}
-				</div>
-			</details>
+			<LazyDetails
+				className="min-w-0"
+				summaryClassName={`${triggerClass} cursor-pointer [&::-webkit-details-marker]:hidden`}
+				summary={summary}
+			>
+				{() => (
+					<div className="mt-1 max-h-[min(14rem,35dvh)] space-y-2 overflow-y-auto overscroll-contain rounded-md bg-muted p-3 text-xs wrap-anywhere">
+						{details}
+					</div>
+				)}
+			</LazyDetails>
 		);
 	}
 
