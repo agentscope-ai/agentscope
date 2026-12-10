@@ -4,7 +4,7 @@ from fastapi import Header, HTTPException, Request, status
 
 from .workspace_manager import WorkspaceManagerBase
 from .channel import (
-    ChannelLifecycleDispatcher,
+    ChannelClients,
     ChannelTypeRegistry,
 )
 from ._manager import (
@@ -14,8 +14,11 @@ from ._manager import (
 )
 from ._service import (
     ChannelService,
+    CredentialBindingService,
     ChatService,
+    SOPService,
     KnowledgeBaseService,
+    RealtimeService,
     ResourceAccessService,
     SessionService,
     WorkspaceService,
@@ -26,7 +29,7 @@ from .message_bus import MessageBus
 from .rag.blob_store import BlobStoreBase
 from .rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from .storage import StorageBase
-from ..rag import ParserBase
+from ..rag import ChunkerBase, ParserBase
 
 
 async def get_current_user_id(
@@ -90,6 +93,11 @@ async def get_chat_service(request: Request) -> ChatService:
     return request.app.state.chat_service
 
 
+async def get_realtime_service(request: Request) -> RealtimeService:
+    """Return the application-wide realtime agent assembly service."""
+    return request.app.state.realtime_service
+
+
 async def get_resource_access_service(
     request: Request,
 ) -> ResourceAccessService:
@@ -132,6 +140,21 @@ async def get_workspace_service(request: Request) -> WorkspaceService:
     return request.app.state.workspace_service
 
 
+async def get_allowed_stdio_commands(
+    request: Request,
+) -> frozenset[str] | None:
+    """Return the stdio MCP command allowlist, if one is configured.
+
+    Args:
+        request (`Request`): The incoming FastAPI request.
+
+    Returns:
+        `frozenset[str] | None`: The commands an API caller may register
+        for a stdio MCP, or ``None`` when no restriction is configured.
+    """
+    return request.app.state.allowed_stdio_commands
+
+
 async def get_chat_run_registry(request: Request) -> ChatRunRegistry:
     """Return the per-process chat-run registry.
 
@@ -169,6 +192,18 @@ async def get_background_task_manager(
         ``app.state``.
     """
     return request.app.state.background_task_manager
+
+
+async def get_sop_service(request: Request) -> SOPService:
+    """Return the application-wide SOP service.
+
+    Args:
+        request (`Request`): The incoming FastAPI request.
+
+    Returns:
+        `SOPService`: The SOP service instance stored in ``app.state``.
+    """
+    return request.app.state.sop_service
 
 
 async def get_workspace_manager(request: Request) -> WorkspaceManagerBase:
@@ -346,6 +381,37 @@ async def get_knowledge_parsers(
     return parsers
 
 
+async def get_knowledge_chunkers(
+    request: Request,
+) -> list[type[ChunkerBase]]:
+    """Return the chunker classes configured on the app.
+
+    Args:
+        request (`Request`):
+            The incoming FastAPI request.
+
+    Returns:
+        `list[type[ChunkerBase]]`:
+            The chunker classes stored in ``app.state.knowledge_chunkers``
+            — the same value the index worker uses to rebuild chunkers.
+
+    Raises:
+        `HTTPException`:
+            ``503`` when the KB feature is disabled (no chunkers
+            configured).
+    """
+    chunkers = getattr(request.app.state, "knowledge_chunkers", None)
+    if not chunkers:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Knowledge base feature is disabled — pass a "
+                "knowledge_base_manager to create_app() to enable it."
+            ),
+        )
+    return chunkers
+
+
 async def get_mcp_hubs(request: Request) -> dict[str, MCPHubBase]:
     """Return the registered MCP hubs, keyed by hub id.
 
@@ -388,19 +454,38 @@ async def get_channel_service(request: Request) -> ChannelService:
     return request.app.state.channel_service
 
 
-async def get_channel_dispatcher(
+async def get_credential_binding_service(
     request: Request,
-) -> ChannelLifecycleDispatcher:
-    """Return this node's channel lifecycle dispatcher.
+) -> CredentialBindingService:
+    """Return the application-wide credential-binding service.
+
+    Present in every process: a binding session lives in the bus, so any
+    replica can serve any step of it.
 
     Args:
         request (`Request`): The incoming FastAPI request.
 
     Returns:
-        `ChannelLifecycleDispatcher`: The dispatcher stored in
-        ``app.state``, source of per-channel runtime status.
+        `CredentialBindingService`: The service stored in ``app.state``.
     """
-    return request.app.state.channel_dispatcher
+    return request.app.state.credential_binding_service
+
+
+async def get_channel_clients(
+    request: Request,
+) -> ChannelClients:
+    """Return the factory for unconnected channel instances.
+
+    Present in every process, whether or not this one holds the
+    channels' long connections.
+
+    Args:
+        request (`Request`): The incoming FastAPI request.
+
+    Returns:
+        `ChannelClients`: The factory stored in ``app.state``.
+    """
+    return request.app.state.channel_clients
 
 
 async def get_channel_type_registry(

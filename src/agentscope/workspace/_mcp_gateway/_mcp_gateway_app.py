@@ -14,9 +14,12 @@ Endpoints::
     GET    /health
     GET    /mcps                       # [MCPClient.model_dump(), ...]
     POST   /mcps                       # body: MCPClient.model_dump()
+                                       #   (+ optional runtime_headers)
     DELETE /mcps/{name}
+    PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
-    POST   /mcps/{name}/tools/call     # body: tool name + arguments
+    POST   /mcps/{name}/tools          # body: {tool: name, arguments: {...}}
+    POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
 Every endpoint except ``/health`` takes ``?agent_id=&session_id=``.
 Upstream sessions are kept per agent, session and MCP name, so two
@@ -33,7 +36,8 @@ import asyncio
 import secrets
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+import anyio
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from agentscope.mcp import MCPClient
@@ -47,14 +51,31 @@ class _State:
         self.lock = asyncio.Lock()
 
 
-async def _build_client(spec: dict[str, Any]) -> MCPClient:
+async def _build_client(
+    spec: dict[str, Any],
+    runtime_headers: dict[str, str] | None = None,
+) -> MCPClient:
     """Validate a spec into an ``MCPClient``, connect if stateful,
-    and prime its tool cache.
+    and prime its tool cache. Failed or cancelled discovery closes the
+    acquired stateful connection before propagating the error.
+
+    ``runtime_headers`` are applied before connecting: a rotated
+    credential has to be in place for the handshake below, and it is
+    not part of ``spec`` because it must never be persisted.
     """
     client = MCPClient.model_validate(spec)
+    if runtime_headers:
+        await client.set_runtime_headers(runtime_headers)
     if client.is_stateful:
         await client.connect()
-    await client.list_raw_tools()
+    try:
+        await client.list_raw_tools()
+    except BaseException:
+        # Until discovery succeeds the registry cannot close this client.
+        if client.is_stateful and client.is_connected:
+            with anyio.CancelScope(shield=True):
+                await client.close()
+        raise
     return client
 
 
@@ -120,6 +141,7 @@ def _build_app(
         session_id: str = "",
     ) -> dict[str, Any]:
         body = await request.json()
+        runtime_headers = body.pop("runtime_headers", None)
         name = body.get("name", "")
         if not name:
             raise HTTPException(400, "name required")
@@ -132,9 +154,11 @@ def _build_app(
                     f"session={session_id!r}",
                 )
             try:
-                by_name[name] = await _build_client(body)
+                by_name[name] = await _build_client(body, runtime_headers)
             except HTTPException:
                 raise
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(500, f"connect failed: {e}") from e
         return {"ok": True}
@@ -154,6 +178,29 @@ def _build_app(
                 await client.close()
         return {"ok": True}
 
+    @app.put("/mcps/{name}/runtime-headers", status_code=204)
+    async def _set_runtime_headers(
+        name: str,
+        request: Request,
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> Response:
+        """Replace live headers without rebuilding the MCP client."""
+        body = await request.json()
+        headers = body.get("headers") if isinstance(body, dict) else None
+        if not isinstance(headers, dict):
+            raise HTTPException(
+                400,
+                "headers must be a JSON object",
+            )
+        try:
+            async with state.lock:
+                client = _lookup(agent_id, session_id, name)
+                await client.set_runtime_headers(headers)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return Response(status_code=204)
+
     @app.get("/mcps/{name}/tools")
     async def _list_tools(
         name: str,
@@ -168,37 +215,18 @@ def _build_app(
             raw = await client.list_raw_tools()
         return [t.model_dump(mode="json") for t in raw]
 
-    async def _execute_tool(
-        client: MCPClient,
-        tool: str,
-        arguments: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Execute one upstream tool and serialize its result."""
-        try:
-            tool_obj = await client.get_tool(tool)
-            chunk = await tool_obj(**arguments)
-        except ValueError as e:
-            raise HTTPException(404, str(e)) from e
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(500, str(e)) from e
-        return {"chunk": chunk.model_dump(mode="json")}
-
-    @app.post("/mcps/{name}/tools/call")
-    async def _call_tool_from_body(
+    @app.post("/mcps/{name}/tools")
+    async def _call_tool_by_name(
         name: str,
-        request: Request,
+        tool: str = Body(...),
+        arguments: dict[str, Any] = Body(default_factory=dict),
         agent_id: str = "",
         session_id: str = "",
     ) -> dict[str, Any]:
         client = _lookup(agent_id, session_id, name)
-        body = await request.json()
-        tool = body.get("tool_name")
-        if not isinstance(tool, str) or not tool:
-            raise HTTPException(400, "tool_name required")
-        arguments = body.get("arguments") or {}
-        return await _execute_tool(client, tool, arguments)
+        return await _dispatch(client, tool, arguments)
 
-    @app.post("/mcps/{name}/tools/{tool}", deprecated=True)
+    @app.post("/mcps/{name}/tools/{tool}")
     async def _call_tool(
         name: str,
         tool: str,
@@ -208,8 +236,23 @@ def _build_app(
     ) -> dict[str, Any]:
         client = _lookup(agent_id, session_id, name)
         body = await request.json()
-        arguments = body.get("arguments") or {}
-        return await _execute_tool(client, tool, arguments)
+        return await _dispatch(client, tool, body.get("arguments") or {})
+
+    async def _dispatch(
+        client: MCPClient,
+        tool: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            tool_obj = await client.get_tool(tool)
+            # Sandbox calls return only the final result in this gateway.
+            tool_obj.stream_progress = False
+            chunk = await tool_obj(**arguments)
+        except ValueError as e:
+            raise HTTPException(404, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, str(e)) from e
+        return {"chunk": chunk.model_dump(mode="json")}
 
     return app
 

@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """The message class in agentscope."""
 import base64
-from datetime import datetime
+import typing
 from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from .._utils._common import _generate_id
+from .._utils._common import _generate_id, _generate_timestamp
 from ._block import (
     TextBlock,
     ThinkingBlock,
@@ -48,10 +48,28 @@ def _assert_system_content_blocks(
             raise ValueError("System message can only contain text blocks.")
 
 
+def _join_text_blocks(
+    content: Sequence[ContentBlock],
+    separator: str = "\n",
+) -> str:
+    """Separate independent text blocks and join continuations verbatim."""
+    parts = []
+    for block in content:
+        if isinstance(block, TextBlock):
+            if parts and not block.continues_text:
+                parts.append(separator)
+            parts.append(block.text)
+    return "".join(parts)
+
+
 def _to_blocks(content: str | list) -> list:
     """Convert a plain string to a single-element TextBlock list."""
     if isinstance(content, str):
         return [TextBlock(text=content)]
+    if isinstance(content, typing.get_args(ContentBlock)):
+        raise TypeError(
+            "Got a single content block. Use content=[block] to pass it.",
+        )
     return content
 
 
@@ -62,6 +80,10 @@ class Usage(BaseModel):
     """The number of input tokens."""
     output_tokens: int
     """The number of output tokens."""
+    cache_input_tokens: int = 0
+    """The number of input tokens read from the prompt cache."""
+    cache_creation_input_tokens: int = 0
+    """The number of input tokens used to create the prompt cache."""
 
 
 class Msg(BaseModel):
@@ -88,7 +110,7 @@ class Msg(BaseModel):
 
     metadata: dict = Field(default_factory=dict)
     """The metadata of the message"""
-    created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
+    created_at: str = Field(default_factory=_generate_timestamp)
     """The creation time of the message"""
     usage: Usage | None = Field(default=None)
     """The token usage information of the message"""
@@ -101,8 +123,8 @@ class Msg(BaseModel):
     finished_at: str | None = Field(default=None)
     """The finished time of the message"""
     finished_reason: ReplyFinishedReason | None = Field(default=None)
-    """Terminal reason of this reply (error / interrupted /
-    exceed_max_iters). ``None`` until a ``REPLY_END`` event is applied."""
+    """Terminal reason of this reply, including output-length truncation.
+    ``None`` until the reply ends."""
     structured_output: dict | None = Field(default=None)
     """The structured output of the reply. Populated only when a structured
     output is requested via ``reply(..., structured_schema=...)`` and
@@ -149,10 +171,13 @@ class Msg(BaseModel):
         typs = [block_type] if isinstance(block_type, str) else block_type
         return any(b.type in typs for b in self.content)
 
-    def get_text_content(self, separator: str = "\n") -> str | None:
-        """Get the concatenated text from all TextBlocks."""
-        gathered = [b.text for b in self.content if b.type == "text"]
-        return separator.join(gathered) if gathered else None
+    def get_text_content(self, separator: str = "\n") -> str:
+        """Join all top-level TextBlocks, returning "" if none are present.
+
+        Use ``has_content_blocks("text")`` to distinguish missing text
+        blocks from text blocks containing empty strings.
+        """
+        return _join_text_blocks(self.content, separator)
 
     @overload
     def get_content_blocks(
@@ -192,7 +217,7 @@ class Msg(BaseModel):
     @overload
     def get_content_blocks(
         self,
-        block_type: None = None,
+        block_type: list[ContentBlockTypes] | None = None,
     ) -> list[ContentBlock]:
         ...
 
@@ -237,16 +262,18 @@ class Msg(BaseModel):
                 return block
         return None
 
-    def append_event(  # pylint: disable=too-many-branches
+    def append_event(  # pylint: disable=too-many-branches,too-many-statements
         self,
         event: AgentEvent,
     ) -> Self:
         """Update the message by applying a streaming event.
 
         Mutates ``self.content``, ``self.finished_at``, and ``self.usage``:
-        content blocks are appended/updated by block-level events,
-        ``finished_at`` is stamped by ``REPLY_END``, and ``usage`` is
-        initialized then accumulated across each ``MODEL_CALL_END``.
+        content blocks are appended/updated by block-level events, streamed
+        block timestamps are copied from their recorded events, ``finished_at``
+        is stamped by ``REPLY_END``, and ``usage`` is initialized then
+        accumulated across each ``MODEL_CALL_END``.
+        Custom events are skipped because they do not update message content.
         Events whose ``reply_id`` does not match ``self.id`` are skipped with
         a warning. Block-level delta/end events whose target block cannot be
         found are also skipped with a warning.
@@ -256,6 +283,9 @@ class Msg(BaseModel):
                 The event to apply.
         """
         from ..event import EventType  # local import to avoid circular dep
+
+        if event.type == EventType.CUSTOM:
+            return self
 
         if event.reply_id != self.id:
             logger.warning(
@@ -279,17 +309,34 @@ class Msg(BaseModel):
                 self.error = event.error
 
             case EventType.MODEL_CALL_END:
-                if self.usage is None:
-                    self.usage = Usage(
+                if event.finished_reason == "content_filter":
+                    # A streamed call remains pending until tool dispatch.
+                    self.content = [
+                        b
+                        for b in self.content
+                        if not isinstance(b, ToolCallBlock)
+                        or b.state != ToolCallState.PENDING
+                    ]
+                self.append_usage(
+                    Usage(
                         input_tokens=event.input_tokens,
                         output_tokens=event.output_tokens,
-                    )
-                else:
-                    self.usage.input_tokens += event.input_tokens
-                    self.usage.output_tokens += event.output_tokens
+                        cache_input_tokens=event.cache_input_tokens,
+                        cache_creation_input_tokens=(
+                            event.cache_creation_input_tokens
+                        ),
+                    ),
+                )
 
             case EventType.TEXT_BLOCK_START:
-                self.content.append(TextBlock(id=event.block_id, text=""))
+                self.content.append(
+                    TextBlock(
+                        id=event.block_id,
+                        text="",
+                        continues_text=event.continues_text,
+                        created_at=event.created_at,
+                    ),
+                )
 
             case EventType.TEXT_BLOCK_DELTA | EventType.TEXT_BLOCK_END:
                 block = self._find_block("text", event.block_id)
@@ -301,6 +348,8 @@ class Msg(BaseModel):
                 elif event.type == EventType.TEXT_BLOCK_DELTA:
                     block.text += event.delta
                 else:
+                    if event.text is not None:
+                        block.text = event.text
                     block.finished_at = event.created_at
 
             case EventType.DATA_BLOCK_START:
@@ -311,6 +360,8 @@ class Msg(BaseModel):
                             data="",
                             media_type=event.media_type,
                         ),
+                        name=event.name,
+                        created_at=event.created_at,
                     ),
                 )
 
@@ -320,6 +371,13 @@ class Msg(BaseModel):
                     logger.warning(
                         "DataBlock %s not found, skipping.",
                         event.block_id,
+                    )
+                elif event.type == EventType.DATA_BLOCK_DELTA and event.url:
+                    # A URL is the whole content, so it replaces the empty
+                    # base64 source the start event created.
+                    block.source = URLSource(
+                        url=event.url,
+                        media_type=event.media_type,
                     )
                 elif event.type == EventType.DATA_BLOCK_DELTA and event.data:
                     # Each delta is an independently base64-encoded chunk
@@ -339,7 +397,11 @@ class Msg(BaseModel):
 
             case EventType.THINKING_BLOCK_START:
                 self.content.append(
-                    ThinkingBlock(id=event.block_id, thinking=""),
+                    ThinkingBlock(
+                        id=event.block_id,
+                        thinking="",
+                        created_at=event.created_at,
+                    ),
                 )
 
             case EventType.THINKING_BLOCK_DELTA | EventType.THINKING_BLOCK_END:
@@ -358,13 +420,15 @@ class Msg(BaseModel):
                 # One-shot event — the full HintBlock content arrives in
                 # a single event, so just append it to ``content`` for
                 # persistence and replay.
-                hint_block = HintBlock(
-                    id=event.block_id,
-                    source=event.source,
-                    hint=event.hint,
+                self.content.append(
+                    HintBlock(
+                        id=event.block_id,
+                        source=event.source,
+                        hint=event.hint,
+                        created_at=event.created_at,
+                        finished_at=event.created_at,
+                    ),
                 )
-                hint_block.finished_at = hint_block.created_at
-                self.content.append(hint_block)
 
             case EventType.TOOL_CALL_START:
                 self.content.append(
@@ -372,6 +436,7 @@ class Msg(BaseModel):
                         id=event.tool_call_id,
                         name=event.tool_call_name,
                         input="",
+                        created_at=event.created_at,
                     ),
                 )
 
@@ -395,6 +460,7 @@ class Msg(BaseModel):
                         name=event.tool_call_name,
                         output=[],
                         state=ToolResultState.RUNNING,
+                        created_at=event.created_at,
                     ),
                 )
 
@@ -412,16 +478,31 @@ class Msg(BaseModel):
                 elif event.type == EventType.TOOL_RESULT_TEXT_DELTA:
                     assert isinstance(block, ToolResultBlock)
                     if isinstance(block.output, str):
-                        block.output = [TextBlock(text=block.output)]
+                        block.output = [
+                            TextBlock(
+                                text=block.output,
+                                created_at=block.created_at,
+                            ),
+                        ]
                     # Append the text
                     if not block.output or block.output[-1].type != "text":
-                        block.output.append(TextBlock(text=event.delta))
+                        block.output.append(
+                            TextBlock(
+                                text=event.delta,
+                                created_at=event.created_at,
+                            ),
+                        )
                     else:
                         block.output[-1].text += event.delta
                 elif event.type == EventType.TOOL_RESULT_DATA_DELTA:
                     assert isinstance(block, ToolResultBlock)
                     if isinstance(block.output, str):
-                        block.output = [TextBlock(text=block.output)]
+                        block.output = [
+                            TextBlock(
+                                text=block.output,
+                                created_at=block.created_at,
+                            ),
+                        ]
                     src = (
                         Base64Source(
                             data=event.data,
@@ -433,11 +514,57 @@ class Msg(BaseModel):
                             media_type=event.media_type,
                         )
                     )
-                    block.output.append(
-                        DataBlock(id=event.block_id, source=src),
-                    )
+                    # Merge same-id Base64 chunks like
+                    # ToolResponse.append_chunk.
+                    merge_target: DataBlock | None = None
+                    for output_block in block.output:
+                        if (
+                            isinstance(output_block, DataBlock)
+                            and output_block.id == event.block_id
+                            and isinstance(output_block.source, Base64Source)
+                        ):
+                            merge_target = output_block
+                            break
+                    if merge_target is not None and isinstance(
+                        src,
+                        Base64Source,
+                    ):
+                        existing = base64.b64decode(merge_target.source.data)
+                        incoming = base64.b64decode(src.data)
+                        merge_target.source.data = base64.b64encode(
+                            existing + incoming,
+                        ).decode("ascii")
+                        merge_target.source.media_type = (
+                            src.media_type or merge_target.source.media_type
+                        )
+                        # Delta events carry the block name only when the
+                        # provider sends it, so keep the one already known.
+                        merge_target.name = event.name or merge_target.name
+                    else:
+                        block.output.append(
+                            DataBlock(
+                                id=event.block_id,
+                                source=src,
+                                name=event.name,
+                                created_at=event.created_at,
+                            ),
+                        )
                 else:
                     assert isinstance(block, ToolResultBlock)
+                    if (
+                        event.state == ToolResultState.INTERRUPTED
+                        and event.metadata.get("content_filter") is True
+                    ):
+                        # This result withdraws a streamed, unexecuted call.
+                        self.content = [
+                            b
+                            for b in self.content
+                            if not (
+                                isinstance(b, (ToolCallBlock, ToolResultBlock))
+                                and b.id == event.tool_call_id
+                            )
+                        ]
+                        return self
                     block.state = event.state
                     block.metadata = event.metadata
                     block.finished_at = event.created_at
@@ -501,6 +628,27 @@ class Msg(BaseModel):
 
         return self
 
+    def append_usage(self, usage: Usage) -> Self:
+        """Accumulate the token usage of one model call into this message.
+
+        The message keeps a copy of ``usage``, so the object handed over by
+        the caller is never adopted and keeps its own value.
+
+        Args:
+            usage (`Usage`):
+                The token usage to be accumulated.
+        """
+        if self.usage is None:
+            self.usage = usage.model_copy()
+        else:
+            self.usage.input_tokens += usage.input_tokens
+            self.usage.output_tokens += usage.output_tokens
+            self.usage.cache_input_tokens += usage.cache_input_tokens
+            self.usage.cache_creation_input_tokens += (
+                usage.cache_creation_input_tokens
+            )
+        return self
+
 
 def UserMsg(
     name: str,
@@ -540,7 +688,7 @@ def UserMsg(
         `Msg`:
             A :class:`Msg` instance with ``role="user"``.
     """
-    created_at = created_at or datetime.now().isoformat()
+    created_at = created_at or _generate_timestamp()
     if finished_at is None:
         finished_at = created_at
     return Msg(
@@ -603,7 +751,7 @@ def AssistantMsg(
         content=_to_blocks(content),
         role="assistant",
         metadata=metadata or {},
-        created_at=created_at or datetime.now().isoformat(),
+        created_at=created_at or _generate_timestamp(),
         finished_at=finished_at,
         finished_reason=finished_reason,
         structured_output=structured_output,
@@ -649,7 +797,7 @@ def SystemMsg(
         `Msg`:
             A :class:`Msg` instance with ``role="system"``.
     """
-    created_at = created_at or datetime.now().isoformat()
+    created_at = created_at or _generate_timestamp()
     if finished_at is None:
         finished_at = created_at
     return Msg(

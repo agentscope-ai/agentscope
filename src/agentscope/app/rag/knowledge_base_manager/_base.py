@@ -6,8 +6,8 @@ The manager is the **lifecycle owner** of knowledge bases:
 - it creates / lists / deletes :class:`KnowledgeBaseRecord` rows in
   storage,
 - it allocates / drops the matching vector store collections,
-- it resolves an embedding model from the record's credential and
-  hands a ready-to-use :class:`KnowledgeBase` runtime back to callers.
+- it binds an embedding model or an async model loader to the
+  :class:`KnowledgeBase` runtime returned to callers.
 
 Different subclasses encode different *isolation strategies*: one
 collection per knowledge base, a single shared collection scoped by
@@ -28,11 +28,26 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from ...storage import (
+        ChunkerConfig,
         EmbeddingModelConfig,
         KnowledgeBaseRecord,
         StorageBase,
     )
     from ....rag import KnowledgeBase, VectorStoreBase
+
+
+async def _get_ready_knowledge(
+    manager: "KnowledgeBaseManagerBase",
+    user_id: str,
+    knowledge_base_id: str,
+) -> "KnowledgeBase":
+    """Resolve the model before advertising a KB or replacing its chunks."""
+    knowledge = await manager.get_knowledge(user_id, knowledge_base_id)
+    # Legacy handles already have a model and lack the async accessor.
+    load = getattr(knowledge, "get_embedding_model", None)
+    if load is not None:
+        await load()
+    return knowledge
 
 
 class KnowledgeBaseManagerBase(ABC):
@@ -127,6 +142,7 @@ class KnowledgeBaseManagerBase(ABC):
         name: str,
         description: str,
         embedding_model_config: "EmbeddingModelConfig",
+        chunker_config: "ChunkerConfig | None" = None,
     ) -> "KnowledgeBaseRecord":
         """Create a new knowledge base for the given user.
 
@@ -147,6 +163,9 @@ class KnowledgeBaseManagerBase(ABC):
                 Free-form description.
             embedding_model_config (`EmbeddingModelConfig`):
                 Embedding model configuration; pinned to the record.
+            chunker_config (`ChunkerConfig | None`, optional):
+                Chunker configuration; pinned to the record.  ``None``
+                leaves the record without a pinned chunker (legacy).
 
         Returns:
             `KnowledgeBaseRecord`:
@@ -281,7 +300,7 @@ class KnowledgeBaseManagerBase(ABC):
         Implementations are responsible for:
 
         - looking the record up in storage (authorisation);
-        - resolving the embedding model from the record's credential;
+        - binding the embedding model or a loader for the credential;
         - constructing the :class:`KnowledgeBase` with the strategy's
           collection name and metadata filter.
 

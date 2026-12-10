@@ -1,5 +1,6 @@
+import { QueryClientProvider } from '@tanstack/react-query';
 import { Onborda, OnbordaProvider } from 'onborda';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createBrowserRouter, Navigate, RouterProvider, useNavigate } from 'react-router-dom';
 import { Toaster } from 'sonner';
 
@@ -10,13 +11,16 @@ import { AppLayout } from '@/components/layout/AppLayout';
 import { buildChatTour } from '@/components/tour/chatTourSteps';
 import { TourCard } from '@/components/tour/TourCard';
 import { UploadProvider } from '@/context/UploadContext';
+import { subscribeToVoiceProfileChanges } from '@/hooks/useVoiceProfiles';
 import { useTranslation } from '@/i18n/useI18n';
+import { queryClient } from '@/lib/query-client';
 import { ChannelPage } from '@/pages/channel';
 import { ChatPage } from '@/pages/chat';
 import { CredentialPage } from '@/pages/credential';
 import { KnowledgePage } from '@/pages/knowledge';
 import { SchedulePage } from '@/pages/schedule';
 import { SetupPage } from '@/pages/setup';
+import { VoiceProfilePage } from '@/pages/voice-profile';
 
 function SetupPageRoute() {
 	const navigate = useNavigate();
@@ -56,6 +60,7 @@ const router = createBrowserRouter([
 					{ path: '/skill/:hubId', element: <SkillHubPage /> },
 					{ path: '/knowledge', element: <KnowledgePage /> },
 					{ path: '/knowledge/:kbId', element: <KnowledgePage /> },
+					{ path: '/voice-profile', element: <VoiceProfilePage /> },
 				],
 			},
 		],
@@ -67,25 +72,28 @@ function App() {
 	const { t } = useTranslation();
 	const [setupComplete, setSetupComplete] = useState(() => !!localStorage.getItem('server_url'));
 	const tours = useMemo(() => [buildChatTour(t)], [t]);
+	useEffect(subscribeToVoiceProfileChanges, []);
 
 	if (!setupComplete) {
 		return <SetupPage onComplete={() => setSetupComplete(true)} />;
 	}
 
 	return (
-		<OnbordaProvider>
-			<Onborda
-				steps={tours}
-				cardComponent={TourCard}
-				shadowOpacity="0.6"
-				cardTransition={{ type: 'spring', duration: 0.4 }}
-			>
-				<UploadProvider>
-					<RouterProvider router={router} />
-				</UploadProvider>
-				<Toaster richColors position="top-right" />
-			</Onborda>
-		</OnbordaProvider>
+		<QueryClientProvider client={queryClient}>
+			<OnbordaProvider>
+				<Onborda
+					steps={tours}
+					cardComponent={TourCard}
+					shadowOpacity="0.6"
+					cardTransition={{ type: 'spring', duration: 0.4 }}
+				>
+					<UploadProvider>
+						<RouterProvider router={router} />
+					</UploadProvider>
+					<Toaster richColors position="top-right" />
+				</Onborda>
+			</OnbordaProvider>
+		</QueryClientProvider>
 	);
 }
 

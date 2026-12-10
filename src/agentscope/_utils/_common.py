@@ -1,20 +1,30 @@
 # -*- coding: utf-8 -*-
 """The common utilities for agentscope library."""
-import asyncio
 import base64
 import copy
-import functools
 import inspect
 import json
 import os
-import types
+import re
 import uuid
+from collections.abc import Iterator
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Final
+from urllib.parse import unquote
 
 from .._logging import logger
 from ..exception import ToolJSONDecodeError
 
+
+# These mappings use property names as keys and schemas as values.
+_SCHEMA_MAP_KEYWORDS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "dependencies"},
+)
+_NAMED_SCHEMA_MAPS = _SCHEMA_MAP_KEYWORDS | {"$defs", "definitions"}
+# These keywords hold instance data, which must be kept verbatim.
+_INSTANCE_VALUE_KEYWORDS = frozenset(
+    {"default", "const", "enum", "example", "examples"},
+)
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
@@ -83,11 +93,32 @@ def _normalize_local_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _has_dropped_keys(original: Any, repaired: Any) -> bool:
+    """Whether any dict in ``repaired`` lost a key it has in ``original``."""
+    if isinstance(original, dict) and isinstance(repaired, dict):
+        return bool(original.keys() - repaired.keys()) or any(
+            _has_dropped_keys(original[key], value)
+            for key, value in repaired.items()
+            if key in original
+        )
+    if isinstance(original, list) and isinstance(repaired, list):
+        # ``zip`` below stops at the shorter list, so a truncated repair
+        # would otherwise hide the trailing elements it dropped.
+        if len(repaired) < len(original):
+            return True
+        return any(
+            _has_dropped_keys(item, fixed)
+            for item, fixed in zip(original, repaired)
+        )
+    return False
+
+
 def _json_loads_with_repair(
     json_str: str,
     schema: dict | None = None,
 ) -> dict:
-    """The given json_str maybe incomplete, e.g. '{"key', so we need to
+    """The given json_str maybe incomplete, e.g. '{"key', or carry arguments
+    whose types don't match the schema, e.g. '{"n": "42"}', so we need to
     repair and load it into a Python object.
 
     .. note::
@@ -99,23 +130,47 @@ def _json_loads_with_repair(
         json_str (`str`):
             The JSON string to parse, which may be incomplete or malformed.
         schema (`dict`, optional):
-            An optional JSON schema to guide the repair process.
+            An optional JSON schema to guide the repair process. The repair
+            is best-effort: arguments that it cannot fix are returned
+            unchanged, so that the caller's validation reports them.
 
     Returns:
         `dict`:
             A dictionary parsed from the JSON string after repair attempts.
-            Returns an empty dict if all repair attempts fail.
-    """
-    try:
-        # Loads directly
-        res = json.loads(json_str)
-        if isinstance(res, dict):
-            return res
 
-        error_message = (
-            f"Error: Your argument string is decoded into a {type(res)} "
-            f"object, but a dict object is expected!"
-        )
+    Raises:
+        `ToolJSONDecodeError`:
+            If the JSON string cannot be loaded into a dict.
+    """
+    # Some providers stream no arguments at all for a no-argument tool call
+    if not json_str.strip():
+        return {}
+
+    parsed = None
+    error_message = "Error: Failed to parse your tool arguments."
+    try:
+        # Loads directly. A valid dict still goes through the repair below
+        # when a schema is given, because its argument types may be wrong.
+        parsed = json.loads(json_str)
+        if not isinstance(parsed, dict):
+            error_message = (
+                f"Error: Your argument string is decoded into a "
+                f"{type(parsed)} object, but a dict object is expected!"
+            )
+
+        elif schema is None:
+            try:
+                # NaN and Infinity are accepted as numbers by jsonschema, but
+                # silently bypass the minimum/maximum constraints. Apply the
+                # same guard as the schema path so both paths treat them
+                # identically.
+                json.dumps(parsed, allow_nan=False)
+            except ValueError:
+                error_message = (
+                    "Error: NaN and Infinity are not valid JSON numbers."
+                )
+            else:
+                return parsed
     except json.JSONDecodeError as e:
         error_message = (
             f"Error: When decoding your tool arguments from JSON format "
@@ -127,10 +182,35 @@ def _json_loads_with_repair(
         # Try to repair with json_repair
         from json_repair import repair_json
 
-        repaired = repair_json(json_str, stream_stable=True, schema=schema)
-        res = json.loads(repaired)
+        try:
+            res = repair_json(
+                json_str,
+                stream_stable=True,
+                schema=schema,
+                return_objects=True,
+            )
+        except ValueError:
+            # The repair is best-effort. Leave arguments that it cannot fix
+            # to the caller's schema validation, whose error message is more
+            # helpful for the agent.
+            res = parsed
+
         if isinstance(res, dict):
-            return res
+            if isinstance(parsed, dict) and _has_dropped_keys(parsed, res):
+                # Dropping arguments, e.g. under `additionalProperties:
+                # false`, is a rewrite rather than a type repair.
+                res = parsed
+
+            try:
+                # NaN and Infinity are accepted as numbers by jsonschema, but
+                # silently bypass the minimum/maximum constraints.
+                json.dumps(res, allow_nan=False)
+            except ValueError:
+                error_message = (
+                    "Error: NaN and Infinity are not valid JSON numbers."
+                )
+            else:
+                return res
 
     except Exception:
         # Whatever the error is, we throw the original error message to the
@@ -175,28 +255,24 @@ def _get_timestamp(add_random_suffix: bool = False) -> str:
     return timestamp
 
 
-async def _is_async_func(func: Callable) -> bool:
-    """Check if the given function is an async function, including
-    coroutine functions, async generators, and coroutine objects.
-    """
-
-    return (
-        inspect.iscoroutinefunction(func)
-        or inspect.isasyncgenfunction(func)
-        or isinstance(func, types.CoroutineType)
-        or isinstance(func, types.GeneratorType)
-        and asyncio.iscoroutine(func)
-        or isinstance(func, functools.partial)
-        and await _is_async_func(func.func)
-    )
-
-
 async def _execute_async_or_sync_func(
     func: Callable,
     *args: Any,
     **kwargs: Any,
 ) -> Any:
-    """Execute an async or sync function based on its type.
+    """Execute an async or sync callable and return its result.
+
+    The callable is invoked first. If that call returns an awaitable,
+    the awaitable is awaited before the result is returned. Sync
+    callables that return a plain value are unchanged.
+
+    Deciding from the callable alone, with
+    ``inspect.iscoroutinefunction``, misses sync wrappers around
+    ``async def``: a ``functools.wraps`` decorator, ``functools.partial``
+    on older Python versions, and a callable object whose ``__call__``
+    is async. Those wrappers return a coroutine, and a coroutine object
+    is truthy, so a permission hook would match every input if the
+    coroutine were left un-awaited.
 
     Args:
         func (`Callable`):
@@ -211,10 +287,10 @@ async def _execute_async_or_sync_func(
             The result of the function execution.
     """
 
-    if await _is_async_func(func):
-        return await func(*args, **kwargs)
-
-    return func(*args, **kwargs)
+    result = func(*args, **kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
 
 
 def _get_bytes_from_web_url(
@@ -235,17 +311,19 @@ def _get_bytes_from_web_url(
         try:
             response = requests.get(url)
             response.raise_for_status()
-            return response.content.decode("utf-8")
-
-        except UnicodeDecodeError:
-            return base64.b64encode(response.content).decode("ascii")
-
+            content = response.content
         except Exception as e:
             logger.info(
                 "Failed to fetch bytes from URL %s. Error %s. Retrying...",
                 url,
                 str(e),
             )
+            continue
+
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            return base64.b64encode(content).decode("ascii")
 
     raise RuntimeError(
         f"Failed to fetch bytes from URL `{url}` after {max_retries} retries.",
@@ -266,6 +344,94 @@ def _map_text_to_uuid(text: str) -> str:
     return str(uuid.uuid3(uuid.NAMESPACE_DNS, text))
 
 
+_MISSING: Final = object()
+
+
+def _schema_objects(node: Any) -> Iterator[dict]:
+    """Visit schema objects without interpreting names or instance values."""
+    if isinstance(node, dict):
+        yield node
+        for key, value in node.items():
+            if key in _INSTANCE_VALUE_KEYWORDS or key == "discriminator":
+                continue
+            if key in _NAMED_SCHEMA_MAPS and isinstance(value, dict):
+                for sub in value.values():
+                    yield from _schema_objects(sub)
+            else:
+                yield from _schema_objects(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _schema_objects(item)
+
+
+def _can_flatten(schema: dict) -> bool:
+    """Keep named resources intact when moving them could break references."""
+    has_defs = False
+    for node in _schema_objects(schema):
+        if (node is not schema and "$id" in node) or node.keys() & {
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+        }:
+            return False
+        has_defs |= isinstance(node.get("$defs"), dict) or isinstance(
+            node.get("definitions"),
+            dict,
+        )
+    return has_defs
+
+
+def _pointer_tokens(ref: Any) -> tuple[str, ...] | None:
+    """Decode a fragment once, before interpreting JSON Pointer escapes."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    if re.search(r"%(?![0-9A-Fa-f]{2})", ref):
+        return None
+    try:
+        fragment = unquote(ref[1:], errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if not fragment:
+        return ()
+    if not fragment.startswith("/") or re.search(r"~(?![01])", fragment):
+        return None
+    return tuple(
+        raw.replace("~1", "/").replace("~0", "~")
+        for raw in fragment[1:].split("/")
+    )
+
+
+def _lookup_pointer(root: Any, tokens: tuple[str, ...]) -> Any:
+    """Return the referenced value or the missing sentinel."""
+    node = root
+    for token in tokens:
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif (
+            isinstance(node, list)
+            and re.fullmatch(r"0|[1-9][0-9]*", token)
+            and len(token) <= len(str(len(node)))
+            and int(token) < len(node)
+        ):
+            node = node[int(token)]
+        else:
+            return _MISSING
+    return node
+
+
+def _points_into_definition_block(tokens: tuple[str, ...]) -> bool:
+    """Recognize removed blocks while skipping user-defined map keys."""
+    parts = iter(tokens)
+    for key in parts:
+        if key in _SCHEMA_MAP_KEYWORDS:
+            next(parts, None)
+        elif key in _INSTANCE_VALUE_KEYWORDS or key == "discriminator":
+            return False
+        elif key in ("$defs", "definitions"):
+            return True
+    return False
+
+
 def _flatten_json_schema(schema: dict) -> dict:
     """Flatten a JSON schema by resolving all local ``$ref`` references.
 
@@ -277,12 +443,15 @@ def _flatten_json_schema(schema: dict) -> dict:
 
     This function resolves every such reference by substituting the full
     definition inline, then drops the ``$defs`` / ``definitions``
-    sections so the output is a flat, self-contained schema.
+    sections so the output is a flat, self-contained schema. Discriminators
+    mapping to removed definitions are dropped: their mapping values must
+    be strings, not inline schemas. Union branches and their constraints
+    are preserved. Other discriminators are left unchanged.
 
     Circular references are detected and replaced with a fallback object
-    schema to avoid infinite recursion.  Only local references of the
-    form ``#/$defs/<name>`` or ``#/definitions/<name>`` are expanded;
-    external ``$ref`` URLs are left unchanged.
+    schema to avoid infinite recursion. Local JSON Pointers resolve against
+    the input document. Schemas with embedded resource IDs or named anchors
+    retain their definition blocks so those references continue to resolve.
 
     Args:
         schema (`dict`):
@@ -293,21 +462,7 @@ def _flatten_json_schema(schema: dict) -> dict:
         `dict`:
             A flattened JSON schema with all references resolved inline.
     """
-    has_defs = isinstance(schema.get("$defs"), dict) or isinstance(
-        schema.get("definitions"),
-        dict,
-    )
-    if not has_defs:
-        return schema
-
-    schema = copy.deepcopy(schema)
-    defs: dict[str, Any] = {}
-    if isinstance(schema.get("$defs"), dict):
-        defs.update(schema.pop("$defs"))
-    if isinstance(schema.get("definitions"), dict):
-        defs.update(schema.pop("definitions"))
-
-    if not defs:
+    if not isinstance(schema, dict) or not _can_flatten(schema):
         return schema
 
     def _resolve_ref(obj: Any, visited: frozenset = frozenset()) -> Any:
@@ -315,42 +470,76 @@ def _flatten_json_schema(schema: dict) -> dict:
             return [_resolve_ref(item, visited) for item in obj]
         if not isinstance(obj, dict):
             return obj
-        if "$ref" in obj:
-            ref_path = obj["$ref"]
-            if isinstance(ref_path, str) and (
-                ref_path.startswith("#/$defs/")
-                or ref_path.startswith("#/definitions/")
-            ):
-                def_name = ref_path.split("/")[-1]
-                if def_name in visited:
-                    logger.warning(
-                        "Circular reference detected for '%s' in tool "
-                        "schema",
-                        def_name,
-                    )
-                    return {
-                        "type": "object",
-                        "description": f"(circular: {def_name})",
-                    }
-                if def_name in defs:
-                    resolved = _resolve_ref(
-                        defs[def_name],
-                        visited | {def_name},
-                    )
-                    for key, value in obj.items():
-                        if key != "$ref":
-                            resolved[key] = _resolve_ref(
-                                value,
-                                visited | {def_name},
-                            )
-                    return resolved
-            return obj
-        result: dict[str, Any] = {}
+
+        resolved: dict[str, Any] = {}
+        siblings = {}
+        tokens = _pointer_tokens(obj.get("$ref"))
+        target = (
+            _lookup_pointer(schema, tokens) if tokens is not None else _MISSING
+        )
+        if target is not _MISSING:
+            if tokens in visited:
+                ref_name = tokens[-1] if tokens else "#"
+                logger.warning(
+                    "Circular reference detected for '%s' in tool schema",
+                    ref_name,
+                )
+                return {
+                    "type": "object",
+                    "description": f"(circular: {ref_name})",
+                }
+            resolved = _resolve_ref(target, visited | {tokens})
+            if resolved is True:
+                # True adds no constraints; preserve the reference's siblings.
+                resolved = {}
+            elif not isinstance(resolved, dict):
+                return resolved
+        elif "$ref" in obj:
+            siblings["$ref"] = copy.deepcopy(obj["$ref"])
+
         for key, value in obj.items():
-            if key in ("$defs", "definitions"):
+            if key in ("$ref", "$defs", "definitions"):
                 continue
-            result[key] = _resolve_ref(value, visited)
-        return result
+            if key in _INSTANCE_VALUE_KEYWORDS:
+                siblings[key] = copy.deepcopy(value)
+            elif key == "discriminator" and isinstance(value, dict):
+                mapping = value.get("mapping")
+                if isinstance(mapping, dict) and any(
+                    (tokens := _pointer_tokens(ref)) is not None
+                    and _points_into_definition_block(tokens)
+                    and _lookup_pointer(schema, tokens) is not _MISSING
+                    for ref in mapping.values()
+                ):
+                    continue
+                siblings[key] = copy.deepcopy(value)
+            elif key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+                siblings[key] = {
+                    name: _resolve_ref(sub, visited)
+                    for name, sub in value.items()
+                }
+            else:
+                siblings[key] = _resolve_ref(value, visited)
+        if not resolved:
+            return siblings
+        # Adjacent applicators can interact even when their keys differ
+        # (e.g. properties beside a target's additionalProperties).
+        annotations = {
+            "title",
+            "description",
+            "default",
+            "example",
+            "examples",
+        }
+        target_keys = resolved.keys() - annotations
+        sibling_keys = siblings.keys() - annotations
+        if resolved.get("type") == siblings.get("type"):
+            sibling_keys.discard("type")
+        if target_keys & sibling_keys or (
+            target_keys - {"type", "$ref"} and sibling_keys - {"type"}
+        ):
+            siblings["allOf"] = [*siblings.get("allOf", []), resolved]
+            return siblings
+        return {**resolved, **siblings}
 
     return _resolve_ref(schema)
 

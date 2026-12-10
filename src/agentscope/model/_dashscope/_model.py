@@ -1,19 +1,26 @@
 # -*- coding: utf-8 -*-
 """The DashScope chat model class (OpenAI-compatible implementation)."""
 import base64
+import re
 import warnings
 from collections import OrderedDict
 from datetime import datetime
 from typing import Any, AsyncGenerator, List, Literal, Type, TYPE_CHECKING
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._audio import _build_streaming_wav_header
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse, StructuredResponse
+from .._content_block import (
+    _normalize_openai_compatible_content_error,
+    _openai_compatible_response_block_error,
+)
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _chat_finish_reason, _iter_chat_choices
 from ...credential import DashScopeCredential
+from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, DashScopeChatFormatter
 from ...message import (
     Msg,
@@ -38,9 +45,13 @@ class DashScopeChatModel(ChatModelBase):
     OpenAI-compatible endpoint (``compatible-mode/v1``), which supports
     both text-only and multimodal (image/video) inputs through the same
     unified API.
+
+    Set ``max_continuations`` to continue length-truncated text. Supported
+    models use native Partial Mode. If a model requires non-thinking mode,
+    disable thinking explicitly or use a known non-thinking default.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for DashScope LLM API."""
 
         max_tokens: int | None = Field(
@@ -50,10 +61,13 @@ class DashScopeChatModel(ChatModelBase):
             gt=0,
         )
 
-        thinking_enable: bool = Field(
-            default=False,
+        thinking_enable: bool | None = Field(
+            default=None,
             title="Thinking",
-            description="The thinking enable for the LLM output.",
+            description=(
+                "Whether to enable or disable thinking mode. When unset, "
+                "DashScope uses its default behavior for the model."
+            ),
         )
 
         thinking_budget: int | None = Field(
@@ -122,6 +136,9 @@ class DashScopeChatModel(ChatModelBase):
         context_size: int = 131072,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the DashScope chat model.
 
@@ -149,6 +166,13 @@ class DashScopeChatModel(ChatModelBase):
             client_kwargs (`dict[str, Any] | None`, defaults to `None`):
                 Extra keyword arguments forwarded to ``openai.AsyncClient``
                 (e.g. ``timeout``, ``default_headers``, ``http_client``).
+            raise_on_content_filter (`bool`, defaults to `False`):
+                Raise ``ContentBlockedError`` for supported filter signals.
+                Disabled by default. See ``ChatModelBase.__init__`` for
+                compatibility, structured-output, and stream retry limits.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
+                Zero disables automatic continuation.
         """
         super().__init__(
             credential=credential,
@@ -158,6 +182,8 @@ class DashScopeChatModel(ChatModelBase):
             max_retries=max_retries,
             retry_delay=retry_delay,
             context_size=context_size,
+            raise_on_content_filter=raise_on_content_filter,
+            max_continuations=max_continuations,
         )
         self.formatter = formatter or DashScopeChatFormatter()
         self.client_kwargs = client_kwargs or {}
@@ -181,12 +207,83 @@ class DashScopeChatModel(ChatModelBase):
             openai.InternalServerError,
         )
 
+    @classmethod
+    def _get_structured_output_fallback_exceptions(
+        cls,
+    ) -> tuple[Type[Exception], ...]:
+        import openai
+
+        return (openai.BadRequestError,)
+
+    def _normalize_exception(self, error: Exception) -> Exception:
+        """Normalize structured DashScope data-inspection errors."""
+        if not self.raise_on_content_filter:
+            return error
+        normalized = _normalize_openai_compatible_content_error(
+            error,
+            provider="dashscope",
+            blocked_codes={
+                "datainspectionfailed",
+                "data_inspection_failed",
+            },
+            phase=ContentBlockedPhase.UNKNOWN,
+        )
+        return normalized or error
+
+    def _native_prefix(self, kwargs: dict) -> dict | None:
+        """Select Partial Mode for documented model families and modes."""
+        name = self.model.lower()
+        if name in {
+            "qwen4-max",
+            "vanchin/deepseek-v3.2-think",
+            "antdigital/ling-3.1-flash",
+            "siliconflow/deepseek-v3-0324",
+            "kimi/kimi-k2.5",
+            "kimi/kimi-k2.6",
+            "kimi/kimi-k3",
+            "kimi/kimi-k3.1-pro",
+            "kimi/kimi-k3.1-pro-highspeed",
+        } or re.match(
+            r"^qwen(?:2\.5|3)?-coder(?:-|$)"
+            r"|^qwen(?:2\.5)?-math(?:-|$)"
+            r"|^qwen(?:3-vl-(?:plus|flash)|-vl-(?:plus|max))(?:-|$)"
+            r"|^qwen2\.5-[0-9]",
+            name,
+        ):
+            return {"partial": True}
+        thinking = (kwargs.get("extra_body") or {}).get(
+            "enable_thinking",
+            self.parameters.thinking_enable,
+        )
+        if thinking is None and (
+            name == "siliconflow/deepseek-v3.1-terminus"
+            or re.fullmatch(
+                r"qwen-(?:max|plus|flash)(?:-latest|-\d{4}-\d\d-\d\d)?",
+                name,
+            )
+        ):
+            return {"partial": True}
+        if thinking is False and (
+            name == "siliconflow/deepseek-v3.1-terminus"
+            or re.match(
+                r"^qwen(?:3(?:\.[678])?)?-max(?:-|$)"
+                r"|^qwen(?:3\.[567])?-(?:plus|flash)(?:-|$)"
+                r"|^qwen-turbo(?:-|$)"
+                r"|^qwen3(?:\.[56]|-vl)?-[0-9]",
+                name,
+            )
+        ):
+            return {"partial": True}
+        return None
+
     async def _call_api(
         self,
         model_name: str,
         messages: list[Msg],
         tools: list[dict] | None = None,
         tool_choice: ToolChoice | None = None,
+        *,
+        _continuation: dict | None = None,
         **kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the DashScope chat completions API via OpenAI-compatible
@@ -206,6 +303,8 @@ class DashScopeChatModel(ChatModelBase):
                 e.g. ``temperature``, ``max_tokens``, ``top_p``, etc.
         """
         formatted_messages = await self.formatter.format(messages)
+        if _continuation is not None:
+            formatted_messages = [*formatted_messages, _continuation]
 
         request_kwargs: dict[str, Any] = {
             "model": model_name,
@@ -244,17 +343,21 @@ class DashScopeChatModel(ChatModelBase):
         if fmt_tool_choice is not None:
             request_kwargs["tool_choice"] = fmt_tool_choice
 
-        extra_body: dict[str, Any] = {}
-        if self.parameters.thinking_enable is not None:
-            extra_body["enable_thinking"] = self.parameters.thinking_enable
-        if self.parameters.thinking_budget is not None:
-            extra_body["thinking_budget"] = self.parameters.thinking_budget
-        if self.parameters.top_k is not None:
-            extra_body["top_k"] = self.parameters.top_k
+        eb = dict(request_kwargs.get("extra_body") or {})
+        request_kwargs["extra_body"] = eb
 
-        if extra_body:
-            request_kwargs.setdefault("extra_body", {})
-            request_kwargs["extra_body"].update(extra_body)
+        if self.parameters.thinking_enable is not None:
+            eb.setdefault(
+                "enable_thinking",
+                self.parameters.thinking_enable,
+            )
+        if self.parameters.thinking_budget is not None:
+            eb.setdefault(
+                "thinking_budget",
+                self.parameters.thinking_budget,
+            )
+        if self.parameters.top_k is not None:
+            eb.setdefault("top_k", self.parameters.top_k)
 
         if self.stream:
             request_kwargs["stream_options"] = {"include_usage": True}
@@ -291,14 +394,15 @@ class DashScopeChatModel(ChatModelBase):
 
         usage = None
         response_id: str = _generate_id()
-        text_id: str = _generate_id()
+        text_id = _generate_id()
         thinking_id: str = _generate_id()
         audio_id = _generate_id()
         # The mapping from index to tool call id
         tool_call_mapping: dict = OrderedDict()
+        has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -323,13 +427,22 @@ class DashScopeChatModel(ChatModelBase):
                         cache_input_tokens=cache_read,
                     )
 
-                if not chunk.choices:
+                if choice is None:
                     if usage is not None:
                         delta_res.usage = usage
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                delta_res.finished_reason = _chat_finish_reason([choice])
+                blocked_error = _openai_compatible_response_block_error(
+                    choice,
+                    include_content_filter=self.raise_on_content_filter,
+                    provider="dashscope",
+                    request_id=response_id,
+                    partial_output=has_output,
+                )
+                if blocked_error is not None:
+                    raise blocked_error
                 delta = choice.delta
 
                 # Thinking
@@ -374,8 +487,25 @@ class DashScopeChatModel(ChatModelBase):
                     delta_audio = getattr(delta, "audio", None)
                     if isinstance(delta_audio, dict):
                         audio_chunk = delta_audio.get("data", "")
+                        transcript_chunk = (
+                            delta_audio.get("transcript", "") or ""
+                        )
                     else:
                         audio_chunk = getattr(delta_audio, "data", "")
+                        transcript_chunk = (
+                            getattr(delta_audio, "transcript", "") or ""
+                        )
+
+                    # Omni models deliver the spoken text in
+                    # ``delta.audio.transcript`` rather than in
+                    # ``delta.content``. Append it to the same text block id
+                    # so the agent receives the text as well as the audio,
+                    # mirroring the OpenAI Chat model.
+                    if transcript_chunk:
+                        delta_res.append_text(
+                            block_id=text_id,
+                            text=transcript_chunk,
+                        )
 
                     if audio_chunk:
                         pcm_bytes = base64.b64decode(audio_chunk)
@@ -395,8 +525,13 @@ class DashScopeChatModel(ChatModelBase):
                             media_type="audio/wav",
                         )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
                     delta_res.usage = usage
+                    has_output = has_output or bool(delta_res.content)
                     yield delta_res
 
     def _parse_completion_response(
@@ -421,6 +556,14 @@ class DashScopeChatModel(ChatModelBase):
 
         if response.choices:
             choice = response.choices[0]
+            blocked_error = _openai_compatible_response_block_error(
+                choice,
+                include_content_filter=self.raise_on_content_filter,
+                provider="dashscope",
+                request_id=getattr(response, "id", None),
+            )
+            if blocked_error is not None:
+                raise blocked_error
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -446,13 +589,14 @@ class DashScopeChatModel(ChatModelBase):
             else:
                 cache_read = 0
             usage = ChatUsage(
-                input_tokens=u.prompt_tokens,
-                output_tokens=u.completion_tokens,
+                input_tokens=u.prompt_tokens or 0,
+                output_tokens=u.completion_tokens or 0,
                 time=(datetime.now() - start_datetime).total_seconds(),
                 cache_input_tokens=cache_read,
             )
 
         resp_kwargs: dict[str, Any] = {
+            "finished_reason": _chat_finish_reason(response.choices),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
@@ -529,51 +673,6 @@ class DashScopeChatModel(ChatModelBase):
 
         return fmt_tools, mode
 
-    async def _call_api_with_structured_output(
-        self,
-        model_name: str,
-        messages: list[Msg],
-        structured_model: Type[BaseModel] | dict,
-        tool_choice: ToolChoice | None = None,
-        **kwargs: Any,
-    ) -> StructuredResponse:
-        """DashScope-specific override for structured output.
-
-        DashScope rejects ``tool_choice="required"`` or an object-form
-        ``tool_choice`` when thinking mode is enabled. In that case we
-        default ``tool_choice`` to ``"auto"`` and rely on the base class's
-        injected system-reminder prompt to guide the model. When thinking
-        is disabled, this falls through to the base implementation.
-
-        See: https://help.aliyun.com/en/model-studio/qwen-function-calling
-
-        Args:
-            model_name (`str`):
-                The model name to use for this call.
-            messages (`list[Msg]`):
-                The context for the LLM to generate the structured output.
-            structured_model (`Type[BaseModel] | dict`):
-                A Pydantic model class or a JSON schema dict describing the
-                required output structure.
-            tool_choice (`ToolChoice | None`, defaults to `None`):
-                The tool_choice forwarded to ``_call_api``. When ``None``
-                and thinking mode is enabled, it is downgraded to
-                ``ToolChoice(mode="auto")``; otherwise the base default
-                (force the structured-output tool) is used.
-            **kwargs (`Any`):
-                Additional keyword arguments forwarded to ``_call_api``.
-
-        Returns:
-            `StructuredResponse`:
-                The structured response whose ``content`` is the validated
-                output dict matching ``structured_model``.
-        """
-        if tool_choice is None and self.parameters.thinking_enable:
-            tool_choice = ToolChoice(mode="auto")
-        return await super()._call_api_with_structured_output(
-            model_name=model_name,
-            messages=messages,
-            structured_model=structured_model,
-            tool_choice=tool_choice,
-            **kwargs,
-        )
+    def _get_disable_thinking_kwargs(self) -> dict:
+        """DashScope uses ``enable_thinking=False`` in extra_body."""
+        return {"extra_body": {"enable_thinking": False}}

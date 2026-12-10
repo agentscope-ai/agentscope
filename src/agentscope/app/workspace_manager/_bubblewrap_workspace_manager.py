@@ -148,8 +148,8 @@ class BubblewrapWorkspaceManager(WorkspaceManagerBase):
         workspace_id: str | None = None,
     ) -> BubblewrapWorkspace:
         """Return an initialized workspace, creating it on cache miss."""
-        if workspace_id is None:
-            workspace_id = self.assign_workspace_id(
+        if not workspace_id:
+            workspace_id = await self.assign_workspace_id(
                 user_id=user_id,
                 agent_id=agent_id,
                 session_id=session_id,
@@ -250,7 +250,7 @@ class BubblewrapWorkspaceManager(WorkspaceManagerBase):
             expired_ids = [
                 wid
                 for wid, (_, ts) in self._cache.items()
-                if now - ts > self._ttl
+                if now - ts > self._ttl and not self._is_held(wid)
             ]
             evicted = [self._cache.pop(wid)[0] for wid in expired_ids]
         if not evicted:

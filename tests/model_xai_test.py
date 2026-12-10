@@ -14,10 +14,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from utils import AnyString
 
-from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock
+from agentscope.agent import Agent
+from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock, UserMsg
 from agentscope.model import XAIChatModel
 from agentscope.credential import XAICredential
-from agentscope.tool import ToolChoice
+from agentscope.permission import PermissionBehavior, PermissionDecision
+from agentscope.tool import FunctionTool, ToolChoice, Toolkit
 
 A = AnyString()
 
@@ -103,9 +105,6 @@ def _build_xai_sdk_stub() -> None:
     sys.modules["xai_sdk.chat.chat_pb2"] = chat_pb2
 
 
-_build_xai_sdk_stub()
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -128,6 +127,7 @@ def _mock_completion(
 ) -> MagicMock:
     """Build a mock xAI non-streaming response."""
     resp = MagicMock()
+    resp.finish_reason = "REASON_TOOL_CALLS" if tool_calls else "REASON_STOP"
     resp.id = response_id
     resp.content = text
     resp.reasoning_content = reasoning
@@ -212,6 +212,87 @@ class TestXAINonStream(IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_next_turn_after_continuation(
+        self,
+        client: MagicMock,
+    ) -> None:
+        """Send the continued assistant word intact to the next SDK chat."""
+        first = _mock_completion(text="HTTP")
+        first.finish_reason = "REASON_MAX_LEN"
+        chats = [
+            _MockChatStream(sample_response=response)
+            for response in (
+                first,
+                _mock_completion(text="Client", reasoning="R"),
+                _mock_completion(text="OK"),
+            )
+        ]
+        client.return_value.chat.create.side_effect = chats
+        client.return_value.close = AsyncMock()
+        self.model.max_continuations = 1
+        agent = Agent(name="writer", system_prompt="Write.", model=self.model)
+        reply = await agent.reply(UserMsg("user", "Go."))
+        self.assertEqual(reply.get_text_content(), "HTTPClient")
+        with patch("xai_sdk.chat.assistant", side_effect=lambda text: text):
+            await agent.reply(UserMsg("user", "Next."))
+        self.assertEqual(
+            [m for m in chats[-1]._appended if isinstance(m, str)],
+            ["HTTPClient"],
+        )
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_thinking_enable_nullable(
+        self,
+        mock_client_cls: MagicMock,
+    ) -> None:
+        """Null and true toggles allow an explicit reasoning effort."""
+        self.assertIsNone(XAIChatModel.Parameters().thinking_enable)
+        mock_create = mock_client_cls.return_value.chat.create
+        mock_create.return_value = _MockChatStream(
+            sample_response=_mock_completion(text="Hi"),
+        )
+        mock_client_cls.return_value.close = AsyncMock()
+
+        for params in (
+            {},
+            {"thinking_enable": None},
+            {"thinking_enable": True},
+        ):
+            for effort in (None, "high"):
+                with self.subTest(params=params, effort=effort):
+                    self.model.parameters = XAIChatModel.Parameters(
+                        **params,
+                        reasoning_effort=effort,
+                    )
+                    await self.model([])
+
+                    expected = {"model": "grok-3"}
+                    if effort is not None:
+                        expected["reasoning_effort"] = "high"
+                    self.assertEqual(mock_create.call_args.kwargs, expected)
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_thinking_disable_rejected(
+        self,
+        mock_client_cls: MagicMock,
+    ) -> None:
+        """Reject disabling thinking before creating an SDK client."""
+        for stream in (False, True):
+            for effort in (None, "high"):
+                with self.subTest(stream=stream, effort=effort):
+                    self.model.stream = stream
+                    self.model.parameters = XAIChatModel.Parameters(
+                        thinking_enable=False,
+                        reasoning_effort=effort,
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "xAI SDK does not support disabling thinking",
+                    ):
+                        await self.model([])
+                    mock_client_cls.assert_not_called()
 
     @patch("xai_sdk.AsyncClient")
     async def test_text_response(self, mock_client_cls: MagicMock) -> None:
@@ -307,6 +388,37 @@ class TestXAINonStream(IsolatedAsyncioTestCase):
             ),
         )
 
+    @patch("xai_sdk.AsyncClient")
+    async def test_usage_includes_reasoning_tokens(
+        self,
+        mock_client_cls: MagicMock,
+    ) -> None:
+        """Reasoning tokens are included in normalized output usage."""
+        response = _mock_completion(text="Answer")
+        response.usage = MagicMock()
+        response.usage.prompt_tokens = 100
+        response.usage.completion_tokens = 20
+        response.usage.reasoning_tokens = 30
+        response.usage.cached_prompt_text_tokens = 10
+        mock_chat = _MockChatStream(sample_response=response)
+        mock_client_cls.return_value.chat.create.return_value = mock_chat
+        mock_client_cls.return_value.close = AsyncMock()
+
+        result = await self.model([])
+
+        self.assertEqual(
+            dict(result.usage),
+            {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "time": result.usage.time,
+                "cache_creation_input_tokens": 0,
+                "cache_input_tokens": 10,
+                "type": "chat",
+                "metadata": None,
+            },
+        )
+
 
 # ---------------------------------------------------------------------------
 # Streaming tests
@@ -315,6 +427,119 @@ class TestXAINonStream(IsolatedAsyncioTestCase):
 
 class TestXAIStream(IsolatedAsyncioTestCase):
     """Tests for XAIChatModel in streaming mode."""
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_tool_continuation_requires_success(
+        self,
+        client: MagicMock,
+    ) -> None:
+        """Failed continuations retain the prefix and never dispatch tools."""
+        inputs = []
+
+        def record(value: str) -> str:
+            """Record a value."""
+            inputs.append(value)
+            return value
+
+        tool = FunctionTool(
+            record,
+            permission=PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message="Test tool",
+            ),
+        )
+        self.model.max_continuations = 2
+        client.return_value.close = AsyncMock()
+        create = client.return_value.chat.create
+        first = _mock_completion(text="prefix")
+        first.finish_reason = "REASON_MAX_LEN"
+        for stream in (False, True):
+            self.model.stream = stream
+            for reason in (
+                "REASON_TIME_LIMIT",
+                "REASON_MAX_CONTEXT",
+                "REASON_MAX_LEN",
+                "REASON_INVALID",
+                "FUTURE_REASON",
+                None,
+                "REASON_TOOL_CALLS",
+            ):
+                with self.subTest(stream=stream, reason=reason):
+                    inputs.clear()
+                    create.reset_mock()
+                    success = reason == "REASON_TOOL_CALLS"
+                    args = '{"value":"Paris"}' if success else '{"value":"Par'
+                    second = _mock_completion(
+                        tool_calls=[
+                            {"id": "t", "name": "record", "arguments": args},
+                        ],
+                    )
+                    second.finish_reason = reason
+                    create.side_effect = [
+                        _MockChatStream(
+                            sample_response=r,
+                            stream_items=[(r, _MockStreamChunk(r.content))],
+                        )
+                        for r in (first, second, _mock_completion(text="done"))
+                    ]
+                    agent = Agent(
+                        name="writer",
+                        system_prompt="Write.",
+                        model=self.model,
+                        toolkit=Toolkit(tools=[tool]),
+                    )
+                    reply = await agent.reply(UserMsg("user", "Go."))
+                    self.assertEqual(
+                        (create.call_count, inputs, reply.finished_reason),
+                        (3, ["Paris"], "completed")
+                        if success
+                        else (2, [], "length"),
+                    )
+                    if not success:
+                        self.assertEqual(
+                            (
+                                reply.get_text_content(),
+                                reply.get_content_blocks("tool_call"),
+                            ),
+                            ("prefix", []),
+                        )
+
+    @patch("xai_sdk.AsyncClient")
+    async def test_terminal_reason_without_usage(
+        self,
+        client: MagicMock,
+    ) -> None:
+        """Require a valid terminal reason even without token counts."""
+        response = _mock_completion()
+        client.return_value.close = AsyncMock()
+        client.return_value.chat.create.return_value = _MockChatStream(
+            sample_response=response,
+            stream_items=[(response, _MockStreamChunk())],
+        )
+        for reason in ("REASON_MAX_LEN", "REASON_MAX_CONTEXT"):
+            response.finish_reason = reason
+            self.model.stream = False
+            complete = await self.model([])
+            self.model.stream = True
+            stream = await self.model([])
+            reasons = [c.finished_reason async for c in stream]
+            self.assertEqual(
+                (complete.finished_reason, reasons),
+                ("length", ["length"]),
+            )
+
+        for reason, error in (
+            ("REASON_TIME_LIMIT", TimeoutError),
+            ("REASON_INVALID", EOFError),
+        ):
+            response.finish_reason = reason
+            self.model.stream = False
+            with self.assertRaises(error):
+                await self.model([])
+            self.model.stream = True
+            with self.assertRaises(error):
+                async for _ in await self.model([]):
+                    pass
 
     def setUp(self) -> None:
         self.model = _make_model(stream=True)
@@ -327,6 +552,7 @@ class TestXAIStream(IsolatedAsyncioTestCase):
         final_response.usage = MagicMock()
         final_response.usage.prompt_tokens = 10
         final_response.usage.completion_tokens = 5
+        final_response.usage.reasoning_tokens = 0
         final_response.usage.cached_prompt_text_tokens = 0
 
         stream_items = [
@@ -388,6 +614,7 @@ class TestXAIStream(IsolatedAsyncioTestCase):
         final_response.usage = MagicMock()
         final_response.usage.prompt_tokens = 10
         final_response.usage.completion_tokens = 5
+        final_response.usage.reasoning_tokens = 7
         final_response.usage.cached_prompt_text_tokens = 0
 
         stream_items = [
@@ -441,6 +668,18 @@ class TestXAIStream(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+        self.assertEqual(
+            dict(responses[-1].usage),
+            {
+                "input_tokens": 10,
+                "output_tokens": 12,
+                "time": responses[-1].usage.time,
+                "cache_creation_input_tokens": 0,
+                "cache_input_tokens": 0,
+                "type": "chat",
+                "metadata": None,
+            },
+        )
 
     @patch("xai_sdk.AsyncClient")
     async def test_stream_tool_calls_in_final(
@@ -460,6 +699,7 @@ class TestXAIStream(IsolatedAsyncioTestCase):
         final_response.usage = MagicMock()
         final_response.usage.prompt_tokens = 10
         final_response.usage.completion_tokens = 5
+        final_response.usage.reasoning_tokens = 0
         final_response.usage.cached_prompt_text_tokens = 0
 
         stream_items = [
@@ -609,7 +849,10 @@ def _extend_xai_stub_for_tools() -> None:
     xai_chat.tool = _tool_stub
 
 
-_extend_xai_stub_for_tools()
+def setUpModule() -> None:
+    """Let formatter tests register their comparable SDK stub first."""
+    _build_xai_sdk_stub()
+    _extend_xai_stub_for_tools()
 
 
 class TestXAIFormatTools(unittest.TestCase):

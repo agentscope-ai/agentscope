@@ -11,7 +11,6 @@ Key differences from OpenAI Chat formatter:
   - ThinkingBlock: only echoed when it has a "reasoning_item_id" attribute.
 """
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
 
 from agentscope.formatter import (
     OpenAIResponseFormatter,
@@ -31,9 +30,6 @@ from agentscope.message import (
     ThinkingBlock,
     HintBlock,
 )
-
-
-_FIXED_ID = "TESTID1234567"
 
 
 class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
@@ -299,6 +295,27 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
         res = await fmt.format([])
         self.assertListEqual([], res)
 
+    async def test_audio_is_skipped_regardless_of_mime_case(self) -> None:
+        """Both Responses formatters keep the text and skip the audio."""
+        text = TextBlock(text="Keep this text.")
+        for formatter_cls in (
+            OpenAIResponseFormatter,
+            OpenAIResponseMultiAgentFormatter,
+        ):
+            fmt = formatter_cls(input_types=["text/plain", "audio/wav"])
+            text_msg = UserMsg(name="user", content=[text])
+            expected = await fmt.format([text_msg])
+            for media_type in ("audio/wav", "AUDIO/WAV"):
+                with self.subTest(formatter=formatter_cls, mime=media_type):
+                    audio = DataBlock(
+                        source=Base64Source(
+                            data="YQ==",
+                            media_type=media_type,
+                        ),
+                    )
+                    msg = UserMsg(name="user", content=[text, audio])
+                    self.assertEqual(await fmt.format([msg]), expected)
+
     async def test_chat_formatter_base64_image(self) -> None:
         """Base64-encoded image becomes an input_image item with data URI."""
         fmt = OpenAIResponseFormatter()
@@ -329,6 +346,83 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
                         {
                             "type": "input_image",
                             "image_url": self.image_data_uri,
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_chat_formatter_image_detail_extra_param(self) -> None:
+        """Responses API forwards image detail at input_image top level."""
+        fmt = OpenAIResponseFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    TextBlock(text="Inspect this image."),
+                    DataBlock(
+                        source=URLSource(
+                            url=self.image_url,
+                            media_type="image/png",
+                        ),
+                        detail="high",
+                        custom_param="value",
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Inspect this image.",
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": self.image_url,
+                            "detail": "high",
+                            "custom_param": "value",
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_chat_formatter_base64_pdf(self) -> None:
+        """Base64-encoded PDF becomes an ``input_file`` item."""
+        fmt = OpenAIResponseFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    TextBlock(text="Summarize this."),
+                    DataBlock(
+                        source=Base64Source(
+                            data="JVBERi0xLjQgZmFrZQ==",
+                            media_type="application/pdf",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Summarize this."},
+                        {
+                            "type": "input_file",
+                            "filename": "document.pdf",
+                            "file_data": "data:application/pdf;"
+                            "base64,JVBERi0xLjQgZmFrZQ==",
                         },
                     ],
                 },
@@ -397,6 +491,125 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
             ],
             res,
         )
+
+    async def test_chat_formatter_replays_raw_reasoning_item(self) -> None:
+        """Split thinking blocks replay one complete item before tool calls."""
+        reasoning_item_raw = {
+            "type": "reasoning",
+            "id": "rs_encrypted",
+            "summary": [
+                {"type": "summary_text", "text": "summary"},
+            ],
+            "content": [
+                {"type": "reasoning_text", "text": "reasoning"},
+            ],
+            "encrypted_content": "encrypted_payload",
+            "status": "completed",
+        }
+        thinking = ThinkingBlock(
+            thinking="summary",
+            reasoning_item_id="rs_encrypted",
+            reasoning_item_raw=reasoning_item_raw,
+        )
+        fmt = OpenAIResponseFormatter()
+
+        res = await fmt.format(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        thinking,
+                        TextBlock(text="reply"),
+                        thinking.model_copy(
+                            update={
+                                "id": "raw-block",
+                                "thinking": "reasoning",
+                            },
+                        ),
+                        ToolCallBlock(id="call_1", name="lookup", input="{}"),
+                        ToolResultBlock(
+                            id="call_1",
+                            name="lookup",
+                            output=[TextBlock(text="result")],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        self.assertListEqual(
+            res,
+            [
+                reasoning_item_raw,
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "reply"},
+                    ],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "result",
+                },
+            ],
+        )
+        self.assertIsNot(res[0], reasoning_item_raw)
+        self.assertIsNot(res[0]["summary"], reasoning_item_raw["summary"])
+        self.assertIsNot(res[0]["content"], reasoning_item_raw["content"])
+
+    async def test_chat_formatter_invalid_raw_reasoning_uses_fallback(
+        self,
+    ) -> None:
+        """Malformed raw items cannot bypass the reconstructed fallback."""
+        fmt = OpenAIResponseFormatter()
+        invalid_raw_items = [
+            None,
+            [],
+            {
+                "type": "message",
+                "id": "rs_expected",
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_other",
+                "summary": [],
+            },
+        ]
+
+        for reasoning_item_raw in invalid_raw_items:
+            with self.subTest(reasoning_item_raw=reasoning_item_raw):
+                thinking = ThinkingBlock(
+                    thinking="summary",
+                    reasoning_item_id="rs_expected",
+                    reasoning_item_raw=reasoning_item_raw,
+                )
+                res = await fmt.format(
+                    [AssistantMsg(name="assistant", content=[thinking])],
+                )
+                self.assertListEqual(
+                    res,
+                    [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_expected",
+                            "summary": [
+                                {
+                                    "type": "summary_text",
+                                    "text": "summary",
+                                },
+                            ],
+                            "content": [],
+                        },
+                    ],
+                )
 
     async def test_chat_formatter_empty_thinking_echoed_with_reasoning_item_id(
         self,
@@ -562,103 +775,6 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
             res,
         )
 
-    @patch(
-        "agentscope.formatter._formatter_base.shortuuid.uuid",
-        return_value=_FIXED_ID,
-    )
-    async def test_chat_formatter_url_image_in_tool_result(
-        self,
-        _mock_uuid: object,
-    ) -> None:
-        """URL images in tool results are promoted to a follow-up user
-        message."""
-        fmt = OpenAIResponseFormatter()
-        msgs = [
-            AssistantMsg(
-                name="assistant",
-                content=[
-                    ToolCallBlock(
-                        id="call_img",
-                        name="get_map",
-                        input='{"city": "Tokyo"}',
-                    ),
-                    ToolResultBlock(
-                        id="call_img",
-                        name="get_map",
-                        output=[
-                            TextBlock(text="Here is the map."),
-                            DataBlock(
-                                source=URLSource(
-                                    url=self.image_url,
-                                    media_type="image/png",
-                                ),
-                            ),
-                        ],
-                        state=ToolResultState.SUCCESS,
-                    ),
-                    TextBlock(text="Here is the map of Tokyo."),
-                ],
-            ),
-        ]
-        res = await fmt.format(msgs)
-
-        expected_tool_content = (
-            "Here is the map.\n"
-            f"<system-reminder>A(n) image file is returned "
-            f"and will be presented to you with the identifier "
-            f"[{_FIXED_ID}].</system-reminder>"
-        )
-        self.assertListEqual(
-            [
-                {
-                    "type": "function_call",
-                    "call_id": "call_img",
-                    "name": "get_map",
-                    "arguments": '{"city": "Tokyo"}',
-                },
-                {
-                    "type": "function_call_output",
-                    "call_id": "call_img",
-                    "output": expected_tool_content,
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": (
-                                "<system-reminder>The multimodal data "
-                                "and their identifiers are listed as "
-                                "follows:"
-                            ),
-                        },
-                        {
-                            "type": "input_text",
-                            "text": f"- {_FIXED_ID} (image file): ",
-                        },
-                        {
-                            "type": "input_image",
-                            "image_url": self.image_url,
-                        },
-                        {
-                            "type": "input_text",
-                            "text": "</system-reminder>",
-                        },
-                    ],
-                },
-                {
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": "Here is the map of Tokyo.",
-                        },
-                    ],
-                },
-            ],
-            res,
-        )
-
     # -------------------------------------------------------------------
     # OpenAIResponseMultiAgentFormatter tests
     # -------------------------------------------------------------------
@@ -739,7 +855,15 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
                     ToolResultBlock(
                         id="call_1",
                         name="func_1",
-                        output=[TextBlock(text="result_1")],
+                        output=[
+                            TextBlock(text="result_1"),
+                            DataBlock(
+                                source=Base64Source(
+                                    data=self.image_b64,
+                                    media_type="image/png",
+                                ),
+                            ),
+                        ],
                         state=ToolResultState.SUCCESS,
                     ),
                     ToolResultBlock(
@@ -801,7 +925,13 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
                 {
                     "type": "function_call_output",
                     "call_id": "call_1",
-                    "output": "result_1",
+                    "output": [
+                        {"type": "input_text", "text": "result_1"},
+                        {
+                            "type": "input_image",
+                            "image_url": self.image_data_uri,
+                        },
+                    ],
                 },
                 {
                     "type": "function_call_output",
