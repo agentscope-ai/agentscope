@@ -146,6 +146,28 @@ const directBranchKeywords = new Set([
 	'$comment',
 ]);
 
+// Unhandled object assertions can narrow even explicitly declared properties.
+const knownObjectKeywords = new Set([
+	...directBranchKeywords,
+	'type',
+	'additionalProperties',
+	'allOf',
+	'anyOf',
+	'oneOf',
+	'if',
+	'then',
+	'else',
+	'dependentSchemas',
+	'not',
+	'$ref',
+	'$defs',
+	'definitions',
+	'$schema',
+	'deprecated',
+	'readOnly',
+	'writeOnly',
+]);
+
 function sameDefinition(left: unknown, right: unknown) {
 	return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
@@ -155,8 +177,8 @@ function objectFields(schema: unknown, root: Schema) {
 	const detailsInDefinition = new Set<string>();
 	const sources = new Set<Schema>();
 	const visited = new Map<Schema, ObjectConstraints>();
+	const additionalPropertyScopes: Schema[] = [];
 	let incomplete = false;
-	let conditionalScopeUnknown = false;
 
 	function markConditionalFields(branch: unknown, negated = false) {
 		if (branch === undefined || (negated ? branch === false : branch === true)) return;
@@ -167,13 +189,13 @@ function objectFields(schema: unknown, root: Schema) {
 					!directBranchKeywords.has(key) && !(key === 'type' && branch.type === 'object'),
 			)
 		) {
-			conditionalScopeUnknown = true;
+			incomplete = true;
 			return;
 		}
 		const names = isObject(branch.properties) ? Object.keys(branch.properties) : [];
 		const required = Array.isArray(branch.required) ? branch.required : [];
 		// Negating an unconditional object schema can exclude the entire object.
-		if (negated && !names.length && !required.length) conditionalScopeUnknown = true;
+		if (negated && !names.length && !required.length) incomplete = true;
 		for (const name of names) {
 			detailsInDefinition.add(name);
 			if (negated) possiblyRequired.add(name);
@@ -198,6 +220,10 @@ function objectFields(schema: unknown, root: Schema) {
 		const cached = visited.get(node);
 		if (cached) return cached;
 		const next = new Set(path).add(node);
+		if (Object.keys(node).some((key) => !knownObjectKeywords.has(key))) incomplete = true;
+		if ('additionalProperties' in node && node.additionalProperties !== true) {
+			additionalPropertyScopes.push(isObject(node.properties) ? node.properties : {});
+		}
 		if (isObject(node.properties)) {
 			sources.add(node.properties);
 			for (const [name, field] of Object.entries(node.properties)) {
@@ -257,24 +283,16 @@ function objectFields(schema: unknown, root: Schema) {
 			}
 		}
 		markConditionalFields(node.not, true);
-		const conditionalKeywords = [
-			'dependencies',
-			'dependentRequired',
-			'$dynamicRef',
-			'$recursiveRef',
-			'minProperties',
-		];
-		if (conditionalKeywords.some((key) => key in node)) {
-			incomplete = true;
-		}
 		visited.set(node, constraints);
 		return constraints;
 	}
 
 	const { properties, required } = visit(schema, new Set());
 	const names = new Set([...properties.keys(), ...possiblyRequired]);
-	if (conditionalScopeUnknown) {
-		for (const name of names) detailsInDefinition.add(name);
+	for (const name of names) {
+		if (additionalPropertyScopes.some((properties) => !Object.hasOwn(properties, name))) {
+			detailsInDefinition.add(name);
+		}
 	}
 	return {
 		properties,
@@ -282,7 +300,7 @@ function objectFields(schema: unknown, root: Schema) {
 		required,
 		possiblyRequired,
 		detailsInDefinition,
-		incomplete: incomplete || conditionalScopeUnknown,
+		incomplete,
 		sources,
 	};
 }
@@ -337,7 +355,7 @@ function ParameterFields({
 				const description =
 					typeof field.description === 'string' && field.description.trim();
 				const needsDefinition =
-					parentNeedsDefinition || fields.detailsInDefinition.has(name);
+					parentNeedsDefinition || incomplete || fields.detailsInDefinition.has(name);
 				const options = needsDefinition ? undefined : fieldChoices(raw, root);
 				const nested = objectFields(field.items ?? raw, root);
 				const uncertain = parentNeedsDefinition || incomplete || possiblyRequired.has(name);
