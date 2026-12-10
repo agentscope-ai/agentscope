@@ -360,7 +360,8 @@ class TeamPipeline:
                                         _
                                         for _ in evt.content
                                         if isinstance(
-                                            _, (TextBlock, DataBlock)
+                                            _,
+                                            (TextBlock, DataBlock),
                                         )
                                     ]
                                     or "The member finished without a reply.",
