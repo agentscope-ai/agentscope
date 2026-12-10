@@ -17,6 +17,52 @@ function localTarget(ref: unknown, root: Schema): unknown {
 	return target;
 }
 
+const choiceKeywords = new Set([
+	'type',
+	'enum',
+	'const',
+	'title',
+	'description',
+	'default',
+	'examples',
+	'$comment',
+]);
+
+function acceptsChoice(schema: Schema, value: unknown) {
+	const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+	return (
+		(!schema.type ||
+			types.includes(value === null ? 'null' : typeof value) ||
+			(types.includes('integer') && Number.isInteger(value))) &&
+		(!Object.hasOwn(schema, 'const') || schema.const === value) &&
+		(!Array.isArray(schema.enum) || schema.enum.includes(value))
+	);
+}
+
+// Infer choices only for finite scalar branches whose assertions we can evaluate.
+function unionChoices(schema: Schema, keyword: 'anyOf' | 'oneOf', branches: unknown[]) {
+	if (Object.keys(schema).some((key) => key !== keyword && !choiceKeywords.has(key))) return;
+	const matches = new Map<unknown, number>();
+	for (const branch of branches) {
+		if (branch === false) continue;
+		if (!isObject(branch) || Object.keys(branch).some((key) => !choiceKeywords.has(key)))
+			return;
+		let values: unknown[];
+		if (Array.isArray(branch.enum)) values = branch.enum;
+		else if (Object.hasOwn(branch, 'const')) values = [branch.const];
+		else if (branch.type === 'null') values = [null];
+		else return;
+		for (const value of new Set(values)) {
+			if (value !== null && typeof value === 'object') return;
+			if (acceptsChoice(branch, value)) matches.set(value, (matches.get(value) ?? 0) + 1);
+		}
+	}
+	return [...matches.keys()].filter(
+		(value) =>
+			(keyword === 'anyOf' || matches.get(value) === 1) && acceptsChoice(schema, value),
+	);
+}
+
 // Read display metadata separately from the constraints that determine presence.
 function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Schema {
 	if (!isObject(value) || seen.has(value)) return {};
@@ -25,23 +71,32 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 		return { ...readSchema(localTarget(value.$ref, root), root, seen), ...value };
 	}
 	// Nullable parameters commonly wrap their useful metadata in a single branch.
-	const variants = value.anyOf ?? value.oneOf;
+	const keyword = Array.isArray(value.anyOf) ? 'anyOf' : 'oneOf';
+	const variants = value[keyword];
 	if (Array.isArray(variants)) {
+		const merged =
+			variants.length === 1
+				? { ...readSchema(variants[0], root, seen), ...value }
+				: { ...value };
+		delete merged.const;
+		delete merged.enum;
+		const choices = unionChoices(value, keyword, variants);
+		if (choices) merged.enum = choices;
 		const nonNull = variants.filter(
 			(part) => !(isObject(part) && part.type === 'null' && Object.keys(part).length === 1),
 		);
-		if (nonNull.length === 1 && isObject(nonNull[0])) {
+		if (variants.length > 1 && nonNull.length === 1 && isObject(nonNull[0])) {
 			const branch = readSchema(nonNull[0], root, seen);
-			if (variants.length === 1) return { ...branch, ...value };
-			const merged = { ...value };
-			if (!value.type && typeof branch.type === 'string') merged.type = [branch.type, 'null'];
-			if (!Object.hasOwn(value, 'enum')) {
-				if (Array.isArray(branch.enum)) merged.enum = [...new Set([...branch.enum, null])];
-				else if (Object.hasOwn(branch, 'const'))
-					merged.enum = [...new Set([branch.const, null])];
+			if (!value.type && typeof branch.type === 'string') {
+				const acceptsNull = keyword === 'anyOf' || variants.length === 2;
+				merged.type = acceptsNull ? [branch.type, 'null'] : branch.type;
 			}
-			return merged;
+			// Only the array branch can constrain an element. Keep its item schema
+			// at the element level, including local references and required fields.
+			if (branch.type === 'array' && !Object.hasOwn(value, 'items'))
+				merged.items = branch.items;
 		}
+		return merged;
 	}
 	return value;
 }
