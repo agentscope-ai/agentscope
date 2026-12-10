@@ -41,6 +41,8 @@ class _SpeechQueue:
         if isinstance(event, TextBlockDeltaEvent) and event.delta:
             parts.append(event.delta)
         elif isinstance(event, TextBlockEndEvent):
+            if not realtime and event.text is not None:
+                parts[:] = [event.text]
             self.ended.add(event.block_id)
 
         while (first := next(iter(self.fragments), None)) is not None:
