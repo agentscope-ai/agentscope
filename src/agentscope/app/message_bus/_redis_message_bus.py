@@ -816,6 +816,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """
         from redis import exceptions as redis_exceptions
 
+        consumer = asyncio.current_task()
+        initial_cancels = consumer.cancelling() if consumer else 0
         pubsub = self._client.pubsub()
         flushed = asyncio.Event()
         marker = ""
@@ -843,6 +845,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             if on_ready is not None:
                 on_ready()
             while True:
+                if consumer and consumer.cancelling() > initial_cancels:
+                    raise asyncio.CancelledError
                 try:
                     response = await pubsub.parse_response(
                         block=False,
@@ -854,6 +858,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                     # connections). No message arrived in this window;
                     # keep listening rather than crashing the loop.
                     continue
+                # A ready read can return normally during cancellation.
+                if consumer and consumer.cancelling() > initial_cancels:
+                    raise asyncio.CancelledError
                 if response is None:
                     continue
                 # RESP3 returns the PING payload as a scalar. Normalize it
@@ -879,6 +886,11 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 if data is None:
                     continue
                 yield json.loads(self._text(data))
+                # An async generator can be resumed by a different task.
+                next_consumer = asyncio.current_task()
+                if next_consumer is not consumer:
+                    consumer = next_consumer
+                    initial_cancels = consumer.cancelling() if consumer else 0
         finally:
             # Closing drops the subscription and returns the connection to
             # the pool; shield it so a cancelled consumer cannot leak it.
