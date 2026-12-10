@@ -108,7 +108,10 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        self.input_schema = input_schema or _extract_input_schema(func)
+        self.input_schema = input_schema or _extract_input_schema(
+            func,
+            skip_state_injected=is_state_injected,
+        )
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
@@ -116,10 +119,12 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
 
-        # Track positional-only parameters since the model uses named inputs.
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(func).parameters.values()
+            parameters = inspect.signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [
@@ -162,6 +167,13 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.
@@ -532,6 +544,9 @@ class MCPTool(ToolBase):
                         await call_task
                     except asyncio.CancelledError:
                         pass
+                elif not call_task.cancelled():
+                    # The stream may close at a progress yield after a failure.
+                    call_task.exception()
 
     @staticmethod
     def _convert_mcp_content_to_blocks(
@@ -563,6 +578,19 @@ class MCPTool(ToolBase):
                         TextBlock(
                             text=content.resource.model_dump_json(
                                 indent=2,
+                            ),
+                        ),
+                    )
+                elif isinstance(
+                    content.resource,
+                    mcp.types.BlobResourceContents,
+                ):
+                    blocks.append(
+                        DataBlock(
+                            source=Base64Source(
+                                media_type=content.resource.mime_type
+                                or "application/octet-stream",
+                                data=content.resource.blob,
                             ),
                         ),
                     )

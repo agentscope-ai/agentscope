@@ -100,6 +100,51 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_embedded_blob_preserves_data_and_media_type(self) -> None:
+        """Keep the blob even when the server omits its MIME type."""
+        for fields, expected_type in (
+            ({"mime_type": "image/png"}, "image/png"),
+            ({}, "application/octet-stream"),
+        ):
+            with self.subTest(mime_type=fields.get("mime_type")):
+                resource = mcp.types.BlobResourceContents(
+                    uri="file:///scan.png",
+                    blob=_PNG_BASE64,
+                    **fields,
+                )
+                result = mcp.types.CallToolResult(
+                    content=[
+                        mcp.types.EmbeddedResource(
+                            type="resource",
+                            resource=resource,
+                        ),
+                    ],
+                )
+                chunk = await _tool(result)()
+                self.assertEqual(
+                    chunk.model_dump(),
+                    {
+                        "content": [
+                            {
+                                "type": "data",
+                                "id": AnyString(),
+                                "source": {
+                                    "type": "base64",
+                                    "data": _PNG_BASE64,
+                                    "media_type": expected_type,
+                                },
+                                "name": None,
+                                "created_at": AnyString(),
+                                "finished_at": None,
+                            },
+                        ],
+                        "state": "running",
+                        "is_last": True,
+                        "metadata": {},
+                        "id": AnyString(),
+                    },
+                )
+
     async def test_structured_result_is_kept_when_content_is_empty(
         self,
     ) -> None:

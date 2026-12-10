@@ -131,6 +131,19 @@ class FakeMCPHub(MCPHubBase):
                 },
             ),
         }
+        # A card whose id is opaque and contains a slash, the shape
+        # registries such as ``io.github.owner/name`` use. Its ``name``
+        # stays a valid client name, so it can be installed.
+        self.owner_scoped_card = MCPCard(
+            hub_id="fake",
+            id="io.github.upstash/context7",
+            name="context7",
+            auth="none",
+            config_template={
+                "type": "http_mcp",
+                "url": "https://context7.invalid/sse",
+            },
+        )
 
     async def list_mcps(
         self,
@@ -147,6 +160,10 @@ class FakeMCPHub(MCPHubBase):
 
     async def get_mcp(self, user_id: str, card_id: str) -> MCPCard:
         """Return one fixture card."""
+        if card_id == self.owner_scoped_card.id:
+            return self.owner_scoped_card
+        if card_id == "tagged/install":
+            return self.owner_scoped_card.model_copy(update={"id": card_id})
         return self.cards[card_id]
 
 
@@ -406,6 +423,118 @@ class HubRouterTest(_WorkspaceRouterTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["id"], "runware/music")
+
+    def _assert_installed_card(
+        self,
+        body: dict[str, Any],
+        card: MCPCard,
+        name: str,
+    ) -> None:
+        """Check the generated record ID and the full installation view."""
+        self.assertRegex(body["id"], r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(
+            body,
+            {
+                "id": body["id"],
+                "name": name,
+                "is_stateful": card.is_stateful,
+                "enabled": True,
+                "display_name": card.display_name,
+                "description": card.description,
+                "tags": card.tags,
+                "author": card.author,
+                "icon_url": card.icon_url,
+                "url": card.url,
+                "hub_id": card.hub_id,
+                "card_id": card.id,
+                "version": card.version,
+            },
+        )
+
+    def test_gets_owner_scoped_mcp_card(self) -> None:
+        """A slash in an opaque MCP card id stays inside the parameter."""
+        card = FakeMCPHub().owner_scoped_card
+        card_id = quote(card.id, safe="")
+
+        fetched = self._client.get(
+            f"/hub/mcp/fake/cards/{card_id}",
+            headers=HEADERS,
+        )
+        installed = self._install_mcp(card_id)
+
+        self.assertEqual(fetched.status_code, 200)
+        self.assertEqual(fetched.json(), card.model_dump(mode="json"))
+        self.assertEqual(installed.status_code, 201)
+        self._assert_installed_card(installed.json(), card, card.name)
+
+    def test_gets_mcp_card_ending_in_install(self) -> None:
+        """GET treats the action suffix as part of the card ID."""
+        expected = FakeMCPHub().owner_scoped_card.model_dump(mode="json")
+        expected["id"] = "tagged/install"
+        response = self._client.get(
+            "/hub/mcp/fake/cards/tagged/install",
+            headers=HEADERS,
+        )
+        self.assertEqual(response.history, [])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+
+    def test_mcp_trailing_slash_redirects(self) -> None:
+        """Redirect literal trailing slashes without losing URL or body."""
+        base = "/hub/mcp/fake/cards"
+        hub = FakeMCPHub()
+        tagged = hub.cards["tagged"]
+        scoped = hub.owner_scoped_card
+        encoded = quote(scoped.id, safe="")
+        for method, suffix, card in (
+            ("GET", "", tagged),
+            ("GET", "/tagged", tagged),
+            ("GET", f"/{encoded}", scoped),
+            ("POST", "/tagged/install", tagged),
+            ("POST", f"/{encoded}/install", scoped),
+        ):
+            with self.subTest(method=method, suffix=suffix):
+                target = f"{base}{suffix}?q=tagged"
+                name = f"custom-{card.name}"
+                response = self._client.request(
+                    method,
+                    f"{base}{suffix}/?q=tagged",
+                    headers=HEADERS,
+                    json={"name": name} if method == "POST" else None,
+                )
+                self.assertEqual(
+                    [
+                        (item.status_code, item.headers["location"])
+                        for item in response.history
+                    ],
+                    [(307, target)],
+                )
+                self.assertEqual(
+                    response.request.url.raw_path.decode(),
+                    target,
+                )
+                if method == "POST":
+                    self.assertEqual(response.status_code, 201)
+                    self._assert_installed_card(response.json(), card, name)
+                else:
+                    self.assertEqual(response.status_code, 200)
+                    expected = card.model_dump(mode="json")
+                    if not suffix:
+                        expected = {"cards": [expected], "next_cursor": None}
+                    self.assertEqual(response.json(), expected)
+
+    def test_encoded_final_slash_belongs_to_mcp_id(self) -> None:
+        """Do not resolve the unknown ID 'tagged/' to 'tagged'."""
+        response = self._client.get(
+            "/hub/mcp/fake/cards/tagged%2F",
+            headers=HEADERS,
+        )
+        self.assertEqual(response.history, [])
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.json(),
+            {"detail": "Hub 'fake' has no MCP 'tagged/'."},
+        )
 
     # ── install: MCP ──────────────────────────────────────────────
 

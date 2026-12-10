@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """A template test case."""
 # pylint: disable=protected-access, too-many-public-methods
+import asyncio
 import hashlib
 import json
 import os
@@ -12,11 +13,18 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+import anyio
 from utils import MockModel, AnyString
 
-from agentscope.model import ChatResponse, ChatUsage, StructuredResponse
+from agentscope.model import (
+    ChatModelBase,
+    ChatResponse,
+    ChatUsage,
+    FinishedReason,
+    StructuredResponse,
+)
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
-from agentscope.exception import ContentBlockedError
+from agentscope.exception import ContentBlockedError, StructuredOutputError
 from agentscope.state import AgentState
 from agentscope.message import (
     UserMsg,
@@ -1393,6 +1401,104 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             self.assertIsNotNone(
                 await agent.state.tool_context.get_cache(file_path),
             )
+
+    async def test_context_compression_keeps_reserved_write_cache(
+        self,
+    ) -> None:
+        """Only a successful reserved Write preserves its file's cache."""
+        state = AgentState()
+
+        def file_call(
+            name: str,
+            path: str,
+            call_id: str,
+            result: ToolResultState = ToolResultState.SUCCESS,
+        ) -> list[ToolCallBlock | ToolResultBlock]:
+            args = {"file_path": path}
+            if name == "Write":
+                args["content"] = "new content"
+            return [
+                ToolCallBlock(id=call_id, name=name, input=json.dumps(args)),
+                ToolResultBlock(
+                    id=call_id,
+                    name=name,
+                    output="",
+                    state=result,
+                ),
+            ]
+
+        evicted, written, interrupted = (
+            os.path.abspath(name)
+            for name in ("evicted.txt", "written.txt", "interrupted.txt")
+        )
+        state.context = [
+            AssistantMsg(
+                "Friday",
+                [
+                    *file_call("Write", evicted, "old-write"),
+                    *file_call("Read", interrupted, "old-read"),
+                ],
+            ),
+            UserMsg("User", "x" * 1600),
+            AssistantMsg(
+                "Friday",
+                [
+                    *file_call("Write", written, "new-write"),
+                    *file_call(
+                        "Write",
+                        interrupted,
+                        "interrupted-write",
+                        ToolResultState.INTERRUPTED,
+                    ),
+                ],
+            ),
+        ]
+        for path, content in (
+            (evicted, "new content"),
+            (written, "new content"),
+            (interrupted, "original"),
+        ):
+            await state.tool_context.cache_file(path, [content], mtime=1.0)
+
+        model = MockModel(context_size=500)
+        agent = Agent(
+            name="Friday",
+            system_prompt="Compress the conversation.",
+            model=model,
+            context_config=ContextConfig(trigger_ratio=0.7, reserve_ratio=0.6),
+            state=state,
+            toolkit=Toolkit(),
+        )
+        model.set_structured_response(
+            StructuredResponse(
+                content={
+                    "task_overview": "1",
+                    "current_state": "2",
+                    "important_discoveries": "3",
+                    "next_steps": "4",
+                    "context_to_preserve": "5",
+                },
+            ),
+        )
+
+        await agent.compress_context()
+
+        self.assertEqual(
+            [
+                call.id
+                for msg in agent.state.context
+                for call in msg.content
+                if isinstance(call, ToolCallBlock)
+            ],
+            ["new-write", "interrupted-write"],
+        )
+        self.assertEqual(
+            [
+                (entry.file_path, entry.lines)
+                for entry in agent.state.tool_context.read_file_cache
+            ],
+            [(written, ["new content"])],
+        )
 
     async def test_context_compression_clears_unreferenced_read_cache(
         self,
@@ -2818,6 +2924,43 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_length_limited_summary_preserves_original_context(
+        self,
+    ) -> None:
+        """Keep the original messages when the summary is truncated."""
+        agent, model = _make_failing_compression_agent()
+        agent.context_config.compression_fallback_to_truncation = False
+        before = agent.state.model_copy(deep=True)
+        summary = {
+            key: "partial"
+            for key in agent.context_config.summary_schema["properties"]
+        }
+        truncated = ChatResponse(
+            is_last=True,
+            finished_reason=FinishedReason.LENGTH,
+            content=[
+                ToolCallBlock(
+                    id="t",
+                    name="generate_structured_output",
+                    input=json.dumps(summary)[:-2],
+                ),
+            ],
+        )
+        model.stream = False
+        with patch.object(
+            type(model),
+            "_call_api_with_structured_output",
+            ChatModelBase._call_api_with_structured_output,
+        ), patch.object(
+            model,
+            "_call_api",
+            new=AsyncMock(return_value=truncated),
+        ), self.assertRaises(
+            StructuredOutputError,
+        ):
+            await agent.compress_context()
+        self.assertEqual(agent.state, before)
+
     async def test_summary_failure_truncates_context(self) -> None:
         """Summary failures fall back to lossy context truncation."""
         agent, _ = _make_failing_compression_agent()
@@ -2908,6 +3051,78 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             await agent.compress_context()
 
         self.assertEqual(agent.state, expected_state)
+
+    async def test_repeated_cancellation_finishes_compression(self) -> None:
+        """Keep the context update protected after multiple interruptions."""
+        agent, _ = _make_failing_compression_agent(
+            offloader=FixedPathOffloader(),
+        )
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def clear_cache(_messages: list[Msg]) -> None:
+            """Pause between offloading and publishing the updated context."""
+            cleanup_started.set()
+            await release_cleanup.wait()
+
+        with patch.object(
+            agent,
+            "_clear_unreserved_read_cache",
+            side_effect=clear_cache,
+        ):
+            compression = asyncio.create_task(agent.compress_context())
+            try:
+                await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+                compression.cancel()
+                await asyncio.sleep(0)
+                compression.cancel()
+                await asyncio.sleep(0)
+            finally:
+                release_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await compression
+
+        self.assertIn("sessions/123/context.jsonl", agent.state.summary)
+        self.assertNotIn("1", [msg.id for msg in agent.state.context])
+
+    async def test_cancel_scope_waits_for_compression_without_spinning(
+        self,
+    ) -> None:
+        """One scope cancellation should suspend until cleanup finishes."""
+        agent, _ = _make_failing_compression_agent(
+            offloader=FixedPathOffloader(),
+        )
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def clear_cache(_messages: list[Msg]) -> None:
+            cleanup_started.set()
+            await release_cleanup.wait()
+
+        async def compress(*, task_status: anyio.abc.TaskStatus) -> None:
+            task_status.started(asyncio.current_task())
+            with self.assertRaises(asyncio.CancelledError):
+                await agent.compress_context()
+            self.assertIn("sessions/123/context.jsonl", agent.state.summary)
+            self.assertEqual(
+                [msg.id for msg in agent.state.context],
+                ["2", "3"],
+            )
+
+        with patch.object(agent, "_clear_unreserved_read_cache", clear_cache):
+            async with anyio.create_task_group() as group:
+                worker = await group.start(compress)
+                try:
+                    await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+                    group.cancel_scope.cancel()
+                    with anyio.CancelScope(shield=True):
+                        # Allow repeated cancellation deliveries while the
+                        # update is paused, independent of wall-clock time.
+                        for _ in range(12):
+                            await asyncio.sleep(0)
+                        self.assertLessEqual(worker.cancelling(), 1)
+                finally:
+                    release_cleanup.set()
 
     async def test_offload_reminder_is_not_duplicated(self) -> None:
         """Repeated fallback preserves one reminder for a stable path."""
