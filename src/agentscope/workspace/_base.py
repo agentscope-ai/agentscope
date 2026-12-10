@@ -691,27 +691,39 @@ class WorkspaceBase:
         *,
         agent_id: str | None = None,
         session_id: str | None = None,
+        connect_if_missing: bool = True,
     ) -> MCPClient | None:
         """Resolve one live client without starting other session MCPs.
 
         An undeclared name returns None. A failed connection raises
-        RuntimeError and can be retried on the next lookup.
+        RuntimeError and can be retried on the next lookup. When
+        ``connect_if_missing`` is false, only a cached client is returned.
         """
         agent_id, session_id = agent_id or "", session_id or ""
+        scope = (agent_id, session_id)
         async with self._mcp_lock:
-            self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
+            self._mcp_last_used[scope] = time.monotonic()
             for spec in self._declared_specs(agent_id, session_id):
-                if spec.name == name:
-                    client = await self._get_or_connect_mcp(
-                        spec,
-                        agent_id,
-                        session_id,
-                    )
-                    if client is None:
+                if spec.name != name:
+                    continue
+                if not connect_if_missing:
+                    cached = self._mcp_instances.get(scope, {}).get(name)
+                    if cached is None:
                         raise RuntimeError(
-                            f"MCP {name!r} is currently unavailable.",
+                            f"MCP {name!r} is not loaded in this session. "
+                            "Refresh the MCP list and retry.",
                         )
-                    return client
+                    return cached
+                client = await self._get_or_connect_mcp(
+                    spec,
+                    agent_id,
+                    session_id,
+                )
+                if client is None:
+                    raise RuntimeError(
+                        f"MCP {name!r} is currently unavailable.",
+                    )
+                return client
         return None
 
     async def _get_or_connect_mcp(
@@ -724,33 +736,35 @@ class WorkspaceBase:
         live = self._mcp_instances.setdefault((agent_id, session_id), {})
         if spec.name not in live:
             await self._enforce_mcp_capacity(agent_id, session_id, spec)
-        try:
-            return await self._resolve_mcp(spec, live, agent_id, session_id)
-        except Exception as e:
-            logger.warning(
-                "Failed to start MCP %r for agent=%r session=%r: %s",
-                spec.name,
-                agent_id,
-                session_id,
-                e,
-            )
-            return None
+            try:
+                live[spec.name] = await self._connect_mcp(
+                    spec,
+                    agent_id,
+                    session_id,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to start MCP %r for agent=%r session=%r: %s",
+                    spec.name,
+                    agent_id,
+                    session_id,
+                    e,
+                )
+                return None
+        return live[spec.name]
 
-    async def _resolve_mcp(
+    async def _connect_mcp(
         self,
         spec: MCPClient,
-        live: dict[str, MCPClient],
         agent_id: str,
         session_id: str,
     ) -> MCPClient:
-        """Reuse or create an independent client for the requesting session."""
+        """Create an independent client for the requesting session."""
         del agent_id, session_id  # Only gateway-backed clients need the IDs.
-        if spec.name not in live:
-            client = MCPClient.model_validate(spec.model_dump(mode="json"))
-            if client.is_stateful:
-                await client.connect()
-            live[spec.name] = client
-        return live[spec.name]
+        client = MCPClient.model_validate(spec.model_dump(mode="json"))
+        if client.is_stateful:
+            await client.connect()
+        return client
 
     async def get_mcp_spec(
         self,
@@ -969,11 +983,9 @@ class WorkspaceBase:
                 The session being deleted.
         """
         async with self._mcp_lock:
-            dropped = self._mcp_instances.get((agent_id, session_id), {})
-            for name, instance in list(dropped.items()):
+            dropped = self._mcp_instances.pop((agent_id, session_id), {})
+            for instance in list(dropped.values()):
                 await self._close_mcp_instance(instance)
-                dropped.pop(name, None)
-            self._mcp_instances.pop((agent_id, session_id), None)
             self._mcp_last_used.pop((agent_id, session_id), None)
             forgotten = self._mcp_specs.pop((agent_id, session_id), None)
             if forgotten is not None:
@@ -1021,7 +1033,8 @@ class WorkspaceBase:
 
     # ── instance lifecycle ─────────────────────────────────────────
 
-    async def _close_mcp_instance(self, instance: MCPClient) -> None:
+    @staticmethod
+    async def _close_mcp_instance(instance: MCPClient) -> None:
         """Close one live handle, downgrading failures to warnings.
 
         Unconnected clients (e.g. local stateless ones) are skipped.
@@ -1103,8 +1116,7 @@ class WorkspaceBase:
                 victim_session,
                 self.max_live_stateful_mcps,
             )
-            await self._close_mcp_instance(by_name[name])
-            by_name.pop(name, None)
+            await self._close_mcp_instance(by_name.pop(name))
 
     async def _close_all_mcp_instances(self) -> None:
         """Close every live handle and drop the instance layer.
@@ -1112,9 +1124,8 @@ class WorkspaceBase:
         Declarations survive — a later :meth:`list_mcps` rebuilds.
         """
         for by_name in self._mcp_instances.values():
-            for name, instance in list(by_name.items()):
+            for instance in list(by_name.values()):
                 await self._close_mcp_instance(instance)
-                by_name.pop(name, None)
         self._mcp_instances.clear()
         self._mcp_last_used.clear()
 

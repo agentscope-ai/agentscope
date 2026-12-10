@@ -246,18 +246,12 @@ class GatewayMCPClient(MCPClient):
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
-    _pending_registration_id: str | None = PrivateAttr(default=None)
 
     def model_post_init(self, __context: Any) -> None:
         """Leave configuration validation to the gateway-side MCP client."""
         return
 
     # ── lifecycle ─────────────────────────────────────────────────
-
-    @property
-    def registration_unconfirmed(self) -> bool:
-        """Whether the gateway may have registered this disconnected proxy."""
-        return self._pending_registration_id is not None
 
     def attach(
         self,
@@ -301,7 +295,6 @@ class GatewayMCPClient(MCPClient):
 
         All MCPs (stateless and stateful) must be registered so that
         ``/mcps/{name}/tools/{tool}`` can locate the client.
-        A transport failure leaves the registration ID available for retry.
 
         Raises:
             `RuntimeError`:
@@ -319,19 +312,15 @@ class GatewayMCPClient(MCPClient):
             # model_dump cannot carry them, and the gateway connects to
             # the MCP server inside this request.
             body["runtime_headers"] = self._runtime_headers
-        if self._pending_registration_id is None:
-            self._pending_registration_id = uuid.uuid4().hex
         status, resp_body = await self._gateway.exec_request(
             "POST",
             "/mcps",
             params={
                 "agent_id": self._agent_id,
                 "session_id": self._session_id,
-                "registration_id": self._pending_registration_id,
             },
             body=body,
         )
-        self._pending_registration_id = None
         if status >= 400:
             raise RuntimeError(
                 f"gateway failed to add MCP {self.name!r}: "
@@ -345,7 +334,6 @@ class GatewayMCPClient(MCPClient):
         A scoped missing-registration response counts as success, allowing
         retries after a successful DELETE whose response was lost. Strict
         failures leave the connection flag set so the request can be retried.
-        An unconfirmed POST is removed by its registration ID.
 
         Args:
             ignore_errors (`bool`, defaults to `True`):
@@ -361,11 +349,7 @@ class GatewayMCPClient(MCPClient):
                 If `ignore_errors` is `False`, underlying gateway request
                 exceptions propagate unchanged.
         """
-        path = f"/mcps/{self.name}"
-        if self._pending_registration_id is not None:
-            # Older gateways must not interpret this as an unqualified DELETE.
-            path += f"/registrations/{self._pending_registration_id}"
-        elif not self._is_connected:
+        if not self._is_connected:
             if ignore_errors:
                 return
             raise RuntimeError(
@@ -375,7 +359,7 @@ class GatewayMCPClient(MCPClient):
         try:
             status, resp_body = await self._gateway.exec_request(
                 "DELETE",
-                path,
+                f"/mcps/{self.name}",
                 params={
                     "agent_id": self._agent_id,
                     "session_id": self._session_id,
@@ -407,7 +391,6 @@ class GatewayMCPClient(MCPClient):
             if not ignore_errors:
                 raise
         self._is_connected = False
-        self._pending_registration_id = None
 
     async def set_runtime_headers(
         self,

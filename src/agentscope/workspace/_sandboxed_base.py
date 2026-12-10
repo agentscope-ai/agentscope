@@ -23,7 +23,7 @@ from abc import abstractmethod
 from .._logging import logger
 from ..mcp import MCPClient
 from ._base import WorkspaceBase
-from ._gateway_client import GatewayClient, GatewayMCPClient
+from ._gateway_client import GatewayClient
 from ._utils import (
     DEFAULT_GATEWAY_LOG,
     DEFAULT_GATEWAY_SCRIPT,
@@ -142,8 +142,6 @@ class SandboxedWorkspaceBase(WorkspaceBase):
             max_live_stateful_mcps=max_live_stateful_mcps,
         )
         self._gateway = None
-        # Proxies are unhashable. Each task belongs to one cached instance.
-        self._registrations: dict[int, asyncio.Task[None]] = {}
 
     # ── subclass hooks ────────────────────────────────────────────
 
@@ -223,22 +221,16 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         Idempotent — errors are swallowed so ``close`` is always
         safe to call.
         """
-        gateway, self._gateway = self._gateway, None
-        registrations = list(self._registrations.values())
-        for task in registrations:
-            task.cancel()
-        if registrations:
-            await asyncio.gather(*registrations, return_exceptions=True)
-        if gateway is not None:
+        if self._gateway is not None:
             try:
-                await gateway.aclose()
+                await self._gateway.aclose()
             except Exception:
                 pass
+            self._gateway = None
         # The gateway process dies with the sandbox, so the proxies
         # need no individual close — just drop them.
-        async with self._mcp_lock:
-            self._mcp_instances.clear()
-            self._mcp_last_used.clear()
+        self._mcp_instances.clear()
+        self._mcp_last_used.clear()
 
         try:
             await self._teardown_backend()
@@ -297,77 +289,22 @@ class SandboxedWorkspaceBase(WorkspaceBase):
             session_id=session_id,
         )
 
-    async def _resolve_mcp(
+    async def _connect_mcp(
         self,
         spec: MCPClient,
-        live: dict[str, MCPClient],
         agent_id: str,
         session_id: str,
-        *,
-        new_declaration: bool = False,
     ) -> MCPClient:
-        """Share one gateway registration across cancelled lookup requests."""
+        """Register a session-scoped proxy on the sandbox gateway."""
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
-        client = live.get(spec.name)
-        if (
-            client is not None
-            and (new_declaration or not client.is_connected)
-            and client.model_dump(mode="json") != spec.model_dump(mode="json")
-        ):
-            await self._remove_proxy(client)
-            live.pop(spec.name, None)
-            await self._enforce_mcp_capacity(agent_id, session_id, spec)
-            client = None
-        if client is None:
-            client = self._gateway.make_client(
-                spec.model_dump(mode="json"),
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-            live[spec.name] = client
-        task = self._registrations.get(id(client))
-        if task is None and not client.is_connected:
-            task = asyncio.create_task(client.connect())
-            self._registrations[id(client)] = task
-
-            def finished(registration: asyncio.Task[None]) -> None:
-                self._registrations.pop(id(client), None)
-                failed = (
-                    registration.cancelled()
-                    or registration.exception() is not None
-                )
-                uncertain = (
-                    isinstance(client, GatewayMCPClient)
-                    and client.registration_unconfirmed
-                )
-                if failed and not uncertain and live.get(spec.name) is client:
-                    del live[spec.name]
-
-            task.add_done_callback(finished)
-
-        if task is not None:
-            await asyncio.shield(task)
+        client = self._gateway.make_client(
+            spec.model_dump(mode="json"),
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        await client.connect()
         return client
-
-    async def _remove_proxy(
-        self,
-        instance: MCPClient,
-        *,
-        ignore_errors: bool = False,
-    ) -> None:
-        """Order DELETE after this proxy's POST, even if its waiter left."""
-        task = self._registrations.get(id(instance))
-        if task is not None:
-            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        if instance.is_connected or (
-            isinstance(instance, GatewayMCPClient)
-            and instance.registration_unconfirmed
-        ):
-            await instance.close(ignore_errors=ignore_errors)
-
-    async def _close_mcp_instance(self, instance: MCPClient) -> None:
-        await self._remove_proxy(instance, ignore_errors=True)
 
     async def add_mcp(
         self,
@@ -411,19 +348,14 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                 (agent_id, session_id),
                 {},
             )
-            if mcp_client.name not in live:
-                await self._enforce_mcp_capacity(
-                    agent_id,
-                    session_id,
-                    mcp_client,
-                )
-            client = await self._resolve_mcp(
-                mcp_client,
-                live,
-                agent_id,
-                session_id,
-                new_declaration=True,
+            await self._enforce_mcp_capacity(agent_id, session_id, mcp_client)
+            client = self._gateway.make_client(
+                mcp_client.model_dump(mode="json"),
+                agent_id=agent_id,
+                session_id=session_id,
             )
+            await client.connect()
+            live[client.name] = client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
             self._mcp_specs[(agent_id, session_id)] = [*specs, mcp_client]
@@ -463,9 +395,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         agent_id, session_id = agent_id or "", session_id or ""
         async with self._mcp_lock:
             specs = self._declared_specs(agent_id, session_id)
-            live = self._mcp_instances.get((agent_id, session_id), {})
-            declared = any(m.name == name for m in specs)
-            if name not in live and not declared:
+            if not any(m.name == name for m in specs):
                 logger.warning(
                     "MCP %r not found for agent=%r session=%r",
                     name,
@@ -473,12 +403,14 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                     session_id,
                 )
                 return
+            live = self._mcp_instances.get(
+                (agent_id, session_id),
+                {},
+            )
             instance = live.get(name)
-            if instance is not None:
-                await self._remove_proxy(instance)
+            if instance is not None and instance.is_connected:
+                await instance.close(ignore_errors=False)
             live.pop(name, None)
-            if not declared:
-                return
             self._mcp_specs[(agent_id, session_id)] = [
                 m for m in specs if m.name != name
             ]

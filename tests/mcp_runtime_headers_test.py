@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 import unittest
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from mcp.client.streamable_http import create_mcp_http_client
@@ -483,11 +483,7 @@ class GatewayMCPClientRuntimeHeadersTest(IsolatedAsyncioTestCase):
         gateway.exec_request.assert_awaited_once_with(
             "POST",
             "/mcps",
-            params={
-                "agent_id": "agent",
-                "session_id": "session",
-                "registration_id": ANY,
-            },
+            params={"agent_id": "agent", "session_id": "session"},
             body={
                 "name": "remote",
                 "is_stateful": False,

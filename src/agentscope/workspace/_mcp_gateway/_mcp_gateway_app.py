@@ -16,7 +16,6 @@ Endpoints::
     POST   /mcps                       # body: MCPClient.model_dump()
                                        #   (+ optional runtime_headers)
     DELETE /mcps/{name}
-    DELETE /mcps/{name}/registrations/{registration_id}
     PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
     GET    /mcps/{name}/tool-catalog     # always includes disabled tools
@@ -24,8 +23,6 @@ Endpoints::
     POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
 Every endpoint except ``/health`` takes ``?agent_id=&session_id=``.
-POST /mcps accepts an optional registration_id query parameter so
-replaying the same registration can reuse its upstream session.
 Upstream sessions are kept per agent, session and MCP name, so two
 sessions running the same MCP get independent state (browser cookies,
 login state) and one closing its client never disturbs the other.
@@ -37,11 +34,8 @@ gateway does not need).
 
 import argparse
 import asyncio
-import hashlib
-import json
 import secrets
 from typing import Any
-from uuid import UUID
 
 import anyio
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -55,7 +49,6 @@ class _State:
 
     def __init__(self) -> None:
         self.clients: dict[tuple[str, str], dict[str, MCPClient]] = {}
-        self.registrations: dict[tuple[str, str, str], tuple[UUID, bytes]] = {}
         self.lock = asyncio.Lock()
 
 
@@ -147,27 +140,15 @@ def _build_app(
         request: Request,
         agent_id: str = "",
         session_id: str = "",
-        registration_id: UUID | None = None,
     ) -> dict[str, Any]:
         body = await request.json()
-        registration = None
-        if registration_id is not None:
-            # Bind the key to the original payload, including runtime headers.
-            digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode())
-            registration = (registration_id, digest.digest())
         runtime_headers = body.pop("runtime_headers", None)
         name = body.get("name", "")
         if not name:
             raise HTTPException(400, "name required")
         async with state.lock:
-            key = (agent_id, session_id, name)
             by_name = state.clients.setdefault((agent_id, session_id), {})
             if name in by_name:
-                if (
-                    registration is not None
-                    and state.registrations.get(key) == registration
-                ):
-                    return {"ok": True}
                 raise HTTPException(
                     409,
                     f"{name!r} already exists for agent={agent_id!r} "
@@ -175,8 +156,6 @@ def _build_app(
                 )
             try:
                 by_name[name] = await _build_client(body, runtime_headers)
-                if registration is not None:
-                    state.registrations[key] = registration
             except HTTPException:
                 raise
             except ValueError as e:
@@ -186,22 +165,14 @@ def _build_app(
         return {"ok": True}
 
     @app.delete("/mcps/{name}")
-    @app.delete("/mcps/{name}/registrations/{registration_id}")
     async def _remove_mcp(
         name: str,
         agent_id: str = "",
         session_id: str = "",
-        registration_id: UUID | None = None,
     ) -> dict[str, Any]:
         async with state.lock:
-            key = (agent_id, session_id, name)
-            if registration_id is not None:
-                registration = state.registrations.get(key)
-                if registration is None or registration[0] != registration_id:
-                    return {"ok": True}
             client = _lookup(agent_id, session_id, name)
             del state.clients[(agent_id, session_id)][name]
-            state.registrations.pop(key, None)
             if not state.clients[(agent_id, session_id)]:
                 del state.clients[(agent_id, session_id)]
             if client.is_stateful and client.is_connected:

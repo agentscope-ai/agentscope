@@ -42,6 +42,7 @@ from ...workspace._base import (
     MCPPersistenceError,
 )
 from ...workspace._gateway_client import GatewayCatalogUnavailableError
+from ...workspace._sandboxed_base import SandboxedWorkspaceBase
 from ._media_types import WORKSPACE_INLINE_MEDIA_TYPES
 from ._schema import (
     AddFromLibraryRequest,
@@ -182,6 +183,10 @@ async def set_mcp_tool_enabled(
                 mcp_name,
                 agent_id=agent_id,
                 session_id=session_id,
+                connect_if_missing=not isinstance(
+                    workspace,
+                    SandboxedWorkspaceBase,
+                ),
             )
             tools = await client.list_all_raw_tools() if client else []
     except TimeoutError as e:
