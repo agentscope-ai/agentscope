@@ -56,25 +56,33 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # Accumulate consecutive tool_result blocks across message boundaries
+        # and skipped blocks so parallel results stay in one user message.
+        tool_result_blocks: list[dict] = []
+
+        def flush_tool_results() -> None:
+            """Emit accumulated tool_result blocks as one user message."""
+            if tool_result_blocks:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": list(tool_result_blocks),
+                    },
+                )
+                tool_result_blocks.clear()
+
+        def append_non_tool_message(
+            role: str,
+            content: list[dict],
+        ) -> None:
+            """Flush pending tool_results before the next non-tool message."""
+            flush_tool_results()
+            messages.append({"role": role, "content": content})
+
         for msg in msgs:  # pylint: disable=too-many-nested-blocks
             content_blocks: list = []
-            has_tool_result = False
 
             for block in msg.get_content_blocks():
-                if (
-                    has_tool_result
-                    and content_blocks
-                    and not isinstance(
-                        block,
-                        ToolResultBlock,
-                    )
-                ):
-                    messages.append(
-                        {"role": "user", "content": content_blocks},
-                    )
-                    content_blocks = []
-                    has_tool_result = False
-
                 if isinstance(block, TextBlock):
                     # Anthropic rejects empty text blocks with a 400
                     # ("text blocks must be non-empty"). Empty TextBlocks
@@ -151,15 +159,9 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
 
                     if hint_parts:
                         if content_blocks:
-                            role = "user" if has_tool_result else msg.role
-                            messages.append(
-                                {"role": role, "content": content_blocks},
-                            )
+                            append_non_tool_message(msg.role, content_blocks)
                             content_blocks = []
-                            has_tool_result = False
-                        messages.append(
-                            {"role": "user", "content": hint_parts},
-                        )
+                        append_non_tool_message("user", hint_parts)
 
                 elif isinstance(block, DataBlock):
                     formatted_block = await self._format_anthropic_data_block(
@@ -184,18 +186,13 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                     )
 
                 elif isinstance(block, ToolResultBlock):
-                    # Only flush when we have non-tool-result content
-                    # (i.e. the preceding assistant turn). Once
-                    # `has_tool_result` is True we are already accumulating
-                    # tool_results into the current user message, so we must
-                    # NOT flush on each additional ToolResultBlock — doing so
-                    # would split parallel results into separate user messages
-                    # which strict endpoints (e.g. DeepSeek) reject with 400.
-                    if content_blocks and not has_tool_result:
-                        role = "user" if has_tool_result else msg.role
-                        messages.append(
-                            {"role": role, "content": content_blocks},
-                        )
+                    # Flush any preceding non-tool content (e.g. the assistant
+                    # turn carrying tool_use blocks), then accumulate this
+                    # tool_result into the shared user message so parallel
+                    # results stay together even across messages or dropped
+                    # blocks.
+                    if content_blocks:
+                        append_non_tool_message(msg.role, content_blocks)
                         content_blocks = []
 
                     tool_result_content: list[dict] = []
@@ -258,9 +255,8 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                     }
                     if block.state == ToolResultState.ERROR:
                         tool_result["is_error"] = True
-                    content_blocks.append(tool_result)
                     # Anthropic requires tool_result to be in a "user" message.
-                    has_tool_result = True
+                    tool_result_blocks.append(tool_result)
 
                 else:
                     logger.warning(
@@ -269,15 +265,9 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                     )
 
             if content_blocks:
-                # Anthropic requires `tool_result` blocks to be in a `user`
-                # message regardless of the containing Msg's role.
-                role = "user" if has_tool_result else msg.role
-                messages.append(
-                    {
-                        "role": role,
-                        "content": content_blocks,
-                    },
-                )
+                append_non_tool_message(msg.role, content_blocks)
+
+        flush_tool_results()
 
         return messages
 
@@ -459,12 +449,11 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
             start_index = 1
 
         is_first_agent_message = True
+        tool_msgs: list[Msg] = []
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
                 case "tool_sequence":
-                    formatted_msgs.extend(
-                        await self._format_messages(group),
-                    )
+                    tool_msgs.extend(group)
                 case "agent_message":
                     (
                         formatted_group,
@@ -474,9 +463,17 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
                         is_first_agent_message,
                         self._format_agent_message,
                     )
+                    if formatted_group and tool_msgs:
+                        formatted_msgs.extend(
+                            await self._format_messages(tool_msgs),
+                        )
+                        tool_msgs.clear()
                     formatted_msgs.extend(formatted_group)
                     if has_history:
                         is_first_agent_message = False
+
+        if tool_msgs:
+            formatted_msgs.extend(await self._format_messages(tool_msgs))
 
         return formatted_msgs
 
@@ -513,7 +510,8 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
 
             for block in msg.get_content_blocks():
                 if isinstance(block, TextBlock):
-                    agent_text_parts.append(block.text)
+                    if block.text:
+                        agent_text_parts.append(block.text)
                 elif isinstance(block, DataBlock):
                     formatted_block = await self._format_anthropic_data_block(
                         block,
