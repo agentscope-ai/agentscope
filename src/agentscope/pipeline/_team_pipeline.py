@@ -179,7 +179,8 @@ class TeamPipeline:
             optional):
                 Messages go to the leader. A confirmation or external
                 result is routed by ``reply_id`` to whichever participant is
-                parked on it. An interrupt aborts every parked participant.
+                parked on it. An interrupt targeting a parked participant
+                aborts the whole team. Stale interrupts are ignored.
 
         Yields:
             `AgentEvent`:
@@ -217,7 +218,17 @@ class TeamPipeline:
         """Route the inputs and drive the leader and the members, see
         :meth:`reply_stream`."""
         if isinstance(inputs, UserInterruptEvent):
-            for member in self._parked_members():
+            parked_members = self._parked_members()
+            targets_leader = (
+                inputs.reply_id == self.leader.state.reply_id
+                and self.leader.state.has_awaiting_tool_calls(self.leader.name)
+            )
+            if not targets_leader and not any(
+                member.agent.state.reply_id == inputs.reply_id
+                for member in parked_members
+            ):
+                return
+            for member in parked_members:
                 async for evt in member.agent.reply_stream(
                     UserInterruptEvent(reply_id=member.agent.state.reply_id),
                 ):
