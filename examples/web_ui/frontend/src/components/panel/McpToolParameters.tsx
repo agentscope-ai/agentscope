@@ -181,7 +181,7 @@ function arrayItemSchema(raw: unknown, root: Schema): unknown {
 			} else if (key === 'type') {
 				if (value !== 'array' && !(Array.isArray(value) && value.includes('array')))
 					return false;
-			} else if (!arrayMetadata.has(key)) {
+			} else if (key !== 'minItems' && !arrayMetadata.has(key)) {
 				return false;
 			}
 		}
@@ -201,8 +201,9 @@ function objectFields(schema: unknown, root: Schema) {
 	const additionalPropertyScopes: Schema[] = [];
 	let incomplete = false;
 
+	// Return whether the branch can restrict the object that activates it.
 	function markConditionalFields(branch: unknown, negated = false) {
-		if (branch === undefined || (negated ? branch === false : branch === true)) return;
+		if (branch === undefined || (negated ? branch === false : branch === true)) return false;
 		if (
 			!isObject(branch) ||
 			Object.keys(branch).some(
@@ -211,9 +212,16 @@ function objectFields(schema: unknown, root: Schema) {
 			)
 		) {
 			incomplete = true;
-			return;
+			return true;
 		}
-		const names = isObject(branch.properties) ? Object.keys(branch.properties) : [];
+		const properties = isObject(branch.properties) ? branch.properties : {};
+		const names = Object.keys(properties).filter((name) => {
+			const field = properties[name];
+			return (
+				field !== true &&
+				!(isObject(field) && Object.keys(field).every((key) => annotations.includes(key)))
+			);
+		});
 		const required = Array.isArray(branch.required) ? branch.required : [];
 		// Negating an unconditional object schema can exclude the entire object.
 		if (negated && !names.length && !required.length) incomplete = true;
@@ -227,6 +235,7 @@ function objectFields(schema: unknown, root: Schema) {
 			// Under "not", requiring a field can forbid supplying it with any value.
 			if (negated) detailsInDefinition.add(name);
 		}
+		return negated || names.length > 0 || required.length > 0;
 	}
 
 	function visit(node: unknown, path: Set<Schema>): ObjectConstraints {
@@ -321,8 +330,11 @@ function objectFields(schema: unknown, root: Schema) {
 			markConditionalFields(node.else);
 		}
 		if (isObject(node.dependentSchemas)) {
-			for (const branch of Object.values(node.dependentSchemas)) {
-				markConditionalFields(branch);
+			for (const [trigger, branch] of Object.entries(node.dependentSchemas)) {
+				if (branch === false || markConditionalFields(branch)) {
+					detailsInDefinition.add(trigger);
+					possiblyRequired.add(trigger);
+				}
 			}
 		}
 		markConditionalFields(node.not, true);
