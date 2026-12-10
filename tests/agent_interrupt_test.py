@@ -674,6 +674,124 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_worker_cancelled_before_toolkit_entry_not_replayed(
+        self,
+    ) -> None:
+        """A single worker cancelled by an external controller in on_acting
+        must be finalized as interrupted, not scheduled again."""
+        entered = asyncio.Event()
+        sibling_done = asyncio.Event()
+        worker_holder: list[asyncio.Task] = []
+        entries: list[str] = []
+        tool_calls: list[str] = []
+
+        class GateMiddleware(MiddlewareBase):
+            """Block the target worker before it reaches the toolkit."""
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Capture the worker task on first entry only."""
+                del agent
+                call = input_kwargs["tool_call"]
+                if call.name == "target":
+                    entries.append(call.id or "target")
+                    if len(entries) == 1:
+                        worker_holder.append(
+                            asyncio.current_task(),  # type: ignore[arg-type]
+                        )
+                        entered.set()
+                        await asyncio.Event().wait()
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+
+        async def target() -> ToolChunk:
+            """Record a re-execution of the cancelled call."""
+            tool_calls.append("target")
+            return ToolChunk(content=[TextBlock(text="target")])
+
+        async def sibling() -> ToolChunk:
+            """Record normal completion of the sibling call."""
+            tool_calls.append("sibling")
+            sibling_done.set()
+            return ToolChunk(content=[TextBlock(text="sibling")])
+
+        tools = [
+            FunctionTool(target, is_concurrency_safe=True, is_read_only=True),
+            FunctionTool(
+                sibling,
+                is_concurrency_safe=True,
+                is_read_only=True,
+            ),
+        ]
+        model = MockModel(model="mock-model", stream=True)
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="tc-target",
+                                name="target",
+                                input="{}",
+                            ),
+                            ToolCallBlock(
+                                id="tc-sibling",
+                                name="sibling",
+                                input="{}",
+                            ),
+                        ],
+                        is_last=True,
+                    ),
+                ],
+                [ChatResponse(content=[TextBlock(text="done")], is_last=True)],
+            ],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a test agent.",
+            model=model,
+            toolkit=Toolkit(tools=tools),
+            middlewares=[GateMiddleware()],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        events: list[Any] = []
+
+        async def drive() -> None:
+            """Collect the reply events."""
+            async for event in agent.reply_stream(
+                UserMsg(name="user", content="Hi"),
+            ):
+                events.append(event)
+
+        async def controller() -> None:
+            """Cancel the captured worker, never the parent reply task."""
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await asyncio.wait_for(sibling_done.wait(), timeout=5)
+            victim = worker_holder[0]
+            assert victim is not drive_task
+            victim.cancel("external worker cancel")
+            await asyncio.gather(victim, return_exceptions=True)
+
+        drive_task = asyncio.create_task(drive())
+        control_task = asyncio.create_task(controller())
+        await asyncio.wait_for(drive_task, timeout=5)
+        await asyncio.wait_for(control_task, timeout=5)
+
+        self.assertEqual(entries, ["tc-target"])
+        self.assertEqual(tool_calls, ["sibling"])
+        self.assertEqual(
+            [
+                event.finished_reason
+                for event in events
+                if isinstance(event, ReplyEndEvent)
+            ],
+            ["interrupted"],
+        )
+
     async def test_cancelled_error_propagates_after_tool_cleanup(self) -> None:
         """With ``interruption_raise_cancelled_error`` the cancellation
         reaches the caller once the interrupted tool call is closed."""
