@@ -818,6 +818,34 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 [("cp", "team archive"), ("cp", "-tally")],
             ),
             (
+                'cp -dHt"team archive" "draft one"',
+                [("cp", "team archive"), ("cp", "draft one")],
+            ),
+            (
+                "mv -vft -reports 'draft one'",
+                [("mv", "-reports"), ("mv", "draft one")],
+            ),
+            (
+                "ln -Fst'link dir' 'source file'",
+                [("ln", "link dir"), ("ln", "source file")],
+            ),
+            (
+                "cp -- note -tally --target-directory=literal",
+                [
+                    ("cp", "note"),
+                    ("cp", "-tally"),
+                    ("cp", "--target-directory=literal"),
+                ],
+            ),
+            (
+                "cp -Stmp -t -tally 'draft one'",
+                [("cp", "-tally"), ("cp", "draft one")],
+            ),
+            (
+                "cp --suffix -- -tarchive note",
+                [("cp", "archive"), ("cp", "note")],
+            ),
+            (
                 "cp --target-directory=../outside ./note.txt",
                 [("cp", "../outside"), ("cp", "./note.txt")],
             ),
@@ -860,17 +888,21 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
-                result = self.parser.extract_file_paths(cmd)
-                self.assertEqual(result, expected)
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        expected,
+                    )
 
-    async def test_attached_target_directory_option_fallback(self) -> None:
-        """Test that the token-based fallback keeps the attached target
-        directory visible as well."""
-        with mock.patch.object(self.parser, "parser", None):
-            result = self.parser.extract_file_paths(
-                "cp -t../outside ./note.txt",
-            )
-        self.assertEqual(result, [("cp", "../outside"), ("cp", "./note.txt")])
+    def test_windows_target_directory_quoting(self) -> None:
+        """Keep Windows separators and literal apostrophes in both paths."""
+        parser = BashCommandParser(os_name="nt")
+        command = r'''ln -st"C:\work files" "team's draft"'''
+        expected = [("ln", r"C:\work files"), ("ln", "team's draft")]
+        self.assertEqual(parser.extract_file_paths(command), expected)
+        with mock.patch.object(parser, "parser", None):
+            self.assertEqual(parser.extract_file_paths(command), expected)
 
     async def test_sed_command(self) -> None:
         """Test file path extraction from sed commands."""
@@ -989,7 +1021,6 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 [
                     ("cp", "notes.txt"),
                     ("redirect", "log"),
-                    ("cp", "-t"),
                     ("cp", "-reports"),
                 ],
             ),

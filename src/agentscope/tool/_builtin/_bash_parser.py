@@ -77,106 +77,68 @@ SAFE_ENV_VARS = {
     "CLICOLOR_FORCE",
 }
 
-# Commands whose "-t" / "--target-directory" option names the directory
-# that receives the copied or moved files.
-_TARGET_DIRECTORY_COMMANDS = ("cp", "mv", "ln")
-
-# The long spelling of the target-directory option.
-_TARGET_DIRECTORY_LONG_OPTION = "target-directory"
-
-# Short options that never carry a value, so they may appear in front of
-# the value-taking "-t" inside a combined short option cluster.
-_NON_VALUE_SHORT_OPTIONS = frozenset("abBfinprRsuvxLP")
+# GNU short options that can precede -t or -S without taking a value.
+_TRANSFER_FLAGS = {
+    "cp": "abdfHilLnPprRsTuvxZ",
+    "mv": "bfinTuvZ",
+    "ln": "bdFfiLnPrsTv",
+}
 
 
-def _is_target_directory_flag(cmd_name: str, arg: str) -> bool:
-    """Return whether the token is the bare target-directory option.
+def _transfer_operands(
+    command: str,
+    args: list[str],
+) -> tuple[dict[int, str], bool]:
+    """Collect transfer paths and report whether all options are understood."""
+    paths = {}
+    understood = True
+    options = True
+    pending = None
+    value_options = ("--suffix",)
+    if command == "cp":
+        value_options += ("--sparse", "--no-preserve")
 
-    ``-t`` and ``--target-directory`` take their value from the next
-    argument. GNU long options may be abbreviated as long as the
-    abbreviation stays unambiguous, so ``--target-d`` names the same
-    option.
+    for index, arg in enumerate(args):
+        if pending is not None:
+            if pending == "t":
+                paths[index] = arg
+            pending = None
+            continue
+        if options and arg == "--":
+            options = False
+            continue
+        if not options or arg == "-" or not arg.startswith("-"):
+            paths[index] = arg
+            continue
 
-    Args:
-        cmd_name (`str`):
-            The command the argument belongs to.
-        arg (`str`):
-            The argument token.
+        if arg.startswith("--"):
+            name, equals, value = arg.partition("=")
+            if len(name) > 2 and "--target-directory".startswith(name):
+                flag = "t"
+            elif any(option.startswith(name) for option in value_options):
+                # Like -S, these options consume a value other than a path.
+                flag = "S"
+            else:
+                continue
+            inline = value if equals else None
+        else:
+            # The first value-taking flag owns the remainder of the token.
+            tail = arg[1:].lstrip(_TRANSFER_FLAGS[command])
+            if not tail:
+                continue
+            flag = tail[0]
+            if flag not in ("t", "S"):
+                understood = False
+                continue
+            inline = tail[1:] or None
 
-    Returns:
-        `bool`:
-            Whether the token is the target-directory option.
-    """
-    if cmd_name not in _TARGET_DIRECTORY_COMMANDS:
-        return False
-    if arg == "-t":
-        return True
-    if arg.startswith("--"):
-        option = arg[2:]
-        return bool(option) and _TARGET_DIRECTORY_LONG_OPTION.startswith(
-            option,
-        )
-    return False
+        if inline is None:
+            pending = flag
+        elif flag == "t":
+            # A tilde inside an option token is literal.
+            paths[index] = "./" + inline if inline.startswith("~") else inline
 
-
-def _extract_attached_target_directory(
-    cmd_name: str,
-    arg: str,
-) -> Optional[str]:
-    """Return the target directory carried by an attached option value.
-
-    The target directory of ``cp``/``mv``/``ln`` may be written in attached
-    form (``cp -tDIR``, ``cp --target-directory=DIR``). Such a token starts
-    with a dash, so the generic "skip every argument that starts with a
-    dash" rule drops it together with the directory it names, and that
-    directory never reaches the dangerous-path and working-directory
-    checks.
-
-    The separated spelling (``cp -t DIR``) needs no special handling here:
-    there the value is the next argument.
-
-    Args:
-        cmd_name (`str`):
-            The command the argument belongs to.
-        arg (`str`):
-            The argument token.
-
-    Returns:
-        `Optional[str]`:
-            The target directory, or ``None`` when the token does not carry
-            one.
-    """
-    if cmd_name not in _TARGET_DIRECTORY_COMMANDS:
-        return None
-
-    if arg.startswith("--"):
-        # A long option may carry its value after "=", e.g.
-        # "--target-directory=DIR". GNU long options may be abbreviated,
-        # so "--target-d=DIR" names the same option.
-        name, separator, value = arg.partition("=")
-        if not separator:
-            return None
-        option = name[2:]
-        if not option or not _TARGET_DIRECTORY_LONG_OPTION.startswith(option):
-            return None
-    elif arg.startswith("-") and len(arg) > 2:
-        # A short option cluster whose value-taking member is "-t", e.g.
-        # "-tDIR" or "-rtDIR". An uppercase "T" is a different flag
-        # ("ln -T" means --no-target-directory) and never carries a value.
-        index = arg.find("t", 1)
-        if index == -1:
-            return None
-        prefix = arg[1:index]
-        if any(letter not in _NON_VALUE_SHORT_OPTIONS for letter in prefix):
-            return None
-        value = arg[index + 1 :]
-    else:
-        return None
-
-    # A tilde inside an option token is literal, even on POSIX.
-    if value.startswith("~"):
-        return "./" + value
-    return value or None
+    return paths, understood and pending is None
 
 
 # Read-only git commands
@@ -535,8 +497,9 @@ class BashCommandParser:
             root = self.parser.parse(command.encode("utf8")).root_node
             if root.has_error:
                 return True
-            if self._os_name == "nt":
-                return self.check_path_expansion_risk(command) is not None
+            windows = self._os_name == "nt"
+            if windows and self.check_path_expansion_risk(command) is not None:
+                return True
             pending = [root]
             while pending:
                 node = pending.pop()
@@ -544,16 +507,24 @@ class BashCommandParser:
                     name = node.child_by_field_name("name")
                     executable = self._unquote_argument(name) if name else ""
                     if executable in _FILE_COMMANDS:
-                        words, args = self._sed_argv(node)
-                        if any(
+                        words = self._command_arg_words(node)
+                        if not windows and any(
                             self._literal_sed_arg(w) is None for w in words
                         ):
                             return True
-                        if executable == "sed":
+                        if executable in _TRANSFER_FLAGS:
+                            _, understood = _transfer_operands(
+                                executable,
+                                [self._path_argument(w) for w in words],
+                            )
+                            if not understood:
+                                return True
+                        elif not windows and executable == "sed":
+                            _, args = self._sed_argv(node)
                             flags, _, _, _ = self._parse_sed_args(args)
                             if any(flag.startswith("--") for flag in flags):
                                 return True
-                elif node.type == "file_redirect":
+                elif not windows and node.type == "file_redirect":
                     target, _ = self._redirect_words(node)
                     if target and self._literal_sed_arg(target) is None:
                         return True
@@ -569,8 +540,10 @@ class BashCommandParser:
     ) -> None:
         """Collect file operands without losing their shell quoting."""
         commands_after_double_dash = set()
-        expecting_target = set()
         for owner, word, redirected, override in self._path_words(root):
+            if owner in _TRANSFER_FLAGS and override is not None:
+                paths.append((owner, word, override))
+                continue
             path = (
                 self._path_text(word)
                 if redirected
@@ -578,24 +551,6 @@ class BashCommandParser:
             )
             if path is None:
                 continue
-            if owner in _TARGET_DIRECTORY_COMMANDS:
-                parent = word.parent
-                if parent.type != "command":
-                    parent = self._redirect_owner(parent.parent)
-                if parent in expecting_target:
-                    expecting_target.remove(parent)
-                    paths.append((owner, word, self._path_argument(word)))
-                    continue
-                if parent not in commands_after_double_dash:
-                    if path == "--":
-                        commands_after_double_dash.add(parent)
-                        continue
-                    if _is_target_directory_flag(owner, path):
-                        expecting_target.add(parent)
-                    target = _extract_attached_target_directory(owner, path)
-                    if target is not None:
-                        paths.append((owner, word, target))
-                        continue
             if owner == "redirect":
                 if self._is_fd_redirect(word, path):
                     continue
@@ -675,7 +630,15 @@ class BashCommandParser:
             command = self._unquote_argument(name) if name is not None else ""
             if command in _FILE_COMMANDS:
                 file_words = {}
-                if command == "sed":
+                if command in _TRANSFER_FLAGS:
+                    words = self._command_arg_words(owner)
+                    files, _ = _transfer_operands(
+                        command,
+                        [self._path_argument(w) for w in words],
+                    )
+                    file_words = {words[i]: path for i, path in files.items()}
+                    arguments = [w for w in arguments if w in file_words]
+                elif command == "sed":
                     words, args = self._sed_argv(owner)
                     _, _, files, _ = self._parse_sed_args(args)
                     file_words = {
@@ -838,8 +801,16 @@ class BashCommandParser:
                 List of tuples (command_name, file_path)
         """
         paths = []
-        tokens = command.split()
-        quotes = '"' if self._os_name == "nt" else "'\""
+        lexer = shlex.shlex(command, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        if self._os_name == "nt":
+            lexer.quotes = '"'
+            lexer.escape = ""
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            return []
         i = 0
 
         while i < len(tokens):
@@ -848,7 +819,7 @@ class BashCommandParser:
             # Check for output redirections
             if token in [">", ">>", "2>", "&>"]:
                 if i + 1 < len(tokens):
-                    path = tokens[i + 1].strip(quotes)
+                    path = tokens[i + 1]
                     paths.append(("redirect", path))
                 i += 2
                 continue
@@ -867,40 +838,16 @@ class BashCommandParser:
                 "rmdir",
             ]:
                 cmd_name = token
-                # Look for file arguments after this command
-                j = i + 1
-                expects_target_directory = False
-                while j < len(tokens):
-                    arg = tokens[j].strip(quotes)
-                    # An option may carry its value in attached form, e.g.
-                    # "cp -tDIR" or "cp --target-directory=DIR". The value is
-                    # a path and must stay visible to the path checks.
-                    target_directory = _extract_attached_target_directory(
-                        cmd_name,
-                        arg,
+                args = tokens[i + 1 :]
+                if cmd_name in _TRANSFER_FLAGS:
+                    operands, _ = _transfer_operands(cmd_name, args)
+                    paths.extend((cmd_name, arg) for arg in operands.values())
+                else:
+                    paths.extend(
+                        (cmd_name, arg)
+                        for arg in args
+                        if not arg.startswith("-")
                     )
-                    if target_directory:
-                        target_directory = target_directory.strip(quotes)
-                        paths.append((cmd_name, target_directory))
-                        j += 1
-                        continue
-                    if _is_target_directory_flag(cmd_name, arg):
-                        expects_target_directory = True
-                        j += 1
-                        continue
-                    if expects_target_directory:
-                        # The value of the target-directory option.
-                        paths.append((cmd_name, arg))
-                        expects_target_directory = False
-                        j += 1
-                        continue
-                    # Skip flags
-                    if arg.startswith("-"):
-                        j += 1
-                        continue
-                    # This is a file argument
-                    paths.append((cmd_name, arg))
-                    j += 1
                 break
 
             i += 1
@@ -1341,8 +1288,8 @@ class BashCommandParser:
             return None
         return re.sub(escape, lambda m: m[1].strip("\n"), text, flags=re.S)
 
-    def _sed_argv(self, owner: Node) -> tuple[list[Node], list[str]]:
-        """Collect sed arguments, including those following redirections."""
+    def _command_arg_words(self, owner: Node) -> list[Node]:
+        """Collect command arguments, including those following redirects."""
         words = list(owner.children_by_field_name("argument"))
         parent = owner.parent
         while parent is not None and parent.type in (
@@ -1361,6 +1308,11 @@ class BashCommandParser:
                             _, trailing = self._redirect_words(nested)
                             words.extend(trailing)
             parent = parent.parent
+        return words
+
+    def _sed_argv(self, owner: Node) -> tuple[list[Node], list[str]]:
+        """Decode literal sed arguments and retain dynamic spellings."""
+        words = self._command_arg_words(owner)
         args = []
         for word in words:
             value = self._literal_sed_arg(word)

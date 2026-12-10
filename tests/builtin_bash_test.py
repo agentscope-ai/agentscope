@@ -626,6 +626,7 @@ class BashToolTest(IsolatedAsyncioTestCase):
             "cp --target-directory='../outside' ./note.txt",
             "cp -t '../outside' ./note.txt",
             "cp --target-d=../outside ./note.txt",
+            'mv -t./archive "../previous drafts/note"',
         ]
         for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
             context = PermissionContext(mode=mode)
@@ -650,6 +651,22 @@ class BashToolTest(IsolatedAsyncioTestCase):
             context,
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_unknown_copy_flag_requires_rule_evaluation(self) -> None:
+        """Only understood short-option clusters qualify for auto-allow."""
+        context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+        for command, expected in (
+            ("cp -Qvtarchive note", PermissionBehavior.PASSTHROUGH),
+            ("mv -Htarchive note", PermissionBehavior.PASSTHROUGH),
+            ("cp -Hvdtarchive note", PermissionBehavior.ALLOW),
+            ("cp -- -Qvtarchive note", PermissionBehavior.ALLOW),
+        ):
+            with self.subTest(command=command):
+                decision = await self.bash_tool.check_permissions(
+                    {"command": command},
+                    context,
+                )
+                self.assertEqual(decision.behavior, expected)
 
     async def test_attached_target_directory_dangerous_path_asks(self) -> None:
         """``cp -t<home>/.ssh`` must trigger the bypass-immune dangerous-path
