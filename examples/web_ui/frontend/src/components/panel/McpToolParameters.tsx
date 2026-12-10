@@ -136,6 +136,16 @@ function readSchema(value: unknown, root: Schema, seen = new Set<unknown>()): Sc
 
 type ObjectConstraints = { properties: Map<string, unknown>; required: Set<string> };
 
+const directBranchKeywords = new Set([
+	'properties',
+	'required',
+	'title',
+	'description',
+	'default',
+	'examples',
+	'$comment',
+]);
+
 function sameDefinition(left: unknown, right: unknown) {
 	return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
@@ -146,6 +156,7 @@ function objectFields(schema: unknown, root: Schema) {
 	const sources = new Set<Schema>();
 	const visited = new Map<Schema, ObjectConstraints>();
 	let incomplete = false;
+	let conditionalScopeUnknown = false;
 
 	function visit(node: unknown, path: Set<Schema>): ObjectConstraints {
 		const properties = new Map<string, unknown>();
@@ -208,8 +219,32 @@ function objectFields(schema: unknown, root: Schema) {
 				if (!properties.has(name)) properties.set(name, shared ? first : undefined);
 			}
 		}
+		if ('if' in node) {
+			for (const branch of [node.then, node.else]) {
+				if (branch === undefined || branch === true) continue;
+				// Only direct property and presence constraints have a known field scope.
+				if (
+					!isObject(branch) ||
+					Object.keys(branch).some(
+						(key) =>
+							!directBranchKeywords.has(key) &&
+							!(key === 'type' && branch.type === 'object'),
+					)
+				) {
+					conditionalScopeUnknown = true;
+					continue;
+				}
+				if (isObject(branch.properties)) {
+					for (const name of Object.keys(branch.properties)) {
+						detailsInDefinition.add(name);
+					}
+				}
+				for (const name of Array.isArray(branch.required) ? branch.required : []) {
+					if (typeof name === 'string') possiblyRequired.add(name);
+				}
+			}
+		}
 		const conditionalKeywords = [
-			'if',
 			'not',
 			'dependencies',
 			'dependentRequired',
@@ -227,13 +262,16 @@ function objectFields(schema: unknown, root: Schema) {
 
 	const { properties, required } = visit(schema, new Set());
 	const names = new Set([...properties.keys(), ...possiblyRequired]);
+	if (conditionalScopeUnknown) {
+		for (const name of names) detailsInDefinition.add(name);
+	}
 	return {
 		properties,
 		names,
 		required,
 		possiblyRequired,
 		detailsInDefinition,
-		incomplete,
+		incomplete: incomplete || conditionalScopeUnknown,
 		sources,
 	};
 }
@@ -261,10 +299,12 @@ function ParameterFields({
 	fields,
 	root,
 	ancestors,
+	parentNeedsDefinition = false,
 }: {
 	fields: ReturnType<typeof objectFields>;
 	root: Schema;
 	ancestors: Schema[];
+	parentNeedsDefinition?: boolean;
 }) {
 	const { t } = useTranslation();
 	const { properties, names, required, possiblyRequired, incomplete, sources } = fields;
@@ -285,10 +325,11 @@ function ParameterFields({
 					.join(' / ');
 				const description =
 					typeof field.description === 'string' && field.description.trim();
-				const needsDefinition = fields.detailsInDefinition.has(name);
+				const needsDefinition =
+					parentNeedsDefinition || fields.detailsInDefinition.has(name);
 				const options = needsDefinition ? undefined : fieldChoices(raw, root);
 				const nested = objectFields(field.items ?? raw, root);
-				const uncertain = incomplete || possiblyRequired.has(name);
+				const uncertain = parentNeedsDefinition || incomplete || possiblyRequired.has(name);
 				return (
 					<div key={name}>
 						<dt className="flex flex-wrap items-baseline gap-x-2">
@@ -337,6 +378,7 @@ function ParameterFields({
 										fields={nested}
 										root={root}
 										ancestors={[...ancestors, ...sources]}
+										parentNeedsDefinition={needsDefinition}
 									/>
 								</div>
 							)}
