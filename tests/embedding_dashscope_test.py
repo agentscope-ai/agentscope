@@ -169,8 +169,78 @@ class DashScopeListModelsTest(IsolatedAsyncioTestCase):
         )
 
 
+class DashScopeEndpointTest(IsolatedAsyncioTestCase):
+    """Check the HTTP destinations built by the DashScope SDK."""
+
+    async def test_embedding_request_endpoints(self) -> None:
+        """The call override, credential and SDK default apply in order."""
+        regional = "https://workspace.ap-southeast-1.maas.aliyuncs.com"
+        sdk_root = "https://sdk.example/api/v1"
+        override = "https://gateway.example/embedding/api/v1"
+        configured = DashScopeCredential(
+            api_key="k",
+            base_url=regional + "/compatible-mode/v1",
+        )
+        with (
+            patch("dashscope.base_http_api_url", sdk_root),
+            patch(
+                "requests.Session.send",
+                side_effect=OSError("offline"),
+            ) as send,
+        ):
+            for credential, options, root in (
+                (configured, {}, regional + "/api/v1"),
+                (configured, {"base_address": override}, override),
+                (_cred(), {}, sdk_root),
+            ):
+                for model, route in (
+                    ("text-embedding-v4", "text-embedding/text-embedding"),
+                    (
+                        "qwen3-vl-embedding",
+                        "multimodal-embedding/multimodal-embedding",
+                    ),
+                ):
+                    with self.subTest(model=model, root=root):
+                        embed = DashScopeEmbeddingModel(
+                            credential,
+                            model,
+                            dimensions=1024,
+                            max_retries=0,
+                        )
+                        with self.assertRaisesRegex(OSError, "offline"):
+                            await embed(["document"], **options)
+                        self.assertEqual(
+                            send.call_args.args[0].url,
+                            f"{root}/services/embeddings/{route}",
+                        )
+
+
 class DashScopeTextCallTest(IsolatedAsyncioTestCase):
     """Test DashScope text embedding API calls."""
+
+    @patch("dashscope.embeddings.TextEmbedding.call")
+    async def test_text_endpoint_overrides(self, sdk: Any) -> None:
+        """A model-specific route can override the shared credential."""
+        model_url = "https://embedding.example/api/v1"
+        call_url = "https://override.example/api/v1"
+        model = DashScopeEmbeddingModel(
+            credential=DashScopeCredential(
+                api_key="k",
+                base_url="https://shared.example/compatible-mode/v1",
+            ),
+            model="text-embedding-v4",
+            dimensions=1,
+            parameters=DashScopeEmbeddingModel.Parameters(
+                base_address=model_url,
+            ),
+        )
+        sdk.return_value = _text_resp([[1.0]])
+        await model(["document"])
+        await model(["document"], base_address=call_url)
+        self.assertEqual(
+            [request.kwargs["base_address"] for request in sdk.call_args_list],
+            [model_url, call_url],
+        )
 
     @patch("dashscope.embeddings.TextEmbedding.call")
     async def test_configured_text_parameters(self, mock_api: Any) -> None:

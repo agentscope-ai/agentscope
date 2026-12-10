@@ -26,7 +26,8 @@ from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._embedding_base import EmbeddingModelBase
 from ..._logging import logger
-from ...credential import CredentialBase
+from ...credential import CredentialBase, DashScopeCredential
+from ...credential._dashscope_endpoints import _dashscope_url
 from ...message import DataBlock, Base64Source, TextBlock, URLSource
 
 #: Model name prefixes that route to the multimodal API.
@@ -126,7 +127,9 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         Args:
             credential (`CredentialBase`):
                 A :class:`~agentscope.credential.DashScopeCredential`
-                instance providing the API key.
+                instance providing the API key. An explicit ``base_url``
+                selects the native endpoint for both embedding APIs.
+                An explicit SDK ``base_address`` takes precedence.
             model (`str`):
                 The embedding model name (e.g.
                 ``"text-embedding-v4"`` or
@@ -314,6 +317,17 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         Returns:
             `EmbeddingResponse`: Embedding vectors and usage info.
         """
+        if not self.supports_multimodal:
+            kwargs = self.parameters.model_dump(exclude_none=True) | kwargs
+        if (
+            "base_address" not in kwargs
+            and isinstance(self.credential, DashScopeCredential)
+            and "base_url" in self.credential.model_fields_set
+        ):
+            kwargs["base_address"] = _dashscope_url(
+                self.credential.base_url,
+                "/api/v1",
+            )
         if self.supports_multimodal:
             return await self._call_multimodal(inputs, **kwargs)
         return await self._call_text(inputs, **kwargs)
@@ -352,7 +366,6 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             "model": self.model,
             "api_key": self.api_key,
             "dimension": self.dimensions,
-            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
 
