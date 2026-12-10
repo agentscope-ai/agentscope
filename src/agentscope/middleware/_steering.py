@@ -4,8 +4,15 @@ import asyncio
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
+import anyio
+from anyio.lowlevel import checkpoint_if_cancelled
+
 from ._base import MiddlewareBase
-from ._steering_queue import SteeringInput, SteeringSource
+from ._steering_queue import (
+    SteeringAcknowledgementUncertainError,
+    SteeringInput,
+    SteeringSource,
+)
 from ..event import (
     ExternalExecutionResultEvent,
     HintBlockEvent,
@@ -153,23 +160,34 @@ class SteeringMiddleware(MiddlewareBase):
         # Cancellation is not evidence that acknowledgement failed: the
         # source may already have removed the inputs. Resolve its outcome
         # before either rolling back or allowing reply persistence to run.
-        while not acknowledgement.done():
-            try:
-                await asyncio.shield(acknowledgement)
-            except asyncio.CancelledError as exc:
-                if cancellation is None:
-                    cancellation = exc
-            except Exception:
-                break
+        with anyio.CancelScope() as scope:
+            while not acknowledgement.done():
+                try:
+                    # wait() isolates caller cancellation from the task's
+                    # own cancellation, which result() reports below.
+                    await asyncio.wait({acknowledgement})
+                except asyncio.CancelledError as exc:
+                    if cancellation is None:
+                        cancellation = exc
+                    # An outer cancel scope would cancel every later await.
+                    scope.shield = True
+        uncertainty: SteeringAcknowledgementUncertainError | None = None
         try:
             acknowledgement.result()
+        except SteeringAcknowledgementUncertainError as exc:
+            uncertainty = exc
         except BaseException as exc:
             rollback()
             if cancellation is not None:
                 raise cancellation from exc
+            # AnyIO may defer cancellation when wait() is already ready.
+            try:
+                await checkpoint_if_cancelled()
+            except asyncio.CancelledError as caller_cancelled:
+                raise caller_cancelled from exc
             raise
-        # Project every committed hint before propagating cancellation. The
-        # service persists replies built from events, not the agent context.
+        # Project committed or uncertain hints before propagating errors.
+        # The service persists replies from events, not the agent context.
         for hint in hints:
             yield HintBlockEvent(
                 reply_id=reply_id,
@@ -185,7 +203,9 @@ class SteeringMiddleware(MiddlewareBase):
             if cancellation is None:
                 cancellation = exc
         if cancellation is not None:
-            raise cancellation
+            raise cancellation from uncertainty
+        if uncertainty is not None:
+            raise uncertainty
 
     def _to_hints(self, item_id: str, messages: list[Msg]) -> list[HintBlock]:
         """Convert one steering input into correlated multimodal hints.
