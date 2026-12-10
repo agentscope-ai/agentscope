@@ -15,6 +15,7 @@ from ._service._session import SessionBusyError
 from .rag.blob_store import BlobStoreBase, LocalBlobStore
 from .rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from .workspace_manager import WorkspaceManagerBase
+from ..workspace import AgentPurgedError
 from ._router import (
     asr_router,
     agent_router,
@@ -488,6 +489,17 @@ def create_app(
         """Allow callers to retry deletion after lock contention."""
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(AgentPurgedError)
+    async def _on_agent_purged(
+        _: Request,
+        exc: AgentPurgedError,
+    ) -> JSONResponse:
+        """A skill write that lost the race with agent deletion."""
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
             content={"detail": str(exc)},
         )
 

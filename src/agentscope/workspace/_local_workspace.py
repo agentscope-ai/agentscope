@@ -12,6 +12,7 @@ from typing import AsyncIterator, Literal, TypedDict
 
 import frontmatter
 
+from ._purge import AgentPurgedError
 from ._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from .._logging import logger
 from .._utils._common import _generate_id, _normalize_local_path
@@ -472,7 +473,10 @@ class LocalWorkspace(WorkspaceBase):
             `list[Skill]`:
                 A list of Skill objects found in the workspace.
         """
-        partition = await self._equip_partition(agent_id)
+        try:
+            partition = await self._equip_partition(agent_id)
+        except AgentPurgedError:
+            return []
         async with self._skill_lock:
             return await self._list_partition_skills(partition)
 
@@ -797,10 +801,13 @@ class LocalWorkspace(WorkspaceBase):
         Raises:
             ValueError: If the skill at ``skill_path`` is invalid (missing or
                 malformed ``SKILL.md``).
+            AgentPurgedError: If the agent has been purged, including
+                while this install was under way.
         """
         skill_path = _normalize_local_path(skill_path)
         skills_dir = await self._equip_partition(agent_id)
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             os.makedirs(skills_dir, exist_ok=True)
 
             result = await self._validate_and_hash_skill(skill_path)
@@ -992,6 +999,7 @@ class LocalWorkspace(WorkspaceBase):
         """
         skills_dir = await self._equip_partition(agent_id)
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             skills_file = await self._load_skills_file(skills_dir)
             existing: dict[str, _SkillEntry] = skills_file["skills"]
 
