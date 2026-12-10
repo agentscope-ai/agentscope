@@ -18,8 +18,9 @@ from .._content_block import (
     _normalize_openai_compatible_content_error,
     _openai_compatible_response_block_error,
 )
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _chat_finish_reason, _iter_chat_choices
 from ...credential import OpenAICredential
 from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, OpenAIChatFormatter
@@ -136,6 +137,8 @@ class OpenAIChatModel(ChatModelBase):
         extra_body: dict[str, Any] | None = None,
         raise_on_refusal: bool = False,
         raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the OpenAI chat model.
 
@@ -148,6 +151,8 @@ class OpenAIChatModel(ChatModelBase):
             `None`):
                 The OpenAI Chat API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -180,6 +185,7 @@ class OpenAIChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             raise_on_content_filter=raise_on_content_filter,
@@ -377,7 +383,7 @@ class OpenAIChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -405,13 +411,13 @@ class OpenAIChatModel(ChatModelBase):
                         else 0,
                     )
 
-                if not chunk.choices:
-                    if delta_res.content or usage:
+                if choice is None:
+                    if usage:
                         delta_res.usage = usage
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                delta_res.finished_reason = _chat_finish_reason([choice])
                 blocked_error = _openai_compatible_response_block_error(
                     choice,
                     include_content_filter=self.raise_on_content_filter,
@@ -506,7 +512,11 @@ class OpenAIChatModel(ChatModelBase):
                         input=delta_args or "",
                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
                     delta_res.usage = usage
                     has_output = has_output or bool(delta_res.content)
                     yield delta_res
@@ -627,6 +637,7 @@ class OpenAIChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "finished_reason": _chat_finish_reason(response.choices),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

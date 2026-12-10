@@ -291,9 +291,7 @@ class ResourceAccessService:
         ]
         seen = {(record.user_id, record.id) for record in own}
 
-        for ref in self._strongest_refs(
-            await self._list_refs(viewer_id, resource_kind),
-        ).values():
+        for ref in await self._list_refs(viewer_id, resource_kind):
             key = (ref.owner_id, ref.resource_id)
             if key in seen:
                 continue
@@ -386,11 +384,11 @@ class ResourceAccessService:
             # "team"`` agents, and we want a single call site.
             return self._build_view(own, viewer_id, True)
 
-        for ref in self._strongest_refs(
-            await self._list_refs(viewer_id, resource_kind),
-        ).values():
-            if ref.resource_id != resource_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            resource_kind,
+            resource_id,
+        ):
             record = await self._get_owned(
                 resource_kind,
                 ref.owner_id,
@@ -427,9 +425,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.CREDENTIAL):
-            if ref.resource_id != credential_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.CREDENTIAL,
+            credential_id,
+        ):
             record = await self._storage.get_credential(
                 ref.owner_id,
                 ref.resource_id,
@@ -470,9 +470,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.AGENT):
-            if ref.resource_id != agent_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.AGENT,
+            agent_id,
+        ):
             record = await self._storage.get_agent(
                 ref.owner_id,
                 ref.resource_id,
@@ -496,12 +498,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(
+        for ref in await self._resolve_refs(
             viewer_id,
             ResourceKind.KNOWLEDGE_BASE,
+            knowledge_base_id,
         ):
-            if ref.resource_id != knowledge_base_id:
-                continue
             record = await self._storage.get_knowledge_base(
                 ref.owner_id,
                 ref.resource_id,
@@ -543,12 +544,7 @@ class ResourceAccessService:
         if own is not None:
             return viewer_id, own
 
-        visible = False
-        for ref in self._strongest_refs(
-            await self._list_refs(viewer_id, kind),
-        ).values():
-            if ref.resource_id != resource_id:
-                continue
+        for ref in await self._resolve_refs(viewer_id, kind, resource_id):
             record = await self._get_owned(
                 kind,
                 ref.owner_id,
@@ -558,17 +554,15 @@ class ResourceAccessService:
                 continue
             if isinstance(record, AgentRecord) and record.source == "team":
                 continue
-            if ref.permission == ResourcePermission.EDIT:
-                return ref.owner_id, record
-            visible = True
-        if visible:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    f"{kind.value.replace('_', ' ').title()} "
-                    f"'{resource_id}' is read-only for this viewer."
-                ),
-            )
+            if ref.permission != ResourcePermission.EDIT:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"{kind.value.replace('_', ' ').title()} "
+                        f"'{resource_id}' is read-only for this viewer."
+                    ),
+                )
+            return ref.owner_id, record
         raise self._not_found(kind, resource_id)
 
     # ------------------------------------------------------------------
@@ -618,6 +612,33 @@ class ResourceAccessService:
             {**record.model_dump(), "editable": editable},
         )
 
+    async def _resolve_refs(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        resource_id: str,
+    ) -> list[ResourceRef]:
+        """Use list priority when a direct lookup has multiple matches."""
+        resolver = getattr(self._policy, "resolve_accessible", None)
+        if resolver is not None:
+            refs = await resolver(viewer_id, kind, resource_id, self._storage)
+            matches = [
+                ref
+                for ref in refs
+                if ref.kind == kind and ref.resource_id == resource_id
+            ]
+            # The inherited resolver already enumerated in list order.
+            if len(matches) <= 1 or (
+                getattr(resolver, "__func__", None)
+                is ResourceAccessPolicyBase.resolve_accessible
+            ):
+                return list(self._strongest_refs(matches).values())
+
+        # Legacy policies and ambiguous index results use the same ordered
+        # grants as the list endpoint, including each grant's permission.
+        refs = await self._list_refs(viewer_id, kind)
+        return [ref for ref in refs if ref.resource_id == resource_id]
+
     async def _list_refs(
         self,
         viewer_id: str,
@@ -629,7 +650,11 @@ class ResourceAccessService:
             kind,
             self._storage,
         )
-        return [ref for ref in refs if ref.kind == kind]
+        return list(
+            self._strongest_refs(
+                [ref for ref in refs if ref.kind == kind],
+            ).values(),
+        )
 
     @staticmethod
     def _strongest_refs(

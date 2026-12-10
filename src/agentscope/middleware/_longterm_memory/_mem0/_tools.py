@@ -24,6 +24,7 @@ from typing import Any, TYPE_CHECKING
 from ....message import TextBlock, ToolResultState
 from ....permission import PermissionBehavior, PermissionDecision
 from ....tool import ToolBase, ToolChunk
+from ._utils import _is_pending_add
 
 if TYPE_CHECKING:
     from ._middleware import Mem0Middleware
@@ -253,6 +254,8 @@ class _AddMemoryTool(_Mem0MemoryToolBase):
             return _error_chunk(f"Error recording memory: {e}")
 
         rationale = f" (rationale: {thinking})" if thinking else ""
+        if _is_pending_add(result):
+            return _text_chunk(f"Memory write queued{rationale} → {result}")
         return _text_chunk(
             f"Successfully recorded to memory{rationale} → {result}",
         )

@@ -3,7 +3,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 
 from aiortc import RTCPeerConnection
 
@@ -49,6 +49,7 @@ class WebRTCSession:
         agent_id: str,
         session_id: str,
         on_closed: Callable[["WebRTCSession"], None],
+        workspace_lease: AsyncExitStack | None = None,
     ) -> None:
         """Initialize one negotiated browser voice-session owner.
 
@@ -76,9 +77,12 @@ class WebRTCSession:
             on_closed (`Callable[[WebRTCSession], None]`):
                 Callback that removes this runner from the connection
                 registry after all resources close.
+            workspace_lease (`AsyncExitStack | None`, optional):
+                Holds the workspace acquired by the factory for this run.
         """
         self.peer_connection = peer_connection
         self.transport = transport
+        self._workspace_lease = workspace_lease or AsyncExitStack()
         self._agent_factory = agent_factory
         self.agent: RealtimeAgent | None = None
         self.storage = storage
@@ -185,6 +189,11 @@ class WebRTCSession:
         return True
 
     async def _run(self) -> None:
+        """Release the lease after the agent and transport finish cleanup."""
+        async with self._workspace_lease:
+            await self._run_locked()
+
+    async def _run_locked(self) -> None:
         """Own the locked realtime runtime until its transport ends.
 
         After acquiring the distributed session lock, this task creates and

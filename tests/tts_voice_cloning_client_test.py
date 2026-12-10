@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Voice creation SDK tests, independent of App and FastAPI."""
 import inspect
+import os
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -25,7 +26,13 @@ class TestVoiceCloningClients(IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         """Isolate network and environment settings for every test."""
-        environment = patch.dict("os.environ", {}, clear=True)
+        # DashScope resolves a cache path when imported by the test client.
+        home_env = {
+            key: os.environ[key]
+            for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+            if key in os.environ
+        }
+        environment = patch("os.environ", home_env)
         environment.start()
         self.addCleanup(environment.stop)
         transport = patch("agentscope.tts._voice_utils.httpx.AsyncClient")
@@ -181,7 +188,7 @@ class TestVoiceCloningClients(IsolatedAsyncioTestCase):
                         settings=settings,
                         operation=operation,
                         status=status,
-                    ), patch.dict("os.environ", environment, clear=True):
+                    ), patch("os.environ", {**os.environ, **environment}):
                         self.openai = OpenAIVoiceCloningClient(
                             OpenAICredential(api_key="test", **settings),
                         )
