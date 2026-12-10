@@ -80,10 +80,10 @@ SAFE_ENV_VARS = {
     "CLICOLOR_FORCE",
 }
 
-# Short flags without values, including macOS cp's clone and xattr flags.
+# Short flags that take no value on the platforms that support them.
 _TRANSFER_FLAGS = {
-    "cp": "abcdfHilLnPprRsTuvxXZ",
-    "mv": "bfinTuvZ",
+    "cp": "abcdfHilLnNPprRsTuvxXZ",
+    "mv": "bfhinTuvZ",
     "ln": "bdFfiLnPrsTv",
 }
 
@@ -169,6 +169,14 @@ def _transfer_operands(
         if pending is not None:
             if pending == "t":
                 paths[index] = (arg,)
+            elif pending == "cp -S":
+                # GNU consumes a suffix. macOS still parses this word,
+                # and stops parsing options at its first operand or --.
+                if arg == "--":
+                    after_operand = True
+                elif arg == "-" or not arg.startswith("-"):
+                    paths[index] = (arg,)
+                    after_operand = True
             pending = None
             continue
         if options and after_operand and arg.startswith("-") and arg != "-":
@@ -212,6 +220,8 @@ def _transfer_operands(
                 understood = False
                 continue
             inline = tail[1:] or None
+            if command == "cp" and flag == "S":
+                flag = "cp -S"
 
         if inline is None:
             pending = flag

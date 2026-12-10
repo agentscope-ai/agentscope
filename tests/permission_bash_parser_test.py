@@ -964,6 +964,12 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
             ("ln", "note -- -tfile", ["note", "--", "-tfile"], True),
             ("cp", "-t archive -- -source", ["archive", "-source"], False),
             ("mv", "note copy", ["note", "copy"], False),
+            ("cp", "-S note copy", ["note", "copy"], False),
+            ("cp", "-pS note -v copy", ["note", "-v", "copy"], False),
+            ("cp", "-S -- -v copy", ["-v", "copy"], False),
+            ("cp", "-S -v note copy", ["note", "copy"], False),
+            ("cp", "--suffix .bak note copy", ["note", "copy"], False),
+            ("mv", "-S .bak note copy", ["note", "copy"], False),
         )
         for name, args, paths, uncertain in cases:
             command = f"{name} {args}"

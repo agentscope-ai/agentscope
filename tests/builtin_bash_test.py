@@ -818,19 +818,26 @@ class BashToolTest(IsolatedAsyncioTestCase):
                     ),
                 )
 
-    async def test_macos_copy_flags_in_workspace(self) -> None:
-        """Native macOS copy flags preserve workspace permission checks."""
+    async def test_macos_transfer_flags_in_workspace(self) -> None:
+        """Native macOS transfer flags preserve workspace and path checks."""
         context = PermissionContext(mode=PermissionMode.DONT_ASK)
         engine = PermissionEngine(context)
+        bash = Bash(dangerous_files=["protected.txt"])
         for command, expected in (
             ("cp -c ./note ./copy", PermissionBehavior.ALLOW),
             ("cp -X ./note ./copy", PermissionBehavior.ALLOW),
             ("cp -cX ./note ./copy", PermissionBehavior.ALLOW),
             ("cp -X ./note ../copy", PermissionBehavior.DENY),
+            ("cp -S ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -S ./protected.txt ./copy", PermissionBehavior.DENY),
+            ("cp -N ./note ./copy", PermissionBehavior.ALLOW),
+            ("cp -pN ../note ./copy", PermissionBehavior.DENY),
+            ("mv -h ./note ./copy", PermissionBehavior.ALLOW),
+            ("mv -h ./note ./protected.txt", PermissionBehavior.DENY),
         ):
             with self.subTest(command=command):
                 decision = await engine.check_permission(
-                    self.bash_tool,
+                    bash,
                     {"command": command},
                 )
                 self.assertEqual(decision.behavior, expected)
