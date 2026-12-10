@@ -51,6 +51,11 @@ class KnowledgeMetadataTest(IsolatedAsyncioTestCase):
             metadata_filter={"corpus": scope} if scope else None,
         )
 
+    async def test_existing_collection_search_without_dimensions(self) -> None:
+        """Searching a ready collection only needs the model's embeddings."""
+        del self.embedding.dimensions
+        self.assertEqual(await self._knowledge().search(["query"]), [])
+
     async def test_reused_chunks_keep_document_metadata_independent(
         self,
     ) -> None:

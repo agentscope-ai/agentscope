@@ -34,6 +34,37 @@ from agentscope.message import (
 _FIXED_ID = "TESTID1234567"
 
 
+class TestDashScopeMediaOnlyHistory(IsolatedAsyncioTestCase):
+    """Check history framing independently of shared text fixtures."""
+
+    async def test_multiagent_formatter_media_only_first_turn(self) -> None:
+        """A media-only first turn still carries the history framing."""
+        fmt = DashScopeMultiAgentFormatter()
+        res = await fmt.format(
+            [
+                UserMsg(
+                    name="user",
+                    content=[
+                        DataBlock(
+                            source=URLSource(
+                                url="https://example.com/image.png",
+                                media_type="image/png",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        )
+        self.assertEqual(len(res), 1)
+        content = res[0]["content"]
+        self.assertTrue(
+            content[0]["text"].startswith(fmt.conversation_history_prompt),
+        )
+        self.assertIn("<history>", content[0]["text"])
+        self.assertIn("</history>", content[0]["text"])
+        self.assertEqual(content[1]["type"], "image_url")
+
+
 class TestDashScopeFormatter(IsolatedAsyncioTestCase):
     """Comprehensive tests for DashScope Chat and MultiAgent formatters."""
 
@@ -828,35 +859,6 @@ class TestDashScopeFormatter(IsolatedAsyncioTestCase):
         res = await fmt.format([])
         self.assertListEqual([], res)
 
-    async def test_multiagent_formatter_media_only_first_turn(self) -> None:
-        """A media-only first turn still carries the history framing."""
-        fmt = DashScopeMultiAgentFormatter()
-
-        res = await fmt.format(
-            [
-                UserMsg(
-                    name="user",
-                    content=[
-                        DataBlock(
-                            source=URLSource(
-                                url=self.image_url,
-                                media_type="image/png",
-                            ),
-                        ),
-                    ],
-                ),
-            ],
-        )
-
-        self.assertEqual(len(res), 1)
-        content = res[0]["content"]
-        self.assertTrue(
-            content[0]["text"].startswith(fmt.conversation_history_prompt),
-        )
-        self.assertIn("<history>", content[0]["text"])
-        self.assertIn("</history>", content[0]["text"])
-        self.assertEqual(content[1]["type"], "image_url")
-
     async def test_multiagent_formatter_thinking_in_tool_sequence(
         self,
     ) -> None:
@@ -1386,6 +1388,55 @@ class TestDashScopeFormatter(IsolatedAsyncioTestCase):
                         {
                             "type": "text",
                             "text": "The page is Example Domain.",
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_chat_formatter_uppercase_media_types(self) -> None:
+        """Mixed-case MIME types are matched case-insensitively."""
+        fmt = DashScopeChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data=self.image_b64,
+                            media_type="IMAGE/PNG",
+                        ),
+                    ),
+                    DataBlock(
+                        source=Base64Source(
+                            data="YQ==",
+                            media_type="AUDIO/MPEG",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": (
+                                    f"data:image/png;base64,{self.image_b64}"
+                                ),
+                            },
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "data:;base64,YQ==",
+                                "format": "mp3",
+                            },
                         },
                     ],
                 },
