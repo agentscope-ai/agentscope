@@ -1178,12 +1178,19 @@ class LocalBackend(BackendBase):
         try:
             async with aiofiles.open(fd, "wb") as file:
                 await file.write(data)
-            try:
-                mode = S_IMODE(os.stat(path).st_mode)
-            except FileNotFoundError:
-                pass
-            else:
-                os.chmod(temporary, mode)
+                try:
+                    target = os.stat(path)
+                except FileNotFoundError:
+                    target = None
+                if target is not None and os.name == "posix":
+                    await file.flush()
+                    source = os.fstat(fd)
+                    owner = (target.st_uid, target.st_gid)
+                    if (source.st_uid, source.st_gid) != owner:
+                        os.fchown(fd, *owner)
+                    os.fchmod(fd, S_IMODE(target.st_mode))
+            if target is not None and os.name != "posix":
+                os.chmod(temporary, S_IMODE(target.st_mode))
             os.replace(temporary, path)
         finally:
             try:

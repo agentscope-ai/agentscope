@@ -278,6 +278,45 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
                         (mode, b"updated", [".mcp"]),
                     )
 
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership is required")
+    async def test_atomic_write_preserves_ownership(self) -> None:
+        """Keep a private config's ownership, including on chown failure."""
+        path = os.path.join(self.temp_dir.name, ".mcp")
+        await self.backend.write_file_atomic(path, b"old")
+        initial = os.stat(path)
+        if os.geteuid() == 0:
+            owner = (1001, 1001)
+        else:
+            groups = set(os.getgroups()) - {initial.st_gid}
+            if not groups:
+                self.skipTest("Requires root or a supplementary group")
+            owner = (initial.st_uid, min(groups))
+        os.chown(path, *owner)
+
+        with patch("os.fchown", side_effect=PermissionError("chown denied")):
+            with self.assertRaises(PermissionError):
+                await self.backend.write_file_atomic(path, b"new")
+
+        self.assertEqual(
+            (
+                os.stat(path).st_ino,
+                await self.backend.read_file(path),
+                os.listdir(self.temp_dir.name),
+            ),
+            (initial.st_ino, b"old", [".mcp"]),
+        )
+        await self.backend.write_file_atomic(path, b"new")
+        saved = os.stat(path)
+        self.assertEqual(
+            (
+                saved.st_uid,
+                saved.st_gid,
+                stat.S_IMODE(saved.st_mode),
+                await self.backend.read_file(path),
+            ),
+            (*owner, 0o600, b"new"),
+        )
+
     async def test_atomic_replace_failure_preserves_destination(self) -> None:
         """A failed replace keeps the old destination untouched."""
         path = os.path.join(self.temp_dir.name, "config.json")
