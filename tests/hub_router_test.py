@@ -6,6 +6,7 @@ import json
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
@@ -781,6 +782,45 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         self.assertEqual(response.status_code, 404)
 
     # ── workspace <-> library ─────────────────────────────────────
+
+    def test_workspace_lists_tool_input_schema(self) -> None:
+        """Return the full input schema alongside the tool description."""
+        schema = {
+            "type": "object",
+            "properties": {"text": {"$ref": "#/$defs/Text"}},
+            "required": ["text"],
+            "$defs": {"Text": {"type": "string", "minLength": 1}},
+        }
+        tool = SimpleNamespace(
+            name="echo",
+            description="Echo the input.",
+            input_schema=schema,
+        )
+        mcp_id = self._install_mcp("echo").json()["id"]
+        self._client.post(
+            "/workspace/mcp/from-library",
+            params=self._scope,
+            json={"mcp_ids": [mcp_id]},
+            headers=HEADERS,
+        )
+        with patch.object(MCPClient, "list_tools", return_value=[tool]):
+            response = self._client.get(
+                "/workspace/mcp",
+                params=self._scope,
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()[0]["tools"],
+            [
+                {
+                    "name": "echo",
+                    "description": "Echo the input.",
+                    "input_schema": schema,
+                },
+            ],
+        )
 
     def test_hand_added_mcp_lands_in_the_library(self) -> None:
         """One typed in by hand is reusable next session, and carries no

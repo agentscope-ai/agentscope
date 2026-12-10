@@ -7,11 +7,12 @@ import {
 	TriangleAlert,
 	Unplug,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
-import type { MCPClient, MCPClientStatus, MCPView } from '@/api';
+import type { MCPClient, MCPClientStatus, MCPView, ToolInfo } from '@/api';
 import { AddMCPDialog } from '@/components/dialog/AddMCPDialog.tsx';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
+import { McpToolParameters } from '@/components/panel/McpToolParameters';
 import { PanelEmpty } from '@/components/panel/PanelEmpty';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar.tsx';
@@ -31,6 +32,7 @@ import {
 	ItemMedia,
 	ItemTitle,
 } from '@/components/ui/item';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useMCPs } from '@/hooks/useMCPs.ts';
 import { useTranslation } from '@/i18n/useI18n.ts';
 
@@ -64,6 +66,127 @@ interface McpRowProps {
 	 */
 	installed?: MCPView;
 	onDelete: () => void;
+}
+
+type ToolDetailSide = 'left' | 'right' | 'inline';
+
+function McpToolRow({ tool, side }: { tool: ToolInfo; side: ToolDetailSide }) {
+	const [open, setOpen] = useState(false);
+	const triggerRef = useRef<HTMLButtonElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
+	const summary = (
+		<>
+			<span className="truncate font-mono text-xs">{tool.name}</span>
+			{tool.description && (
+				<span className="line-clamp-2 text-xs text-muted-foreground">
+					{tool.description}
+				</span>
+			)}
+		</>
+	);
+	const details = (
+		<>
+			<p className="font-mono font-medium">{tool.name}</p>
+			{tool.description && <p className="whitespace-pre-wrap">{tool.description}</p>}
+			{tool.input_schema && <McpToolParameters schema={tool.input_schema} />}
+		</>
+	);
+	const triggerClass =
+		'flex min-w-0 flex-col gap-y-0.5 rounded-sm text-left focus-visible:outline-ring';
+
+	if (side === 'inline') {
+		return (
+			<details className="min-w-0">
+				<summary
+					className={`${triggerClass} cursor-pointer [&::-webkit-details-marker]:hidden`}
+				>
+					{summary}
+				</summary>
+				<div className="mt-1 max-h-[min(14rem,35dvh)] space-y-2 overflow-y-auto overscroll-contain rounded-md bg-muted p-3 text-xs wrap-anywhere">
+					{details}
+				</div>
+			</details>
+		);
+	}
+
+	return (
+		<div
+			onPointerEnter={(event) => {
+				if (event.pointerType === 'mouse') setOpen(true);
+			}}
+			onPointerLeave={(event) => {
+				if (event.pointerType === 'mouse') setOpen(false);
+			}}
+		>
+			<Popover open={open} onOpenChange={setOpen}>
+				<PopoverTrigger
+					ref={triggerRef}
+					type="button"
+					className={`${triggerClass} w-full`}
+					onFocus={() => setOpen(true)}
+					onClick={(event) => {
+						event.preventDefault();
+						setOpen(true);
+						if (event.detail === 0) {
+							requestAnimationFrame(() =>
+								contentRef.current?.querySelector('summary')?.focus(),
+							);
+						}
+					}}
+				>
+					{summary}
+				</PopoverTrigger>
+				<PopoverContent
+					ref={contentRef}
+					aria-label={tool.name}
+					side={side}
+					align="start"
+					sideOffset={0}
+					collisionPadding={8}
+					onOpenAutoFocus={(event) => event.preventDefault()}
+					onCloseAutoFocus={(event) => event.preventDefault()}
+					onEscapeKeyDown={() => {
+						if (contentRef.current?.contains(document.activeElement))
+							triggerRef.current?.focus();
+					}}
+					className="block w-96 max-w-(--radix-popover-content-available-width) max-h-[min(24rem,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain p-3 text-xs wrap-anywhere"
+				>
+					{details}
+				</PopoverContent>
+			</Popover>
+		</div>
+	);
+}
+
+function McpToolList({ tools }: { tools: ToolInfo[] }) {
+	const listRef = useRef<HTMLDivElement>(null);
+	const [side, setSide] = useState<ToolDetailSide>('inline');
+
+	useLayoutEffect(() => {
+		const list = listRef.current;
+		if (!list) return;
+		const measure = () => {
+			const { left, right } = list.getBoundingClientRect();
+			// Leave room for a readable schema, the arrow and the viewport gutter.
+			const minSpace = 240 + 6 + 8;
+			if (left >= minSpace) setSide('left');
+			else if (document.documentElement.clientWidth - right >= minSpace) setSide('right');
+			else setSide('inline');
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(list);
+		observer.observe(document.documentElement);
+		return () => observer.disconnect();
+	}, []);
+
+	return (
+		<div ref={listRef} className="flex min-w-0 flex-col gap-y-1">
+			{tools.map((tool) => (
+				<McpToolRow key={tool.name} tool={tool} side={side} />
+			))}
+		</div>
+	);
 }
 
 /**
@@ -141,24 +264,8 @@ function McpRow({ mcp, installed, onDelete }: McpRowProps) {
 								/>
 							</Button>
 						</CollapsibleTrigger>
-						<CollapsibleContent className="flex w-full flex-col gap-y-1 px-3 py-2">
-							{mcp.tools.map((tool) => (
-								<div key={tool.name} className="flex min-w-0 flex-col gap-y-0.5">
-									{/* Names run long and are unbroken, so they must
-								    be allowed to shrink before truncating. */}
-									<span
-										className="min-w-0 truncate font-mono text-xs"
-										title={tool.name}
-									>
-										{tool.name}
-									</span>
-									{tool.description && (
-										<span className="line-clamp-2 text-xs text-muted-foreground">
-											{tool.description}
-										</span>
-									)}
-								</div>
-							))}
+						<CollapsibleContent className="w-full px-3 py-2">
+							<McpToolList tools={mcp.tools} />
 						</CollapsibleContent>
 					</Collapsible>
 				) : (

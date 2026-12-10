@@ -582,6 +582,7 @@ export interface MCPClient {
 export interface ToolInfo {
 	name: string;
 	description?: string | null;
+	input_schema?: Record<string, unknown>;
 }
 
 export interface MCPClientStatus extends MCPClient {

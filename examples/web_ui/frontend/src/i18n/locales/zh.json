@@ -905,6 +905,25 @@
 			"addDescription": "复用已安装的 MCP，或粘贴一份配置。",
 			"fromConfig": "从 configuration 导入",
 			"tools": "{{count}} 个工具",
+			"parameters": {
+				"title": "输入参数",
+				"required": "必填",
+				"optional": "选填",
+				"choices": "可选值：{{values}}",
+				"default": "默认值：{{value}}",
+				"raw": "查看原始定义",
+				"none": "无需输入参数",
+				"seeDefinition": "请展开原始定义查看输入要求。",
+				"types": {
+					"string": "文本",
+					"integer": "整数",
+					"number": "数字",
+					"boolean": "是或否",
+					"array": "列表",
+					"object": "对象",
+					"null": "空值"
+				}
+			},
 			"unhealthy": "该 MCP 无法连接",
 			"healthy": "连接正常",
 			"emptyTitle": "暂无 MCP 服务器",

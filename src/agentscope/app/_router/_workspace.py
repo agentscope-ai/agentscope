@@ -99,7 +99,11 @@ async def list_mcps(
         try:
             mcp_tools = await client.list_tools()
             tools = [
-                ToolInfo(name=t.name, description=t.description)
+                ToolInfo(
+                    name=t.name,
+                    description=t.description,
+                    input_schema=t.input_schema,
+                )
                 for t in mcp_tools
             ]
             results.append(
