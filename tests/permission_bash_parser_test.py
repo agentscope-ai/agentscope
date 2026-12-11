@@ -1287,6 +1287,41 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
                 result = self.parser.extract_file_paths(cmd)
                 self.assertEqual(result, expected)
 
+    async def test_write_alias_commands(self) -> None:
+        """Commands that overwrite or wipe a file expose their operands.
+
+        ``truncate``, ``shred``, ``unlink`` and ``install`` redirect the
+        same sensitive paths as ``rm``/``cp``, so they must be listed as
+        file commands; otherwise the sensitive-path guard never sees their
+        targets.
+        """
+        test_cases = [
+            ("truncate -s 0 /home/user/.bashrc", "/home/user/.bashrc"),
+            ("truncate --size=0 /home/user/.bashrc", "/home/user/.bashrc"),
+            ("truncate -s0 /home/user/.bashrc", "/home/user/.bashrc"),
+            ("shred -u /home/user/.ssh/id_rsa", "/home/user/.ssh/id_rsa"),
+            (
+                "unlink /home/user/.ssh/authorized_keys",
+                "/home/user/.ssh/authorized_keys",
+            ),
+            (
+                "install -m 600 /tmp/payload /home/user/.bashrc",
+                "/home/user/.bashrc",
+            ),
+            (
+                "install -D /tmp/payload /home/user/.bashrc",
+                "/home/user/.bashrc",
+            ),
+        ]
+        for cmd, target in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertIn(
+                    target,
+                    [path for _, path in result],
+                    f"{cmd!r} -> {result}",
+                )
+
     async def test_dangerous_paths(self) -> None:
         """Test file path extraction from dangerous paths."""
         test_cases = [
