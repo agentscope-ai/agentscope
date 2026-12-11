@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import socket
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -35,7 +36,9 @@ from starlette.applications import Starlette
 
 from agentscope.agent import A2AAgent
 from agentscope.event import TextBlockDeltaEvent
-from agentscope.message import UserMsg
+from agentscope.message import Base64Source, DataBlock, TextBlock, UserMsg
+from agentscope.model import ChatResponse, DashScopeChatModel
+from examples.a2a.server import create_app as create_example_app
 
 
 class _StatefulExecutor(AgentExecutor):
@@ -141,6 +144,65 @@ def _create_app(base_url: str) -> Starlette:
 
 class A2AAgentE2ETest(IsolatedAsyncioTestCase):
     """Exercise Agent Card resolution, JSON-RPC/SSE, and context reuse."""
+
+    async def test_example_delivers_inline_image_to_model(self) -> None:
+        """Send a caption and PNG through the example's public endpoints."""
+        base_url = "http://testserver"
+        app = create_example_app(base_url, "qwen3.5-plus", "test-key")
+        image = Base64Source(
+            data=(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lE"
+                "QVR42mP8/x8AAwMCAO+a1ioAAAAASUVORK5CYII="
+            ),
+            media_type="image/png",
+        )
+        model_call = AsyncMock(
+            return_value=ChatResponse(
+                content=[TextBlock(text="Received the image.")],
+                is_last=True,
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=base_url,
+        ) as transport_client:
+            card = await A2ACardResolver(
+                httpx_client=transport_client,
+                base_url=base_url,
+            ).get_agent_card()
+            client = ClientFactory(
+                ClientConfig(
+                    streaming=True,
+                    polling=False,
+                    httpx_client=transport_client,
+                    supported_protocol_bindings=[TransportProtocol.JSONRPC],
+                ),
+            ).create(card)
+            with patch.object(DashScopeChatModel, "_call_api", model_call):
+                async with A2AAgent(card, client=client) as agent:
+                    reply = await agent.reply(
+                        UserMsg(
+                            name="user",
+                            content=[
+                                TextBlock(text="Describe this image."),
+                                DataBlock(source=image, name="sample.png"),
+                            ],
+                        ),
+                    )
+
+        model_call.assert_awaited_once()
+        messages = model_call.await_args.kwargs["messages"]
+        user_message = next(msg for msg in messages if msg.role == "user")
+        self.assertEqual(
+            [block.type for block in user_message.content],
+            ["text", "data"],
+        )
+        text, data = user_message.content
+        self.assertEqual(text.text, "Describe this image.")
+        self.assertEqual(data.source, image)
+        self.assertEqual(data.name, "sample.png")
+        self.assertIn("image/png", card.default_input_modes)
+        self.assertEqual(reply.get_text_content(), "Received the image.")
 
     async def test_streaming_and_multi_turn_context(self) -> None:
         """Use a real localhost transport with no model or external API."""
