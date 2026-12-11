@@ -22,6 +22,12 @@ from ....storage import (
 )
 
 
+# Modes a scheduled run can use without anyone approving its tool calls.
+_UNATTENDED_SAFE_MODES = frozenset(
+    {PermissionMode.DONT_ASK.value, PermissionMode.EXPLORE.value},
+)
+
+
 class _ScheduleCreateParams(BaseModel):
     """The params for the schedule create tool."""
 
@@ -71,7 +77,8 @@ class _ScheduleCreateParams(BaseModel):
         description=(
             "Permission mode for the agent during scheduled execution. "
             f"Allowed values: {[m.value for m in PermissionMode]}. "
-            "Defaults to 'dont_ask' since no user is present."
+            "Defaults to 'dont_ask' since no user is present. Any mode "
+            "other than 'dont_ask' or 'explore' needs the user's approval."
         ),
     )
 
@@ -155,10 +162,43 @@ to complete the task independently.
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permission for the tool usage."""
+        """Check permission for the tool usage.
+
+        Creating a schedule that runs in ``dont_ask`` or ``explore`` mode
+        is always allowed. A schedule that would run in ``default``,
+        ``accept_edits`` or ``bypass`` mode can approve tool calls in a
+        later, unattended session, so the model must not be able to pick
+        such a mode on its own: the call returns a bypass-immune ASK that
+        allow rules cannot override (and that ``dont_ask`` turns into a
+        DENY).
+        """
+        requested = tool_input.get(
+            "permission_mode",
+            PermissionMode.DONT_ASK.value,
+        )
+        if requested in _UNATTENDED_SAFE_MODES:
+            return PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message=f"{self.name} is allowed for permission mode "
+                f"{requested!r}.",
+            )
+        try:
+            PermissionMode(requested)
+        except ValueError:
+            # Let ``__call__`` reject the unknown value with a clear error.
+            return PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message=f"{self.name} rejects unknown permission modes.",
+            )
         return PermissionDecision(
-            behavior=PermissionBehavior.ALLOW,
-            message=f"{self.name} is always allowed to be called.",
+            behavior=PermissionBehavior.ASK,
+            message=(
+                f"{self.name} wants to create a schedule that runs in "
+                f"{requested!r} permission mode. Scheduled runs have no "
+                "user present to approve tool calls."
+            ),
+            decision_reason="schedule permission mode needs confirmation",
+            bypass_immune=True,
         )
 
     async def __call__(  # type: ignore[override]
