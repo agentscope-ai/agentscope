@@ -967,6 +967,7 @@ class BashCommandParser:
                 "touch",
                 "mkdir",
                 "rmdir",
+                "tee",
             ]:
                 cmd_name = token
                 args = tokens[i + 1 :]
