@@ -16,6 +16,7 @@ from agentscope.event import (
 )
 from agentscope.tool import (
     ToolBase,
+    ToolGroup,
     Toolkit,
     ToolChunk,
 )
@@ -181,6 +182,57 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "role": "assistant",
             "usage": None,
         }
+
+    async def test_reset_tools_is_not_batched_concurrently(self) -> None:
+        """reset_tools mutates the shared activated_groups list in place,
+        so it must never share a concurrent batch with other tool calls:
+        a sibling call could otherwise observe the group set mid-reset and
+        be wrongly rejected with ToolGroupInactiveError."""
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=MockModel(),
+            toolkit=Toolkit(
+                tool_groups=[
+                    ToolGroup(
+                        name="extra",
+                        description="Extra tools",
+                        tools=[MockConcurrentTool()],
+                    ),
+                ],
+            ),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        self.assertFalse(
+            agent.toolkit.builtin_meta_tool.tool.is_concurrency_safe,
+        )
+        # pylint: disable-next=protected-access
+        batches = await agent._batch_tool_calls(
+            [
+                ToolCallBlock(
+                    id="1",
+                    name="reset_tools",
+                    input='{"extra": true}',
+                ),
+                ToolCallBlock(
+                    id="2",
+                    name="mock_concurrent_tool",
+                    input='{"input": "hi"}',
+                ),
+            ],
+        )
+        sequential = [batch for batch in batches if batch.type == "sequential"]
+        self.assertEqual(len(sequential), 1)
+        self.assertListEqual(
+            [call.name for call in sequential[0].tool_calls],
+            ["reset_tools"],
+        )
+        for batch in batches:
+            if batch.type == "concurrent":
+                self.assertNotIn(
+                    "reset_tools",
+                    [call.name for call in batch.tool_calls],
+                )
 
     async def test_default_configs_are_not_shared_between_agents(
         self,
