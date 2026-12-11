@@ -18,6 +18,8 @@ Endpoints::
     DELETE /mcps/{name}
     PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
+    GET    /mcps/{name}/tool-catalog     # always includes disabled tools
+    POST   /mcps/{name}/tools          # body: {tool: name, arguments: {...}}
     POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
 Every endpoint except ``/health`` takes ``?agent_id=&session_id=``.
@@ -35,7 +37,8 @@ import asyncio
 import secrets
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+import anyio
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from agentscope.mcp import MCPClient
@@ -54,7 +57,8 @@ async def _build_client(
     runtime_headers: dict[str, str] | None = None,
 ) -> MCPClient:
     """Validate a spec into an ``MCPClient``, connect if stateful,
-    and prime its tool cache.
+    and prime its tool cache. Failed or cancelled discovery closes the
+    acquired stateful connection before propagating the error.
 
     ``runtime_headers`` are applied before connecting: a rotated
     credential has to be in place for the handshake below, and it is
@@ -65,7 +69,14 @@ async def _build_client(
         await client.set_runtime_headers(runtime_headers)
     if client.is_stateful:
         await client.connect()
-    await client.list_raw_tools()
+    try:
+        await client.list_raw_tools()
+    except BaseException:
+        # Until discovery succeeds the registry cannot close this client.
+        if client.is_stateful and client.is_connected:
+            with anyio.CancelScope(shield=True):
+                await client.close()
+        raise
     return client
 
 
@@ -196,10 +207,42 @@ def _build_app(
         name: str,
         agent_id: str = "",
         session_id: str = "",
+        include_disabled: bool = False,
     ) -> list[dict[str, Any]]:
         client = _lookup(agent_id, session_id, name)
-        raw = await client.list_raw_tools()
+        list_all = getattr(client, "list_all_raw_tools", None)
+        if include_disabled and list_all is not None:
+            raw = await list_all()
+        else:
+            raw = await client.list_raw_tools()
         return [t.model_dump(mode="json") for t in raw]
+
+    @app.get("/mcps/{name}/tool-catalog")
+    async def _tool_catalog(
+        name: str,
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        client = _lookup(agent_id, session_id, name)
+        list_all = getattr(client, "list_all_raw_tools", None)
+        if list_all is None:
+            raise HTTPException(
+                501,
+                "Update the sandbox AgentScope package and restart the "
+                "gateway to list disabled tools.",
+            )
+        return [t.model_dump(mode="json") for t in await list_all()]
+
+    @app.post("/mcps/{name}/tools")
+    async def _call_tool_by_name(
+        name: str,
+        tool: str = Body(...),
+        arguments: dict[str, Any] = Body(default_factory=dict),
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        client = _lookup(agent_id, session_id, name)
+        return await _dispatch(client, tool, arguments)
 
     @app.post("/mcps/{name}/tools/{tool}")
     async def _call_tool(
@@ -211,7 +254,13 @@ def _build_app(
     ) -> dict[str, Any]:
         client = _lookup(agent_id, session_id, name)
         body = await request.json()
-        arguments = body.get("arguments") or {}
+        return await _dispatch(client, tool, body.get("arguments") or {})
+
+    async def _dispatch(
+        client: MCPClient,
+        tool: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
         try:
             tool_obj = await client.get_tool(tool)
             # Sandbox calls return only the final result in this gateway.

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# pylint: disable=too-many-lines
+# pylint: disable=too-many-lines,too-many-public-methods
 """WorkspaceBase — abstract interface and shared backend-driven impl.
 
 A workspace provides:
@@ -64,15 +64,18 @@ import base64
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import tarfile
 import time
 from abc import abstractmethod
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import AsyncIterator, Literal, Self
 
+import anyio
 from pydantic import AnyUrl
 
 from .._logging import logger
@@ -220,6 +223,39 @@ _EXTRACT_ARCHIVE_SHIM = (
 
 #: Ceiling on what an archive may expand to inside the sandbox.
 DEFAULT_MAX_EXTRACTED_BYTES = 500 * 1024 * 1024
+
+
+class MCPPersistenceError(RuntimeError):
+    """Raised when a candidate MCP configuration cannot be persisted."""
+
+
+class MCPConcurrentMutationError(RuntimeError):
+    """Raised when an MCP disappears before an update can commit."""
+
+
+@asynccontextmanager
+async def mcp_management_deadline(
+    client: MCPClient | None,
+    operation: str,
+    fallback_timeout: float | None,
+) -> AsyncIterator[None]:
+    """Bound lock waits and MCP operations without a finite HTTP timeout."""
+    if client is not None and client.mcp_config.type == "http_mcp":
+        timeout = client.mcp_config.timeout
+        if timeout is not None and math.isfinite(timeout):
+            # A catalog may need several independent HTTP requests.
+            yield
+            return
+    deadline = asyncio.timeout(fallback_timeout)
+    try:
+        async with deadline:
+            yield
+    except TimeoutError as exc:
+        if fallback_timeout is not None and deadline.expired():
+            raise TimeoutError(
+                f"{operation} timed out after {fallback_timeout:g} seconds.",
+            ) from exc
+        raise
 
 
 def _read_skill_frontmatter(raw: bytes, origin: str) -> tuple[str, str]:
@@ -654,10 +690,6 @@ class WorkspaceBase:
         state) never leak across agents or sessions. Instances dropped
         by :meth:`_enforce_mcp_capacity` are rebuilt here.
 
-        Subclasses that route through a gateway
-        (:class:`SandboxedWorkspaceBase`) override this to hand back
-        gateway-wired proxies instead of local clients.
-
         Args:
             agent_id (`str | None`, optional):
                 The owning agent. ``None`` means the legacy ``""``.
@@ -669,33 +701,207 @@ class WorkspaceBase:
         agent_id, session_id = agent_id or "", session_id or ""
         async with self._mcp_lock:
             self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
-            live = self._mcp_instances.setdefault((agent_id, session_id), {})
-            specs = self._declared_specs(agent_id, session_id)
-            for spec in specs:
-                if spec.name in live:
+            clients = []
+            for spec in self._declared_specs(agent_id, session_id):
+                client = await self._get_or_connect_mcp(
+                    spec,
+                    agent_id,
+                    session_id,
+                )
+                if client is not None:
+                    clients.append(client)
+            return clients
+
+    async def get_mcp_client(
+        self,
+        name: str,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        connect_if_missing: bool = True,
+        fallback_timeout: float | None = None,
+    ) -> MCPClient | None:
+        """Resolve one live client without starting other session MCPs.
+
+        An undeclared name returns None. A failed connection raises
+        RuntimeError and can be retried on the next lookup. When
+        ``connect_if_missing`` is false, only a cached client is returned.
+        The optional fallback bounds lock acquisition and connections
+        that have no finite transport timeout separately.
+        """
+        agent_id, session_id = agent_id or "", session_id or ""
+        scope = (agent_id, session_id)
+        async with AsyncExitStack() as stack:
+            async with mcp_management_deadline(
+                None,
+                "MCP lookup",
+                fallback_timeout,
+            ):
+                await stack.enter_async_context(self._mcp_lock)
+            self._mcp_last_used[scope] = time.monotonic()
+            for spec in self._declared_specs(agent_id, session_id):
+                if spec.name != name:
                     continue
-                await self._enforce_mcp_capacity(agent_id, session_id, spec)
-                try:
-                    # Copy rather than share, so two sessions running
-                    # the same MCP hold independent state.
-                    client = MCPClient.model_validate(
-                        spec.model_dump(mode="json"),
-                    )
-                    if client.is_stateful:
-                        await client.connect()
-                    live[spec.name] = client
-                except Exception as e:
-                    logger.warning(
-                        "Failed to start MCP %r for agent=%r session=%r: "
-                        "%s, skipping.",
-                        spec.name,
+                if not connect_if_missing:
+                    cached = self._mcp_instances.get(scope, {}).get(name)
+                    if cached is None:
+                        raise RuntimeError(
+                            f"MCP {name!r} is not loaded in this session. "
+                            "Refresh the MCP list and retry.",
+                        )
+                    return cached
+                async with mcp_management_deadline(
+                    spec,
+                    "MCP connection",
+                    fallback_timeout,
+                ):
+                    client = await self._get_or_connect_mcp(
+                        spec,
                         agent_id,
                         session_id,
-                        e,
                     )
-            # Declaration order: an MCP rebuilt after eviction must
-            # not jump to the end.
-            return [live[s.name] for s in specs if s.name in live]
+                if client is None:
+                    raise RuntimeError(
+                        f"MCP {name!r} is currently unavailable.",
+                    )
+                return client
+        return None
+
+    async def _get_or_connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient | None:
+        """Reuse or initialize a declared client while holding the MCP lock."""
+        live = self._mcp_instances.setdefault((agent_id, session_id), {})
+        if spec.name not in live:
+            await self._enforce_mcp_capacity(agent_id, session_id, spec)
+            try:
+                live[spec.name] = await self._connect_mcp(
+                    spec,
+                    agent_id,
+                    session_id,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to start MCP %r for agent=%r session=%r: %s",
+                    spec.name,
+                    agent_id,
+                    session_id,
+                    e,
+                )
+                return None
+        return live[spec.name]
+
+    async def _connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient:
+        """Create an independent client for the requesting session."""
+        del agent_id, session_id  # Only gateway-backed clients need the IDs.
+        client = MCPClient.model_validate(spec.model_dump(mode="json"))
+        if client.is_stateful:
+            await client.connect()
+        return client
+
+    async def set_mcp_tool_enabled(
+        self,
+        mcp_name: str,
+        tool_name: str,
+        enabled: bool,
+        *,
+        expected_client: MCPClient | None = None,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Set one MCP tool state without rebuilding its connection.
+
+        Tool existence must be validated by the caller before entering this
+        method. The declaration is checked again under the MCP lock so a
+        concurrent removal cannot recreate a deleted MCP.
+
+        Args:
+            mcp_name (`str`):
+                MCP whose filter should change.
+            tool_name (`str`):
+                Raw MCP tool name.
+            enabled (`bool`):
+                Whether the tool should be available.
+            expected_client (`MCPClient | None`):
+                Live client used for discovery, if validated by the caller.
+            agent_id (`str | None`, optional):
+                Owning agent. ``None`` means the legacy ``""``.
+            session_id (`str | None`, optional):
+                Owning session. ``None`` means the legacy ``""``.
+
+        Raises:
+            MCPConcurrentMutationError:
+                The MCP was removed or replaced during discovery.
+            MCPPersistenceError:
+                The candidate declaration could not be atomically persisted.
+        """
+        agent_id, session_id = agent_id or "", session_id or ""
+        key = (agent_id, session_id)
+        async with self._mcp_lock:
+            live = self._mcp_instances.get(key, {}).get(mcp_name)
+            if expected_client is not None and live is not expected_client:
+                raise MCPConcurrentMutationError(
+                    f"MCP {mcp_name!r} changed during tool discovery.",
+                )
+            candidate_session = list(
+                self._declared_specs(agent_id, session_id),
+            )
+            for index, spec in enumerate(candidate_session):
+                if spec.name == mcp_name:
+                    candidate_spec = MCPClient.model_validate(
+                        spec.model_dump(mode="json"),
+                    )
+                    candidate_spec.set_tool_enabled(tool_name, enabled)
+                    candidate_session[index] = candidate_spec
+                    break
+            else:
+                raise MCPConcurrentMutationError(
+                    f"MCP {mcp_name!r} was removed before the update.",
+                )
+
+            candidate_mapping = dict(self._mcp_specs)
+            candidate_mapping[key] = candidate_session
+            write = asyncio.create_task(
+                self._persist_mcp_specs(
+                    candidate_mapping,
+                    atomic=True,
+                ),
+            )
+            # The backend may already have replaced .mcp when cancelled.
+            # Hold the lock until the write and live state agree.
+            cancellation = None
+            with anyio.CancelScope() as scope:
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                        scope.shield = True
+            write.result()
+
+            self._mcp_specs = candidate_mapping
+            if live is not None:
+                live.set_tool_enabled(tool_name, enabled)
+
+            logger.info(
+                "MCP tool state updated: agent=%r session=%r mcp=%r "
+                "tool=%r enabled=%r",
+                agent_id,
+                session_id,
+                mcp_name,
+                tool_name,
+                enabled,
+            )
+            if cancellation is not None:
+                raise cancellation
 
     # ── for User: dynamic MCP management ───────────────────────────
 
@@ -944,15 +1150,43 @@ class WorkspaceBase:
 
         Callers are expected to hold :attr:`_mcp_lock` already.
         """
+        await self._persist_mcp_specs(
+            self._mcp_specs,
+            atomic=False,
+        )
+
+    async def _persist_mcp_specs(
+        self,
+        specs_mapping: dict[tuple[str, str], list[MCPClient]],
+        *,
+        atomic: bool,
+    ) -> None:
+        """Persist MCP declarations to the workspace.
+
+        Args:
+            specs_mapping (`dict[tuple[str, str], list[MCPClient]]`):
+                Complete candidate declaration state.
+            atomic (`bool`):
+                Tool toggles require an atomic write before updating memory.
+                Other operations write directly and log failures.
+
+        Raises:
+            MCPPersistenceError:
+                Persistence failed and ``atomic`` is true.
+        """
         if not self.is_persistent:
             return
         backend = self._backend
         if backend is None:
+            if atomic:
+                raise MCPPersistenceError(
+                    f"Workspace {self.workspace_id!r} has no backend.",
+                )
             return
         # Nested {agent_id: {session_id: [...]}} on disk rather than a
         # joined key, so no separator can collide with an id.
         mcps: dict[str, dict[str, list[dict]]] = {}
-        for (agent_id, session_id), specs in self._mcp_specs.items():
+        for (agent_id, session_id), specs in specs_mapping.items():
             mcps.setdefault(agent_id, {})[session_id] = [
                 m.model_dump(mode="json") for m in specs
             ]
@@ -962,8 +1196,22 @@ class WorkspaceBase:
             ensure_ascii=False,
         ).encode("utf-8")
         try:
-            await backend.write_file(self._mcp_file, payload)
+            if atomic:
+                await backend.write_file_atomic(self._mcp_file, payload)
+            else:
+                await backend.write_file(self._mcp_file, payload)
         except Exception as e:
+            if atomic:
+                logger.error(
+                    "Failed to save MCP file for workspace=%r at %s: %s",
+                    self.workspace_id,
+                    self._mcp_file,
+                    e,
+                )
+                raise MCPPersistenceError(
+                    f"Failed to persist MCP configuration for workspace "
+                    f"{self.workspace_id!r}.",
+                ) from e
             logger.warning(
                 "Failed to save MCP file at %s: %s",
                 self._mcp_file,
@@ -1640,12 +1888,24 @@ class WorkspaceBase:
             return
 
         buf = io.BytesIO()
+        used: set[str] = set()
         with tarfile.open(fileobj=buf, mode="w") as tf:
             for path in self.skill_paths:
                 if not os.path.isfile(os.path.join(path, "SKILL.md")):
                     logger.warning("Skip skill %r: SKILL.md not found", path)
                     continue
-                tf.add(path, arcname=os.path.basename(os.path.abspath(path)))
+                # A tar entry is identified by its member name, so two
+                # source directories with the same basename (e.g. one
+                # copy per team) would overwrite each other on extract
+                # and the first skill would be silently lost. Give every
+                # later one the same suffix scheme as add_skill.
+                stem = os.path.basename(os.path.abspath(path))
+                arcname, counter = stem, 1
+                while arcname in used:
+                    arcname = f"{stem}-{counter}"
+                    counter += 1
+                used.add(arcname)
+                tf.add(path, arcname=arcname)
         tar_bytes = buf.getvalue()
 
         tmp_path = f"/tmp/skill-seed-{_generate_id()}.tar"

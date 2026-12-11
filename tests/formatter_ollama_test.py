@@ -28,7 +28,9 @@ from agentscope.message import (
 _FIXED_ID = "TESTID1234567"
 
 
-class TestOllamaFormatter(IsolatedAsyncioTestCase):
+class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
+    IsolatedAsyncioTestCase,
+):
     """Comprehensive tests for Ollama Chat and MultiAgent formatters."""
 
     async def asyncSetUp(self) -> None:
@@ -749,6 +751,33 @@ class TestOllamaFormatter(IsolatedAsyncioTestCase):
         # Empty
         self.assertListEqual([], await fmt.format([]))
 
+    async def test_continued_text_in_conversation_history(self) -> None:
+        """Keep independent paragraphs and join text across thinking."""
+        msg = AssistantMsg(
+            "writer",
+            [
+                TextBlock(text="Use"),
+                TextBlock(text="HTTP"),
+                ThinkingBlock(thinking="R"),
+                TextBlock(text="Client", continues_text=True),
+            ],
+        )
+        self.assertEqual(
+            await OllamaChatFormatter().format([msg]),
+            [{"role": "assistant", "content": "Use\nHTTPClient"}],
+        )
+        multi = OllamaMultiAgentFormatter()
+        self.assertEqual(
+            await multi.format([msg]),
+            [
+                {
+                    "role": "user",
+                    "content": multi.conversation_history_prompt
+                    + "<history>\nwriter:\nUse\nHTTPClient\n</history>",
+                },
+            ],
+        )
+
     async def test_multiagent_formatter_image_only_message_kept(self) -> None:
         """An agent message carrying only an image (no text) is preserved.
 
@@ -1119,3 +1148,66 @@ class TestOllamaFormatter(IsolatedAsyncioTestCase):
         self.assertEqual(tool_messages[0]["tool_name"], "get_capital")
         # The OpenAI-style tool_call_id must NOT be emitted for Ollama.
         self.assertNotIn("tool_call_id", tool_messages[0])
+
+    async def test_chat_formatter_uppercase_base64_image_media_type(
+        self,
+    ) -> None:
+        """A mixed-case MIME type is matched case-insensitively."""
+        fmt = OllamaChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data=self.image_b64,
+                            media_type="IMAGE/PNG",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": "",
+                    "images": [self.image_b64],
+                },
+            ],
+            res,
+        )
+
+    async def test_unrepairable_tool_call_input_degrades_to_empty_dict(
+        self,
+    ) -> None:
+        """Truncated mid-key or non-object tool arguments degrade to ``{}``
+        instead of raising ``ToolJSONDecodeError``."""
+        fmt = OllamaChatFormatter()
+        for bad_input in ('{"city', "[1, 2]", "not json"):
+            with self.subTest(bad_input=bad_input):
+                res = await fmt.format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    input=bad_input,
+                                ),
+                                ToolResultBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    output="Error: recorrect JSON",
+                                    state=ToolResultState.ERROR,
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertEqual(
+                    res[0]["tool_calls"][0]["function"]["arguments"],
+                    {},
+                )
