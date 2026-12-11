@@ -3201,6 +3201,64 @@ class WordParserTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_tracked_deleted_table_rows_are_omitted(self) -> None:
+        """A deleted row contributes neither cell text nor pictures."""
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        doc = Document()
+        table = doc.add_table(rows=3, cols=1)
+        deleted, header, visible = table.rows
+        deleted.cells[0].text = "Retired header"
+        deleted.cells[0].paragraphs[0].add_run().add_picture(
+            io.BytesIO(_PNG_PIXEL),
+        )
+        header.cells[0].text = "Item"
+        visible.cells[0].text = "Pilot"
+        visible.cells[0].paragraphs[0].add_run().add_picture(
+            io.BytesIO(_PNG_PIXEL),
+        )
+        # python-docx does not expose tracked row changes.
+        # pylint: disable-next=protected-access
+        deleted._tr.get_or_add_trPr().append(
+            parse_xml(f'<w:del {nsdecls("w")} w:id="1" w:author="test"/>'),
+        )
+        nested = visible.cells[0].add_table(rows=1, cols=1)
+        nested.cell(0, 0).text = "Retired nested row"
+        # pylint: disable-next=protected-access
+        nested.rows[0]._tr.get_or_add_trPr().append(
+            parse_xml(f'<w:del {nsdecls("w")} w:id="2" w:author="test"/>'),
+        )
+        content = _document_bytes(doc)
+
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await WordParser(table_format=table_format).parse(
+                    content,
+                    "tracked.docx",
+                )
+                texts = [
+                    section.content.text
+                    for section in sections
+                    if section.content.type == "text"
+                ]
+                self.assertEqual(len(texts), 1)
+                if table_format == "markdown":
+                    self.assertEqual(
+                        texts[0],
+                        "| Item |\n| --- |\n| Pilot |\n",
+                    )
+                else:
+                    self.assertEqual(
+                        json.loads(texts[0].split("\n", 1)[1]),
+                        [["Item"], ["Pilot"]],
+                    )
+                self.assertEqual(
+                    [section.content.type for section in sections],
+                    ["text", "data"],
+                )
+
     async def test_omitted_table_cells_keep_column_alignment(self) -> None:
         """Omitted cells must not shift columns or truncate later rows."""
         # python-docx has no public setter for omitted grid positions.
