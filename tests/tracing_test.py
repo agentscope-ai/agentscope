@@ -219,6 +219,9 @@ class TracingExtractorTest(TestCase):
             [message["role"] for message in messages],
             ["assistant", "tool", "assistant"],
         )
+        self.assertTrue(
+            all(set(message) == {"role", "parts"} for message in messages),
+        )
         self.assertEqual(
             [part["id"] for part in messages[0]["parts"][1:]],
             ["call-1", "call-2"],
@@ -265,13 +268,25 @@ class TracingExtractorTest(TestCase):
         attrs = _get_llm_response_attributes(response)
         self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, attrs)
         self.assertEqual(
-            json.loads(attrs[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS]),
+            attrs[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
             ["interrupted"],
         )
+        missing = _get_llm_response_attributes(None)
+        self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, missing)
         self.assertNotIn(
-            SpanAttributes.GEN_AI_OUTPUT_MESSAGES,
-            _get_llm_response_attributes(None),
+            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS,
+            missing,
         )
+
+    def test_partial_tool_output_has_no_finish_reason(self) -> None:
+        """A tool delta is not evidence that the model stopped to call it."""
+        response = _make_tool_call_response("partial-call", "Nanjing")
+        response.is_last = False
+        attrs = _get_llm_response_attributes(response)
+        self.assertNotIn(SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS, attrs)
+        output = json.loads(attrs[SpanAttributes.GEN_AI_OUTPUT_MESSAGES])
+        self.assertNotIn("finish_reason", output[0])
+        self.assertEqual(output[0]["parts"][0]["id"], "partial-call")
 
     def test_volcengine_provider_name_from_model_class(self) -> None:
         """Volcengine models should use the Volcengine provider name."""
@@ -409,25 +424,22 @@ class TracingExtractorTest(TestCase):
         self,
     ) -> None:
         """LLM response tracing should preserve ChatResponse finish reason."""
-        response = ChatResponse(
-            content=[TextBlock(text="partial answer")],
-            is_last=True,
-            finished_reason=FinishedReason.INTERRUPTED,
-        )
-
-        attributes = _get_llm_response_attributes(response)
-        output_messages = json.loads(
-            attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES],
-        )
-
-        self.assertEqual(
-            attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
-            '["interrupted"]',
-        )
-        self.assertEqual(
-            output_messages[0]["finish_reason"],
-            "interrupted",
-        )
+        for reason in (FinishedReason.INTERRUPTED, FinishedReason.LENGTH):
+            with self.subTest(reason=reason):
+                response = _make_tool_call_response("partial-call", "Nanjing")
+                response.finished_reason = reason
+                attributes = _get_llm_response_attributes(response)
+                output_messages = json.loads(
+                    attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES],
+                )
+                self.assertEqual(
+                    attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
+                    [reason.value],
+                )
+                self.assertEqual(
+                    output_messages[0]["finish_reason"],
+                    reason.value,
+                )
 
 
 def _make_tool_call_response(tool_id: str, city: str) -> ChatResponse:
@@ -598,8 +610,6 @@ class TracingTest(IsolatedAsyncioTestCase):
                     "parts": [
                         {"type": "text", "content": "Simple question?"},
                     ],
-                    "name": "user",
-                    "finish_reason": "stop",
                 },
             ],
         )
@@ -634,37 +644,68 @@ class TracingTest(IsolatedAsyncioTestCase):
     # -----------------------------------------------------------------------
 
     async def test_chat_span_attributes_link_tool_result(self) -> None:
-        """A real tool round trip links both chat spans and the tool span."""
+        """Each tool round appends messages without rewriting earlier ones."""
+        self.agent.injection_config = InjectionConfig(
+            inject_runtime_state=False,
+        )
         self.model.set_responses(
             [
-                _make_tool_call_response("weather-call", "Nanjing"),
-                _make_text_response("Nanjing result."),
+                _make_tool_call_response("weather-1", "Nanjing"),
+                _make_tool_call_response("weather-2", "Wuhan"),
+                _make_text_response("Both results."),
             ],
         )
         await self.agent.reply(UserMsg(name="user", content="Weather?"))
-        first, second = sorted(
+        chats = sorted(
             self._spans_by_name("chat "),
             key=lambda span: span.start_time,
         )
-        (tool,) = self._spans_by_name("execute_tool ")
-        call = json.loads(first.attributes["gen_ai.output.messages"])
-        call_id = call[0]["parts"][0]["id"]
-        self.assertEqual(tool.attributes["gen_ai.tool.call.id"], call_id)
+        tools = {
+            span.attributes["gen_ai.tool.call.id"]: span
+            for span in self._spans_by_name("execute_tool ")
+        }
+        self.assertEqual(set(tools), {"weather-1", "weather-2"})
         self.assertEqual(
-            json.loads(tool.attributes["gen_ai.tool.call.result"])["state"],
-            "success",
+            [
+                span.attributes["gen_ai.response.finish_reasons"]
+                for span in chats
+            ],
+            [("tool_call",), ("tool_call",), ("stop",)],
         )
-        followup = json.loads(second.attributes["gen_ai.input.messages"])
-        tool_responses = [
-            (message["role"], part["id"])
-            for message in followup
-            for part in message["parts"]
-            if part["type"] == "tool_call_response"
+        history = [
+            json.loads(span.attributes["gen_ai.input.messages"])
+            for span in chats
         ]
-        self.assertEqual(tool_responses, [("tool", call_id)])
-        self.assertTrue(all(message["parts"] for message in followup))
-        self.assertEqual(first.parent.span_id, tool.parent.span_id)
-        self.assertEqual(second.parent.span_id, tool.parent.span_id)
+        for i, call_id in enumerate(("weather-1", "weather-2")):
+            with self.subTest(call_id=call_id):
+                tool = tools[call_id]
+                call = json.loads(
+                    chats[i].attributes["gen_ai.output.messages"],
+                )[0]
+                self.assertEqual(call["finish_reason"], "tool_call")
+                self.assertEqual(call["parts"][0]["id"], call_id)
+                self.assertEqual(
+                    json.loads(
+                        tool.attributes["gen_ai.tool.call.result"],
+                    )["state"],
+                    "success",
+                )
+                self.assertEqual(history[i + 1][: len(history[i])], history[i])
+                assistant, result = history[i + 1][len(history[i]) :]
+                self.assertEqual(
+                    assistant,
+                    {
+                        "role": "assistant",
+                        "parts": call["parts"],
+                    },
+                )
+                self.assertEqual(result["role"], "tool")
+                self.assertEqual(result["parts"][0]["id"], call_id)
+                self.assertEqual(chats[i].parent.span_id, tool.parent.span_id)
+                self.assertEqual(
+                    chats[i + 1].parent.span_id,
+                    tool.parent.span_id,
+                )
 
     async def test_chat_span_has_model_and_provider(self) -> None:
         """chat span must carry gen_ai.request.model and
@@ -720,8 +761,6 @@ class TracingTest(IsolatedAsyncioTestCase):
                             "content": "You are a test assistant.",
                         },
                     ],
-                    "name": "system",
-                    "finish_reason": "stop",
                 },
                 {
                     "role": "user",
@@ -731,8 +770,6 @@ class TracingTest(IsolatedAsyncioTestCase):
                             "content": user_text,
                         },
                     ],
-                    "name": "user",
-                    "finish_reason": "stop",
                 },
             ],
         )

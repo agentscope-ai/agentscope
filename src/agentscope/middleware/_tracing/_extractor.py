@@ -335,13 +335,21 @@ def _get_chat_response_finish_reason(
 ) -> str | None:
     """Get the finish reason to record for a chat response."""
     if not isinstance(chat_response, ChatResponse):
-        return "unknown"
+        return None
     if not chat_response.is_last:
         return None
 
-    if chat_response.finished_reason == FinishedReason.COMPLETED:
-        return "stop"
-    return chat_response.finished_reason
+    if chat_response.finished_reason != FinishedReason.COMPLETED:
+        return chat_response.finished_reason
+
+    # The model adapters can normalize both a text stop and a tool-call
+    # stop to COMPLETED. Use tool blocks in the final response to tell them
+    # apart without overriding explicit interruption or truncation reasons.
+    if any(
+        isinstance(block, ToolCallBlock) for block in chat_response.content
+    ):
+        return "tool_call"
+    return "stop"
 
 
 def _get_llm_response_attributes(
@@ -372,9 +380,9 @@ def _get_llm_response_attributes(
     }
     finish_reason = _get_chat_response_finish_reason(chat_response)
     if finish_reason is not None:
-        attributes[
-            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS
-        ] = _serialize_to_str([finish_reason])
+        attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS] = [
+            finish_reason,
+        ]
     if hasattr(chat_response, "usage") and chat_response.usage:
         usage = chat_response.usage
         attributes[
@@ -407,6 +415,8 @@ def _get_llm_response_attributes(
 
 def _get_agent_messages(
     msg: Msg | list[Msg],
+    *,
+    include_output_metadata: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert AgentScope message(s) to standardized parts format.
 
@@ -418,11 +428,14 @@ def _get_agent_messages(
         msg (`Msg | list[Msg]`):
             AgentScope message object or list of message objects with
             content blocks.
+        include_output_metadata (`bool`, defaults to `False`):
+            Retain legacy fields on the final agent output only. Input
+            messages use role and parts without AgentScope sender labels
+            or a synthetic generation finish reason.
 
     Returns:
         `list[dict[str, Any]]`:
-            List of formatted message dictionaries with role, parts, name,
-            and finish_reason.
+            Formatted message dictionaries with role and parts.
     """
     try:
         if isinstance(msg, Msg):
@@ -443,7 +456,7 @@ def _get_agent_messages(
                     current_role = role
                     parts = []
                     message: dict[str, Any] = {"role": role, "parts": parts}
-                    if role != "tool":
+                    if include_output_metadata and role != "tool":
                         message.update(name=m.name, finish_reason="stop")
                     formatted_msgs.append(message)
                 parts.append(part)
@@ -455,21 +468,19 @@ def _get_agent_messages(
         # an empty list rather than raising a secondary exception.
         try:
             single = msg[0] if isinstance(msg, list) else msg
-            return [
-                {
-                    "role": single.role,
-                    "parts": [
-                        {
-                            "type": "text",
-                            "content": (
-                                str(single.content) if single.content else ""
-                            ),
-                        },
-                    ],
-                    "name": single.name,
-                    "finish_reason": "stop",
-                },
-            ]
+            content = str(single.content) if single.content else ""
+            fallback: dict[str, Any] = {
+                "role": single.role,
+                "parts": [
+                    {
+                        "type": "text",
+                        "content": content,
+                    },
+                ],
+            }
+            if include_output_metadata:
+                fallback.update(name=single.name, finish_reason="stop")
+            return [fallback]
         except Exception:
             return []
 
@@ -556,7 +567,10 @@ def _get_agent_response_attributes(
         `Dict[str, str]`:
             OpenTelemetry GenAI response attributes including output messages.
     """
-    output_messages = _get_agent_messages(agent_response)
+    output_messages = _get_agent_messages(
+        agent_response,
+        include_output_metadata=True,
+    )
     if not output_messages:
         return {}
     return {
