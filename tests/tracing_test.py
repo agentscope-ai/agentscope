@@ -33,6 +33,7 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import (
+    AssistantMsg,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -42,6 +43,7 @@ from agentscope.message import (
 from agentscope.middleware._tracing import _trace
 from agentscope.middleware._tracing._attributes import SpanAttributes
 from agentscope.middleware._tracing._extractor import (
+    _get_agent_messages,
     _get_provider_name,
     _get_llm_request_attributes,
     _get_llm_response_attributes,
@@ -95,9 +97,12 @@ class WeatherTool(ToolBase):
             message="always allowed",
         )
 
-    async def execute(self, city: str) -> str:
+    async def call(self, city: str) -> ToolChunk:
         """Stub weather tool for tracing tests."""
-        return f"{city}: sunny, 25°C."
+        return ToolChunk(
+            content=[TextBlock(text=f"{city}: sunny, 25°C.")],
+            state=ToolResultState.SUCCESS,
+        )
 
 
 class HitlWeatherTool(ToolBase):
@@ -193,6 +198,80 @@ class TracingSerializationTest(TestCase):
 
 class TracingExtractorTest(TestCase):
     """Tests for tracing attribute extraction helpers."""
+
+    def test_messages_split_mixed_tool_history_in_order(self) -> None:
+        """Tool results must not be attributed to the assistant."""
+        first_call = ToolCallBlock(id="call-1", name="lookup", input="{}")
+        second_call = ToolCallBlock(id="call-2", name="lookup", input="{}")
+        assistant = AssistantMsg(
+            name="test-agent",
+            content=[
+                TextBlock(text="I'll look those up."),
+                first_call,
+                second_call,
+                ToolResultBlock(id="call-2", name="lookup", output="second"),
+                ToolResultBlock(id="call-1", name="lookup", output="first"),
+                TextBlock(text="Done."),
+            ],
+        )
+        messages = _get_agent_messages(assistant)
+        self.assertEqual(
+            [message["role"] for message in messages],
+            ["assistant", "tool", "assistant"],
+        )
+        self.assertEqual(
+            [part["id"] for part in messages[0]["parts"][1:]],
+            ["call-1", "call-2"],
+        )
+        self.assertEqual(
+            messages[1]["parts"],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": "call-2",
+                    "response": "second",
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-1",
+                    "response": "first",
+                },
+            ],
+        )
+        self.assertEqual(
+            messages[2]["parts"],
+            [{"type": "text", "content": "Done."}],
+        )
+        self.assertEqual(len(assistant.get_content_blocks()), 6)
+        self.assertEqual(assistant.role, "assistant")
+
+    def test_messages_skip_empty_assistant_placeholder(self) -> None:
+        """An in-progress placeholder is not a message in the trace."""
+        messages = _get_agent_messages(
+            [
+                AssistantMsg(name="test-agent", content=[]),
+                UserMsg(name="user", content="Hello."),
+            ],
+        )
+        self.assertEqual([message["role"] for message in messages], ["user"])
+
+    def test_empty_model_output_does_not_create_a_message(self) -> None:
+        """An interrupted response without content only has metadata."""
+        response = ChatResponse(
+            content=[],
+            is_last=True,
+            finished_reason=FinishedReason.INTERRUPTED,
+        )
+        attrs = _get_llm_response_attributes(response)
+        self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, attrs)
+        self.assertEqual(
+            json.loads(attrs[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS]),
+            ["interrupted"],
+        )
+        self.assertNotIn(
+            SpanAttributes.GEN_AI_OUTPUT_MESSAGES,
+            _get_llm_response_attributes(None),
+        )
 
     def test_volcengine_provider_name_from_model_class(self) -> None:
         """Volcengine models should use the Volcengine provider name."""
@@ -553,6 +632,39 @@ class TracingTest(IsolatedAsyncioTestCase):
     # -----------------------------------------------------------------------
     # Tests: chat (LLM) span
     # -----------------------------------------------------------------------
+
+    async def test_chat_span_attributes_link_tool_result(self) -> None:
+        """A real tool round trip links both chat spans and the tool span."""
+        self.model.set_responses(
+            [
+                _make_tool_call_response("weather-call", "Nanjing"),
+                _make_text_response("Nanjing result."),
+            ],
+        )
+        await self.agent.reply(UserMsg(name="user", content="Weather?"))
+        first, second = sorted(
+            self._spans_by_name("chat "),
+            key=lambda span: span.start_time,
+        )
+        (tool,) = self._spans_by_name("execute_tool ")
+        call = json.loads(first.attributes["gen_ai.output.messages"])
+        call_id = call[0]["parts"][0]["id"]
+        self.assertEqual(tool.attributes["gen_ai.tool.call.id"], call_id)
+        self.assertEqual(
+            json.loads(tool.attributes["gen_ai.tool.call.result"])["state"],
+            "success",
+        )
+        followup = json.loads(second.attributes["gen_ai.input.messages"])
+        tool_responses = [
+            (message["role"], part["id"])
+            for message in followup
+            for part in message["parts"]
+            if part["type"] == "tool_call_response"
+        ]
+        self.assertEqual(tool_responses, [("tool", call_id)])
+        self.assertTrue(all(message["parts"] for message in followup))
+        self.assertEqual(first.parent.span_id, tool.parent.span_id)
+        self.assertEqual(second.parent.span_id, tool.parent.span_id)
 
     async def test_chat_span_has_model_and_provider(self) -> None:
         """chat span must carry gen_ai.request.model and
