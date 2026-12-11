@@ -172,11 +172,21 @@ def _build_app(
     ) -> dict[str, Any]:
         async with state.lock:
             client = _lookup(agent_id, session_id, name)
-            del state.clients[(agent_id, session_id)][name]
-            if not state.clients[(agent_id, session_id)]:
-                del state.clients[(agent_id, session_id)]
+            # Close before deregistering. The registry holds the only
+            # handle to the upstream client, so dropping the entry first
+            # strands a live subprocess if ``close`` fails: the host
+            # retries the DELETE, the gateway answers "not found", and
+            # the host takes that as success - nothing will ever close
+            # that client. Closing first keeps the retry able to finish
+            # the job. The shield mirrors ``_build_client``: a cancelled
+            # request must still release the upstream.
             if client.is_stateful and client.is_connected:
-                await client.close()
+                with anyio.CancelScope(shield=True):
+                    await client.close()
+            by_name = state.clients[(agent_id, session_id)]
+            del by_name[name]
+            if not by_name:
+                del state.clients[(agent_id, session_id)]
         return {"ok": True}
 
     @app.put("/mcps/{name}/runtime-headers", status_code=204)
@@ -304,7 +314,16 @@ async def _run(
         for by_name in state.clients.values():
             for client in by_name.values():
                 if client.is_stateful and client.is_connected:
-                    await client.close()
+                    # One upstream that refuses to close must not strand
+                    # the ones after it, and shutdown itself must not be
+                    # cut short by a cancellation.
+                    try:
+                        with anyio.CancelScope(shield=True):
+                            await client.close()
+                    except Exception:  # noqa: BLE001
+                        # The sandbox is going away anyway; keep going so
+                        # the remaining upstreams are still released.
+                        pass
 
 
 def main() -> None:
