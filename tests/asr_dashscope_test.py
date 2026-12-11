@@ -18,6 +18,7 @@ from agentscope.asr import (
 )
 from agentscope.credential import DashScopeCredential
 from agentscope.message import TextBlock
+from agentscope.types import JSONSerializableObject
 
 
 class DashScopeASRModelTest(IsolatedAsyncioTestCase):
@@ -48,6 +49,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result.content.text, "你好，AgentScope。")
+        self.assertIsNone(result.metadata)
         call.assert_called_once_with(
             api_key="test-key",
             base_address="https://dashscope.aliyuncs.com/api/v1",
@@ -75,6 +77,46 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             sample_rate=48000,
             format="webm",
         )
+
+    async def test_preserves_provider_metadata(self) -> None:
+        """Keep provider request IDs and usage independently when present."""
+        model = DashScopeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        usage = {"seconds": 0, "input_tokens": 12}
+        cases: tuple[dict[str, JSONSerializableObject], ...] = (
+            {"request_id": "dashscope-request", "usage": usage},
+            {"request_id": "dashscope-request"},
+            {"usage": usage},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                response = SimpleNamespace(
+                    status_code=200,
+                    output={"text": "hello"},
+                    **metadata,
+                )
+                with patch(
+                    "dashscope.MultiModalConversation.call",
+                    return_value=response,
+                ):
+                    result = await model.transcribe(audio=b"audio")
+
+                assert result.content is not None
+                self.assertEqual(
+                    result,
+                    ASRResponse(
+                        content=TextBlock(
+                            text="hello",
+                            id=result.content.id,
+                            created_at=result.content.created_at,
+                        ),
+                        id=result.id,
+                        created_at=result.created_at,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertNotEqual(result.id, metadata.get("request_id"))
 
     async def test_rejects_invalid_audio(self) -> None:
         """Validate content and filename before contacting DashScope."""
