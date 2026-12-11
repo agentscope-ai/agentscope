@@ -17,15 +17,19 @@ and reusing its already-wired :class:`OpenSandboxBackend` (``ws._backend``),
 which avoids duplicating the sandbox bring-up logic here.
 """
 
+import asyncio
+import importlib.util
+import json
 import os
 import stat
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from sandbox_test_support import CheckoutWheelTestCase
 
@@ -201,6 +205,212 @@ class TestOpenSandboxBackendExitCode(IsolatedAsyncioTestCase):
         )
 
 
+class _BlockingCommands:
+    """Fake ``commands`` whose ``run`` blocks until it is cancelled.
+
+    Args:
+        execution_id (`str | None`, optional):
+            The id announced through ``handlers.on_init``. ``None``
+            means the execution never gets an id.
+        announce_on_cancel (`bool`, optional):
+            Announce the id only while the cancellation unwinds, i.e.
+            the init event races the cancellation.
+    """
+
+    def __init__(
+        self,
+        execution_id: str | None = None,
+        *,
+        announce_on_cancel: bool = False,
+    ) -> None:
+        """Initialize the fake.
+
+        Args:
+            execution_id (`str | None`, optional):
+                The id announced through ``handlers.on_init``.
+            announce_on_cancel (`bool`, optional):
+                Announce the id only while the cancellation unwinds.
+        """
+        self.execution_id = execution_id
+        self.announce_on_cancel = announce_on_cancel
+        self.started = asyncio.Event()
+        self.interrupt = AsyncMock()
+
+    async def run(
+        self,
+        command: str,
+        opts: object = None,
+        handlers: Any = None,
+    ) -> None:
+        """Announce the execution id, then block until cancelled.
+
+        Args:
+            command (`str`):
+                The command line, unused.
+            opts (`object`, optional):
+                The run options, unused.
+            handlers (`Any`, optional):
+                The SDK execution handlers.
+        """
+        del command, opts
+        self.started.set()
+        init = SimpleNamespace(id=self.execution_id)
+        if self.execution_id and not self.announce_on_cancel:
+            await handlers.on_init(init)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if self.execution_id and self.announce_on_cancel:
+                await handlers.on_init(init)
+            raise
+
+
+class TestOpenSandboxExecCancel(IsolatedAsyncioTestCase):
+    """Cancelling ``exec_shell`` must interrupt the remote command."""
+
+    async def _cancel(
+        self,
+        commands: Any,
+    ) -> asyncio.Task:
+        """Start ``exec_shell``, cancel it, and wait for it to finish.
+
+        Args:
+            commands (`Any`):
+                The fake ``commands`` object of the sandbox.
+
+        Returns:
+            `asyncio.Task`:
+                The finished ``exec_shell`` task.
+        """
+        backend = OpenSandboxBackend(
+            SimpleNamespace(commands=commands),
+            workdir="/workspace",
+        )
+        task = asyncio.create_task(backend.exec_shell(["sleep", "600"]))
+        await commands.started.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return task
+
+    async def test_cancel_interrupts_known_execution(self) -> None:
+        """An id announced before or during cancellation is interrupted."""
+        for announce_on_cancel in (False, True):
+            with self.subTest(announce_on_cancel=announce_on_cancel):
+                commands = _BlockingCommands(
+                    "exec-1",
+                    announce_on_cancel=announce_on_cancel,
+                )
+                task = await self._cancel(commands)
+                self.assertEqual(
+                    (task.cancelled(), commands.interrupt.await_args_list),
+                    (True, [call("exec-1")]),
+                )
+
+    async def test_cancel_without_execution_id(self) -> None:
+        """No interrupt is sent when the execution id was never known."""
+        commands = _BlockingCommands()
+        task = await self._cancel(commands)
+        self.assertEqual(
+            (task.cancelled(), commands.interrupt.await_args_list),
+            (True, []),
+        )
+
+    async def test_repeated_cancel_waits_for_interrupt(self) -> None:
+        """A second cancel cannot abort the in-flight interrupt."""
+        commands = _BlockingCommands("exec-1")
+        entered, release = asyncio.Event(), asyncio.Event()
+        delivered: list[str] = []
+
+        async def interrupt(execution_id: str) -> None:
+            entered.set()
+            await release.wait()
+            delivered.append(execution_id)
+
+        commands.interrupt = interrupt
+        backend = OpenSandboxBackend(
+            SimpleNamespace(commands=commands),
+            workdir="/workspace",
+        )
+        task = asyncio.create_task(backend.exec_shell(["sleep", "600"]))
+        await commands.started.wait()
+        task.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        pending = not task.done()
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(
+            (pending, task.cancelled(), delivered),
+            (True, True, ["exec-1"]),
+        )
+
+    async def test_interrupt_failure_keeps_cancellation(self) -> None:
+        """A failing or hanging interrupt is logged, not raised."""
+
+        async def hang(execution_id: str) -> None:
+            del execution_id
+            await asyncio.Event().wait()
+
+        cases = {
+            "error": AsyncMock(side_effect=RuntimeError("boom")),
+            "timeout": hang,
+        }
+        for name, interrupt in cases.items():
+            with self.subTest(name), patch(
+                "agentscope.workspace._opensandbox._opensandbox_backend."
+                "_INTERRUPT_TIMEOUT_SECONDS",
+                0.01,
+            ), self.assertLogs("as", level="WARNING") as logs:
+                commands = _BlockingCommands("exec-1")
+                commands.interrupt = interrupt
+                task = await self._cancel(commands)
+                self.assertEqual(
+                    (task.cancelled(), len(logs.records)),
+                    (True, 1),
+                )
+
+    async def test_finished_or_failed_run_does_not_interrupt(self) -> None:
+        """Only cancellation interrupts; results and errors are unchanged."""
+        execution = SimpleNamespace(exit_code=0, stdout=b"ok", stderr=b"")
+        cases = {
+            "finished": (
+                execution,
+                ExecResult(exit_code=0, stdout=b"ok", stderr=b""),
+            ),
+            "failed": (
+                ConnectionError("reset"),
+                ExecResult(exit_code=-1, stdout=b"", stderr=b"reset"),
+            ),
+        }
+        for name, (outcome, expected) in cases.items():
+            with self.subTest(name):
+
+                async def run(
+                    command: str,
+                    opts: object = None,
+                    handlers: Any = None,
+                    outcome: Any = outcome,
+                ) -> SimpleNamespace:
+                    del command, opts
+                    await handlers.on_init(SimpleNamespace(id="exec-1"))
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                commands = SimpleNamespace(run=run, interrupt=AsyncMock())
+                backend = OpenSandboxBackend(
+                    SimpleNamespace(commands=commands),
+                    workdir="/workspace",
+                )
+                result = await backend.exec_shell(["true"])
+                self.assertEqual(
+                    (result, commands.interrupt.await_args_list),
+                    (expected, []),
+                )
+
+
 class TestOpenSandboxOverwrite(IsolatedAsyncioTestCase):
     """Exercise SDK upload modes without a live sandbox."""
 
@@ -256,3 +466,226 @@ class TestOpenSandboxOverwrite(IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await backend.overwrite_file("/notes", b"draft")
         files.write_files.assert_not_awaited()
+
+
+class _StubExecd:
+    """Loopback stand-in for the OpenSandbox ``execd`` command endpoint.
+
+    ``POST /command`` answers with an SSE ``init`` event and then keeps
+    the stream open, like a long-running command. ``DELETE /command``
+    is the SDK's interrupt call; it is recorded and acknowledged.
+
+    Args:
+        execution_id (`str`):
+            The execution id announced in the ``init`` event.
+    """
+
+    def __init__(self, execution_id: str) -> None:
+        """Initialize the stub.
+
+        Args:
+            execution_id (`str`):
+                The execution id announced in the ``init`` event.
+        """
+        self.execution_id = execution_id
+        self.requests: list[tuple[str, str]] = []
+        self.interrupted = asyncio.Event()
+        self.endpoint = ""
+        self._server: asyncio.Server | None = None
+        self._writers: set[asyncio.StreamWriter] = set()
+
+    async def __aenter__(self) -> "_StubExecd":
+        """Start listening on an ephemeral loopback port.
+
+        Returns:
+            `_StubExecd`:
+                The running stub.
+        """
+        self._server = await asyncio.start_server(
+            self._handle,
+            "127.0.0.1",
+            0,
+        )
+        port = self._server.sockets[0].getsockname()[1]
+        self.endpoint = f"127.0.0.1:{port}"
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Drop open streams, then stop the listener.
+
+        Since Python 3.12 ``wait_closed`` also waits for open
+        connections, so a stream left open by a failed test would hang.
+
+        Args:
+            *exc_info (`object`):
+                The exception details, unused.
+        """
+        assert self._server is not None
+        for writer in self._writers:
+            writer.close()
+        self._server.close()
+        await self._server.wait_closed()
+
+    async def _handle(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Serve one HTTP request per connection.
+
+        Args:
+            reader (`asyncio.StreamReader`):
+                The connection's request stream.
+            writer (`asyncio.StreamWriter`):
+                The connection's response stream.
+        """
+        self._writers.add(writer)
+        method, target, _ = (await reader.readline()).decode().split(" ", 2)
+        length = 0
+        while (line := await reader.readline()) not in (b"\r\n", b""):
+            name, _, value = line.decode().partition(":")
+            if name.strip().lower() == "content-length":
+                length = int(value)
+        await reader.readexactly(length)
+        self.requests.append((method, target))
+
+        if method == "POST":
+            frame = (
+                "data: "
+                + json.dumps(
+                    {
+                        "type": "init",
+                        "text": self.execution_id,
+                        "timestamp": 1,
+                    },
+                )
+                + "\n\n"
+            ).encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                + f"{len(frame):x}\r\n".encode()
+                + frame
+                + b"\r\n",
+            )
+            await writer.drain()
+            # Hold the stream open until the client goes away.
+            await reader.read()
+        else:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n",
+            )
+            await writer.drain()
+            if method == "DELETE":
+                self.interrupted.set()
+        self._writers.discard(writer)
+        writer.close()
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("opensandbox")
+    and importlib.util.find_spec("fastapi"),
+    "requires the workspace-opensandbox and service extras",
+)
+class TestOpenSandboxToolStopInterrupt(IsolatedAsyncioTestCase):
+    """``ToolStop`` must reach the remote command through the real SDK."""
+
+    async def test_tool_stop_interrupts_remote_command(self) -> None:
+        """Stopping an offloaded ``Bash`` call interrupts the execution."""
+        from opensandbox.adapters.command_adapter import CommandsAdapter
+        from opensandbox.config import ConnectionConfig
+        from opensandbox.models.sandboxes import SandboxEndpoint
+        from utils import MockModel
+
+        from agentscope.agent import Agent
+        from agentscope.app._manager import BackgroundTaskManager, TaskStatus
+        from agentscope.app.message_bus import InMemoryMessageBus, MessageBus
+        from agentscope.app.middleware import ToolOffloadMiddleware
+        from agentscope.message import ToolCallBlock
+        from agentscope.permission import PermissionMode
+        from agentscope.tool import Bash, Toolkit
+
+        # Cleanups run in reverse: stop tasks, close clients, stop execd.
+        execd = await self.enterAsyncContext(_StubExecd("exec-4726"))
+        commands = CommandsAdapter(
+            ConnectionConfig(request_timeout=timedelta(seconds=5)),
+            SandboxEndpoint(endpoint=execd.endpoint),
+        )
+        self.addAsyncCleanup(commands._sse_client.aclose)
+        self.addAsyncCleanup(commands._httpx_client.aclose)
+        bg_manager = await self.enterAsyncContext(
+            BackgroundTaskManager(message_bus=InMemoryMessageBus()),
+        )
+
+        backend = OpenSandboxBackend(
+            SimpleNamespace(commands=commands),
+            workdir="/workspace",
+        )
+        # Stop only after the client has seen the execution id.
+        announced = asyncio.Event()
+        make_handlers = backend._make_run_handlers
+
+        def observe_init(on_init: Any) -> Any:
+            async def wrapped(event: Any) -> None:
+                await on_init(event)
+                announced.set()
+
+            return make_handlers(on_init=wrapped)
+
+        self.enterContext(
+            patch.object(backend, "_make_run_handlers", observe_init),
+        )
+
+        message_bus = MagicMock(spec=MessageBus)
+        message_bus.registry_get = AsyncMock(return_value=None)
+        agent = Agent(
+            name="agent",
+            system_prompt="",
+            model=MockModel(),
+            toolkit=Toolkit(tools=[Bash(backend=backend, cwd="/workspace")]),
+            middlewares=[
+                ToolOffloadMiddleware(
+                    bg_manager=bg_manager,
+                    message_bus=message_bus,
+                    user_id="u",
+                    agent_id="a",
+                    timeout_secs=0.2,
+                ),
+            ],
+        )
+        agent.state.permission_context.mode = PermissionMode.BYPASS
+
+        tool_call = ToolCallBlock(
+            id="call_bash",
+            name="Bash",
+            input=json.dumps({"command": "sleep 600"}),
+        )
+        async for _ in agent._acting(tool_call):
+            pass
+        await asyncio.wait_for(announced.wait(), timeout=5)
+        (task_id,) = bg_manager.tasks
+        record = bg_manager.tasks[task_id]
+        (tool_stop,) = await bg_manager.list_tools(
+            session_id=record.session_id,
+        )
+
+        result = await tool_stop(task_id=task_id)
+        await asyncio.gather(record.asyncio_task, return_exceptions=True)
+        await asyncio.gather(*bg_manager._completion_tasks)
+        await asyncio.wait_for(execd.interrupted.wait(), timeout=5)
+        stored = await bg_manager.get_task(task_id, user_id="u")
+
+        self.assertEqual(
+            (result.content[0].text, stored.status, execd.requests),
+            (
+                f"Task {task_id} stopped successfully.",
+                TaskStatus.CANCELLED,
+                [
+                    ("POST", "/command"),
+                    ("DELETE", "/command?id=exec-4726"),
+                ],
+            ),
+        )
