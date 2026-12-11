@@ -38,6 +38,7 @@ from agentscope.tool import (
 )
 from agentscope.permission import PermissionDecision, PermissionBehavior
 from agentscope.workspace import LocalWorkspace, WorkspaceBase
+from agentscope.workspace._base import MCPPersistenceError
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import (
     Msg,
@@ -867,7 +868,7 @@ This skill is seeded through a tilde path.
                 env["HOMEDRIVE"] = drive
                 env["HOMEPATH"] = tail
 
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 workspace = LocalWorkspace(
                     workdir=self.temp_dir.name,
                     skill_paths=[os.path.join("~", "tilde_skill")],
@@ -914,7 +915,7 @@ This skill is added through a tilde path.
 
             workspace = LocalWorkspace(workdir=self.temp_dir.name)
             await workspace.initialize()
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 await workspace.add_skill(os.path.join("~", "tilde_skill"))
 
         skill_target = os.path.join(
@@ -1932,6 +1933,272 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
 
         # A scope that only read defaults leaves no trace on disk.
         self.assertFalse(os.path.exists(self.mcp_file))
+
+    async def test_tool_state_update_is_scoped_and_persistent(self) -> None:
+        """A tool toggle materializes only its session declaration."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        current = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+
+        await ws.set_mcp_tool_enabled(
+            "seed",
+            "hidden-tool",
+            False,
+            agent_id="agent-A",
+            session_id="sess-1",
+        )
+
+        updated = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+        untouched = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-2")
+        )[0]
+        self.assertIs(updated, current)
+        self.assertEqual(
+            {
+                "updated": updated.model_dump(mode="json"),
+                "untouched": untouched.model_dump(mode="json"),
+                "persisted": self._read_mcp_file(),
+            },
+            {
+                "updated": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enable_tools": None,
+                    "disable_tools": ["hidden-tool"],
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "untouched": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enable_tools": None,
+                    "disable_tools": None,
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "persisted": {
+                    "version": 2,
+                    "mcps": {
+                        "agent-A": {
+                            "sess-1": [
+                                {
+                                    "name": "seed",
+                                    "is_stateful": False,
+                                    "mcp_config": {
+                                        "type": "http_mcp",
+                                        "url": ("http://127.0.0.1:1/seed"),
+                                        "headers": None,
+                                        "timeout": 30.0,
+                                    },
+                                    "enable_tools": None,
+                                    "disable_tools": ["hidden-tool"],
+                                    "execution_timeout": None,
+                                    "stream_progress": False,
+                                    "trust_annotations": True,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        )
+
+        await ws.close()
+        ws2 = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        restored = (
+            await ws2.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+        self.assertEqual(
+            restored.model_dump(mode="json"),
+            {
+                "name": "seed",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "http://127.0.0.1:1/seed",
+                    "headers": None,
+                    "timeout": 30.0,
+                },
+                "enable_tools": None,
+                "disable_tools": ["hidden-tool"],
+                "execution_timeout": None,
+                "stream_progress": False,
+                "trust_annotations": True,
+            },
+        )
+
+    async def test_toggle_reuses_other_session_declarations(self) -> None:
+        """Only the target declaration in an existing session is replaced."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("first")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        await ws.add_mcp(self._make_mcp("second"), **scope)
+        before = ws._declared_specs(**scope)
+        await ws.set_mcp_tool_enabled("second", "read", False, **scope)
+        after = ws._declared_specs(**scope)
+        self.assertIs(after[0], before[0])
+        self.assertIsNot(after[1], before[1])
+        self.assertEqual(
+            [(spec.name, spec.disable_tools) for spec in after],
+            [("first", None), ("second", ["read"])],
+        )
+
+    async def test_cancel_after_replace_commits_tool_state(self) -> None:
+        """A cancelled writer finishes its commit before releasing the lock."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        (live,) = await ws.list_mcps(**scope)
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        replaced = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+
+        async def write_then_clean(path: str, data: bytes) -> None:
+            await write(path, data)
+            replaced.set()
+            await finish_cleanup.wait()
+
+        with patch.object(backend, "write_file_atomic", write_then_clean):
+            update = asyncio.create_task(
+                ws.set_mcp_tool_enabled("seed", "read", False, **scope),
+            )
+            try:
+                await asyncio.wait_for(replaced.wait(), timeout=5)
+                update.cancel()
+                await asyncio.sleep(0)
+                update.cancel()
+                reader = asyncio.create_task(ws.list_mcps(**scope))
+                await asyncio.sleep(0)
+                self.assertFalse(reader.done())
+            finally:
+                finish_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await update
+
+        (visible,) = await reader
+        self.assertIs(visible, live)
+        (declared,) = ws._declared_specs(**scope)
+        (disk,) = self._read_mcp_file()["mcps"]["agent"]["session"]
+        expected = self._make_mcp("seed").model_dump(mode="json")
+        expected["disable_tools"] = ["read"]
+        self.assertEqual(
+            (
+                live.model_dump(mode="json"),
+                declared.model_dump(mode="json"),
+                disk,
+            ),
+            (expected, expected, expected),
+        )
+
+    async def test_add_remove_warn_on_persistence_failure(self) -> None:
+        """Add and remove log a warning when persistence fails."""
+        ws = await self._workspace()
+        with patch.object(
+            ws.get_backend(),
+            "write_file",
+            side_effect=OSError("write failed"),
+        ), self.assertLogs("as", level="WARNING") as logs:
+            await ws.add_mcp(self._make_mcp("seed"))
+            await ws.remove_mcp("seed")
+
+        warning = f"Failed to save MCP file at {self.mcp_file}: write failed"
+        self.assertEqual(
+            logs.output,
+            [f"WARNING:as:{warning}", f"WARNING:as:{warning}"],
+        )
+
+    async def test_tool_state_persistence_failure_does_not_commit(
+        self,
+    ) -> None:
+        """A strict write failure leaves declarations and live state old."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        live = (await ws.list_mcps(agent_id="agent-A", session_id="sess-1"))[0]
+        backend = ws.get_backend()
+
+        persistence = AsyncMock(side_effect=OSError("replace failed"))
+        with patch.object(
+            backend,
+            "write_file_atomic",
+            persistence,
+        ):
+            with self.assertRaises(MCPPersistenceError):
+                await ws.set_mcp_tool_enabled(
+                    "seed",
+                    "hidden-tool",
+                    False,
+                    agent_id="agent-A",
+                    session_id="sess-1",
+                )
+
+        self.assertEqual(
+            {
+                "live": live.model_dump(mode="json"),
+                "specs": ws._mcp_specs,
+                "file_exists": os.path.exists(self.mcp_file),
+                "write_path": persistence.await_args.args[0],
+                "candidate": json.loads(persistence.await_args.args[1]),
+            },
+            {
+                "live": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enable_tools": None,
+                    "disable_tools": None,
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "specs": {},
+                "file_exists": False,
+                "write_path": self.mcp_file,
+                "candidate": {
+                    "version": 2,
+                    "mcps": {
+                        "agent-A": {
+                            "sess-1": [
+                                {
+                                    "name": "seed",
+                                    "is_stateful": False,
+                                    "mcp_config": {
+                                        "type": "http_mcp",
+                                        "url": ("http://127.0.0.1:1/seed"),
+                                        "headers": None,
+                                        "timeout": 30.0,
+                                    },
+                                    "enable_tools": None,
+                                    "disable_tools": ["hidden-tool"],
+                                    "execution_timeout": None,
+                                    "stream_progress": False,
+                                    "trust_annotations": True,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        )
 
     async def test_add_and_remove_are_scoped(self) -> None:
         """``add_mcp`` / ``remove_mcp`` touch only the calling scope."""

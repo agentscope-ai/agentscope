@@ -15,6 +15,7 @@ rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -22,10 +23,16 @@ from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from agentscope.tool import ExecResult, LocalBackend
+from agentscope.tool import BackendBase, ExecResult, LocalBackend
 from agentscope.tool._builtin._backend import _normalize_newlines
 
 _IS_WINDOWS = sys.platform == "win32"
+
+
+class _DefaultAtomicLocalBackend(LocalBackend):
+    """Exercise the POSIX base implementation against local files."""
+
+    write_file_atomic = BackendBase.write_file_atomic
 
 
 class TestNormalizeNewlines(unittest.TestCase):
@@ -132,6 +139,37 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         self.assertEqual(result.stdout, b"")
         self.assertNotEqual(result.stderr, b"")
 
+    async def test_exec_default_and_explicit_workdirs(self) -> None:
+        """Only an explicit cwd changes the subprocess working directory."""
+        with tempfile.TemporaryDirectory() as root:
+            configured = os.path.join(root, "configured directory")
+            override = os.path.join(root, "explicit directory")
+            os.makedirs(configured)
+            os.makedirs(override)
+            cases = (
+                (LocalBackend(), None, os.getcwd()),
+                (LocalBackend(workdir=configured), None, os.getcwd()),
+                (LocalBackend(workdir=configured), override, override),
+            )
+            for backend, cwd, expected in cases:
+                with self.subTest(cwd=cwd, expected=expected):
+                    result = await backend.exec_shell(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import os; print(os.path.realpath(os.getcwd()))",
+                        ],
+                        cwd=cwd,
+                    )
+                    self.assertEqual(
+                        (
+                            result.exit_code,
+                            result.stdout.decode().strip(),
+                            result.stderr,
+                        ),
+                        (0, os.path.realpath(expected), b""),
+                    )
+
     async def test_timeout_returns_minus_one(self) -> None:
         """A command exceeding ``timeout`` is killed and reports -1.
 
@@ -193,6 +231,118 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
         payload = b"a\r\nb\x00\xffc"
         await self.backend.write_file(path, payload)
         self.assertEqual(await self.backend.read_file(path), payload)
+
+    async def test_atomic_write_replaces_complete_file(self) -> None:
+        """Atomic writes replace the destination and remove staging data."""
+        path = os.path.join(self.temp_dir.name, "config.json")
+        await self.backend.write_file(path, b"old")
+
+        await self.backend.write_file_atomic(path, b"new contents")
+
+        self.assertEqual(
+            {
+                "content": await self.backend.read_file(path),
+                "staging_files": [
+                    name
+                    for name in os.listdir(self.temp_dir.name)
+                    if ".tmp-" in name
+                ],
+            },
+            {
+                "content": b"new contents",
+                "staging_files": [],
+            },
+        )
+
+    @unittest.skipIf(_IS_WINDOWS, "POSIX mode bits are required")
+    async def test_atomic_write_preserves_permissions(self) -> None:
+        """Create private configs and retain explicit modes on replacement."""
+        for backend in (self.backend, _DefaultAtomicLocalBackend()):
+            directory = os.path.join(
+                self.temp_dir.name,
+                type(backend).__name__,
+            )
+            path = os.path.join(directory, ".mcp")
+            await backend.write_file_atomic(path, b"first")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            for mode in (0o600, 0o640):
+                with self.subTest(backend=type(backend).__name__, mode=mode):
+                    os.chmod(path, mode)
+                    await backend.write_file_atomic(path, b"updated")
+                    self.assertEqual(
+                        (
+                            stat.S_IMODE(os.stat(path).st_mode),
+                            await backend.read_file(path),
+                            os.listdir(directory),
+                        ),
+                        (mode, b"updated", [".mcp"]),
+                    )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership is required")
+    async def test_atomic_write_preserves_ownership(self) -> None:
+        """Keep a private config's ownership, including on chown failure."""
+        path = os.path.join(self.temp_dir.name, ".mcp")
+        await self.backend.write_file_atomic(path, b"old")
+        initial = os.stat(path)
+        if os.geteuid() == 0:
+            owner = (1001, 1001)
+        else:
+            groups = set(os.getgroups()) - {initial.st_gid}
+            if not groups:
+                self.skipTest("Requires root or a supplementary group")
+            owner = (initial.st_uid, min(groups))
+        os.chown(path, *owner)
+
+        with patch("os.fchown", side_effect=PermissionError("chown denied")):
+            with self.assertRaises(PermissionError):
+                await self.backend.write_file_atomic(path, b"new")
+
+        self.assertEqual(
+            (
+                os.stat(path).st_ino,
+                await self.backend.read_file(path),
+                os.listdir(self.temp_dir.name),
+            ),
+            (initial.st_ino, b"old", [".mcp"]),
+        )
+        await self.backend.write_file_atomic(path, b"new")
+        saved = os.stat(path)
+        self.assertEqual(
+            (
+                saved.st_uid,
+                saved.st_gid,
+                stat.S_IMODE(saved.st_mode),
+                await self.backend.read_file(path),
+            ),
+            (*owner, 0o600, b"new"),
+        )
+
+    async def test_atomic_replace_failure_preserves_destination(self) -> None:
+        """A failed replace keeps the old destination untouched."""
+        path = os.path.join(self.temp_dir.name, "config.json")
+        await self.backend.write_file(path, b"old")
+
+        with unittest.mock.patch(
+            "agentscope.tool._builtin._backend.os.replace",
+            side_effect=OSError("replace failed"),
+        ):
+            with self.assertRaises(OSError):
+                await self.backend.write_file_atomic(path, b"new")
+
+        self.assertEqual(
+            {
+                "content": await self.backend.read_file(path),
+                "staging_files": [
+                    name
+                    for name in os.listdir(self.temp_dir.name)
+                    if ".tmp-" in name
+                ],
+            },
+            {
+                "content": b"old",
+                "staging_files": [],
+            },
+        )
 
     async def test_read_missing_file_raises(self) -> None:
         """Reading a non-existent file raises ``FileNotFoundError``."""

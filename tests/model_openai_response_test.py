@@ -6,6 +6,7 @@ Tests cover both non-streaming and streaming modes.
 OpenAI Responses API uses event-based streaming with response.completed.
 """
 import asyncio
+import json
 from typing import Any, cast
 import unittest
 from unittest import IsolatedAsyncioTestCase
@@ -21,6 +22,7 @@ from utils import AnyString, AnyValue
 from agentscope.agent import Agent, ModelConfig
 from agentscope.message import (
     AssistantMsg,
+    UserMsg,
     Base64Source,
     DataBlock,
     Msg,
@@ -199,10 +201,173 @@ class _MockAsyncEventStream:
 class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
     """Tests for OpenAIResponseModel in non-streaming mode."""
 
+    async def test_truncated_stream_preserves_started_tool_calls(self) -> None:
+        """Retain calls even before their first argument delta."""
+        self.model.stream = True
+        self.model.max_continuations = 1
+        for added, snapshot, arg_event, expected in (
+            (True, True, None, ""),
+            (True, False, None, ""),
+            (False, True, None, '{"q":'),
+            (True, True, "delta", '{"q":'),
+            (True, True, "done", "{}"),
+        ):
+            with self.subTest(added=added, snapshot=snapshot, event=arg_event):
+                terminal = _mock_completion(
+                    function_calls=[
+                        {
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "search",
+                            "arguments": expected,
+                        },
+                    ],
+                )
+                terminal.status = "incomplete"
+                terminal.incomplete_details.reason = "max_output_tokens"
+                item = terminal.output[0]
+                if not snapshot:
+                    terminal.output = []
+                events = [_make_event("response.output_text.delta", delta="A")]
+                if added:
+                    events.append(
+                        _make_event("response.output_item.added", item=item),
+                    )
+                if arg_event:
+                    events.append(
+                        _make_event(
+                            f"response.function_call_arguments.{arg_event}",
+                            item_id=item.id,
+                            delta=expected,
+                            arguments=expected,
+                        ),
+                    )
+                events.append(
+                    _make_event("response.incomplete", response=terminal),
+                )
+                create = AsyncMock(
+                    side_effect=[_MockAsyncEventStream(events)],
+                )
+                self.mock_client.responses.create = create
+                chunks = [chunk async for chunk in await self.model([])]
+                self.assertEqual(
+                    (
+                        create.await_count,
+                        chunks[-1].finished_reason,
+                        [
+                            (
+                                b.type,
+                                b.text
+                                if b.type == "text"
+                                else (b.id, b.name, b.input),
+                            )
+                            for b in chunks[-1].content
+                        ],
+                    ),
+                    (
+                        1,
+                        "length",
+                        [
+                            ("text", "A"),
+                            ("tool_call", ("call_1", "search", expected)),
+                        ],
+                    ),
+                )
+
+    async def test_incomplete_max_output_tokens(self) -> None:
+        """Map an incomplete token-limited response to length."""
+        response = _mock_completion()
+        response.status = "incomplete"
+        response.incomplete_details.reason = "max_output_tokens"
+        create = AsyncMock(return_value=response)
+        self.mock_client.responses.create = create
+        complete = await self.model([])
+        self.model.stream = True
+        create.return_value = _MockAsyncEventStream(
+            [_make_event("response.incomplete", response=response)],
+        )
+        stream = await self.model([])
+        finals = [c async for c in stream]
+        self.assertEqual(
+            [
+                (c.finished_reason, c.usage.output_tokens)
+                for c in [complete, *finals]
+            ],
+            [("length", 5), ("length", 5)],
+        )
+
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
+
+    def test_terra_model_card(self) -> None:
+        """Expose Terra's supported effort levels and output limit."""
+        cards = {card.name: card for card in OpenAIResponseModel.list_models()}
+        card = cards["gpt-6.1-terra"]
+        properties = card.parameter_schema["properties"]
+        self.assertEqual(
+            {
+                "label": card.label,
+                "status": card.status,
+                "context_size": card.context_size,
+                "output_size": card.output_size,
+                "parameters": sorted(properties),
+                "max_tokens": properties["max_tokens"]["maximum"],
+                "effort_default": properties["reasoning_effort"]["default"],
+                "effort_options": properties["reasoning_effort"]["anyOf"],
+            },
+            {
+                "label": "GPT-6.1 Terra (Responses API)",
+                "status": "active",
+                "context_size": 1_050_000,
+                "output_size": 128_000,
+                "parameters": [
+                    "max_continuations",
+                    "max_tokens",
+                    "reasoning_effort",
+                ],
+                "max_tokens": 128_000,
+                "effort_default": "medium",
+                "effort_options": [
+                    {
+                        "enum": [
+                            "none",
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                        ],
+                        "type": "string",
+                    },
+                    {"type": "null"},
+                ],
+            },
+        )
+
+    async def test_terra_reasoning_effort(self) -> None:
+        """Forward every Terra effort level, including max, to Responses."""
+        self.model.model = "gpt-6.1-terra"
+        api = AsyncMock(return_value=_mock_completion(text="Hi"))
+        self.mock_client.responses.create = api
+        for effort in ("none", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.model.parameters = OpenAIResponseModel.Parameters(
+                    reasoning_effort=effort,
+                    max_tokens=128_000,
+                )
+                await self.model([])
+                self.assertEqual(
+                    api.call_args.kwargs,
+                    {
+                        "model": "gpt-6.1-terra",
+                        "input": [],
+                        "stream": False,
+                        "max_output_tokens": 128_000,
+                        "reasoning": {"effort": effort},
+                    },
+                )
 
     async def test_thinking_enable_nullable(self) -> None:
         """False requests no reasoning, even with a stored effort value."""
@@ -1601,6 +1766,21 @@ class TestOpenAIResponseFormatTools(unittest.TestCase):
         self.assertEqual(fmt_tools, _FT_TOOLS_RESPONSE)
         self.assertEqual(fmt_choice, "none")
 
+    def test_none_mode_with_tools(self) -> None:
+        """``tools`` must not wrap "none" in ``allowed_tools``.
+
+        The Responses API only accepts "auto" or "required" inside
+        ``allowed_tools``; a disabled tool set has to go out as the
+        plain "none" choice, with the full schema still listed so the
+        prompt-cache prefix does not change.
+        """
+        fmt_tools, fmt_choice = self.model._format_tools(
+            _FT_TOOLS,
+            ToolChoice(mode="none", tools=["get_weather"]),
+        )
+        self.assertListEqual(fmt_tools, _FT_TOOLS_RESPONSE)
+        self.assertEqual(fmt_choice, "none")
+
     def test_required_mode(self) -> None:
         """Required mode converts tools and sets choice to 'required'."""
         fmt_tools, fmt_choice = self.model._format_tools(
@@ -1669,7 +1849,10 @@ class TestNonStreamingFailure(IsolatedAsyncioTestCase):
             "usage": None,
         }
 
-        def _handler(_request: httpx.Request) -> httpx.Response:
+        self.requests = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(json.loads(request.content))
             Response.model_validate(self.payload)
             return httpx.Response(200, json=self.payload)
 
@@ -1697,6 +1880,89 @@ class TestNonStreamingFailure(IsolatedAsyncioTestCase):
             "resp_failed_offline.*server_error.*Generation",
         ):
             await self.model([])
+
+    async def test_prefix_preserves_independent_headings(self) -> None:
+        """Send the same heading boundaries that the reader sees."""
+        self.model.max_continuations = 1
+        self.payload.update(
+            status="incomplete",
+            error=None,
+            incomplete_details={"reason": "max_output_tokens"},
+            output=[
+                _mock_message(
+                    f"msg_{i}",
+                    [("output_text", heading)],
+                ).model_dump()
+                for i, heading in enumerate(
+                    ("# First heading", "# Second heading"),
+                )
+            ],
+        )
+        await self.model([UserMsg("user", "Write two headings.")])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(
+            self.requests[1]["input"][-2],
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "# First heading\n# Second heading",
+                    },
+                ],
+            },
+        )
+
+    async def test_explicit_input_or_server_history_is_sent_once(self) -> None:
+        """Avoid replaying explicit input or a server-side conversation."""
+        self.model.max_continuations = 2
+        self.payload.update(
+            status="incomplete",
+            error=None,
+            incomplete_details={"reason": "max_output_tokens"},
+            output=[
+                _mock_message("msg", [("output_text", "prefix")]).model_dump(),
+            ],
+        )
+        raw = [{"role": "user", "content": "Explicit input"}]
+        messages = [UserMsg("user", "Original question")]
+        formatted = await self.model.formatter.format(messages)
+        for kwargs, expected, conversation in (
+            ({"input": raw}, raw, None),
+            ({"extra_body": {"input": raw}}, raw, None),
+            ({"conversation": "conv_1"}, formatted, "conv_1"),
+            ({"previous_response_id": "resp_original"}, formatted, None),
+            (
+                {"extra_body": {"previous_response_id": "resp_original"}},
+                formatted,
+                None,
+            ),
+            (
+                {"extra_body": {"conversation": {"id": "conv_2"}}},
+                formatted,
+                {"id": "conv_2"},
+            ),
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.requests.clear()
+                result = await self.model(messages, **kwargs)
+                self.assertEqual(
+                    self.requests[0].get("previous_response_id"),
+                    kwargs.get("extra_body", kwargs).get(
+                        "previous_response_id",
+                    ),
+                )
+                self.assertEqual(
+                    (
+                        [
+                            (r["input"], r.get("conversation"))
+                            for r in self.requests
+                        ],
+                        result.finished_reason,
+                        [b.text for b in result.content],
+                    ),
+                    ([(expected, conversation)], "length", ["prefix"]),
+                )
 
     async def test_completed_generation_returns_output(self) -> None:
         """Successful SDK responses still return their generated text."""
