@@ -106,7 +106,7 @@ function deliverableRank(path: string): number {
 	return 5;
 }
 
-function trimPathCandidate(raw: string): string | null {
+function trimAbsolutePath(raw: string): string | null {
 	let path = raw.trim().replace(/^['"`]+|['"`]+$/g, '');
 	// Drop trailing punctuation copied from prose ("file.docx.")
 	path = path.replace(/[.,;:]+$/g, '');
@@ -116,17 +116,49 @@ function trimPathCandidate(raw: string): string | null {
 	return path;
 }
 
+/** Last ``cd`` target in a shell command, used to resolve relative outputs. */
+export function extractShellCwd(command: string): string | null {
+	const matches = command.matchAll(
+		/(?:^|[;&|\n\r]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|\n\r]+))/gi,
+	);
+	let cwd: string | null = null;
+	for (const match of matches) {
+		const dir = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+		if (dir && isAbsoluteFilePath(dir)) cwd = dir.replace(/[\\/]+$/, '');
+	}
+	return cwd;
+}
+
+function resolveReportedPath(raw: string, cwd?: string | null): string | null {
+	const absolute = trimAbsolutePath(raw);
+	if (absolute) return absolute;
+	if (!cwd) return null;
+	let relative = raw.trim().replace(/^['"`]+|['"`]+$/g, '');
+	relative = relative.replace(/[.,;:]+$/g, '');
+	if (
+		!relative ||
+		relative.includes('\0') ||
+		relative.includes('..') ||
+		isAbsoluteFilePath(relative) ||
+		/^[<>|?*]/.test(relative)
+	) {
+		return null;
+	}
+	return trimAbsolutePath(workspaceChildPath(cwd, relative));
+}
+
 /**
- * Pull absolute paths that shell tools report as written. Labeled lines such as
+ * Pull paths that shell tools report as written. Labeled lines such as
  * ``saved:`` are preferred; bare deliverable paths are a fallback so scripted
- * Office generation still surfaces in the chat cards.
+ * Office generation still surfaces in the chat cards. Relative names are
+ * resolved against the command's ``cd`` directory when provided.
  */
-export function extractWrittenPathsFromText(text: string): string[] {
+export function extractWrittenPathsFromText(text: string, cwd?: string | null): string[] {
 	if (!text) return [];
 	const found: string[] = [];
 	const seen = new Set<string>();
 	const push = (raw: string) => {
-		const path = trimPathCandidate(raw);
+		const path = resolveReportedPath(raw, cwd);
 		if (!path) return;
 		const key = filePathKey(path);
 		if (seen.has(key)) return;
@@ -209,7 +241,21 @@ export function extractFileChanges(
 		if (result.state === 'running' || result.state === 'interrupted' || result.state === 'denied') {
 			continue;
 		}
-		for (const path of extractWrittenPathsFromText(getToolResultText(result))) {
+		let cwd: string | null = null;
+		try {
+			const input: unknown = JSON.parse(call.input);
+			if (
+				input &&
+				typeof input === 'object' &&
+				'command' in input &&
+				typeof (input as { command: unknown }).command === 'string'
+			) {
+				cwd = extractShellCwd((input as { command: string }).command);
+			}
+		} catch {
+			// Ignore malformed shell input and still try absolute paths.
+		}
+		for (const path of extractWrittenPathsFromText(getToolResultText(result), cwd)) {
 			// Reuse the tool-result id so useFileChanges can mark the call seen.
 			changes.push({
 				...withArtifactMeta(path, 'produced'),
