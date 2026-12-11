@@ -662,6 +662,7 @@ class ChatService:
                     update={"name": name, "naming": SessionNaming(auto=False)},
                 ),
                 session_id=session_record.id,
+                create_if_missing=False,
             )
             await publish_session_event(
                 self._message_bus,
@@ -670,6 +671,8 @@ class ChatService:
                     mode="json",
                 ),
             )
+        except KeyError:
+            return
         except Exception as e:  # pylint: disable=broad-except
             # This runs from the run's ``finally``, where a raise would
             # replace whatever exception is already on its way out. A

@@ -416,6 +416,57 @@ class AsyncSQLAlchemyStorage(StorageBase):
             await sess.commit()
         return record
 
+    async def _update_row(
+        self,
+        row_cls: type,
+        record: Any,
+        *,
+        user_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically update an existing row without inserting if missing.
+
+        Issues a single ``UPDATE ... WHERE id = ...`` statement so an
+        overlapping update cannot recreate a row removed by a concurrent
+        delete.
+
+        Args:
+            row_cls (`type`):
+                Concrete ``*Row`` class from :mod:`_tables`.
+            record (`Any`):
+                The pydantic record to write. ``updated_at`` is refreshed
+                in place.
+            user_id (`str | None`, optional):
+                When provided, scopes the ``WHERE`` clause to this owner.
+            extra (`dict[str, Any] | None`, optional):
+                Additional non-record column values to update.
+
+        Returns:
+            `bool`:
+                ``True`` if a matching row existed and was updated,
+                ``False`` otherwise.
+        """
+        from sqlalchemy import update
+
+        record.updated_at = _utcnow()
+        new_row = _from_record(row_cls, record)
+        indexed = tuple(row_cls.get_indexed_fields())
+        indexed += tuple(row_cls.get_index_paths())
+        values = {
+            col: getattr(new_row, col)
+            for col in ("updated_at", "payload") + indexed
+        }
+        values.update(extra or {})
+
+        stmt = update(row_cls).where(row_cls.id == record.id)
+        if user_id is not None:
+            stmt = stmt.where(row_cls.user_id == user_id)
+
+        async with self._session() as sess:
+            result = await sess.execute(stmt.values(**values))
+            await sess.commit()
+        return result.rowcount > 0
+
     # ------------------------------------------------------------------
     # Cascade-delete internals — every ``_delete_*_impl`` runs on the
     # caller-supplied ``sess`` WITHOUT committing, so the public
@@ -1233,18 +1284,38 @@ class AsyncSQLAlchemyStorage(StorageBase):
         source_chat_id: str | None = None,
         source_chat_name: str | None = None,
         source_channel_id: str | None = None,
+        *,
+        create_if_missing: bool = True,
     ) -> SessionRecord:
         """Create or update a session — same shape as the Redis backend."""
+        if not create_if_missing and not session_id:
+            raise ValueError(
+                "session_id is required when create_if_missing is False.",
+            )
+
         if session_id:
             async with self._session() as sess:
                 existing = await sess.get(SessionRow, session_id)
-            if existing is not None:
+            if existing is not None and (
+                create_if_missing or existing.user_id == user_id
+            ):
                 record = _to_record(existing, SessionRecord)
                 record.config = config
                 if state is not None:
                     record.state = state
-                await self._write_row(SessionRow, record)
+                if create_if_missing:
+                    await self._write_row(SessionRow, record)
+                    return record
+                updated = await self._update_row(
+                    SessionRow,
+                    record,
+                    user_id=user_id,
+                )
+                if not updated:
+                    raise KeyError(f"Session {session_id!r} not found.")
                 return record
+            if not create_if_missing:
+                raise KeyError(f"Session {session_id!r} not found.")
 
         new_id_kwargs = {"id": session_id} if session_id else {}
         record = SessionRecord(
@@ -1298,18 +1369,31 @@ class AsyncSQLAlchemyStorage(StorageBase):
         state: AgentState,
     ) -> None:
         """Read-modify-write on the payload; raises if absent."""
-        _ = user_id, agent_id  # scoping enforced by caller
+        from sqlalchemy import update
+
+        _ = agent_id  # scoping enforced by caller
         async with self._session() as sess:
             row = await sess.get(SessionRow, session_id)
-            if row is None:
+            if row is None or row.user_id != user_id:
                 raise KeyError(f"Session {session_id!r} not found.")
             record = _to_record(row, SessionRecord)
             record.state = state
             record.updated_at = _utcnow()
             new_row = _from_record(SessionRow, record)
-            row.payload = new_row.payload
-            row.updated_at = new_row.updated_at
+            result = await sess.execute(
+                update(SessionRow)
+                .where(
+                    SessionRow.id == session_id,
+                    SessionRow.user_id == user_id,
+                )
+                .values(
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                ),
+            )
             await sess.commit()
+        if result.rowcount == 0:
+            raise KeyError(f"Session {session_id!r} not found.")
 
     async def list_sessions(
         self,
@@ -1538,6 +1622,18 @@ class AsyncSQLAlchemyStorage(StorageBase):
         await self._write_row(ScheduleRow, record)
         return record.id
 
+    async def update_schedule(
+        self,
+        user_id: str,
+        record: ScheduleRecord,
+    ) -> bool:
+        """Atomically update an existing schedule without inserting."""
+        return await self._update_row(
+            ScheduleRow,
+            record,
+            user_id=user_id,
+        )
+
     async def get_schedule(
         self,
         user_id: str,
@@ -1653,6 +1749,19 @@ class AsyncSQLAlchemyStorage(StorageBase):
             extra={"platform_bot_id": platform_bot_id},
         )
         return record.id
+
+    async def update_channel(
+        self,
+        record: ChannelRecord,
+        platform_bot_id: str,
+    ) -> bool:
+        """Atomically update an existing channel without inserting."""
+        _ = platform_bot_id  # credentials and bot id are immutable on update
+        return await self._update_row(
+            ChannelRow,
+            record,
+            user_id=record.user_id,
+        )
 
     async def get_channel(self, channel_id: str) -> ChannelRecord | None:
         """Fetch a channel record by its global id.
