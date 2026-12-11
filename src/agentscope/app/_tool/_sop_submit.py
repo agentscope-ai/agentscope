@@ -116,7 +116,11 @@ class _SOPSubmitBase(ToolBase):
             self._user_id,
             self._sop_run_id,
         )
-        if record is None or self._step_index >= len(record.state.steps):
+        if (
+            record is None
+            or not 0 <= self._step_index < len(record.state.steps)
+            or self._step_index >= len(record.definition.steps)
+        ):
             return ToolChunk(
                 content=[
                     TextBlock(
@@ -128,7 +132,10 @@ class _SOPSubmitBase(ToolBase):
                 ],
                 state=ToolResultState.ERROR,
             )
-        apply(record.state.steps[self._step_index])
+        apply(
+            record.state.steps[self._step_index],
+            record.definition.steps[self._step_index],
+        )
         await self._storage.update_sop_run(
             self._user_id,
             self._sop_run_id,
@@ -170,7 +177,7 @@ you hand it over, and you may be asked again with a reason.
                 A confirmation, or an error if the run has gone.
         """
 
-        def _apply(step: Any) -> None:
+        def _apply(step: Any, _step_def: Any) -> None:
             step.submission = [TextBlock(type="text", text=handover)]
 
         failure = await self._write(_apply)
@@ -228,7 +235,10 @@ something the step was never asked to do.
                 A confirmation, or an error if the run has gone.
         """
 
-        def _apply(step: Any) -> None:
+        exhausted = False
+
+        def _apply(step: Any, step_def: Any) -> None:
+            nonlocal exhausted
             step.verifications.append(
                 VerificationResult(
                     passed=passed,
@@ -241,14 +251,23 @@ something the step was never asked to do.
             else:
                 # Same rule as ``SOPStepBase.record``.
                 step.submission = None
-                step.phase = SOPPhase.PENDING
+                exhausted = len(step.verifications) >= step_def.max_attempts
+                step.phase = SOPPhase.FAILED if exhausted else SOPPhase.PENDING
 
         failure = await self._write(_apply)
         return failure or ToolChunk(
             content=[
                 TextBlock(
                     type="text",
-                    text="Accepted." if passed else "Sent back.",
+                    text=(
+                        "Accepted."
+                        if passed
+                        else (
+                            "Refused; no attempts left."
+                            if exhausted
+                            else "Sent back."
+                        )
+                    ),
                 ),
             ],
             state=ToolResultState.SUCCESS,

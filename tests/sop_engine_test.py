@@ -32,6 +32,7 @@ from agentscope.sop import (
     SOPStep,
     SOPStepBase,
     SOPStepRunState,
+    VerificationResult,
 )
 from agentscope.types import ReplyFinishedReason
 
@@ -720,3 +721,48 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 ("SOP_STEP_ENDED", {"step": "A", "phase": "failed"}),
             ],
         )
+
+    async def test_pre_exhausted_step_fails_without_dispatching(self) -> None:
+        """An exhausted step fails at entry without dispatching."""
+        for phase in (SOPPhase.PENDING, SOPPhase.RUNNING):
+            with self.subTest(phase=phase):
+                executor = _Scripted("ex", [])
+                verifier = _Scripted("ve", [])
+                sop = SOP(
+                    name="demo",
+                    steps=[
+                        SOPStep(
+                            "A",
+                            "do a",
+                            executor,
+                            verifier,
+                            max_attempts=1,
+                        ),
+                    ],
+                )
+                state = SOPRunState(
+                    steps=[
+                        SOPStepRunState(
+                            phase=phase,
+                            verifications=[
+                                VerificationResult(
+                                    passed=False,
+                                    message="no",
+                                    verifier="human",
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                engine = SOPEngine(sop, state)
+
+                events = await self._drive(engine)
+
+                self.assertListEqual(events, [])
+                self.assertEqual(engine.phase, SOPPhase.FAILED)
+                self.assertEqual(
+                    engine.state.steps[0].phase,
+                    SOPPhase.FAILED,
+                )
+                self.assertListEqual(executor.asked, [])
+                self.assertListEqual(verifier.asked, [])
