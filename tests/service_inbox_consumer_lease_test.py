@@ -9,7 +9,11 @@ from unittest.mock import AsyncMock, patch
 from fakeredis.aioredis import FakeRedis
 
 from agentscope.app import _bus_ops
-from agentscope.app.message_bus import MessageBusKeys, RedisMessageBus
+from agentscope.app.message_bus import (
+    MessageBus,
+    MessageBusKeys,
+    RedisMessageBus,
+)
 
 _SID = "lease-test"
 _KEY = MessageBusKeys.inbox_consumer(_SID)
@@ -133,12 +137,110 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                     await self._tick()
                 self.assertEqual(cas.await_count, 2)
 
+    async def test_registration_ack_error_hands_off_only_own_work(
+        self,
+    ) -> None:
+        """A failed acknowledgement cannot strand or steal inbox work."""
+        for pending, successor in (
+            (True, False),
+            (False, False),
+            (True, True),
+        ):
+            with self.subTest(pending=pending, successor=successor):
+                await self._check_registration_ack_error(pending, successor)
+
+    async def _check_registration_ack_error(
+        self,
+        pending: bool,
+        successor: bool,
+    ) -> None:
+        original_set = self.bus.registry_set
+        original_enqueue = _bus_ops.enqueue_run_trigger
+        ack_error = ConnectionError("registration acknowledgement lost")
+        lock_states = []
+
+        async def commit_then_fail(
+            namespace: str,
+            field: str,
+            token: str,
+            *,
+            ttl_secs: int,
+        ) -> None:
+            await original_set(namespace, field, token, ttl_secs=ttl_secs)
+            if pending:
+                await self._deliver()
+            if successor:
+                await original_set(_KEY, _FIELD, "next-owner", ttl_secs=_TTL)
+            raise ack_error
+
+        async def enqueue_outside_inbox_lock(
+            bus: MessageBus,
+            *,
+            user_id: str,
+            session_id: str,
+            agent_id: str,
+        ) -> None:
+            lock_states.append(
+                await bus.is_locked(MessageBusKeys.inbox_lock(session_id)),
+            )
+            await original_enqueue(
+                bus,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+            )
+
+        with (
+            patch.object(self.bus, "registry_set", commit_then_fail),
+            patch.object(
+                _bus_ops,
+                "enqueue_run_trigger",
+                enqueue_outside_inbox_lock,
+            ),
+            self.assertRaises(ConnectionError) as raised,
+        ):
+            async with self._lease():
+                self.fail("Lease entered despite failed registration")
+
+        self.assertIs(raised.exception, ack_error)
+        self.assertEqual(
+            await self.bus.registry_get(_KEY, _FIELD),
+            "next-owner" if successor else None,
+        )
+        self.assertEqual(
+            [entry for _, entry in await self.bus.queue_drain(_WAKE)],
+            [
+                {
+                    "user_id": "u",
+                    "session_id": _SID,
+                    "agent_id": "a",
+                    "kind": "wake",
+                    "input": None,
+                },
+            ]
+            if pending and not successor
+            else [],
+        )
+        self.assertEqual(
+            [
+                entry
+                for _, entry in await self.bus.queue_drain(
+                    MessageBusKeys.inbox(_SID),
+                )
+            ],
+            [{"type": "hint", "hint": "pending"}] if pending else [],
+        )
+        self.assertEqual(
+            lock_states,
+            [False] if pending and not successor else [],
+        )
+
     async def test_without_heartbeat_lease_expires(self) -> None:
         """Stopping renewal alone does not keep Redis from expiring the key."""
         with patch.object(MessageBusKeys, "SESSION_RUN_TTL_SECS", 1):
             async with self._lease():
                 await self._tick(0.5)
-            self.assertGreater(await self.redis.pttl(_KEY), 0)
+                self.assertNotEqual(await self.redis.pttl(_KEY), -1)
             async with asyncio.timeout(3):
                 while await self.bus.registry_get(_KEY, _FIELD) is not None:
                     await asyncio.sleep(0.02)

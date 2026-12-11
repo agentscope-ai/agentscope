@@ -516,7 +516,18 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
             [(True, None)] if stage == "running" else [],
         )
         self.assertIsNone(await bus.registry_get(namespace, field))
-        self.assertEqual(len(await bus.queue_read(wakes)), 1)
+        self.assertEqual(
+            [entry for _, entry in await bus.queue_read(wakes)],
+            [
+                {
+                    "user_id": agent.user_id,
+                    "session_id": session.id,
+                    "agent_id": agent.id,
+                    "kind": "wake",
+                    "input": None,
+                },
+            ],
+        )
         self.assertEqual(
             [
                 entry

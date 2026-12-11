@@ -1782,9 +1782,8 @@ async def deliver_to_inbox(
 async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
     """Mark this run as the consumer of ``session_id``'s inbox.
 
-    Call once per run, as early as possible — any producer that pushes
-    after this point relies on this run draining the entry rather than
-    enqueueing its own wake-up.
+    This registers a marker without renewal. Active chat runs use
+    :func:`inbox_consumer_lease` instead.
 
     The flag carries the same lease as a chat run, so a process that
     dies mid-run stops suppressing wake-ups once the lease expires.
@@ -1809,7 +1808,18 @@ async def _renew_inbox_consumer(
     token: str,
     ttl_secs: int,
 ) -> None:
-    """Renew the marker only while this run still owns it."""
+    """Renew the marker only while this run still owns it.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        namespace (`str`):
+            The session's inbox consumer registry key.
+        token (`str`):
+            The value registered by this run.
+        ttl_secs (`int`):
+            The marker's lease duration in seconds.
+    """
     interval = delay = ttl_secs / 2
     while True:
         await sleep(delay)
@@ -1846,6 +1856,20 @@ async def inbox_consumer_lease(
     """Renew a run's inbox marker while its session lock is held.
 
     The caller handles the normal inbox hand-off after stopping renewal.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        user_id (`str`):
+            The owning user id.
+        session_id (`str`):
+            The session whose inbox this run consumes.
+        agent_id (`str`):
+            The agent that owns the session.
+
+    Yields:
+        `None`:
+            Control once the marker is registered and renewal is scheduled.
     """
     namespace = MessageBusKeys.inbox_consumer(session_id)
     field = MessageBusKeys.INBOX_CONSUMER_FIELD
@@ -1865,20 +1889,18 @@ async def inbox_consumer_lease(
                     MessageBusKeys.inbox(session_id),
                     max_count=1,
                 )
-                if (
-                    await bus.registry_del_if(
-                        namespace,
-                        field,
-                        expected=token,
-                    )
-                    and pending
-                ):
-                    await enqueue_run_trigger(
-                        bus,
-                        user_id=user_id,
-                        session_id=session_id,
-                        agent_id=agent_id,
-                    )
+                deleted = await bus.registry_del_if(
+                    namespace,
+                    field,
+                    expected=token,
+                )
+            if deleted and pending:
+                await enqueue_run_trigger(
+                    bus,
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                )
         except Exception:
             logger.warning(
                 "Failed to hand off inbox %s after registration failed",
