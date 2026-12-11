@@ -363,6 +363,7 @@ class _FakeDaytona:
     def __init__(self, config: object | None = None) -> None:
         self.config = config
         self.created: list[_FakeSandbox] = []
+        self.deleted: list[_FakeSandbox] = []
         self.closed = False
         _FakeDaytona.instances.append(self)
         _FakeDaytona.configs.append(config)
@@ -377,6 +378,10 @@ class _FakeDaytona:
         sandbox = _FakeSandbox(f"sandbox-created-{len(self.created) + 1}")
         self.created.append(sandbox)
         return sandbox
+
+    async def delete(self, sandbox: _FakeSandbox) -> None:
+        """Record a deleted sandbox."""
+        self.deleted.append(sandbox)
 
     async def get(self, sandbox_id: str) -> _FakeSandbox:
         """Return a fake sandbox by id."""
@@ -1018,6 +1023,28 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
         self.assertIs(workspace._sandbox, candidate)
         self.assertTrue(candidate.started)
         self.assertEqual(_FakeDaytona.created_params, [])
+
+    async def test_failed_initialize_deletes_the_unclaimed_sandbox(
+        self,
+    ) -> None:
+        """A sandbox from a failed start is deleted, not parked."""
+        workspace = DaytonaWorkspace(workspace_id="wid-init-fails")
+
+        with (
+            patch.object(
+                DaytonaWorkspace,
+                "_setup_mcp_gateway",
+                AsyncMock(side_effect=TimeoutError("gateway never started")),
+            ),
+            self.assertRaises(TimeoutError),
+        ):
+            await workspace.initialize()
+
+        client = _FakeDaytona.instances[0]
+        self.assertEqual(len(client.created), 1)
+        self.assertListEqual(client.deleted, client.created)
+        self.assertListEqual(client.created[0].stopped, [])
+        self.assertFalse(workspace.is_alive)
 
     async def test_initialize_chooses_newest_duplicate_candidate(self) -> None:
         """Duplicate usable candidates choose newest and log a warning."""
