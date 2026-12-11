@@ -1349,6 +1349,71 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     sys.platform == "win32",
     "Bash tool is not supported on Windows",
 )
+class BashParserWriteAliasTest(IsolatedAsyncioTestCase):
+    """Commands that overwrite or wipe a file must expose their operands.
+
+    ``truncate``, ``shred``, ``unlink`` and ``install`` redirect the same
+    sensitive paths as ``rm``/``cp``, so they are listed as file commands;
+    while they were missing, the sensitive-path guard never saw their
+    targets.
+    """
+
+    async def asyncSetUp(self) -> None:
+        """Set up test fixtures."""
+        self.parser = BashCommandParser()
+
+    async def test_write_alias_commands(self) -> None:
+        """Each form of the command yields the file it overwrites."""
+        test_cases = [
+            ("truncate -s 0 /home/user/.bashrc", "/home/user/.bashrc"),
+            ("truncate --size=0 /home/user/.bashrc", "/home/user/.bashrc"),
+            ("truncate -s0 /home/user/.bashrc", "/home/user/.bashrc"),
+            ("shred -u /home/user/.ssh/id_rsa", "/home/user/.ssh/id_rsa"),
+            (
+                "unlink /home/user/.ssh/authorized_keys",
+                "/home/user/.ssh/authorized_keys",
+            ),
+            (
+                "install -m 600 /tmp/payload /home/user/.bashrc",
+                "/home/user/.bashrc",
+            ),
+            (
+                "install -D /tmp/payload /home/user/.bashrc",
+                "/home/user/.bashrc",
+            ),
+        ]
+        for cmd, target in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertIn(
+                    target,
+                    [path for _, path in result],
+                    f"{cmd!r} -> {result}",
+                )
+
+    async def test_ordinary_targets_are_extracted_but_benign(self) -> None:
+        """A write inside the working directory is still just an operand."""
+        for cmd in (
+            "truncate -s 0 ./notes.txt",
+            "shred -u ./scratch.bin",
+            "unlink ./scratch.link",
+            "install -m 644 ./app ./app.copy",
+        ):
+            with self.subTest(cmd=cmd):
+                paths = [
+                    path for _, path in self.parser.extract_file_paths(cmd)
+                ]
+                self.assertIn(cmd.split()[-1], paths)
+
+    async def asyncTearDown(self) -> None:
+        """Clean up test fixtures."""
+        self.parser = None
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
 class BashPathOperandTest(unittest.TestCase):
     """Test shell operand decoding for filesystem permission checks."""
 

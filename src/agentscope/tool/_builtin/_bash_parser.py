@@ -51,6 +51,14 @@ _FILE_COMMANDS = {
     "tee",
     "mkdir",
     "rmdir",
+    # Destructive synonyms of rm/cp that reach the same sensitive paths.
+    # They used to be invisible to the sensitive-path guard: with an allow
+    # rule for Bash, ``rm ~/.bashrc`` still asked while ``truncate -s 0
+    # ~/.bashrc`` and ``shred -u ~/.ssh/id_rsa`` were allowed silently.
+    "truncate",
+    "shred",
+    "unlink",
+    "install",
 }
 
 # Safe environment variables that can be skipped when extracting command prefix
@@ -955,19 +963,10 @@ class BashCommandParser:
                 i += 2
                 continue
 
-            # Check for file-manipulating commands
-            if token in [
-                "rm",
-                "mv",
-                "cp",
-                "ln",
-                "chmod",
-                "chown",
-                "sed",
-                "touch",
-                "mkdir",
-                "rmdir",
-            ]:
+            # Check for file-manipulating commands. The set is shared with
+            # the tree-sitter path so the two cannot drift apart, which is
+            # how commands end up invisible to the sensitive-path guard.
+            if token in _FILE_COMMANDS:
                 cmd_name = token
                 args = tokens[i + 1 :]
                 if cmd_name in _TRANSFER_FLAGS:

@@ -1126,6 +1126,54 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             or "dangerous pattern" in decision.message,
         )
 
+    async def test_write_alias_not_bypassed_by_allow_rule(self) -> None:
+        """Allow rule for ``*`` does not authorize ``truncate ~/.bashrc``.
+
+        ``truncate``/``shred``/``unlink``/``install`` destroy or replace the
+        same sensitive files as ``rm``/``cp``. While they were missing from
+        the shell parser's file-command set the guard never saw their
+        operands, so a broad Bash allow rule silently authorized them.
+        """
+        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+
+        for command in (
+            "truncate -s 0 ~/.bashrc",
+            "shred -u ~/.ssh/id_rsa",
+            "unlink ~/.ssh/authorized_keys",
+            "install -m 600 /tmp/payload ~/.bashrc",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertIn("sensitive path", decision.message)
+
+        # The same commands against an ordinary file stay auto-allowed:
+        # enrolling them must not turn every write into a prompt.
+        for command in (
+            "truncate -s 0 ./notes.txt",
+            "shred -u ./scratch.bin",
+            "unlink ./scratch.link",
+            "install -m 644 ./app ./app.copy",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
     async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
         self,
     ) -> None:
