@@ -31,6 +31,14 @@ from websocket import WebSocketConnectionClosedException
 from utils import AnyString, AnyValue
 
 from agentscope.app._service._tts_model import _resolve_tts_class
+from agentscope.event import (
+    CustomEvent,
+    DataBlockDeltaEvent,
+    DataBlockEndEvent,
+    TextBlockDeltaEvent,
+    TextBlockEndEvent,
+)
+from agentscope.middleware import TTSMiddleware
 from agentscope.credential import CredentialFactory, DashScopeCredential
 from agentscope.app.storage._utils import _dump_with_secrets
 from agentscope.tts import (
@@ -1791,6 +1799,95 @@ class TestDashScopeCosyVoiceRealtimeMode(
 
                 with self.assertRaises(RuntimeError):
                     await model.synthesize(text="Hello")
+
+    async def test_middleware_timeout_retries_only_before_audio(self) -> None:
+        """Only replay the full text if the caller has received no audio."""
+        pcm = b"\x01\x02"
+        for stream in (False, True):
+            for sent_audio in (False, True):
+                with (
+                    self.subTest(stream=stream, sent_audio=sent_audio),
+                    patch.dict("sys.modules", self.mock_modules),
+                ):
+                    model = self._make_model(stream=stream, max_retries=1)
+                    self.mock_synthesizer.reset_mock()
+
+                    def push_audio(_text: str) -> None:
+                        if sent_audio:
+                            model._callback.on_data(pcm)
+
+                    def complete() -> None:
+                        calls = self.mock_synthesizer.streaming_complete
+                        if calls.call_count == 1:
+                            if not sent_audio:
+                                # Audio can be buffered at timeout without
+                                # having made it to the caller.
+                                model._callback.on_data(b"\x03\x04")
+                            model._callback.finish_event.wait = Mock(
+                                return_value=False,
+                            )
+                        else:
+                            model._callback.on_data(pcm)
+                            model._callback.on_complete()
+
+                    self.mock_synthesizer.streaming_call.side_effect = (
+                        push_audio
+                    )
+                    self.mock_synthesizer.streaming_complete.side_effect = (
+                        complete
+                    )
+
+                    async def text_events() -> AsyncGenerator:
+                        yield TextBlockDeltaEvent(
+                            reply_id="reply",
+                            block_id="text",
+                            delta="Hi",
+                        )
+                        yield TextBlockEndEvent(
+                            reply_id="reply",
+                            block_id="text",
+                        )
+
+                    agent = Mock()
+                    agent.state.reply_id = "reply"
+                    middleware = TTSMiddleware(
+                        model,
+                        continue_on_error=True,
+                    )
+                    events = [
+                        event
+                        async for event in middleware.on_reply(
+                            agent,
+                            {},
+                            text_events,
+                        )
+                    ]
+                    audio = [
+                        base64.b64decode(event.data)
+                        for event in events
+                        if isinstance(event, DataBlockDeltaEvent)
+                    ]
+                    self.assertEqual(len(audio), 1)
+                    self.assertEqual(audio[0][:4], b"RIFF")
+                    self.assertEqual(audio[0][_WAV_HEADER_LEN:], pcm)
+                    self.assertEqual(
+                        sum(isinstance(e, DataBlockEndEvent) for e in events),
+                        1,
+                    )
+                    stages = [
+                        event.value["stage"]
+                        for event in events
+                        if isinstance(event, CustomEvent)
+                        and event.name == "tts_error"
+                    ]
+                    self.assertEqual(
+                        stages,
+                        ["synthesis"] if sent_audio else [],
+                    )
+                    self.assertEqual(
+                        self.mock_synthesizer.streaming_complete.call_count,
+                        1 if sent_audio else 2,
+                    )
 
     async def test_synthesize_timeout_raises(self) -> None:
         """RuntimeError when finish_event.wait times out."""
