@@ -253,16 +253,51 @@ class TeamPipeline:
                 execution_results=results,
             )
 
+        elif (
+            isinstance(inputs, ExternalExecutionResultEvent)
+            and inputs.reply_id == self.leader.state.reply_id
+        ):
+            # External callers may resolve the leader's own external tools,
+            # but TeamAssign calls are owned by this pipeline.
+            team_call_ids = {
+                _.id
+                for _ in self.leader.state.get_awaiting_tool_calls(
+                    self.leader.name,
+                )
+                if _.name == _TeamAssign.name
+            }
+            managed = [
+                _.id for _ in inputs.execution_results if _.id in team_call_ids
+            ]
+            if managed:
+                raise ValueError(
+                    "TeamAssign tool calls are managed by TeamPipeline and "
+                    f"cannot be resolved externally: {managed}.",
+                )
+
         while True:
             assignments: list[ToolCallBlock] = []
             async for evt in self.leader.reply_stream(inputs):
                 # Assignments are executed by the pipeline itself, so their
-                # require events are not the caller's business
-                if isinstance(evt, RequireExternalExecutionEvent) and all(
-                    _.name == _TeamAssign.name for _ in evt.tool_calls
-                ):
-                    assignments.extend(evt.tool_calls)
-                    continue
+                # require events are not the caller's business. If the leader
+                # mixes TeamAssign with another external tool in one event,
+                # capture the assignments and forward only the remaining calls.
+                if isinstance(evt, RequireExternalExecutionEvent):
+                    team_calls = [
+                        _ for _ in evt.tool_calls if _.name == _TeamAssign.name
+                    ]
+                    if team_calls:
+                        assignments.extend(team_calls)
+                        other_calls = [
+                            _
+                            for _ in evt.tool_calls
+                            if _.name != _TeamAssign.name
+                        ]
+                        if other_calls:
+                            yield evt.model_copy(
+                                update={"tool_calls": other_calls},
+                            )
+                        continue
                 yield evt
                 if isinstance(evt, ReplyEndEvent) and self.reset_members:
                     for member in self.members.values():
@@ -300,27 +335,45 @@ class TeamPipeline:
         sequentially within one, appending the tool results of those that
         finish in call order. With ``resumed``, the first call is the parked
         one and continues with it."""
-        groups: dict[str, list[ToolCallBlock]] = {}
+        groups: dict[str, list[tuple[ToolCallBlock, str]]] = {}
+        round_results: list[ToolResultBlock] = []
         for tool_call in tool_calls:
-            member = self._parse(tool_call)["member"]
-            groups.setdefault(member, []).append(tool_call)
+            parsed = self._parse_assignment(tool_call)
+            if isinstance(parsed, str):
+                round_results.append(
+                    ToolResultBlock(
+                        id=tool_call.id,
+                        name=_TeamAssign.name,
+                        output=parsed,
+                        state=ToolResultState.ERROR,
+                    ),
+                )
+                continue
+            member_name, prompt = parsed
+            groups.setdefault(member_name, []).append((tool_call, prompt))
+
+        if not groups:
+            results.extend(round_results)
+            return
 
         sentinel = object()
         queue: Queue = Queue()
-        round_results: list[ToolResultBlock] = []
 
-        async def run_group(name: str, calls: list[ToolCallBlock]) -> None:
+        async def run_group(
+            name: str,
+            calls: list[tuple[ToolCallBlock, str]],
+        ) -> None:
             """Run the assignments to one member one after another, turning
             each final reply into the tool result; once the member parks,
             the rest stay queued until it resumes."""
             member = self.members[name]
-            for tool_call in calls:
+            for tool_call, prompt in calls:
                 async for evt in member.agent.reply_stream(
                     resumed
                     if tool_call is tool_calls[0] and resumed
                     else UserMsg(
                         name="user",
-                        content=self._parse(tool_call)["prompt"],
+                        content=prompt,
                     ),
                     yield_final_msg=True,
                 ):
@@ -441,14 +494,68 @@ class TeamPipeline:
             self._assign_tool.input_schema,
         )
 
+    def _parse_assignment(
+        self,
+        tool_call: ToolCallBlock,
+    ) -> tuple[str, str] | str:
+        """Validate and extract ``(member, prompt)`` from a TeamAssign call.
+
+        Args:
+            tool_call (`ToolCallBlock`):
+                The ``TeamAssign`` tool call block to validate.
+
+        Returns:
+            `tuple[str, str] | str`:
+                A ``(member, prompt)`` pair when the call can be dispatched,
+                or an error message describing why it is invalid.
+        """
+        try:
+            parsed = self._parse(tool_call)
+        except Exception as error:
+            return (
+                "Invalid TeamAssign input: failed to parse arguments "
+                f"({error})."
+            )
+        if not isinstance(parsed, dict):
+            return (
+                "Invalid TeamAssign input: expected a JSON object with "
+                "'member' and 'prompt' fields."
+            )
+        member = parsed.get("member")
+        if not isinstance(member, str) or not member:
+            return (
+                "Invalid TeamAssign input: 'member' must be a non-empty "
+                "string."
+            )
+        if member not in self.members:
+            if self.members:
+                available = ", ".join(sorted(self.members))
+                return (
+                    f"Unknown team member {member!r}. "
+                    f"Available members: {available}."
+                )
+            return (
+                f"Unknown team member {member!r}. "
+                "No team members are configured."
+            )
+        prompt = parsed.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return (
+                "Invalid TeamAssign input: 'prompt' must be a non-empty "
+                "string."
+            )
+        return member, prompt
+
     def _assigning_calls(self, member: TeamMember) -> list[ToolCallBlock]:
         """The leader's awaiting assignments to the member in call order,
         the first of which is the one the member is running."""
-        return [
-            _
-            for _ in self.leader.state.get_awaiting_tool_calls(
-                self.leader.name,
-            )
-            if _.name == _TeamAssign.name
-            and self._parse(_)["member"] == member.agent.name
-        ]
+        calls: list[ToolCallBlock] = []
+        for tool_call in self.leader.state.get_awaiting_tool_calls(
+            self.leader.name,
+        ):
+            if tool_call.name != _TeamAssign.name:
+                continue
+            parsed = self._parse_assignment(tool_call)
+            if not isinstance(parsed, str) and parsed[0] == member.agent.name:
+                calls.append(tool_call)
+        return calls
