@@ -304,6 +304,70 @@ class TestOpenAITTSModel(IsolatedAsyncioTestCase):
                 [_MEDIA_TYPE_MP3] * len(responses),
             )
 
+    async def test_media_type_follows_extra_body_response_format(
+        self,
+    ) -> None:
+        """Label audio by the format the SDK actually sends via extra_body.
+
+        The OpenAI SDK merges ``extra_body`` last, so its ``response_format``
+        overrides the top-level value on the wire. The declared MIME type must
+        follow that effective format in both output modes, while the outgoing
+        payload stays exactly as the caller supplied it.
+        """
+        for stream in (False, True):
+            for options, expected in (
+                (
+                    {"extra_body": {"response_format": "wav"}},
+                    _MEDIA_TYPE_WAV,
+                ),
+                (
+                    {
+                        "response_format": "pcm",
+                        "extra_body": {"response_format": "wav"},
+                    },
+                    _MEDIA_TYPE_WAV,
+                ),
+                (
+                    {
+                        "response_format": "wav",
+                        "extra_body": {"response_format": NOT_GIVEN},
+                    },
+                    _MEDIA_TYPE_WAV,
+                ),
+            ):
+                with self.subTest(stream=stream, options=options):
+                    model = self._make_model(stream=stream)
+                    client = _make_mock_client(b"AAAABBBB", [b"AAAA", b"BBBB"])
+                    model.client = client
+                    create = (
+                        client.audio.speech.with_streaming_response.create
+                        if stream
+                        else client.audio.speech.create
+                    )
+                    result = await model.synthesize("Hello", **options)
+                    responses = (
+                        [chunk async for chunk in result]
+                        if stream
+                        else [result]
+                    )
+                    self.assertEqual(
+                        [r.content.source.media_type for r in responses],
+                        [expected] * len(responses),
+                    )
+                    # The SDK still owns the merge: do not mutate payload.
+                    self.assertEqual(
+                        create.call_args.kwargs["response_format"],
+                        options.get("response_format", "mp3"),
+                    )
+                    self.assertEqual(
+                        create.call_args.kwargs["extra_body"],
+                        {
+                            k: v
+                            for k, v in options.get("extra_body", {}).items()
+                            if v is not NOT_GIVEN
+                        },
+                    )
+
     async def test_per_call_instructions_override_default(self) -> None:
         """Per-call instructions win without mutating the default."""
         for stream in (False, True):
