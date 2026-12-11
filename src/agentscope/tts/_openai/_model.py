@@ -161,6 +161,11 @@ class OpenAITTSModel(TTSModelBase):
             request_kwargs["instructions"] = self.parameters.instructions
         request_kwargs.update(kwargs)
 
+        # The OpenAI SDK merges ``extra_body`` into the request last, so a
+        # ``response_format`` there overrides the top-level value on the wire.
+        # Resolve the effective format for MIME labeling the same way; the
+        # outgoing kwargs stay untouched so the SDK still owns the merge.
+        response_format = request_kwargs["response_format"]
         stream_format = request_kwargs.get("stream_format")
         extra_body = request_kwargs.get("extra_body")
         if isinstance(extra_body, Mapping):
@@ -174,6 +179,10 @@ class OpenAITTSModel(TTSModelBase):
             }
             request_kwargs["extra_body"] = extra_body
             stream_format = extra_body.get("stream_format", stream_format)
+            response_format = extra_body.get(
+                "response_format",
+                response_format,
+            )
         if stream_format == "sse":
             raise ValueError(
                 "OpenAITTSModel does not decode stream_format='sse'. "
@@ -181,7 +190,7 @@ class OpenAITTSModel(TTSModelBase):
             )
 
         media_type = _MEDIA_TYPES.get(
-            request_kwargs["response_format"],
+            response_format,
             _MEDIA_TYPES[_DEFAULT_RESPONSE_FORMAT],
         )
 
