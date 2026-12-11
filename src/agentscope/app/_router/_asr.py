@@ -15,6 +15,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi import status
+import openai
 from pydantic import ValidationError
 
 from ..deps import (
@@ -179,6 +180,31 @@ async def transcribe_audio(
         # other user-input failure on this route is already a 400.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    except openai.APIError as error:
+        # A provider-side failure is not this service's fault and must
+        # not read as a 500: pass through the provider's own 401/403/
+        # 404/429, and report anything else as a bad gateway.
+        raise HTTPException(
+            status_code=(
+                error.status_code
+                if error.status_code
+                in {
+                    status.HTTP_401_UNAUTHORIZED,
+                    status.HTTP_403_FORBIDDEN,
+                    status.HTTP_404_NOT_FOUND,
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                }
+                else status.HTTP_502_BAD_GATEWAY
+            ),
+            detail=str(error),
+        ) from error
+    except RuntimeError as error:
+        # Providers that surface failures as RuntimeError (e.g. DashScope
+        # non-200 responses) are likewise upstream failures.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(error),
         ) from error
     return TranscriptionResponse(
