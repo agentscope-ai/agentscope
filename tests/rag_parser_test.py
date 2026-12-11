@@ -4051,6 +4051,41 @@ class WordParserParagraphTest(IsolatedAsyncioTestCase):
                     ),
                 )
 
+    async def test_text_box_keeps_interior_blank_paragraphs(self) -> None:
+        """Keep blank lines between visible paragraphs in the chosen box."""
+        paragraphs = (
+            "<w:p><w:r><w:t>First</w:t></w:r></w:p>"
+            "<w:p/>"
+            "<w:p><w:pPr/><w:r/></w:p>"
+            "<w:p><w:r><w:t>Last</w:t></w:r></w:p>"
+        )
+        for name, template in (
+            ("modern", _DOCX_MODERN_TEXT_BOX),
+            (
+                "fallback_only",
+                _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+                    "<w:t>{inside}</w:t>",
+                    "<w:t/>",
+                    1,
+                ),
+            ),
+        ):
+            with self.subTest(shape=name):
+                template = template.replace(
+                    "<w:p><w:r><w:t>{inside}</w:t></w:r></w:p>",
+                    paragraphs,
+                )
+                sections = await WordParser(include_image=False).parse(
+                    _make_docx_with_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(
+                        "Paragraph text\nFirst\n\n\nLast\nAfter",
+                    ),
+                )
+
     async def test_text_box_paragraphs_keep_inline_separators(self) -> None:
         """Keep paragraph and inline boundaries with no surrounding text."""
         paragraphs = (

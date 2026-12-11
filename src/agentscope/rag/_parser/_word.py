@@ -56,8 +56,8 @@ def _extract_text_from_paragraph(
     with readable Word text, retaining the fallback when its choices cannot
     supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
-    both the paragraph and its text boxes. Paragraph boundaries within each
-    text box are retained.
+    both the paragraph and its text boxes. Paragraph boundaries and interior
+    blank paragraphs within each text box are retained.
 
     Args:
         para (`DocxParagraph`):
@@ -71,6 +71,7 @@ def _extract_text_from_paragraph(
             The paragraph's text, with each text box on its own line.
     """
     from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
     paragraph_tag = qn("w:p")
@@ -84,7 +85,7 @@ def _extract_text_from_paragraph(
     root = para._element
 
     def iter_text(element: Any) -> Iterator[Any]:
-        """Visit text and inline separators in one readable branch."""
+        """Visit text, inline separators and blank text-box paragraphs."""
         if element.tag in removed_tags:
             # Deleted and moved-away runs do not belong to the current text.
             return
@@ -109,12 +110,24 @@ def _extract_text_from_paragraph(
                     break
             yield from texts
         else:
+            if (
+                element.tag == paragraph_tag
+                and element.getparent().tag == text_box_tag
+                and _is_blank_paragraph(Paragraph(element, para))
+            ):
+                yield element
             for child in element:
                 yield from iter_text(child)
 
     own_parts: list[str] = []
     text_boxes: dict[Any, dict[Any, list[str]]] = {}
     for element in iter_text(root):
+        if element.tag == paragraph_tag:
+            # A blank before any visible content does not start a block.
+            paragraphs = text_boxes.get(element.getparent())
+            if paragraphs is not None:
+                paragraphs.setdefault(element, [])
+            continue
         if element.tag == text_tag:
             value = element.text or ""
         elif element.tag == no_break_hyphen_tag:
@@ -147,13 +160,13 @@ def _extract_text_from_paragraph(
                 break
         parts.append(value)
 
-    blocks = [
-        "".join(own_parts),
-        *(
-            "\n".join("".join(parts) for parts in paragraphs.values())
-            for paragraphs in text_boxes.values()
-        ),
-    ]
+    blocks = ["".join(own_parts)]
+    for paragraphs in text_boxes.values():
+        while not paragraphs[next(reversed(paragraphs))]:
+            paragraphs.popitem()
+        blocks.append(
+            "\n".join("".join(parts) for parts in paragraphs.values()),
+        )
     if not preserve_whitespace:
         blocks = [block.strip() for block in blocks]
         if not any(blocks):
