@@ -9,6 +9,7 @@ import base64
 import io
 import json
 import os
+import warnings
 import zipfile
 from types import SimpleNamespace
 from typing import Any
@@ -2956,6 +2957,32 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         """Unknown ``table_format`` raises :class:`ValueError`."""
         with self.assertRaises(ValueError):
             ExcelParser(table_format="csv")  # type: ignore[arg-type]
+
+
+class ExcelParserPandasCompatibilityTest(IsolatedAsyncioTestCase):
+    """Compatibility coverage for the pandas reader used by ExcelParser."""
+
+    async def test_reads_each_sheet_without_parse_deprecation(self) -> None:
+        """Read an open workbook with parse deprecations treated as errors."""
+        xlsx_bytes = _make_xlsx_simple(
+            {
+                "First": [["Name", "ID"], ["alpha", "0012"]],
+                "Second": [["Name", "ID"], ["NA", "0034"]],
+            },
+        )
+        parser = ExcelParser(separate_sheet=True)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error",
+                message=r"ExcelFile\.parse is deprecated\.",
+            )
+            sections = await parser.parse(xlsx_bytes, "probe.xlsx")
+        self.assertEqual(
+            [section.metadata["sheet"] for section in sections],
+            ["First", "Second"],
+        )
+        self.assertIn("| alpha | 0012 |", sections[0].content.text)
+        self.assertIn("| NA | 0034 |", sections[1].content.text)
 
 
 # pylint: disable-next=too-many-public-methods

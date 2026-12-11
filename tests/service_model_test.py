@@ -21,6 +21,49 @@ from agentscope.model import (
 _CREDENTIAL = {"type": "deepseek_credential", "api_key": "test"}
 
 
+class ContinuationConfigTest(IsolatedAsyncioTestCase):
+    """Saved App model settings configure the model instance."""
+
+    async def test_continuation_setting_round_trip(self) -> None:
+        """Restore the constructor budget from saved settings."""
+        access = MagicMock(
+            resolve_credential=AsyncMock(
+                return_value=SimpleNamespace(data=_CREDENTIAL),
+            ),
+        )
+        cases: list[tuple[dict, int]] = [
+            ({}, 0),
+            ({"max_continuations": 2}, 2),
+        ]
+        for options, expected in cases:
+            with self.subTest(options=options):
+                settings = {"max_tokens": 64, **options}
+                config = ChatModelConfig(
+                    type="deepseek",
+                    credential_id="cred-1",
+                    model="deepseek-v4-flash",
+                    parameters=settings,
+                )
+                saved = config.model_dump_json()
+                restored = ChatModelConfig.model_validate_json(saved)
+                model = await get_model("user-1", restored, access)
+                try:
+                    self.assertEqual(
+                        (
+                            model.max_continuations,
+                            model.parameters.max_tokens,
+                            restored.parameters,
+                        ),
+                        (expected, 64, settings),
+                    )
+                    self.assertNotIn(
+                        "max_continuations",
+                        model.parameters.model_dump(),
+                    )
+                finally:
+                    await model.client.close()
+
+
 class _CustomOpenAIChatModel(OpenAIChatModel):
     """A custom adapter selected through the legacy credential getter."""
 
@@ -80,15 +123,20 @@ class OpenAICredentialModelTest(IsolatedAsyncioTestCase):
                     type="openai_credential",
                     credential_id="cred-1",
                     model="custom-model",
-                    parameters={"max_tokens": 123},
+                    parameters={"max_tokens": 123, "max_continuations": 2},
                 ),
                 access,
             )
         try:
             get_classes.assert_not_called()
             self.assertEqual(
-                (type(model), model.model, model.parameters.max_tokens),
-                (_CustomOpenAIChatModel, "custom-model", 123),
+                (
+                    type(model),
+                    model.model,
+                    model.parameters.max_tokens,
+                    model.max_continuations,
+                ),
+                (_CustomOpenAIChatModel, "custom-model", 123, 2),
             )
         finally:
             await model.client.close()

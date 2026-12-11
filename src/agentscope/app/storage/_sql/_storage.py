@@ -2231,6 +2231,59 @@ class AsyncSQLAlchemyStorage(StorageBase):
             row.updated_at = new_row.updated_at
             await sess.commit()
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """Reset an unchanged, unleased error row with a conditional write."""
+        from sqlalchemy import update
+
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return False
+            if (
+                row.status != "error"
+                or row.processing_node is not None
+                or row.lease_expires_at is not None
+            ):
+                return False
+            previous_updated_at = row.updated_at
+            record = _to_record(row, KnowledgeDocumentRecord)
+            record.status = "pending"
+            record.data.error = None
+            record.data.chunk_count = 0
+            record.updated_at = _utcnow()
+            record.retry_started_at = record.updated_at
+            new_row = _from_record(KnowledgeDocumentRow, record)
+            result = await sess.execute(
+                update(KnowledgeDocumentRow)
+                .where(
+                    KnowledgeDocumentRow.id == document_id,
+                    KnowledgeDocumentRow.user_id == user_id,
+                    KnowledgeDocumentRow.knowledge_base_id
+                    == knowledge_base_id,
+                    KnowledgeDocumentRow.status == "error",
+                    KnowledgeDocumentRow.processing_node.is_(None),
+                    KnowledgeDocumentRow.lease_expires_at.is_(None),
+                    KnowledgeDocumentRow.updated_at == previous_updated_at,
+                )
+                .values(
+                    status="pending",
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                )
+                .execution_options(synchronize_session=False),
+            )
+            await sess.commit()
+            return result.rowcount > 0
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
@@ -2245,6 +2298,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
         now = _to_naive_utc(now) if now is not None else _utcnow()
         deadline = now + lease_ttl
+        retry_start = KnowledgeDocumentRow.payload[
+            "retry_started_at"
+        ].as_string()
 
         async with self._session() as sess:
             result = await sess.execute(
@@ -2254,6 +2310,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
+                    or_(
+                        retry_start.is_(None),
+                        KnowledgeDocumentRow.status.notin_(("ready", "error")),
+                    ),
                     or_(
                         KnowledgeDocumentRow.processing_node.is_(None),
                         KnowledgeDocumentRow.lease_expires_at.is_(None),
@@ -2375,7 +2435,15 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 .scalars()
                 .all()
             )
-        return [_to_record(r, KnowledgeDocumentRecord) for r in rows]
+        # Keep the indexed creation-time prefilter for uploads. A retry
+        # starts later and gets its own grace period.
+        records = (_to_record(r, KnowledgeDocumentRecord) for r in rows)
+        return [
+            record
+            for record in records
+            if record.retry_started_at is None
+            or record.retry_started_at < threshold
+        ]
 
     # ---- Voice Profile ----
 

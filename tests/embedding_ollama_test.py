@@ -73,6 +73,69 @@ class OllamaEmbeddingCallTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_configured_parameters_reach_sdk_and_cache(self) -> None:
+        """Send configured options while allowing per-call overrides."""
+        captured: list[dict] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={"embeddings": [[1.0, 2.0]]},
+            )
+
+        client = ollama.AsyncClient(
+            host="http://offline.invalid:11434",
+            transport=httpx.MockTransport(respond),
+            trust_env=False,
+        )
+        self.addAsyncCleanup(client._client.aclose)
+        parameters = OllamaEmbeddingModel.Parameters(
+            truncate=False,
+            options={"num_ctx": 4096},
+            keep_alive="10m",
+        )
+        before = parameters.model_dump()
+        with TemporaryDirectory() as cache_dir:
+            with patch("ollama.AsyncClient", return_value=client):
+                model = OllamaEmbeddingModel(
+                    credential=_cred(),
+                    model="embed",
+                    dimensions=2,
+                    parameters=parameters,
+                    embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
+                )
+            first = await model(["hello"])
+            override = await model(["hello"], truncate=True)
+            cached = await model(["hello"])
+
+        self.assertEqual(
+            captured,
+            [
+                {
+                    "input": ["hello"],
+                    "model": "embed",
+                    "dimensions": 2,
+                    "truncate": False,
+                    "options": {"num_ctx": 4096},
+                    "keep_alive": "10m",
+                },
+                {
+                    "input": ["hello"],
+                    "model": "embed",
+                    "dimensions": 2,
+                    "truncate": True,
+                    "options": {"num_ctx": 4096},
+                    "keep_alive": "10m",
+                },
+            ],
+        )
+        self.assertEqual(
+            (first.source, override.source, cached.source),
+            ("api", "api", "cache"),
+        )
+        self.assertEqual(parameters.model_dump(), before)
+
     async def test_dimensions_and_host(self) -> None:
         """Dimensions and host are set correctly from constructor."""
         model = OllamaEmbeddingModel(
@@ -321,19 +384,19 @@ class OllamaEmbeddingCacheHostTest(IsolatedAsyncioTestCase):
         """The resolved OLLAMA_HOST must isolate cached vectors."""
         with TemporaryDirectory() as cache_dir:
             cache = FileEmbeddingCache(cache_dir=cache_dir)
-            with patch.dict(
-                os.environ,
-                {"OLLAMA_HOST": "http://host-a:11434"},
+            with patch(
+                "os.environ",
+                {**os.environ, "OLLAMA_HOST": "http://host-a:11434"},
             ):
                 model_a = self._make_model(cache, None, [1.0, 0.0])
-            with patch.dict(
-                os.environ,
-                {"OLLAMA_HOST": "http://host-b:11434"},
+            with patch(
+                "os.environ",
+                {**os.environ, "OLLAMA_HOST": "http://host-b:11434"},
             ):
                 model_b = self._make_model(cache, None, [0.0, 1.0])
-            with patch.dict(
-                os.environ,
-                {"OLLAMA_HOST": "http://host-a:11434/"},
+            with patch(
+                "os.environ",
+                {**os.environ, "OLLAMA_HOST": "http://host-a:11434/"},
             ):
                 model_a_again = self._make_model(cache, None, [0.5, 0.5])
 

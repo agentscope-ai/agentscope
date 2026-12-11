@@ -73,7 +73,7 @@ class _DemoVoiceCloningClient(VoiceCloningClientBase):
 
         name: str
 
-    async def create_voice(
+    async def create_voice(  # pylint: disable=unused-argument
         self,
         audio: bytes | None = None,
         *,
@@ -1366,7 +1366,7 @@ class TestOpenAIVoiceRequestConfig(IsolatedAsyncioTestCase):
                         },
                     )
                     with (
-                        patch.dict("os.environ", environment, clear=True),
+                        patch("os.environ", environment),
                         patch(
                             "agentscope.tts._voice_utils.httpx.AsyncClient",
                         ) as client,
