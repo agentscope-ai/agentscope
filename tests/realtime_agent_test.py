@@ -546,6 +546,45 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
                         summary.append(("reply_end", event.finished_reason))
         return summary
 
+    async def test_backend_first_audio_precedes_transport_send(self) -> None:
+        """A blocked send does not delay or replace the first timestamp."""
+        agent = RealtimeAgent("Friday", "be brief", ScriptedModel([[]]))
+        transport = FakeTransport(frames=0)
+        agent._transport = transport
+        send_started = asyncio.Event()
+        release_send = asyncio.Event()
+
+        async def send_audio(pcm: bytes, item_id: str) -> None:
+            send_started.set()
+            await release_send.wait()
+
+        audio = me.AudioDeltaEvent(
+            item_id="r1",
+            pcm=PCM_100MS,
+            sample_rate=24000,
+        )
+        clock = SimpleNamespace(monotonic=lambda: 1.0)
+        with (
+            patch("agentscope.agent._realtime._agent.time", clock),
+            patch.object(transport, "send_audio", side_effect=send_audio),
+        ):
+            pending = asyncio.create_task(agent._on_model_event(audio))
+            try:
+                await asyncio.wait_for(send_started.wait(), timeout=5)
+                self.assertEqual(
+                    agent.last_turn_metrics.backend_first_audio_at,
+                    1.0,
+                )
+            finally:
+                release_send.set()
+                await pending
+
+            clock.monotonic = lambda: 2.0
+            await agent._on_model_event(audio)
+            self.assertEqual(
+                agent.last_turn_metrics.backend_first_audio_at, 1.0
+            )
+
     async def test_barge_in_keeps_generated_text(self) -> None:
         """A barge-in keeps generated text and closes the active reply."""
         script = REPLY_R1 + [
