@@ -317,7 +317,7 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
         self,
         text: str | None = None,
     ) -> TTSResponse | AsyncGenerator[TTSResponse, None]:
-        """Finalize synthesis for the current realtime utterance."""
+        """Finalize the realtime utterance, retrying before audio delivery."""
         if not self._connected:
             raise RuntimeError(
                 "TTS model is not connected. Call `connect()` first.",
@@ -333,7 +333,6 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
 
         full_text = self._accumulated_text
         delay = self.retry_delay
-        max_attempts = max(1, self.max_retries + 1)
 
         try:
             if not full_text and not unsent:
@@ -351,6 +350,13 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
             if self._needs_reconnect:
                 await self._reconnect()
 
+            # A fresh synthesizer replays the entire utterance. Once push()
+            # has returned audio, replay would duplicate it in the caller.
+            max_attempts = (
+                1
+                if self._callback.has_delivered_audio()
+                else max(1, self.max_retries + 1)
+            )
             for attempt in range(max_attempts):
                 try:
                     # The synthesizer cannot be reused after

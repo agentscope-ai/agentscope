@@ -162,4 +162,8 @@ def _make_cosyvoice_callback_class() -> type["ResultCallback"]:
             """Return whether any audio data has been received."""
             return bool(self._pcm_bytes)
 
+        def has_delivered_audio(self) -> bool:
+            """Return whether any PCM bytes have already gone to the caller."""
+            return self._consumed > 0
+
     return _CosyVoiceCallback
