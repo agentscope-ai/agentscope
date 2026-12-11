@@ -71,6 +71,10 @@ def _gateway_tool_name(server: str, name: str) -> str:
     return f"mcp__{label[:budget]}-{digest}"
 
 
+class GatewayCatalogUnavailableError(RuntimeError):
+    """The gateway may still be able to list enabled tools."""
+
+
 class GatewayMCPTool(ToolBase):
     """An MCP tool whose ``__call__`` is one ``exec_shell``-driven
     request to the gateway.
@@ -242,6 +246,11 @@ class GatewayMCPClient(MCPClient):
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
+    _registered_filters: tuple[
+        list[str] | None,
+        list[str] | None,
+    ] | None = PrivateAttr(default=None)
+    _cached_tools_filtered: bool = PrivateAttr(default=False)
 
     def model_post_init(self, __context: Any) -> None:
         """Leave configuration validation to the gateway-side MCP client."""
@@ -284,6 +293,11 @@ class GatewayMCPClient(MCPClient):
         self._agent_id = agent_id
         self._session_id = session_id
         if connected:
+            spec = self.model_dump(include={"enable_tools", "disable_tools"})
+            self._registered_filters = (
+                spec["enable_tools"],
+                spec["disable_tools"],
+            )
             self._is_connected = True
 
     async def connect(self) -> None:
@@ -322,6 +336,10 @@ class GatewayMCPClient(MCPClient):
                 f"gateway failed to add MCP {self.name!r}: "
                 f"{_safe_detail(status, resp_body)}",
             )
+        self._registered_filters = (
+            body["enable_tools"],
+            body["disable_tools"],
+        )
         self._is_connected = True
 
     async def close(self, ignore_errors: bool = True) -> None:
@@ -454,35 +472,84 @@ class GatewayMCPClient(MCPClient):
 
     # ── tool discovery ────────────────────────────────────────────
 
-    async def list_raw_tools(self) -> list[mcp.types.Tool]:
-        """Fetch upstream tools via ``GET /mcps/{name}/tools``.
+    def get_model_tool_name(self, name: str) -> str:
+        """Return the gateway alias advertised to the model."""
+        return _gateway_tool_name(self.name, name)
 
-        Returns raw :class:`mcp.types.Tool` descriptors (upstream names,
-        no ``mcp__`` prefix) so the inherited :meth:`get_tool` can
-        re-wrap them like a local :class:`MCPClient`. The unfiltered
-        list is cached; the returned list has ``enable_tools`` /
-        ``disable_tools`` applied.
+    async def list_raw_tools(self) -> list[mcp.types.Tool]:
+        """List enabled tools using the route available on older gateways."""
+        filtered = self._gateway_covers_enabled_tools()
+        tools = await self._fetch_gateway_tools(
+            require_catalog=False,
+            include_disabled=not filtered,
+        )
+        # A tool can be enabled while the filtered response is in flight.
+        if filtered and not self._gateway_covers_enabled_tools():
+            tools = await self._fetch_gateway_tools(
+                require_catalog=False,
+                include_disabled=True,
+            )
+        return [tool for tool in tools if self.is_tool_enabled(tool.name)]
+
+    def _gateway_covers_enabled_tools(self) -> bool:
+        """Whether every tool enabled here passes the registered filters."""
+        if self._registered_filters is None:
+            return False
+        allowed, denied = self._registered_filters
+        if self.enable_tools is None:
+            # An open-ended list may include tools added after registration.
+            return allowed is None and set(denied or ()).issubset(
+                self.disable_tools or (),
+            )
+        enabled = set(self.enable_tools).difference(self.disable_tools or ())
+        return enabled.isdisjoint(denied or ()) and (
+            allowed is None or enabled.issubset(allowed)
+        )
+
+    async def list_all_raw_tools(self) -> list[mcp.types.Tool]:
+        """Fetch the unfiltered upstream tool list through the gateway.
+
+        Returns:
+            `list[mcp.types.Tool]`:
+                A shallow copy of every upstream tool descriptor.
 
         Raises:
-            `RuntimeError`:
-                Gateway returned non-2xx, or successful header updates
-                invalidated both discovery attempts.
+            RuntimeError:
+                Gateway returned non-2xx.
         """
+        return await self._fetch_gateway_tools(require_catalog=True)
+
+    async def _fetch_gateway_tools(
+        self,
+        *,
+        require_catalog: bool,
+        include_disabled: bool = False,
+    ) -> list[mcp.types.Tool]:
+        """Fetch descriptors from a route with the requested guarantees."""
         assert self._gateway is not None
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        route = "tool-catalog" if require_catalog else "tools"
+        if include_disabled:
+            params["include_disabled"] = "true"
         for _ in range(2):
             generation = self._runtime_headers_generation
             status, body = await self._gateway.exec_request(
                 "GET",
-                f"/mcps/{self.name}/tools",
-                params={
-                    "agent_id": self._agent_id,
-                    "session_id": self._session_id,
-                },
+                f"/mcps/{self.name}/{route}",
+                params=params,
             )
             if status >= 400:
+                detail = _safe_detail(status, body)
+                if require_catalog and detail == "HTTP 404: Not Found":
+                    raise GatewayCatalogUnavailableError(
+                        "This MCP gateway cannot list disabled tools. "
+                        "Update the sandbox gateway and restart it.",
+                    )
+                if require_catalog and status == 501:
+                    raise GatewayCatalogUnavailableError(detail)
                 raise RuntimeError(
                     f"gateway failed to list tools for MCP {self.name!r}: "
-                    f"{_safe_detail(status, body)}",
+                    f"{detail}",
                 )
             # The gateway may have produced this response before a PUT
             # completed, even though its delivery finished afterwards.
@@ -491,22 +558,17 @@ class GatewayMCPClient(MCPClient):
             data = json.loads(body)
             raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
             self._cached_tools = raw_tools
-            break
-        else:
-            raise RuntimeError(
-                f"MCP {self.name!r} runtime headers changed during gateway "
-                "tool discovery; retry the lookup.",
+            self._cached_tools_filtered = (
+                not require_catalog
+                and not include_disabled
+                and self._registered_filters is not None
+                and self._registered_filters != (None, None)
             )
-
-        # Gateway returns the unfiltered upstream view; honour the same
-        # enable/disable filtering ``MCPClient`` applies locally.
-        if self.enable_tools is not None:
-            raw_tools = [t for t in raw_tools if t.name in self.enable_tools]
-        if self.disable_tools is not None:
-            raw_tools = [
-                t for t in raw_tools if t.name not in self.disable_tools
-            ]
-        return raw_tools
+            return list(raw_tools)
+        raise RuntimeError(
+            f"MCP {self.name!r} runtime headers changed during gateway "
+            "tool discovery; retry the lookup.",
+        )
 
     async def get_tool(  # type: ignore[override]
         self,
@@ -514,10 +576,8 @@ class GatewayMCPClient(MCPClient):
     ) -> GatewayMCPTool:
         """Look up a single tool by upstream name and wrap it.
 
-        Falls back to :meth:`list_raw_tools` on cache miss, then
-        searches the unfiltered cache so tools that ``enable_tools`` /
-        ``disable_tools`` would have hidden are still resolvable —
-        matching :meth:`MCPClient.get_tool`.
+        If the gateway filtered the cached list, a direct lookup can still
+        resolve a hidden tool by requesting the unfiltered descriptors.
 
         Raises:
             `ValueError`:
@@ -528,6 +588,14 @@ class GatewayMCPClient(MCPClient):
         for raw in self._cached_tools or []:
             if raw.name == name:
                 return self._wrap_tool(raw)
+        if self._cached_tools_filtered:
+            tools = await self._fetch_gateway_tools(
+                require_catalog=False,
+                include_disabled=True,
+            )
+            for raw in tools:
+                if raw.name == name:
+                    return self._wrap_tool(raw)
         raise ValueError(
             f"Tool {name!r} not found in MCP {self.name!r}.",
         )

@@ -10,8 +10,11 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import Iterator, List, Optional, Set, Tuple
+from typing import Collection, Iterator, List, NamedTuple, Optional, Set, Tuple
 
+from collections.abc import Mapping
+from copy import copy
+from functools import cache
 import re
 import shlex
 
@@ -76,6 +79,166 @@ SAFE_ENV_VARS = {
     "CLICOLOR",
     "CLICOLOR_FORCE",
 }
+
+# Short flags that take no value on the platforms that support them.
+_TRANSFER_FLAGS = {
+    "cp": "abcdfHilLnNPprRsTuvxXZ",
+    "mv": "bfhinTuvZ",
+    "ln": "bdFfiLnPrsTv",
+}
+
+# GNU long options, including aliases that affect prefix matching.
+_COMMON_TRANSFER_OPTIONS = {
+    "--force": "none",
+    "--help": "none",
+    "--interactive": "none",
+    "--no-target-directory": "none",
+    "--verbose": "none",
+    "--version": "none",
+    "--suffix": "required",
+    "--target-directory": "required",
+    "--backup": "optional",
+}
+_TRANSFER_LONG_OPTIONS = {
+    "cp": {
+        **_COMMON_TRANSFER_OPTIONS,
+        "--archive": "none",
+        "--attributes-only": "none",
+        "--copy-contents": "none",
+        "--debug": "none",
+        "--dereference": "none",
+        "--keep-directory-symlink": "none",
+        "--link": "none",
+        "--no-clobber": "none",
+        "--no-dereference": "none",
+        "--one-file-system": "none",
+        "--parents": "none",
+        "--path": "none",
+        "--recursive": "none",
+        "--remove-destination": "none",
+        "--strip-trailing-slashes": "none",
+        "--symbolic-link": "none",
+        "--no-preserve": "required",
+        "--sparse": "required",
+        "--context": "optional",
+        "--preserve": "optional",
+        "--reflink": "optional",
+        "--update": "optional",
+    },
+    "mv": {
+        **_COMMON_TRANSFER_OPTIONS,
+        "--context": "none",
+        "--debug": "none",
+        "--exchange": "none",
+        "--no-clobber": "none",
+        "--no-copy": "none",
+        "--strip-trailing-slashes": "none",
+        "--update": "optional",
+    },
+    "ln": {
+        **_COMMON_TRANSFER_OPTIONS,
+        "--directory": "none",
+        "--logical": "none",
+        "--no-dereference": "none",
+        "--physical": "none",
+        "--relative": "none",
+        "--symbolic": "none",
+    },
+}
+
+
+def _transfer_operands(
+    command: str,
+    args: list[str],
+) -> tuple[dict[int, tuple[str, ...]], bool, set[int]]:
+    """Return paths, option certainty, and globs eligible for rule matching."""
+    paths: dict[int, tuple[str, ...]] = {}
+    glob_operands: set[int] = set()
+    understood = True
+    options = True
+    after_operand = False
+    mixed_order = False
+    pending = None
+    long_options = _TRANSFER_LONG_OPTIONS[command]
+
+    for index, arg in enumerate(args):
+        # POSIX option parsing stops at the first operand. GNU can still
+        # consume options here, so keep the literal operand in either case.
+        if after_operand:
+            paths[index] = (arg,)
+        if pending is not None:
+            if pending == "t":
+                paths[index] = (arg,)
+            elif pending == "cp -S":
+                # GNU consumes a suffix. macOS still parses this word,
+                # and stops parsing options at its first operand or --.
+                if arg == "--":
+                    after_operand = True
+                elif arg == "-" or not arg.startswith("-"):
+                    paths[index] = (arg,)
+                    after_operand = True
+            pending = None
+            continue
+        if options and after_operand and arg.startswith("-") and arg != "-":
+            # GNU cp/mv only change their output for these flags. The
+            # literal POSIX operand is already in paths for the same check.
+            if command not in ("cp", "mv") or arg not in ("-v", "--verbose"):
+                mixed_order = True
+        if options and arg == "--":
+            options = False
+            continue
+        if not options or arg == "-" or not arg.startswith("-"):
+            paths[index] = (arg,)
+            # Past -- every match stays an operand. Otherwise a fixed first
+            # character must prevent a match from becoming a leading dash.
+            if not options or (arg and arg[0] not in "-*?[{~"):
+                glob_operands.add(index)
+            if options:
+                after_operand = True
+            continue
+
+        if arg.startswith("--"):
+            name, equals, value = arg.partition("=")
+            option = _resolve_long_option(name, long_options)
+            if option is None:
+                understood = False
+                continue
+            arity = long_options[option]
+            if arity != "required":
+                if arity == "none" and equals:
+                    understood = False
+                continue
+            flag = "t" if option == "--target-directory" else "S"
+            inline = value if equals else None
+        else:
+            # The first value-taking flag owns the remainder of the token.
+            tail = arg[1:].lstrip(_TRANSFER_FLAGS[command])
+            if not tail:
+                continue
+            flag = tail[0]
+            if flag not in ("t", "S"):
+                understood = False
+                continue
+            inline = tail[1:] or None
+            if command == "cp" and flag == "S":
+                flag = "cp -S"
+
+        if inline is None:
+            pending = flag
+        elif flag == "t":
+            # A tilde inside an option token is literal.
+            target = "./" + inline if inline.startswith("~") else inline
+            paths[index] = (*paths.get(index, ()), target)
+
+    understood = understood and pending is None
+    # Other late options require rule evaluation. Positional globs can
+    # still match explicit rules when option arities are known.
+    return (
+        paths,
+        understood and not mixed_order,
+        glob_operands if understood else set(),
+    )
+
 
 # Read-only git commands
 GIT_READ_ONLY_COMMANDS = {
@@ -183,6 +346,50 @@ _PATH_ARG_TYPES = (
 )
 
 
+# GNU sed's long option table, including build-dependent options so a
+# prefix is only resolved when it is unambiguous across builds.
+_SED_LONG_OPTIONS = (
+    "--binary",
+    "--debug",
+    "--expression",
+    "--file",
+    "--follow-symlinks",
+    "--help",
+    "--in-place",
+    "--line-length",
+    "--null-data",
+    "--posix",
+    "--quiet",
+    "--regexp-extended",
+    "--sandbox",
+    "--separate",
+    "--silent",
+    "--unbuffered",
+    "--version",
+    "--zero-terminated",
+)
+
+
+def _resolve_long_option(
+    name: str,
+    options: Collection[str],
+) -> Optional[str]:
+    """Resolve an exact GNU option name or an unambiguous prefix."""
+    if name in options:
+        return name
+    matches = [opt for opt in options if opt.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+class _TransferAnalysis(NamedTuple):
+    """One command's operands bound to their original syntax nodes."""
+
+    words: list[Node]
+    paths: dict[Node, tuple[str, ...]]
+    understood: bool
+    glob_operands: set[int]
+
+
 class BashCommandParser:
     """Parse Bash commands using tree-sitter for accurate syntax analysis."""
 
@@ -190,6 +397,33 @@ class BashCommandParser:
         """Initialize parsing with the execution backend's path quoting."""
         self._os_name = os_name
         self.parser = Parser(Language(tsbash.language()))
+        self.file_root = self._parse_file_root
+        self.transfer_analysis = self._analyze_transfer
+
+    def for_permission_check(self) -> "BashCommandParser":
+        """Share file syntax nodes and their analysis for one check."""
+        scoped = copy(self)
+        scoped.file_root = cache(self._parse_file_root)
+        scoped.transfer_analysis = cache(self._analyze_transfer)
+        return scoped
+
+    def _parse_file_root(self, command: str) -> Node:
+        """Parse the command for checks that inspect file operands."""
+        return self.parser.parse(command.encode("utf8")).root_node
+
+    def _analyze_transfer(self, node: Node, command: str) -> _TransferAnalysis:
+        """Collect transfer arguments once, including those after redirects."""
+        words = self._command_arg_words(node)
+        candidates, understood, globs = _transfer_operands(
+            command,
+            [self._path_argument(word) for word in words],
+        )
+        return _TransferAnalysis(
+            words,
+            {words[i]: paths for i, paths in candidates.items()},
+            understood,
+            globs,
+        )
 
     def is_read_only_command(self, command: str) -> bool:
         """Check if a command is read-only (safe to auto-allow).
@@ -360,27 +594,91 @@ class BashCommandParser:
                 List of tuples (command_name, file_path)
         """
         try:
-            # Parse command to AST
-            tree = self.parser.parse(bytes(command, "utf8"))
-            root = tree.root_node
+            root = self.file_root(command)
 
             # Extract paths from commands
-            path_nodes: List[Tuple[str, Node]] = []
+            path_nodes: List[Tuple[str, Node, str]] = []
             self._extract_path_nodes(root, path_nodes)
-            return [
-                (name, self._path_argument(word)) for name, word in path_nodes
-            ]
+            paths: List[Tuple[str, str]] = []
+            source = root.text
+            previous = None
+            for name, word, path in path_nodes:
+                sibling = word.prev_sibling
+                if sibling is not None and self._os_name != "nt":
+                    gap = source[
+                        sibling.end_byte
+                        - root.start_byte : word.start_byte
+                        - root.start_byte
+                    ]
+                    escaped = re.search(rb"(?:\\[ \t\n])+\Z", gap)
+                    if escaped:
+                        prefix = escaped[0].replace(b"\\\n", b"")
+                        path = prefix.replace(b"\\", b"").decode() + path
+                    if (
+                        sibling == previous
+                        and paths[-1][0] == name
+                        and (not gap or (escaped and escaped.start() == 0))
+                    ):
+                        _, left = paths.pop()
+                        path = left + path
+                paths.append((name, path))
+                previous = word
+            return paths
         except Exception:
             return self._extract_paths_fallback(command)
+
+    def has_indeterminate_file_paths(self, command: str) -> bool:
+        """Check whether a filesystem command still has unknown operands."""
+        try:
+            root = self.file_root(command)
+            if root.has_error:
+                return True
+            windows = self._os_name == "nt"
+            if windows and self.check_path_expansion_risk(command) is not None:
+                return True
+            pending = [root]
+            while pending:
+                node = pending.pop()
+                if node.type == "command":
+                    name = node.child_by_field_name("name")
+                    executable = self._unquote_argument(name) if name else ""
+                    if executable in _FILE_COMMANDS:
+                        if executable in _TRANSFER_FLAGS:
+                            transfer = self.transfer_analysis(node, executable)
+                            if not transfer.understood:
+                                return True
+                            words = transfer.words
+                        else:
+                            words = self._command_arg_words(node)
+                        if not windows and any(
+                            self._literal_sed_arg(w) is None for w in words
+                        ):
+                            return True
+                        if not windows and executable == "sed":
+                            _, args = self._sed_argv(node)
+                            flags, _, _, _ = self._parse_sed_args(args)
+                            if any(flag.startswith("--") for flag in flags):
+                                return True
+                elif not windows and node.type == "file_redirect":
+                    target, _ = self._redirect_words(node)
+                    if target and self._literal_sed_arg(target) is None:
+                        return True
+                pending.extend(node.named_children)
+        except Exception:
+            return True
+        return False
 
     def _extract_path_nodes(
         self,
         root: Node,
-        paths: List[Tuple[str, Node]],
+        paths: List[Tuple[str, Node, str]],
     ) -> None:
         """Collect file operands without losing their shell quoting."""
         commands_after_double_dash = set()
-        for owner, word, redirected in self._path_words(root):
+        for owner, word, redirected, override in self._path_words(root):
+            if owner in _TRANSFER_FLAGS and override is not None:
+                paths.append((owner, word, override))
+                continue
             path = (
                 self._path_text(word)
                 if redirected
@@ -394,7 +692,7 @@ class BashCommandParser:
             elif (
                 path.startswith("-")
                 and word.parent.type == "command"
-                and not (owner == "sed" and redirected)
+                and owner != "sed"
             ):
                 # Arguments following a redirect may be option values.
                 parent = word.parent
@@ -403,7 +701,8 @@ class BashCommandParser:
                         commands_after_double_dash.add(parent)
                     if (owner, path) != ("tee", "-"):
                         continue
-            paths.append((owner, word))
+            value = self._path_argument(word) if override is None else override
+            paths.append((owner, word, value))
 
     def _unquote_argument(self, node: Node) -> str:
         """Decode literal shell fragments without evaluating expansions."""
@@ -440,17 +739,17 @@ class BashCommandParser:
         self,
         node: Node,
         redirected_command: Optional[Node] = None,
-    ) -> Iterator[tuple[str, Node, bool]]:
+    ) -> Iterator[tuple[str, Node, bool, Optional[str]]]:
         """Yield each path word with its owner and redirection context."""
         owner = None
         arguments = []
         redirected = False
         if node.type == "redirected_statement":
             redirected_command = self._redirect_owner(node)
-        elif node.type == "file_redirect":
+        elif node.type in ("file_redirect", "heredoc_redirect"):
             target, arguments = self._redirect_words(node)
             if target is not None:
-                yield "redirect", target, True
+                yield "redirect", target, True, None
             if arguments:
                 owner = self._redirect_owner(node.parent)
                 redirected = True
@@ -465,20 +764,44 @@ class BashCommandParser:
             name = owner.child_by_field_name("name")
             command = self._unquote_argument(name) if name is not None else ""
             if command in _FILE_COMMANDS:
-                if command == "sed":
+                file_words: Mapping[Node, tuple[Optional[str], ...]] = {}
+                if command in _TRANSFER_FLAGS:
+                    file_words = self.transfer_analysis(owner, command).paths
+                    arguments = [w for w in arguments if w in file_words]
+                elif command == "sed":
                     words, args = self._sed_argv(owner)
                     _, _, files, _ = self._parse_sed_args(args)
-                    file_words = {words[i] for i in files}
+                    file_words = {
+                        words[i]: (value,) for i, value in files.items()
+                    }
                     arguments = [w for w in arguments if w in file_words]
-                for word in arguments:
-                    if word.type == "number" and command in (
-                        "chmod",
-                        "chown",
-                        "chgrp",
+                elif node.type == "command" and command in (
+                    "chmod",
+                    "chown",
+                    "chgrp",
+                ):
+                    # Only the first non-option operand is the mode or owner.
+                    first = next(
+                        (
+                            w
+                            for w in arguments
+                            if not self._unquote_argument(w).startswith("-")
+                        ),
+                        None,
+                    )
+                    if (
+                        first is not None
+                        and first.type == "number"
+                        and not any(
+                            w.text.startswith(b"--reference")
+                            for w in arguments
+                        )
                     ):
-                        continue
+                        arguments = [w for w in arguments if w != first]
+                for word in arguments:
                     if redirected or word.type in _PATH_ARG_TYPES:
-                        yield command, word, redirected
+                        for value in file_words.get(word, (None,)):
+                            yield command, word, redirected, value
             elif node.type == "file_redirect" and command not in (
                 "echo",
                 "printf",
@@ -486,7 +809,7 @@ class BashCommandParser:
                 # An unknown command can use any trailing bare word as a path.
                 for word in arguments:
                     if word.type == "word":
-                        yield command, word, True
+                        yield command, word, True, None
         for child in node.named_children:
             yield from self._path_words(child, redirected_command)
 
@@ -506,12 +829,16 @@ class BashCommandParser:
             return any(visit(child) for child in node.named_children)
 
         return any(
-            visit(word) for _, word, active in self._path_words(root) if active
+            visit(word)
+            for _, word, active, _ in self._path_words(root)
+            if active
         )
 
     @staticmethod
     def _redirect_words(node: Node) -> tuple[Optional[Node], list[Node]]:
         """Separate the redirect target from trailing command arguments."""
+        if node.type == "heredoc_redirect":
+            return None, node.children_by_field_name("argument")
         words = node.children_by_field_name("destination")
         if not words:
             return None, []
@@ -525,6 +852,8 @@ class BashCommandParser:
         """Find the command to which trailing redirect arguments belong."""
         if parent is None:
             return None
+        if parent.type == "heredoc_redirect":
+            return BashCommandParser._redirect_owner(parent.parent)
         body = parent.child_by_field_name("body")
         if parent.type == "command":
             body = parent
@@ -537,6 +866,12 @@ class BashCommandParser:
     def _path_text(self, target: Node) -> Optional[str]:
         """Read supported path spellings, leaving variables unexpanded."""
         if self._os_name == "nt":
+            return self._path_argument(target)
+        if (
+            target.parent is not None
+            and target.parent.type == "command"
+            and self._literal_sed_arg(target) is not None
+        ):
             return self._path_argument(target)
         parts = (
             target.named_children
@@ -597,8 +932,16 @@ class BashCommandParser:
                 List of tuples (command_name, file_path)
         """
         paths = []
-        tokens = command.split()
-        quotes = '"' if self._os_name == "nt" else "'\""
+        lexer = shlex.shlex(command, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        if self._os_name == "nt":
+            lexer.quotes = '"'
+            lexer.escape = ""
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            return []
         i = 0
 
         while i < len(tokens):
@@ -607,7 +950,7 @@ class BashCommandParser:
             # Check for output redirections
             if token in [">", ">>", "2>", "&>"]:
                 if i + 1 < len(tokens):
-                    path = tokens[i + 1].strip(quotes)
+                    path = tokens[i + 1]
                     paths.append(("redirect", path))
                 i += 2
                 continue
@@ -617,6 +960,7 @@ class BashCommandParser:
                 "rm",
                 "mv",
                 "cp",
+                "ln",
                 "chmod",
                 "chown",
                 "sed",
@@ -625,17 +969,17 @@ class BashCommandParser:
                 "rmdir",
             ]:
                 cmd_name = token
-                # Look for file arguments after this command
-                j = i + 1
-                while j < len(tokens):
-                    arg = tokens[j].strip(quotes)
-                    # Skip flags
-                    if arg.startswith("-"):
-                        j += 1
-                        continue
-                    # This is a file argument
-                    paths.append((cmd_name, arg))
-                    j += 1
+                args = tokens[i + 1 :]
+                if cmd_name in _TRANSFER_FLAGS:
+                    operands, _, _ = _transfer_operands(cmd_name, args)
+                    for candidates in operands.values():
+                        paths.extend((cmd_name, arg) for arg in candidates)
+                else:
+                    paths.extend(
+                        (cmd_name, arg)
+                        for arg in args
+                        if not arg.startswith("-")
+                    )
                 break
 
             i += 1
@@ -687,11 +1031,14 @@ class BashCommandParser:
                 List to append redirection targets to
         """
         if node.type == "file_redirect":
-            # Extract the target file
-            for child in node.children:
-                if child.type == "word":
-                    path = child.text.decode("utf8")
-                    redirections.append(path.strip("'\""))
+            target, _ = self._redirect_words(node)
+            if target is not None and (
+                self._literal_sed_arg(target) is not None
+                or (target.type == "word" and target.text.startswith(b"~"))
+            ):
+                path = self._path_argument(target)
+                if path and not self._is_fd_redirect(target, path):
+                    redirections.append(path)
 
         # Recursively process children
         for child in node.children:
@@ -970,15 +1317,21 @@ class BashCommandParser:
         if root.has_error:
             return "sed command has invalid shell syntax"
 
+        for node in self._command_nodes(root):
+            error = self._check_sed_command(node, dangerous_files)
+            if error is not None:
+                return error
+        return None
+
+    @staticmethod
+    def _command_nodes(root: Node) -> Iterator[Node]:
+        """Yield simple commands in source order, including nested ones."""
         pending = [root]
         while pending:
             node = pending.pop()
             if node.type == "command":
-                error = self._check_sed_command(node, dangerous_files)
-                if error is not None:
-                    return error
+                yield node
             pending.extend(reversed(node.named_children))
-        return None
 
     def _check_sed_command(
         self,
@@ -1025,12 +1378,22 @@ class BashCommandParser:
         )
 
     @classmethod
-    def _literal_sed_arg(cls, word: Node) -> str | None:
-        """Remove shell quoting from a static sed argument."""
+    def _literal_sed_arg(
+        cls,
+        word: Node,
+        *,
+        allow_home_prefix: bool = False,
+        allow_glob: bool = False,
+    ) -> str | None:
+        """Decode a shell word while retaining the allowed expansions."""
         if word.type == "concatenation":
             parts = []
             for child in word.named_children:
-                part = cls._literal_sed_arg(child)
+                part = cls._literal_sed_arg(
+                    child,
+                    allow_home_prefix=allow_home_prefix,
+                    allow_glob=allow_glob,
+                )
                 if part is None:
                     return None
                 parts.append(part)
@@ -1046,14 +1409,16 @@ class BashCommandParser:
         elif word.type in ("word", "number"):
             # Mask escape pairs without shifting character offsets.
             unescaped = re.sub(r"\\.", "  ", text, flags=re.S)
-            if re.search(r"[*?{]", unescaped):
+            if "{" in unescaped or (
+                not allow_glob and re.search(r"[*?]", unescaped)
+            ):
                 return None
             token = word
             parent = word.parent
             if parent is not None and parent.type == "concatenation":
                 token = parent
             opening = unescaped.find("[")
-            if opening >= 0:
+            if not allow_glob and opening >= 0:
                 # A potential closing bracket can occur in a later fragment
                 # of the same shell word, but never in the next argument.
                 offset = word.start_byte - token.start_byte
@@ -1063,9 +1428,16 @@ class BashCommandParser:
             if "~" in unescaped:
                 raw = token.text.replace(b"\\\n", b"")
                 # Assignment words can also expand a tilde after '=' or ':'.
-                if raw.startswith(b"~") or (
-                    re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw)
-                    and re.search(rb"[=:]~", raw)
+                # A plain home prefix expands to one field. Only the
+                # transfer argv boundary check can leave it unresolved.
+                plain_home = raw == b"~" or raw.startswith(b"~/")
+                if raw.startswith(b"~") and not (
+                    allow_home_prefix and plain_home
+                ):
+                    return None
+                if re.match(rb"[a-zA-Z_]\w*(?:\+?=|\[)", raw) and re.search(
+                    rb"[=:]~",
+                    raw,
                 ):
                     return None
             escape = r"\\(.)"
@@ -1073,8 +1445,8 @@ class BashCommandParser:
             return None
         return re.sub(escape, lambda m: m[1].strip("\n"), text, flags=re.S)
 
-    def _sed_argv(self, owner: Node) -> tuple[list[Node], list[str]]:
-        """Collect sed arguments, including those following redirections."""
+    def _command_arg_words(self, owner: Node) -> list[Node]:
+        """Collect command arguments, including those following redirects."""
         words = list(owner.children_by_field_name("argument"))
         parent = owner.parent
         while parent is not None and parent.type in (
@@ -1086,7 +1458,18 @@ class BashCommandParser:
                 for redirect in parent.children_by_field_name("redirect"):
                     _, trailing = self._redirect_words(redirect)
                     words.extend(trailing)
+                    if redirect.type == "heredoc_redirect":
+                        for nested in redirect.children_by_field_name(
+                            "redirect",
+                        ):
+                            _, trailing = self._redirect_words(nested)
+                            words.extend(trailing)
             parent = parent.parent
+        return words
+
+    def _sed_argv(self, owner: Node) -> tuple[list[Node], list[str]]:
+        """Decode literal sed arguments and retain dynamic spellings."""
+        words = self._command_arg_words(owner)
         args = []
         for word in words:
             value = self._literal_sed_arg(word)
@@ -1096,12 +1479,13 @@ class BashCommandParser:
     @staticmethod
     def _parse_sed_args(
         args: list[str],
-    ) -> tuple[list[str], dict[int, str], list[int], bool]:
+    ) -> tuple[list[str], dict[int, str], dict[int, Optional[str]], bool]:
         """Classify sed arguments and check for portable option ordering."""
         flags = []
         expressions = {}
         positional = []
         possible_files = []
+        script_files: dict[int, Optional[str]] = {}
         options_first = True
         i = 0
 
@@ -1121,6 +1505,13 @@ class BashCommandParser:
             name, assigned, inline = (
                 arg.partition("=") if arg.startswith("--") else (arg, "", "")
             )
+            if name.startswith("--"):
+                option = _resolve_long_option(name, _SED_LONG_OPTIONS)
+                if option is None:
+                    flags.append(name)
+                    i += 1
+                    continue
+                name = option
 
             # -e/--expression takes a sed script as its value, so it must be
             # matched before the combined short flags below
@@ -1134,6 +1525,13 @@ class BashCommandParser:
             # below rejects: an expression read from a file is never seen here.
             elif name == "--file":
                 flags.append("f")
+                if assigned:
+                    script_files[i] = inline
+                elif i + 1 < len(args):
+                    i += 1
+                    script_files[i] = None
+            elif name == "--line-length" and not assigned:
+                i += 1
             # Handle flags
             elif is_option and not name.startswith("--"):
                 # Parse combined flags while respecting options whose value
@@ -1151,11 +1549,16 @@ class BashCommandParser:
                             i += 1
                             expressions[i] = args[i]
                         break
-                    if char in ("f", "i"):
-                        # -f consumes a script filename and -i consumes an
-                        # optional backup suffix. Neither remainder contains
-                        # more flags.
-                        separate_suffix = char == "i" and not remainder
+                    if char == "f":
+                        if remainder:
+                            script_files[i] = remainder
+                        elif i + 1 < len(args):
+                            i += 1
+                            script_files[i] = None
+                        break
+                    if char == "i":
+                        # The rest of this token is an optional backup suffix.
+                        separate_suffix = not remainder
                         break
 
                 # A separated -i backup suffix retains the existing
@@ -1179,7 +1582,7 @@ class BashCommandParser:
 
             i += 1
 
-        if positional and not expressions:
+        if positional and not expressions and "f" not in flags:
             index = positional.pop(0)
             expressions[index] = args[index]
             # A separated backup suffix is ambiguous between GNU and BSD sed.
@@ -1188,7 +1591,12 @@ class BashCommandParser:
         return (
             flags,
             expressions,
-            sorted(positional + possible_files),
+            {
+                i: script_files.get(i)
+                for i in sorted(
+                    positional + possible_files + list(script_files),
+                )
+            },
             options_first,
         )
 
@@ -1200,6 +1608,8 @@ class BashCommandParser:
         dangerous_files: list[str],
     ) -> str | None:
         """Apply the sed flag, script, and in-place file checks."""
+        if "f" in flags:
+            return "sed flag -f not allowed"
         if not expressions:
             return "sed command missing expression"
 
@@ -1207,6 +1617,8 @@ class BashCommandParser:
         allowed_flags = {"n", "E", "e", "i"}
         for flag in flags:
             if flag not in allowed_flags:
+                if flag.startswith("--"):
+                    return f"Unknown or ambiguous sed option: {flag}"
                 return f"sed flag -{flag} not allowed"
 
         # Check allowlist patterns
@@ -1336,12 +1748,38 @@ class BashCommandParser:
     def check_path_expansion_risk(self, command: str) -> Optional[str]:
         """Require review for dynamic file operands and redirect targets."""
         try:
-            tree = self.parser.parse(command.encode("utf8"))
-            if tree.root_node.has_error:
+            root = self.file_root(command)
+            if root.has_error:
                 return "Command parsing failed, cannot verify file targets"
-            paths: List[Tuple[str, Node]] = []
-            self._extract_path_nodes(tree.root_node, paths)
-            for _, node in paths:
+            # Expansion can change argv before an option consumes its value.
+            # Inspect the original words before selecting file operands.
+            for node in self._command_nodes(root):
+                name = node.child_by_field_name("name")
+                if name is None:
+                    continue
+                executable = self._unquote_argument(name)
+                if executable not in _TRANSFER_FLAGS:
+                    continue
+                transfer = self.transfer_analysis(node, executable)
+                for index, word in enumerate(transfer.words):
+                    if self._os_name == "nt":
+                        reason = self._check_path_node(word)
+                        if reason:
+                            return reason
+                    elif (
+                        self._literal_sed_arg(
+                            word,
+                            allow_home_prefix=True,
+                            allow_glob=index in transfer.glob_operands,
+                        )
+                        is None
+                    ):
+                        return self._check_path_node(word) or (
+                            "Cannot determine transfer command arguments"
+                        )
+            paths: List[Tuple[str, Node, str]] = []
+            self._extract_path_nodes(root, paths)
+            for _, node, _ in paths:
                 previous = node.prev_sibling
                 if (
                     previous is not None
@@ -1414,12 +1852,12 @@ class BashCommandParser:
         """
 
         try:
-            tree = self.parser.parse(bytes(command, "utf8"))
-            if tree.root_node.has_error:
+            root = self.file_root(command)
+            if root.has_error:
                 return "Command parsing failed, cannot verify safety"
-            risk = self._walk_for_dangerous_nodes(tree.root_node)
+            risk = self._walk_for_dangerous_nodes(root)
             if risk is None and (">" in command or "<" in command):
-                for _, word, redirected in self._path_words(tree.root_node):
+                for _, word, redirected, _ in self._path_words(root):
                     if redirected and self._path_text(word) is None:
                         return "Cannot determine the path in a redirection"
             return risk

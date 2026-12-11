@@ -18,6 +18,7 @@ Endpoints::
     DELETE /mcps/{name}
     PUT    /mcps/{name}/runtime-headers
     GET    /mcps/{name}/tools
+    GET    /mcps/{name}/tool-catalog     # always includes disabled tools
     POST   /mcps/{name}/tools          # body: {tool: name, arguments: {...}}
     POST   /mcps/{name}/tools/{tool}   # body: {arguments: {...}}
 
@@ -206,10 +207,31 @@ def _build_app(
         name: str,
         agent_id: str = "",
         session_id: str = "",
+        include_disabled: bool = False,
     ) -> list[dict[str, Any]]:
         client = _lookup(agent_id, session_id, name)
-        raw = await client.list_raw_tools()
+        list_all = getattr(client, "list_all_raw_tools", None)
+        if include_disabled and list_all is not None:
+            raw = await list_all()
+        else:
+            raw = await client.list_raw_tools()
         return [t.model_dump(mode="json") for t in raw]
+
+    @app.get("/mcps/{name}/tool-catalog")
+    async def _tool_catalog(
+        name: str,
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        client = _lookup(agent_id, session_id, name)
+        list_all = getattr(client, "list_all_raw_tools", None)
+        if list_all is None:
+            raise HTTPException(
+                501,
+                "Update the sandbox AgentScope package and restart the "
+                "gateway to list disabled tools.",
+            )
+        return [t.model_dump(mode="json") for t in await list_all()]
 
     @app.post("/mcps/{name}/tools")
     async def _call_tool_by_name(

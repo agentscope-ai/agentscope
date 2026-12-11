@@ -1,31 +1,52 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 
 import { workspaceApi } from '@/api';
 import type { MCPClient, MCPClientStatus, Skill } from '@/api';
+import { ApiError } from '@/api/client';
 import type { UploadOptions } from '@/api/workspace';
 
-export function useWorkspace(agentId: string | null, sessionId: string | null) {
+export function useWorkspace(
+	agentId: string | null,
+	sessionId: string | null,
+	mcpVisible: boolean,
+) {
 	const [mcps, setMcps] = useState<MCPClientStatus[]>([]);
 	const [skills, setSkills] = useState<Skill[]>([]);
 	const [loading, setLoading] = useState(false);
+	const [refreshing, setRefreshing] = useState(false);
 	const [skillsLoading, setSkillsLoading] = useState(false);
 	const [error, setError] = useState<Error | null>(null);
 
-	const refetch = useCallback(async () => {
-		if (!agentId || !sessionId) {
-			setMcps([]);
-			return;
-		}
-		setLoading(true);
+	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
+	const activeSession = useRef<typeof session | null>(null);
+	const mcpRequestGeneration = useRef(0);
+
+	const fetchMcps = useCallback(async (visit: typeof session, initial: boolean) => {
+		if (activeSession.current !== visit || !visit.agentId || !visit.sessionId) return;
+		const generation = ++mcpRequestGeneration.current;
+		const isCurrent = () =>
+			activeSession.current === visit && generation === mcpRequestGeneration.current;
+		if (!initial) setRefreshing(true);
 		setError(null);
 		try {
-			setMcps(await workspaceApi.mcp.list(agentId, sessionId));
+			const result = await workspaceApi.mcp.listForManagement(visit.agentId, visit.sessionId);
+			if (isCurrent()) setMcps(result);
 		} catch (e) {
-			setError(e as Error);
+			if (isCurrent()) setError(e as Error);
 		} finally {
-			setLoading(false);
+			if (isCurrent()) {
+				setLoading(false);
+				setRefreshing(false);
+			}
 		}
-	}, [agentId, sessionId]);
+	}, []);
+
+	const refetch = useCallback(async () => {
+		const visit = activeSession.current;
+		if (visit && visit.agentId === agentId && visit.sessionId === sessionId) {
+			await fetchMcps(visit, false);
+		}
+	}, [agentId, sessionId, fetchMcps]);
 
 	const refetchSkills = useCallback(async () => {
 		if (!agentId || !sessionId) {
@@ -42,9 +63,16 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 		}
 	}, [agentId, sessionId]);
 
-	useEffect(() => {
-		refetch();
-	}, [refetch]);
+	useLayoutEffect(() => {
+		activeSession.current = mcpVisible ? session : null;
+		setMcps([]);
+		setRefreshing(false);
+		setLoading(Boolean(mcpVisible && session.agentId && session.sessionId));
+		if (mcpVisible) void fetchMcps(session, true);
+		return () => {
+			activeSession.current = null;
+		};
+	}, [session, mcpVisible, fetchMcps]);
 	useEffect(() => {
 		refetchSkills();
 	}, [refetchSkills]);
@@ -97,6 +125,52 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 		[agentId, sessionId, refetch],
 	);
 
+	const setMcpToolEnabled = useCallback(
+		async (mcpName: string, toolName: string, enabled: boolean) => {
+			if (!agentId || !sessionId) throw new Error('No agent/session selected');
+			const previous = mcps
+				.find((mcp) => mcp.name === mcpName)
+				?.tools.find((tool) => tool.raw_name === toolName)?.enabled;
+			const updateTool = (value: boolean) => {
+				if (activeSession.current !== session) return;
+				setMcps((current) =>
+					current.map((mcp) =>
+						mcp.name !== mcpName
+							? mcp
+							: {
+									...mcp,
+									tools: mcp.tools.map((tool) =>
+										tool.raw_name === toolName
+											? { ...tool, enabled: value }
+											: tool,
+									),
+								},
+					),
+				);
+			};
+			updateTool(enabled);
+
+			try {
+				await workspaceApi.mcp.setToolEnabled(
+					agentId,
+					sessionId,
+					mcpName,
+					toolName,
+					enabled,
+				);
+			} catch (e) {
+				if (previous !== undefined) updateTool(previous);
+				if (e instanceof ApiError && [404, 409, 503].includes(e.status)) {
+					await refetch();
+				}
+				throw e;
+			}
+			updateTool(enabled);
+			await refetch();
+		},
+		[agentId, sessionId, mcps, refetch, session],
+	);
+
 	const uploadSkill = useCallback(
 		async (files: File[], options: UploadOptions = {}) => {
 			if (!agentId || !sessionId) throw new Error('No agent/session selected');
@@ -133,11 +207,13 @@ export function useWorkspace(agentId: string | null, sessionId: string | null) {
 	return {
 		mcps,
 		loading,
+		refreshing,
 		error,
 		refetch,
 		addMcps,
 		addMcpsFromLibrary,
 		removeMcp,
+		setMcpToolEnabled,
 		skills,
 		skillsLoading,
 		uploadSkill,

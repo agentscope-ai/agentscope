@@ -106,6 +106,19 @@ class _FakeProcess:
         elif self.fs is not None and args[:2] == ["test", "-d"]:
             path = args[2]
             exit_code = 0 if path in self.fs.dirs else 1
+        elif (
+            self.fs is not None
+            and args[:2] == ["python3", "-c"]
+            and "os.replace(src, dst)" in args[2]
+        ):
+            source, target = args[3:5]
+            if source in self.fs.files:
+                self.fs.files[target] = self.fs.files.pop(source)
+            else:
+                exit_code = 1
+        elif self.fs is not None and args[:2] == ["rm", "-rf"]:
+            self.fs.files.pop(args[2], None)
+            self.fs.dirs.discard(args[2])
         return SimpleNamespace(
             exit_code=exit_code,
             result="",
@@ -1209,6 +1222,39 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
             [m.name for m in workspace._declared_specs("a", "s")],
             ["default"],
         )
+
+    async def test_named_lookup_registers_only_the_target_proxy(self) -> None:
+        """A cold lookup registers one proxy and reuses it on later lists."""
+        specs = [
+            MCPClient(
+                name=name,
+                mcp_config=StdioMCPConfig(command="python", args=["app.py"]),
+                is_stateful=True,
+            )
+            for name in ("first", "target")
+        ]
+        workspace = DaytonaWorkspace(default_mcps=specs)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        gateway = _FakeGateway.instances[-1]
+        scope = {"agent_id": "agent", "session_id": "session"}
+        with patch.object(
+            gateway,
+            "make_client",
+            wraps=gateway.make_client,
+        ) as factory:
+            target = await workspace.get_mcp_client("target", **scope)
+            factory.assert_called_once_with(
+                specs[1].model_dump(mode="json"),
+                **scope,
+            )
+            self.assertTrue(target.is_connected)
+            clients = await workspace.list_mcps(**scope)
+            self.assertEqual(
+                [client.name for client in clients],
+                ["first", "target"],
+            )
+            self.assertIs(clients[1], target)
 
     async def test_invalid_mcp_file_falls_back_to_default_mcps(self) -> None:
         """Invalid persisted MCP JSON falls back to configured defaults."""
