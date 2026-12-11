@@ -11,6 +11,7 @@ import json
 import os
 import warnings
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -2242,6 +2243,38 @@ class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
             [["1"], ["True"], ["0"], ["False"]],
         )
         book.close()
+
+    async def test_binary_xls_preserves_native_cell_values(self) -> None:
+        """Both sheets contain BIFF error cells, blanks and mixed 0/1/bools."""
+        fixture = Path(__file__).with_name("fixtures") / "native-values.xls"
+        sections = await ExcelParser(
+            table_format="json",
+            separate_sheet=True,
+            include_sheet_names=False,
+        ).parse(fixture.read_bytes(), fixture.name)
+        self.assertEqual(len(sections), 2)
+        for section, leading_values in zip(
+            sections,
+            (["True", "1", "False", "0"], ["1", "True", "0", "False"]),
+        ):
+            with self.subTest(sheet=section.metadata["sheet"]):
+                rows = [
+                    json.loads(line)
+                    for line in section.content.text.splitlines()[1:]
+                ]
+                self.assertEqual(
+                    rows,
+                    [
+                        ["value", "error", "control"],
+                        [leading_values[0], "#NULL!", "00123"],
+                        [leading_values[1], "#DIV/0!", "NA"],
+                        [leading_values[2], "#VALUE!", "#DIV/0!"],
+                        [leading_values[3], "#REF!", ""],
+                        ["1.25", "#NAME?", ""],
+                        ["2025-03-04 00:00:00", "#NUM!", ""],
+                        ["", "#N/A", ""],
+                    ],
+                )
 
     async def test_boolean_and_numeric_cells_keep_their_values(self) -> None:
         """Equal boolean/numeric values must not overwrite one another."""
