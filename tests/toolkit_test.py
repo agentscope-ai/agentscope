@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
-# pylint: disable=unused-argument
+# pylint: disable=protected-access,unused-argument
 """Toolkit test case."""
 import base64
 import json
 import operator
+import pickle
 from collections import Counter
 from functools import partial
+from textwrap import dedent
 from typing import Any, AsyncGenerator, Awaitable, Generator, Literal
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-
+import mcp.types
 from pydantic import BaseModel, Field
 from utils import AnyString, MockModel
 
@@ -23,6 +25,7 @@ from agentscope.message import (
     AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultState,
     DataBlock,
     Base64Source,
     URLSource,
@@ -1497,6 +1500,45 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_call_after_restoring_legacy_state(self) -> None:
+        """Named inputs retain their meaning for all three signatures."""
+        for func, kwargs, expected in (
+            (dedent, {"text": "    body"}, "body"),
+            (operator.mul, {"a": 6, "b": 7}, "42"),
+            (Counter, {"iterable": 2}, '{"iterable": 2}'),
+        ):
+            with self.subTest(func=func):
+                tool = FunctionTool(func, input_schema={"type": "object"})
+                state = vars(tool).copy()
+                del state["_positional_only_params"]
+                del state["_accepts_extra_keywords"]
+                with patch.object(
+                    FunctionTool,
+                    "__getstate__",
+                    return_value=state,
+                ):
+                    restored = pickle.loads(pickle.dumps(tool))
+                result = await restored.call(**kwargs)
+                self.assertEqual(
+                    (result.state, [block.text for block in result.content]),
+                    (ToolResultState.RUNNING, [expected]),
+                )
+
+    async def test_call_after_restoring_cyclic_partial(self) -> None:
+        """A partial's bound arguments are restored after its tool."""
+        func = partial(operator.add, "prefix:")
+        func.tool = FunctionTool(func, name="prefix")
+        state = vars(func.tool)
+        del state["_positional_only_params"]
+        del state["_accepts_extra_keywords"]
+
+        restored = pickle.loads(pickle.dumps(func))
+        result = await restored.tool.call(b="body")
+        self.assertEqual(
+            [block.text for block in result.content],
+            ["prefix:body"],
+        )
+
     async def test_positional_only_parameters(self) -> None:
         """Positional-only parameters are exposed by name in the schema, so
         their named arguments must be passed by position."""
@@ -2082,6 +2124,102 @@ The tool instructions are a collection of suggestions, rules and notifications a
         )
 
         self.assertEqual(await toolkit.get_tool_schemas(), [])
+
+    async def test_disabling_mcp_tool_updates_schema_and_dispatch(
+        self,
+    ) -> None:
+        """A live filter change is re-read for schema and call dispatch."""
+        client = MCPClient(
+            name="browser",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+        )
+        raw = mcp.types.Tool(
+            name="navigate",
+            description="Navigate",
+            inputSchema={"type": "object"},
+        )
+        client._cached_tools = [raw]
+        toolkit = Toolkit(mcps=[client])
+
+        with patch.object(
+            MCPClient,
+            "list_all_raw_tools",
+            AsyncMock(return_value=[raw]),
+        ):
+            schemas = await toolkit.get_tool_schemas()
+            self.assertEqual(
+                schemas,
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "mcp__browser__navigate",
+                            "description": "Navigate",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {},
+                                "required": [],
+                            },
+                        },
+                    },
+                ],
+            )
+
+            client.set_tool_enabled(raw.name, False)
+            self.assertEqual(await toolkit.get_tool_schemas(), [])
+            results = [
+                result
+                async for result in toolkit.call_tool(
+                    ToolCallBlock(
+                        id="call",
+                        name="mcp__browser__navigate",
+                        input=json.dumps({}),
+                    ),
+                    AgentState(),
+                )
+            ]
+
+        self.assertEqual(
+            [result.model_dump() for result in results],
+            [
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "ToolNotFoundError: The tool named "
+                                "'mcp__browser__navigate' doesn't exist."
+                            ),
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                    "state": "error",
+                    "is_last": True,
+                    "metadata": {},
+                    "id": AnyString(),
+                },
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "ToolNotFoundError: The tool named "
+                                "'mcp__browser__navigate' doesn't exist."
+                            ),
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                    "state": "error",
+                    "metadata": {},
+                    "id": "call",
+                },
+            ],
+        )
 
     async def test_mcp_tool_order_is_deterministic(self) -> None:
         """Reordered MCP listings produce identical tool schemas."""

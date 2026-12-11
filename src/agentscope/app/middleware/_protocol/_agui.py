@@ -119,6 +119,11 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
                     "iterations",
                     code="exceed_max_iters",
                 )
+            if event.finished_reason == ReplyFinishedReason.LENGTH:
+                return AGUIRunErrorEvent(
+                    message="The reply reached the model's output limit",
+                    code=event.finished_reason,
+                )
             return AGUIRunFinishedEvent(
                 thread_id=event.session_id,
                 run_id=event.reply_id,

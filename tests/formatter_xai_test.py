@@ -820,6 +820,31 @@ class TestXAIFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_continued_text_in_chat_and_multiagent_history(self) -> None:
+        """Keep independent paragraphs and join continued words verbatim."""
+        msg = AssistantMsg(
+            "writer",
+            [
+                TextBlock(text="Use"),
+                TextBlock(text="HTTP"),
+                ThinkingBlock(thinking="R"),
+                TextBlock(text="Client", continues_text=True),
+            ],
+        )
+        self.assertEqual(
+            await XAIChatFormatter().format([msg]),
+            [assistant("Use\nHTTPClient")],
+        )
+        self.assertEqual(
+            await XAIMultiAgentFormatter().format([msg]),
+            [
+                user(
+                    self._hist_prompt
+                    + "<history>\nwriter: Use HTTPClient\n</history>",
+                ),
+            ],
+        )
+
     async def test_multiagent_hint_only_message_precedes_history(self) -> None:
         """A hint-only message is emitted before following history."""
         fmt = XAIMultiAgentFormatter()

@@ -85,19 +85,24 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
     @staticmethod
     async def _format_ark_audio_source(
         source: URLSource | Base64Source,
-    ) -> dict[str, Any]:
-        """Convert audio to Ark's URL or raw base64 input_audio payload.
+    ) -> dict[str, Any] | None:
+        """Return an Ark input_audio block or None for unsupported formats.
 
         Remote URLs are passed through. Local file URIs are decoded using
         the platform's path conversion, including Windows drive/UNC paths.
         """
-        if source.media_type not in _AUDIO_FORMATS:
-            raise TypeError(
-                f"Unsupported audio media type: {source.media_type}. "
-                "Ark supports MP3, WAV, AAC, and M4A audio.",
+        audio_format = _AUDIO_FORMATS.get(source.media_type)
+        if audio_format is None:
+            logger.warning(
+                "Unsupported audio media type %s for Volcengine Ark "
+                "API. Supported audio types: %s. This block will be "
+                "skipped.",
+                source.media_type,
+                ", ".join(sorted(_AUDIO_FORMATS)),
             )
+            return None
 
-        payload = {"format": _AUDIO_FORMATS[source.media_type]}
+        payload = {"format": audio_format}
         if isinstance(source, Base64Source):
             payload["data"] = source.data
         else:

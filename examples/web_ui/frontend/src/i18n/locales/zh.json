@@ -316,6 +316,13 @@
 		"copyMarkdown": "复制 Markdown 原文"
 	},
 	"chat": {
+		"history": {
+			"label": "对话历史",
+			"turn": "第 {{number}} 轮对话",
+			"noText": "暂无文字内容",
+			"noReplyText": "暂无文字回复",
+			"jump": "跳转到这一轮"
+		},
 		"ttsFailed": "语音生成失败，文字回复继续。",
 		"inputPlaceholder": "输入消息...",
 		"sendFailedInSession": "消息未能发送到「{{session}}」，可在该会话的草稿中重新发送。",
@@ -897,7 +904,34 @@
 			"add": "添加 MCP",
 			"addDescription": "复用已安装的 MCP，或粘贴一份配置。",
 			"fromConfig": "从 configuration 导入",
-			"tools": "{{count}} 个工具",
+			"parameters": {
+				"title": "输入参数",
+				"required": "必填",
+				"optional": "选填",
+				"prohibited": "不可传入",
+				"choices": "可选值：{{values}}",
+				"default": "默认值：{{value}}",
+				"raw": "查看原始定义",
+				"none": "无需输入参数",
+				"seeDefinition": "请展开原始定义查看输入要求。",
+				"types": {
+					"string": "文本",
+					"integer": "整数",
+					"number": "数字",
+					"boolean": "是或否",
+					"array": "列表",
+					"object": "对象",
+					"null": "空值"
+				}
+			},
+			"toolsCount": "已启用 {{enabled}} / {{total}} 个工具",
+			"enableTool": "启用工具 {{name}}",
+			"disableTool": "关闭工具 {{name}}",
+			"allowlistMode": "白名单模式",
+			"allowlistModeDescription": "新工具默认关闭",
+			"allToolsDisabled": "所有工具已关闭，Agent 当前无法使用此 MCP。",
+			"readOnlyCatalog": "当前仅显示已启用的工具。如需更改工具开关，请检查沙箱网关版本。",
+			"refreshing": "正在刷新",
 			"unhealthy": "该 MCP 无法连接",
 			"healthy": "连接正常",
 			"emptyTitle": "暂无 MCP 服务器",

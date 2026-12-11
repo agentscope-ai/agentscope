@@ -23,6 +23,7 @@ from mcp.client.streamable_http import (
 from pydantic import Field, BaseModel, PrivateAttr
 
 from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
+from ._utils import build_mcp_tool_name
 from .._logging import logger
 
 if TYPE_CHECKING:
@@ -619,18 +620,65 @@ class MCPClient(BaseModel):
                 if notifications or runtime-header changes invalidate both
                 discovery attempts.
         """
-        available_tools = await self._discover_tools()
-        if self.enable_tools is not None:
-            available_tools = [
-                tool
-                for tool in available_tools
-                if tool.name in self.enable_tools
-            ]
-        if self.disable_tools is not None:
-            available_tools = [
-                _ for _ in available_tools if _.name not in self.disable_tools
-            ]
-        return available_tools
+        tools = await self.list_all_raw_tools()
+        return [tool for tool in tools if self.is_tool_enabled(tool.name)]
+
+    async def list_all_raw_tools(self) -> list[mcp.types.Tool]:
+        """List every tool without applying client-side filters.
+
+        Returns:
+            `list[mcp.types.Tool]`:
+                A shallow copy of the tools reported by the MCP server.
+
+        Raises:
+            RuntimeError: If not connected (for stateful connections).
+        """
+        return list(await self._discover_tools())
+
+    def get_model_tool_name(self, name: str) -> str:
+        """Return the name advertised to the model for a raw tool."""
+        return build_mcp_tool_name(self.name, name)
+
+    def is_tool_enabled(self, name: str) -> bool:
+        """Return whether a raw MCP tool name passes current filters."""
+        enable_tools = self.enable_tools
+        disable_tools = self.disable_tools
+        enabled = enable_tools is None or name in enable_tools
+        disabled = disable_tools is not None and name in disable_tools
+        return enabled and not disabled
+
+    def set_tool_enabled(self, name: str, enabled: bool) -> None:
+        """Update the effective state of one raw MCP tool name.
+
+        Args:
+            name (`str`):
+                The raw name reported by the MCP server.
+            enabled (`bool`):
+                Whether the tool should be available.
+        """
+        enable_tools = (
+            None if self.enable_tools is None else list(self.enable_tools)
+        )
+        disable_tools = (
+            [] if self.disable_tools is None else list(self.disable_tools)
+        )
+
+        if enable_tools is None:
+            if enabled:
+                disable_tools = [
+                    tool for tool in disable_tools if tool != name
+                ]
+            elif name not in disable_tools:
+                disable_tools.append(name)
+        else:
+            if enabled and name not in enable_tools:
+                enable_tools.append(name)
+            elif not enabled:
+                enable_tools = [tool for tool in enable_tools if tool != name]
+            disable_tools = [tool for tool in disable_tools if tool != name]
+
+        self.enable_tools = enable_tools
+        self.disable_tools = disable_tools or None
 
     async def _discover_tools(self) -> list[mcp.types.Tool]:
         """Share stateless discovery without sharing caller cancellation."""

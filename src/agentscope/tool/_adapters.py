@@ -3,7 +3,6 @@
 import asyncio
 import inspect
 import json
-import re
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Callable, Any, AsyncGenerator, Generator
@@ -27,6 +26,7 @@ from ._utils import (
     _remove_title_field,
 )
 from .._logging import logger
+from ..mcp._utils import build_mcp_tool_name
 from ..message import (
     Base64Source,
     TextBlock,
@@ -119,10 +119,12 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
 
-        # Track positional-only parameters since the model uses named inputs.
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(func).parameters.values()
+            parameters = inspect.signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [
@@ -165,6 +167,13 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.
@@ -299,9 +308,8 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = re.sub(r"[^a-zA-Z0-9_-]", "x", tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
-        if sanitized_tool != tool.name:
+        self.name = build_mcp_tool_name(mcp_name, tool.name)
+        if not self.name.endswith(f"__{tool.name}"):
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,

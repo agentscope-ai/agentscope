@@ -1,0 +1,146 @@
+# -*- coding: utf-8 -*-
+# pylint: disable=protected-access
+"""Exercise sandbox tool toggles through the host and gateway routes."""
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+from fastapi import FastAPI
+from mcp.types import Tool
+
+from agentscope.app._router import _workspace as routes
+from agentscope.mcp import HttpMCPConfig, MCPClient
+from agentscope.workspace import DockerWorkspace
+from agentscope.workspace._gateway_client import GatewayClient
+from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
+    _build_app,
+    _State,
+)
+
+
+class SandboxToolToggleTest(IsolatedAsyncioTestCase):
+    """Only loading the session's list may register a cold sandbox MCP."""
+
+    async def asyncSetUp(self) -> None:
+        spec = MCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://files.invalid"),
+        )
+        self.workspace = DockerWorkspace(default_mcps=[spec])
+        gateway = GatewayClient(Mock(), 5600)
+        self.workspace._gateway = gateway
+        self.addAsyncCleanup(self.workspace.close)
+        self.enterContext(
+            patch.object(
+                MCPClient,
+                "_discover_tools",
+                AsyncMock(return_value=[Tool(name="read", inputSchema={})]),
+            ),
+        )
+        remote = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=_build_app(_State())),
+                base_url="http://gateway",
+            ),
+        )
+        self.calls: list[tuple[str, str]] = []
+
+        async def relay(
+            method: str,
+            path: str,
+            *,
+            params: dict[str, str],
+            body: dict | None = None,
+        ) -> tuple[int, bytes]:
+            self.calls.append((method, path))
+            result = await remote.request(
+                method,
+                path,
+                params=params,
+                json=body,
+            )
+            return result.status_code, result.content
+
+        self.enterContext(patch.object(gateway, "exec_request", relay))
+        app = FastAPI()
+        app.include_router(routes.workspace_router)
+        service = Mock(resolve=AsyncMock(return_value=self.workspace))
+        app.dependency_overrides[
+            routes.get_workspace_service
+        ] = lambda: service
+        app.dependency_overrides[routes.get_current_user_id] = lambda: "user"
+        self.host = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://host",
+            ),
+        )
+        self.scope = {"agent_id": "agent", "session_id": "session"}
+
+    async def toggle(self, name: str) -> httpx.Response:
+        """Disable the requested MCP's read tool in the current session."""
+        return await self.host.patch(
+            f"/workspace/mcp/{name}/tools",
+            params=self.scope,
+            json={"tool_name": "read", "enabled": False},
+        )
+
+    async def test_cold_patch_then_refresh_and_retry(self) -> None:
+        """A cold PATCH has no gateway traffic; GET makes a retry possible."""
+        missing = await self.toggle("missing")
+        cold = await self.toggle("files")
+        self.assertEqual(
+            (missing.status_code, cold.status_code, self.calls),
+            (404, 503, []),
+        )
+        self.assertIn("Refresh the MCP list and retry.", cold.json()["detail"])
+
+        params = {**self.scope, "include_disabled": "true"}
+        listed = await self.host.get("/workspace/mcp", params=params)
+        self.assertEqual(
+            (listed.status_code, listed.json()[0]["tools"][0]["enabled"]),
+            (200, True),
+        )
+        self.assertEqual(self.calls.count(("POST", "/mcps")), 1)
+        self.calls.clear()
+        retry = await self.toggle("files")
+        self.assertEqual(
+            (retry.status_code, self.calls),
+            (204, [("GET", "/mcps/files/tool-catalog")]),
+        )
+        updated = await self.host.get("/workspace/mcp", params=params)
+        self.assertFalse(updated.json()[0]["tools"][0]["enabled"])
+
+    async def test_remove_after_cold_patch(self) -> None:
+        """Removing a cold declaration sends no requests to the gateway."""
+        cold = await self.toggle("files")
+        removed = await self.host.delete(
+            "/workspace/mcp/files",
+            params=self.scope,
+        )
+        missing = await self.toggle("files")
+        self.assertEqual(
+            (
+                cold.status_code,
+                removed.status_code,
+                missing.status_code,
+                self.calls,
+            ),
+            (503, 204, 404, []),
+        )
+
+    async def test_evicted_proxy_requires_refresh(self) -> None:
+        """An evicted session cannot toggle the other session's live MCP."""
+        self.workspace.default_mcps[0].is_stateful = True
+        self.workspace.max_live_stateful_mcps = 1
+        with patch.object(MCPClient, "connect", AsyncMock()):
+            await self.host.get("/workspace/mcp", params=self.scope)
+            await self.host.get(
+                "/workspace/mcp",
+                params={**self.scope, "session_id": "other"},
+            )
+        self.assertIn(("DELETE", "/mcps/files"), self.calls)
+        self.calls.clear()
+        response = await self.toggle("files")
+        self.assertEqual((response.status_code, self.calls), (503, []))

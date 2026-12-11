@@ -28,6 +28,47 @@ from ...permission import (
 
 _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
 
+# PowerShell also accepts curly single quotes as string delimiters.
+_SINGLE_QUOTES = str.maketrans(
+    {quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"},
+)
+_POWERSHELL_WRAPPER = """\
+$ProgressPreference = 'SilentlyContinue'
+$command = '__COMMAND__'
+$runspace = [RunspaceFactory]::CreateRunspace($Host)
+$runspace.ApartmentState = $Host.Runspace.ApartmentState
+$runspace.Open()
+$session = $runspace.SessionStateProxy
+$session.PSVariable.Set((Get-Variable PROFILE))
+$utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$session.SetVariable('OutputEncoding', $utf8)
+$session.SetVariable('ProgressPreference', $ProgressPreference)
+# History preserves $? after Invoke().
+$pipeline = $runspace.CreatePipeline($command, $true)
+$pipeline.Commands[0].MergeMyResults('Error', 'Output')
+$pipeline.Commands.Add('Out-Default')
+try {
+    $null = $pipeline.Invoke()
+} catch [System.Management.Automation.ParseException] {
+    $diagnostic = $_.Exception.Message
+    # The pipeline can drop source extents for incomplete input.
+    try { [void][ScriptBlock]::Create($command) }
+    catch { $diagnostic = $_.Exception.InnerException.Message }
+    [Console]::Error.WriteLine($diagnostic)
+    exit 1
+} catch {
+    $record = $pipeline.PipelineStateInfo.Reason.ErrorRecord
+    if ($record) {
+        $Host.UI.WriteErrorLine(($record | Out-String).TrimEnd())
+        exit 1
+    }
+    throw $_.Exception.InnerException
+}
+if (-not $session.GetVariable('?')) {
+    Write-Error 'Command failed' -ErrorAction Ignore
+}
+"""
+
 # PowerShell serializes its own error stream as CLIXML when the host runs a
 # command through ``-EncodedCommand``; native commands keep plain stderr.
 _CLIXML_HEADER = re.compile(r"^#< CLIXML\r?\n", re.MULTILINE)
@@ -100,7 +141,7 @@ def _decode_clixml(data: bytes) -> str:
         parts.append(_ANSI_ESCAPE.sub("", value))
         if stream != "error" and not value.endswith(("\n", "\r")):
             parts.append("\n")
-    if not parts:
+    if len(root) == 0:
         return text
     return text[: header.start()] + text[header.end() : start] + "".join(parts)
 
@@ -302,19 +343,9 @@ are easier for the user to review and authorize:
             return
 
         timeout_ms = min(timeout, 600000)
-        encoded_user_command = base64.b64encode(
-            command.encode("utf-16-le"),
-        ).decode("ascii")
-        powershell_script = (
-            "$ProgressPreference = "
-            "[System.Management.Automation.ActionPreference]::"
-            "SilentlyContinue\n"
-            "$OutputEncoding = [Console]::OutputEncoding = "
-            "[System.Text.UTF8Encoding]::new($false)\n"
-            "$AgentScopeCommand = [System.Text.Encoding]::Unicode.GetString("
-            "[System.Convert]::FromBase64String("
-            f"'{encoded_user_command}'))\n"
-            "& ([ScriptBlock]::Create($AgentScopeCommand))"
+        powershell_script = _POWERSHELL_WRAPPER.replace(
+            "__COMMAND__",
+            command.translate(_SINGLE_QUOTES),
         )
         encoded_command = base64.b64encode(
             powershell_script.encode("utf-16-le"),
