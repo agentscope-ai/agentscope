@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from asyncio import sleep
 from time import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
@@ -1800,6 +1801,101 @@ async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
         "1",
         ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
     )
+
+
+async def _renew_inbox_consumer(
+    bus: MessageBus,
+    namespace: str,
+    token: str,
+    ttl_secs: int,
+) -> None:
+    """Renew the marker only while this run still owns it."""
+    interval = delay = ttl_secs / 2
+    while True:
+        await sleep(delay)
+        try:
+            renewed = await bus.registry_set_if(
+                namespace,
+                MessageBusKeys.INBOX_CONSUMER_FIELD,
+                token,
+                expected=token,
+                ttl_secs=ttl_secs,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to renew inbox consumer %s",
+                namespace,
+                exc_info=True,
+            )
+            # Another half-TTL wait could miss the last expiry.
+            delay = min(5.0, ttl_secs / 6)
+        else:
+            if not renewed:
+                return
+            delay = interval
+
+
+@asynccontextmanager
+async def inbox_consumer_lease(
+    bus: MessageBus,
+    *,
+    user_id: str,
+    session_id: str,
+    agent_id: str,
+) -> AsyncGenerator[None, None]:
+    """Renew a run's inbox marker while its session lock is held.
+
+    The caller handles the normal inbox hand-off after stopping renewal.
+    """
+    namespace = MessageBusKeys.inbox_consumer(session_id)
+    field = MessageBusKeys.INBOX_CONSUMER_FIELD
+    token = uuid.uuid4().hex
+    ttl_secs = MessageBusKeys.SESSION_RUN_TTL_SECS
+    try:
+        await bus.registry_set(namespace, field, token, ttl_secs=ttl_secs)
+    except (asyncio.CancelledError, Exception):
+        # The write may have committed without acknowledgement. Only hand
+        # off our own marker, under the same lock that producers take.
+        try:
+            async with bus.acquire_lock(
+                MessageBusKeys.inbox_lock(session_id),
+                ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+            ):
+                pending = await bus.queue_read(
+                    MessageBusKeys.inbox(session_id),
+                    max_count=1,
+                )
+                if (
+                    await bus.registry_del_if(
+                        namespace,
+                        field,
+                        expected=token,
+                    )
+                    and pending
+                ):
+                    await enqueue_run_trigger(
+                        bus,
+                        user_id=user_id,
+                        session_id=session_id,
+                        agent_id=agent_id,
+                    )
+        except Exception:
+            logger.warning(
+                "Failed to hand off inbox %s after registration failed",
+                session_id,
+                exc_info=True,
+            )
+        raise
+
+    heartbeat = asyncio.create_task(
+        _renew_inbox_consumer(bus, namespace, token, ttl_secs),
+        name=f"inbox-consumer-heartbeat:{session_id}",
+    )
+    try:
+        yield
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
 
 
 async def has_pending_inbox_or_release(

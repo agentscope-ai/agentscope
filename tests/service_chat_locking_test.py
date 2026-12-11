@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.app._bus_ops import deliver_to_inbox
 from agentscope.app._service import ChatService
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
@@ -390,6 +391,140 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                 ("B:start", True),
                 ("B:end", True),
             ],
+        )
+
+    async def test_cancel_hands_off_inbox(self) -> None:
+        """Cancel before registration commits, after it commits, or in-run."""
+        for stage in ("before", "after", "running"):
+            with self.subTest(stage=stage):
+                await self._check_inbox_cancel(stage)
+
+    async def _check_inbox_cancel(self, stage: str) -> None:
+        """Drive one cancellation boundary with the same service fixture."""
+        agent = AgentRecord(
+            id="agent-1",
+            user_id="user-1",
+            data=AgentData(name="agent"),
+        )
+        session = SessionRecord(
+            id="session-1",
+            user_id=agent.user_id,
+            agent_id=agent.id,
+            config=SessionConfig(
+                workspace_id="workspace-1",
+                chat_model_config=ChatModelConfig(
+                    type="test",
+                    credential_id="c",
+                    model="m",
+                    parameters={},
+                ),
+            ),
+        )
+        namespace = MessageBusKeys.inbox_consumer(session.id)
+        field = MessageBusKeys.INBOX_CONSUMER_FIELD
+        payload = {"type": "hint", "hint": "pending"}
+        bus = _ContendedBus()
+        registration = asyncio.Event()
+        controller = _AgentController(bus)
+        service = ChatService(
+            _Storage(session),
+            _WorkspaceManager("."),
+            object(),
+            object(),
+            bus,
+            _Access(agent),
+            custom_agent_cls=_agent_class(controller),
+        )
+        original = bus.registry_set
+        heartbeat = None
+        checkpoints = []
+
+        async def pause(
+            key: str,
+            name: str,
+            value: str,
+            *,
+            ttl_secs: int | None = None,
+        ) -> None:
+            if key != namespace or stage != "before":
+                await original(key, name, value, ttl_secs=ttl_secs)
+            if key == namespace and stage != "running":
+                registration.set()
+                await asyncio.Future()
+
+        async def checkpoint(*_args: object, **_kw: object) -> None:
+            assert heartbeat is not None
+            checkpoints.append(
+                (
+                    heartbeat.done(),
+                    await bus.registry_get(namespace, field),
+                ),
+            )
+
+        with (
+            patch.object(service, "_save_checkpoint", checkpoint),
+            patch.object(bus, "registry_set", pause),
+            patch(
+                "agentscope.app._service._chat.get_model",
+                _get_model,
+            ),
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                _get_toolkit,
+            ),
+        ):
+            task = asyncio.create_task(
+                service._run_impl(
+                    agent.user_id,
+                    session.id,
+                    agent.id,
+                    None,
+                ),
+            )
+            try:
+                ready = (
+                    controller.first_running
+                    if stage == "running"
+                    else registration
+                )
+                await asyncio.wait_for(ready.wait(), 2)
+                if stage == "running":
+                    (heartbeat,) = [
+                        pending
+                        for pending in asyncio.all_tasks()
+                        if pending.get_name()
+                        == f"inbox-consumer-heartbeat:{session.id}"
+                    ]
+                await deliver_to_inbox(
+                    bus,
+                    user_id=agent.user_id,
+                    agent_id=agent.id,
+                    session_id=session.id,
+                    payload=payload,
+                )
+                wakes = MessageBusKeys.wakeup_queue()
+                self.assertEqual(
+                    len(await bus.queue_read(wakes)),
+                    int(stage == "before"),
+                )
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(
+            checkpoints,
+            [(True, None)] if stage == "running" else [],
+        )
+        self.assertIsNone(await bus.registry_get(namespace, field))
+        self.assertEqual(len(await bus.queue_read(wakes)), 1)
+        self.assertEqual(
+            [
+                entry
+                for _, entry in await bus.queue_read(
+                    MessageBusKeys.inbox(session.id),
+                )
+            ],
+            [payload],
         )
 
     async def test_waiter_loads_state_persisted_by_preceding_holder(
