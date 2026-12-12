@@ -12,7 +12,12 @@ import { FolderOpen, GitBranch, TriangleAlert } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { ArtifactDrawer } from './artifacts/ArtifactDrawer';
-import { type FileArtifact, fileChangeVersion } from './artifacts/artifacts';
+import {
+	extractArtifacts,
+	type FileArtifact,
+	fileChangeVersion,
+	isPrimaryDeliverable,
+} from './artifacts/artifacts';
 import { useFileChanges } from './artifacts/useFileChanges';
 import { WorkspaceFilesDrawer } from './artifacts/WorkspaceFilesDrawer';
 import type { GitStatus } from '@/api';
@@ -230,6 +235,24 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 		},
 		[scope],
 	);
+	// Auto-open Office/PDF/HTML deliverables when a live reply finishes, matching
+	// common agent workbench UX (e.g. Doubao Work). Skip history hydration:
+	// only transitions from in-flight → finished open the panel.
+	const finishedAssistant = useRef(new Map<string, boolean>());
+	useEffect(() => {
+		if (loading || !agentId || !sessionId) return;
+		for (const message of msgs) {
+			if (message.role !== 'assistant') continue;
+			const wasFinished = finishedAssistant.current.get(message.id);
+			const isFinished = Boolean(message.finished_at);
+			finishedAssistant.current.set(message.id, isFinished);
+			if (wasFinished !== false || !isFinished) continue;
+			const deliverable = extractArtifacts(message.content).find((artifact) =>
+				isPrimaryDeliverable(artifact.path),
+			);
+			if (deliverable) setFileView({ scope, kind: 'preview', artifact: deliverable });
+		}
+	}, [msgs, loading, agentId, sessionId, scope]);
 	const referenceFile = (path: string) => {
 		inputRef.current?.insertText(t('artifacts.referenceText', { path: JSON.stringify(path) }));
 		setFileView(null);

@@ -475,11 +475,26 @@ export function useMessages(
 				// Realtime providers may start the assistant response before the
 				// user's final transcription arrives. Route every identified event
 				// to its own reply instead of assuming event streams never overlap.
-				const reply = event.reply_id
+				let reply = event.reply_id
 					? currentReplyRef.current?.id === event.reply_id
 						? currentReplyRef.current
 						: (msgsRef.current.find((message) => message.id === event.reply_id) ?? null)
 					: currentReplyRef.current;
+				// A truncated mid-reply replay can start after REPLY_START was
+				// evicted from the ring buffer. Synthesize the bubble so later
+				// deltas still stream instead of being dropped until ReplyEnd.
+				if (!reply && event.reply_id) {
+					const name =
+						'name' in event && typeof event.name === 'string' && event.name
+							? event.name
+							: 'assistant';
+					reply = AssistantMsg({ id: event.reply_id, name, content: [] });
+					msgsRef.current = [...msgsRef.current, reply];
+					currentReplyRef.current = reply;
+					setActiveReplyId(event.reply_id);
+					clearInterruptTimer();
+					setPhase('streaming');
+				}
 				if (reply) {
 					appendMessageEvent(reply, event);
 					// ``appendEvent`` mutates in place, which would leave
@@ -599,6 +614,8 @@ export function useMessages(
 		let savedHistory: Msg[] = [];
 		let savedCursor: string | null = null;
 		let waitingForCheckpoint: string | null | undefined;
+		/** After history-pending, replay the retained live suffix without validation. */
+		let skipHistoryValidation = false;
 
 		const retry = () => {
 			retryTimer = setTimeout(() => void connect(true), retryDelay);
@@ -612,6 +629,7 @@ export function useMessages(
 				let eventCursor: string | null = null;
 				let unfinishedTailId: string | undefined;
 				let restoreHistory: (() => void) | undefined;
+				let sessionRunning = false;
 				const requests = new Map(reconnecting ? externalSubmissionsRef.current : []);
 				if (reconnecting || !takeFreshlyCreated(sessionId)) {
 					const options = {
@@ -628,6 +646,7 @@ export function useMessages(
 					if (controller.signal.aborted) return;
 					eventCursor = latest.event_cursor;
 					const { is_running } = latest;
+					sessionRunning = is_running;
 					const pages = [latest.messages];
 					let page = latest;
 					while (
@@ -674,8 +693,12 @@ export function useMessages(
 						}
 					}
 					if (waitingForCheckpoint === eventCursor && is_running) {
-						retry();
-						return;
+						// The durable checkpoint has not advanced, but the
+						// session is still running: the event ring buffer is
+						// full mid-reply. Replaying without validate_history
+						// keeps the retained suffix streaming instead of
+						// waiting until ReplyEnd persists the full message.
+						skipHistoryValidation = true;
 					}
 					waitingForCheckpoint = undefined;
 					restoreHistory = () => {
@@ -768,6 +791,8 @@ export function useMessages(
 					}
 					requests.clear();
 				};
+				const unvalidated = skipHistoryValidation;
+				skipHistoryValidation = false;
 				for await (const event of sessionApi.streamEvents(
 					sessionId,
 					agentId,
@@ -776,9 +801,18 @@ export function useMessages(
 					undefined,
 					{
 						silent: reconnecting,
+						validateHistory: !unvalidated,
 						onHistoryStatus: (status) => {
 							if (controller.signal.aborted) return;
-							if (status === 'pending') waitingForCheckpoint = eventCursor;
+							if (status === 'pending') {
+								// Ask the next connect() to skip validation so
+								// the truncated live suffix can still paint.
+								waitingForCheckpoint = eventCursor;
+								restoreHistory?.();
+								restoreHistory = undefined;
+								if (sessionRunning) setPhase('streaming');
+								return;
+							}
 							if (status !== 'current') return;
 							restoreHistory?.();
 							restoreHistory = undefined;
@@ -791,6 +825,8 @@ export function useMessages(
 				)) {
 					if (controller.signal.aborted) return;
 					retryDelay = 1000;
+					connected = true;
+					setStreamConnected(true);
 					processEvent(event);
 				}
 			} catch (e) {

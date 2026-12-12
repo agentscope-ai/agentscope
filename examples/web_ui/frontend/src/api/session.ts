@@ -156,16 +156,24 @@ export const sessionApi = {
 		options?: Pick<ApiRequestOptions, 'baseUrl' | 'userId' | 'silent'> & {
 			onReplayComplete?: () => void;
 			onHistoryStatus?: (status: 'current' | 'changed' | 'pending') => void;
+			/**
+			 * When false, skip ``validate_history`` even if ``onHistoryStatus``
+			 * is set. Used to replay a truncated live suffix after the server
+			 * reports ``history-pending`` mid-reply.
+			 */
+			validateHistory?: boolean;
 		},
 	): AsyncGenerator<AgentEvent> {
-		const { onReplayComplete, onHistoryStatus, ...requestOptions } = options ?? {};
+		const { onReplayComplete, onHistoryStatus, validateHistory, ...requestOptions } =
+			options ?? {};
+		const shouldValidate = Boolean(onHistoryStatus) && validateHistory !== false;
 		const res = await client.stream(`/sessions/${sessionId}/stream`, {
 			method: 'GET',
 			params: {
 				agent_id: agentId,
 				...(after != null && { after }),
 				...((onReplayComplete || onHistoryStatus) && { replay_notice: 'true' }),
-				...(onHistoryStatus && { validate_history: 'true' }),
+				...(shouldValidate && { validate_history: 'true' }),
 			},
 			signal,
 			...requestOptions,
