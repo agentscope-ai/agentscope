@@ -175,6 +175,12 @@ class DashScopeASRModel(ASRModelBase):
     def _resolve_audio_format(filename: str) -> tuple[str, str]:
         """Return the DashScope format and MIME type for a filename."""
         suffix = Path(filename).suffix.lower()
+        if suffix == ".pcm":
+            raise ValueError(
+                "Unsupported audio file format: .pcm. For raw PCM16LE, "
+                "add a WAV header with the original sample rate, channel "
+                "count, and sample width, then use a .wav filename.",
+            )
         result = _AUDIO_FORMATS.get(suffix)
         if result is None:
             raise ValueError(

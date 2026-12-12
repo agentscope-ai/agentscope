@@ -84,8 +84,30 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(ValueError, "audio must not be empty"):
             await model.transcribe(audio=b"", filename="recording.wav")
-        with self.assertRaisesRegex(ValueError, "Unsupported audio"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^Unsupported audio file format: \.txt$",
+        ):
             await model.transcribe(audio=b"audio", filename="recording.txt")
+
+    async def test_raw_pcm_requires_wav_header(self) -> None:
+        """Explain how to wrap raw PCM before calling DashScope."""
+        model = DashScopeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        with patch("dashscope.MultiModalConversation.call") as call:
+            for filename in ("audio.pcm", "recording.PCM"):
+                with self.subTest(filename=filename):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        r"Unsupported audio file format: \.pcm.*WAV header"
+                        r".*sample rate.*channel count.*sample width",
+                    ):
+                        await model.transcribe(
+                            audio=bytes(320),
+                            filename=filename,
+                        )
+            call.assert_not_called()
 
     async def test_omits_parameters_unsupported_by_qwen_audio_3_0(
         self,
