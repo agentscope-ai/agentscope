@@ -1710,3 +1710,143 @@ class PermissionEngineSyncHookTest(IsolatedAsyncioTestCase):
                 _NonBoolMatchTool(),
                 {"command": "echo hi"},
             )
+
+
+# ---------------------------------------------------------------------------
+# read-only fast path vs. the tool's own verdict
+# ---------------------------------------------------------------------------
+
+
+class _ReadOnlyGuardedTool(ToolBase):
+    """A read-only tool that still refuses specific inputs.
+
+    ``is_read_only`` is ``True``, yet ``check_permissions`` returns a
+    configurable verdict — the shape of a tool that is side-effect free in
+    general but must refuse some inputs (e.g. reading a credential file).
+    """
+
+    name = "ReadOnlyGuardedTool"
+    description = "Test-only read-only tool"
+    input_schema = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+    }
+    is_concurrency_safe = True
+    is_read_only = True
+    is_external_tool = False
+    is_state_injected = False
+    is_mcp = False
+
+    def __init__(self, decision: PermissionDecision) -> None:
+        self._decision = decision
+
+    async def check_permissions(
+        self,
+        tool_input: dict,
+        context: PermissionContext,
+    ) -> PermissionDecision:
+        return self._decision
+
+
+class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
+    """The read-only fast path must not bypass the tool's own verdict.
+
+    Auto-allowing read-only invocations before consulting
+    ``tool.check_permissions`` silently dropped a tool's DENY and its
+    bypass-immune safety ASK in every mode.
+    """
+
+    @staticmethod
+    def _deny() -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.DENY,
+            message="this input is refused by the tool",
+            decision_reason="tool-level refusal",
+        )
+
+    @staticmethod
+    def _safety_ask() -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.ASK,
+            message="dangerous input",
+            decision_reason="tool-level safety check",
+            bypass_immune=True,
+        )
+
+    async def test_read_only_tool_deny_is_honored_in_every_mode(self) -> None:
+        """A DENY from a read-only tool wins in all five modes."""
+        for mode in PermissionMode:
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(self._deny()),
+                {"path": "/secret/key"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.DENY,
+                f"Expected DENY for a refusing read-only tool in {mode.value}",
+            )
+
+    async def test_read_only_tool_safety_ask_is_not_auto_allowed(self) -> None:
+        """A bypass-immune safety ASK from a read-only tool is surfaced.
+
+        BYPASS keeps its documented contract (safety prompts are skipped),
+        every other mode must not silently allow the invocation.
+        """
+        expected = {
+            PermissionMode.DEFAULT: PermissionBehavior.ASK,
+            PermissionMode.ACCEPT_EDITS: PermissionBehavior.ASK,
+            PermissionMode.EXPLORE: PermissionBehavior.DENY,
+            PermissionMode.DONT_ASK: PermissionBehavior.DENY,
+            PermissionMode.BYPASS: PermissionBehavior.ALLOW,
+        }
+        for mode, behavior in expected.items():
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(self._safety_ask()),
+                {"path": "/secret/key"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                behavior,
+                f"Unexpected verdict for a read-only tool's safety ASK "
+                f"in {mode.value}",
+            )
+
+    async def test_read_only_tool_passthrough_still_auto_allows(self) -> None:
+        """A read-only tool with nothing to say is still auto-allowed."""
+        for mode in PermissionMode:
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(
+                    PermissionDecision(
+                        behavior=PermissionBehavior.PASSTHROUGH,
+                        message="nothing to add",
+                    ),
+                ),
+                {"path": "/tmp/file.txt"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Expected ALLOW for a read-only tool in {mode.value}",
+            )
+
+    async def test_read_only_tool_non_safety_ask_does_not_block(self) -> None:
+        """A regular (overridable) ASK does not defeat the fast path."""
+        for mode in PermissionMode:
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(
+                    PermissionDecision(
+                        behavior=PermissionBehavior.ASK,
+                        message="would like confirmation",
+                    ),
+                ),
+                {"path": "/tmp/file.txt"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Expected ALLOW for a read-only tool in {mode.value}",
+            )
