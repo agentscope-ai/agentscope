@@ -127,14 +127,20 @@ class PermissionEngine:
 
         1. Deny rules → DENY
         2. Ask rules → ASK (with suggestions)
-        3. Read-only fast path → ALLOW
-        4. ``tool.check_permissions``:
+        3. ``tool.check_permissions``:
             - ALLOW / DENY → returned as-is
             - Safety ASK (bypass-immune) → returned with suggestions; cannot
               be overridden by allow rules
             - Non-safety ASK / PASSTHROUGH → continue
+        4. Read-only fast path → ALLOW
         5. Allow rules → ALLOW
         6. Default → ASK (with suggestions)
+
+        The tool's own verdict is evaluated **before** the read-only fast
+        path: a tool may report ``is_read_only = True`` and still refuse
+        specific inputs from ``check_permissions`` (e.g. a read-only tool
+        that denies reading a credential file). Auto-allowing read-only
+        invocations first would silently drop that refusal.
 
         Args:
             tool (`ToolBase`):
@@ -165,14 +171,7 @@ class PermissionEngine:
             return ask
 
         # ================================================================
-        # Step 3: Read-only fast path → ALLOW
-        # ================================================================
-        read_only = await self._check_read_only_fast_path(tool, tool_input)
-        if read_only:
-            return read_only
-
-        # ================================================================
-        # Step 4: Tool's own check_permissions
+        # Step 3: Tool's own check_permissions
         #   - ALLOW / DENY → returned as-is
         #   - safety ASK (bypass-immune) → returned; allow rules can't override
         #   - non-safety ASK / PASSTHROUGH → continue
@@ -189,6 +188,13 @@ class PermissionEngine:
                 tool_input,
             )
             return tool_decision
+
+        # ================================================================
+        # Step 4: Read-only fast path → ALLOW
+        # ================================================================
+        read_only = await self._check_read_only_fast_path(tool, tool_input)
+        if read_only:
+            return read_only
 
         # ================================================================
         # Step 5: Allow rules → ALLOW
@@ -223,14 +229,20 @@ class PermissionEngine:
 
         1. Deny rules → DENY
         2. Ask rules → ASK (with suggestions)
-        3. Read-only fast path → ALLOW
-        4. ``tool.check_permissions`` → not applicable (see below)
+        3. Read-only fast path → ALLOW, unless the tool's own
+           ``check_permissions`` returns a restrictive verdict (DENY, or a
+           safety ASK converted to DENY)
+        4. ``tool.check_permissions`` → not applicable otherwise (see below)
         5. Allow rules → not applicable (see below)
         6. Mode fallback → DENY
 
-        ``tool.check_permissions`` is not invoked: EXPLORE is fully
-        resolved by the read-only verdict, so safety ASK paths (e.g.
-        ``rm -rf /``) are subsumed into the broader DENY. Allow rules are
+        ``tool.check_permissions`` never *grants* anything in EXPLORE: the
+        mode is resolved by the read-only verdict, so a tool ALLOW is
+        ignored and safety ASK paths (e.g. ``rm -rf /``) are subsumed into
+        the broader DENY. For a read-only invocation the tool is consulted
+        only for restrictive verdicts — a tool may report
+        ``is_read_only = True`` and still refuse specific inputs, and that
+        refusal must not be bypassed by the fast path. Allow rules are
         intentionally not consulted — EXPLORE's read-only guarantee
         cannot be granted away by a user-configured rule.
 
@@ -264,10 +276,17 @@ class PermissionEngine:
 
         # ================================================================
         # Step 3: Read-only fast path → ALLOW
+        #   The tool's own restrictive verdicts (DENY / safety ASK) still
+        #   win, so a read-only tool cannot be auto-allowed into an input
+        #   it explicitly refuses.
         # ================================================================
         read_only = await self._check_read_only_fast_path(tool, tool_input)
         if read_only:
-            return read_only
+            restriction = await self._check_tool_restrictions(
+                tool,
+                tool_input,
+            )
+            return restriction if restriction else read_only
 
         # ================================================================
         # Step 4: Tool's own check_permissions
@@ -307,14 +326,18 @@ class PermissionEngine:
 
         1. Deny rules → DENY
         2. Ask rules → ASK (with suggestions)
-        3. :meth:`ToolBase.check_read_only` → True → ALLOW (fast path)
-        4. ``tool.check_permissions``:
+        3. ``tool.check_permissions``:
             - ALLOW (e.g. ``Write`` to a file in the working directory) /
               DENY → returned as-is
             - Safety ASK (bypass-immune) → returned with suggestions
             - Non-safety ASK / PASSTHROUGH → continue
+        4. :meth:`ToolBase.check_read_only` → True → ALLOW (fast path)
         5. Allow rules → ALLOW
         6. Default → ASK (with suggestions)
+
+        The tool's own verdict is evaluated **before** the read-only fast
+        path, so a read-only tool that refuses a specific input from
+        ``check_permissions`` is not auto-allowed by the fast path.
 
         Args:
             tool (`ToolBase`):
@@ -345,14 +368,7 @@ class PermissionEngine:
             return ask
 
         # ================================================================
-        # Step 3: Read-only fast path → ALLOW
-        # ================================================================
-        read_only = await self._check_read_only_fast_path(tool, tool_input)
-        if read_only:
-            return read_only
-
-        # ================================================================
-        # Step 4: Tool's own check_permissions (working-directory auto-allow
+        # Step 3: Tool's own check_permissions (working-directory auto-allow
         #   for Write/Edit, path-checked auto-allow for Bash, ...)
         #   - ALLOW / DENY → returned as-is
         #   - safety ASK (bypass-immune) → returned; allow rules can't override
@@ -370,6 +386,13 @@ class PermissionEngine:
                 tool_input,
             )
             return tool_decision
+
+        # ================================================================
+        # Step 4: Read-only fast path → ALLOW
+        # ================================================================
+        read_only = await self._check_read_only_fast_path(tool, tool_input)
+        if read_only:
+            return read_only
 
         # ================================================================
         # Step 5: Allow rules → ALLOW
@@ -417,13 +440,16 @@ class PermissionEngine:
 
         1. Deny rules → DENY
         2. Ask rules → ASK (with suggestions; honors explicit user intent)
-        3. Read-only fast path → ALLOW
-        4. ``tool.check_permissions``:
+        3. ``tool.check_permissions``:
             - ALLOW / DENY → returned as-is
             - ASK (including bypass-immune safety ASKs) → falls through
             - PASSTHROUGH → falls through
+        4. Read-only fast path → ALLOW
         5. Allow rules → ALLOW
         6. Fallback → ALLOW (BYPASS)
+
+        The tool's own DENY is evaluated **before** the read-only fast
+        path: BYPASS skips safety *prompts*, not tool-emitted refusals.
 
         Args:
             tool (`ToolBase`):
@@ -454,14 +480,7 @@ class PermissionEngine:
             return ask
 
         # ================================================================
-        # Step 3: Read-only fast path → ALLOW
-        # ================================================================
-        read_only = await self._check_read_only_fast_path(tool, tool_input)
-        if read_only:
-            return read_only
-
-        # ================================================================
-        # Step 4: Tool's own check_permissions — ALLOW / DENY returned;
+        # Step 3: Tool's own check_permissions — ALLOW / DENY returned;
         #   any ASK (including bypass-immune safety ASK) is intentionally
         #   NOT honored here, per BYPASS's "skip safety prompts" contract.
         # ================================================================
@@ -471,6 +490,13 @@ class PermissionEngine:
             PermissionBehavior.DENY,
         ):
             return tool_decision
+
+        # ================================================================
+        # Step 4: Read-only fast path → ALLOW
+        # ================================================================
+        read_only = await self._check_read_only_fast_path(tool, tool_input)
+        if read_only:
+            return read_only
 
         # ================================================================
         # Step 5: Allow rules → ALLOW
@@ -507,14 +533,18 @@ class PermissionEngine:
 
         1. Deny rules → DENY
         2. Ask rules → DENY (converted, with suggestions preserved)
-        3. Read-only fast path → ALLOW
-        4. ``tool.check_permissions``:
+        3. ``tool.check_permissions``:
             - ALLOW (e.g. an edit within a working directory) / DENY →
               returned as-is
             - Safety ASK → DENY (converted, with suggestions preserved)
             - Non-safety ASK / PASSTHROUGH → continue
+        4. Read-only fast path → ALLOW
         5. Allow rules → ALLOW
         6. Default → DENY (user not available to answer)
+
+        The tool's own verdict is evaluated **before** the read-only fast
+        path, so a read-only tool that refuses a specific input from
+        ``check_permissions`` is not auto-allowed by the fast path.
 
         Args:
             tool (`ToolBase`):
@@ -545,14 +575,7 @@ class PermissionEngine:
             return self._convert_ask_to_deny(tool, ask)
 
         # ================================================================
-        # Step 3: Read-only fast path → ALLOW
-        # ================================================================
-        read_only = await self._check_read_only_fast_path(tool, tool_input)
-        if read_only:
-            return read_only
-
-        # ================================================================
-        # Step 4: Tool's own check_permissions
+        # Step 3: Tool's own check_permissions
         #   - ALLOW (e.g. edit within a working directory) / DENY → as-is
         #   - safety ASK → DENY (converted; no user available)
         #   - non-safety ASK / PASSTHROUGH → continue
@@ -569,6 +592,13 @@ class PermissionEngine:
                 tool_input,
             )
             return self._convert_ask_to_deny(tool, tool_decision)
+
+        # ================================================================
+        # Step 4: Read-only fast path → ALLOW
+        # ================================================================
+        read_only = await self._check_read_only_fast_path(tool, tool_input)
+        if read_only:
+            return read_only
 
         # ================================================================
         # Step 5: Allow rules → ALLOW
@@ -670,6 +700,11 @@ class PermissionEngine:
         previously left ``DEFAULT`` and ``DONT_ASK`` without a read-only
         fast path while ``ACCEPT_EDITS`` / ``EXPLORE`` had one.
 
+        The verdict is only about *this* invocation being side-effect free.
+        It must never override a tool's own refusal, so callers consult
+        :meth:`tool.check_permissions` first (or, for EXPLORE, through
+        :meth:`_check_tool_restrictions`).
+
         Args:
             tool (`ToolBase`):
                 The tool instance being called.
@@ -688,6 +723,59 @@ class PermissionEngine:
                     f"(read-only invocation)"
                 ),
                 decision_reason="Read-only operations are auto-allowed",
+            )
+        return None
+
+    async def _check_tool_restrictions(
+        self,
+        tool: ToolBase,
+        tool_input: dict[str, Any],
+    ) -> PermissionDecision | None:
+        """Consult a tool for verdicts the read-only fast path must honor.
+
+        A tool may report ``is_read_only = True`` (or override
+        :meth:`ToolBase.check_read_only`) and still refuse specific inputs
+        from :meth:`ToolBase.check_permissions` — e.g. a read-only tool
+        that denies reading a credential file. Auto-allowing read-only
+        invocations without asking the tool would silently drop that
+        refusal.
+
+        Only *restrictive* verdicts are returned, so this helper can never
+        grant anything: a DENY is returned as-is, and a bypass-immune
+        safety ASK becomes a DENY (EXPLORE cannot prompt for an operation
+        the read-only verdict would otherwise allow, and DENY is strictly
+        stronger than ASK). ALLOW / non-safety ASK / PASSTHROUGH return
+        ``None``, leaving the caller's read-only verdict untouched.
+
+        Args:
+            tool (`ToolBase`):
+                The tool instance being called.
+            tool_input (`dict[str, Any]`):
+                The tool input data.
+
+        Returns:
+            `PermissionDecision | None`:
+                A DENY decision if the tool refuses this invocation, else
+                None.
+        """
+        decision = await tool.check_permissions(tool_input, self.context)
+        if decision.behavior == PermissionBehavior.DENY:
+            return decision
+        if self._is_safety_ask(decision):
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message=(
+                    f"Permission denied for {tool.name} "
+                    f"(explore mode is read-only)"
+                ),
+                decision_reason=(
+                    "Explore mode converted the tool's safety ASK to DENY. "
+                    f"Original reason: {decision.decision_reason}"
+                ),
+                suggested_rules=await self._generate_suggestions(
+                    tool,
+                    tool_input,
+                ),
             )
         return None
 
