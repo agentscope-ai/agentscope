@@ -173,28 +173,27 @@ class GeminiChatFormatter(_GeminiFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
-        i = 0
-        while i < len(msgs):
-            msg = msgs[i]
+        tool_result_parts: list = []
+        promoted_parts: list = []
+
+        def append_non_tool_message(role: str, parts: list) -> None:
+            # Parallel results can span several Msg objects. Only a turn
+            # that actually reaches Gemini ends the batch.
+            nonlocal tool_result_parts, promoted_parts
+            if tool_result_parts:
+                self._flush_tool_results(
+                    messages,
+                    tool_result_parts,
+                    promoted_parts,
+                )
+                tool_result_parts = []
+                promoted_parts = []
+            messages.append({"role": role, "parts": parts})
+
+        for msg in msgs:
+            role = "model" if msg.role == "assistant" else "user"
             parts: list = []
-            # Group consecutive tool results into one user turn, followed by
-            # any media promoted from those results.
-            tool_result_parts: list = []
-            promoted_parts: list = []
-
             for block in msg.get_content_blocks():
-                if tool_result_parts and not isinstance(
-                    block,
-                    ToolResultBlock,
-                ):
-                    self._flush_tool_results(
-                        messages,
-                        tool_result_parts,
-                        promoted_parts,
-                    )
-                    tool_result_parts = []
-                    promoted_parts = []
-
                 if isinstance(block, TextBlock):
                     if block.text:
                         parts.append({"text": block.text})
@@ -234,14 +233,9 @@ class GeminiChatFormatter(_GeminiFormatterBase):
 
                     if hint_parts:
                         if parts:
-                            role = (
-                                "model" if msg.role == "assistant" else "user"
-                            )
-                            messages.append({"role": role, "parts": parts})
+                            append_non_tool_message(role, parts)
                             parts = []
-                        messages.append(
-                            {"role": "user", "parts": hint_parts},
-                        )
+                        append_non_tool_message("user", hint_parts)
 
                 elif isinstance(block, DataBlock):
                     formatted = await self._format_gemini_data_block(block)
@@ -272,8 +266,7 @@ class GeminiChatFormatter(_GeminiFormatterBase):
 
                 elif isinstance(block, ToolResultBlock):
                     if parts:
-                        role = "model" if msg.role == "assistant" else "user"
-                        messages.append({"role": role, "parts": parts})
+                        append_non_tool_message(role, parts)
                         parts = []
 
                     (
@@ -319,25 +312,10 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                         type(block),
                     )
 
-            # Gemini uses "model" instead of "assistant"
-            role = "model" if msg.role == "assistant" else "user"
-
             if parts:
-                messages.append(
-                    {
-                        "role": role,
-                        "parts": parts,
-                    },
-                )
+                append_non_tool_message(role, parts)
 
-            self._flush_tool_results(
-                messages,
-                tool_result_parts,
-                promoted_parts,
-            )
-
-            i += 1
-
+        self._flush_tool_results(messages, tool_result_parts, promoted_parts)
         return messages
 
 
@@ -397,12 +375,11 @@ class GeminiMultiAgentFormatter(_GeminiFormatterBase):
             start_index = 1
 
         is_first_agent_message = True
+        tool_msgs: list[Msg] = []
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
                 case "tool_sequence":
-                    formatted_msgs.extend(
-                        await self._format_tool_sequence(group),
-                    )
+                    tool_msgs.extend(group)
                 case "agent_message":
                     (
                         formatted_group,
@@ -412,10 +389,17 @@ class GeminiMultiAgentFormatter(_GeminiFormatterBase):
                         is_first_agent_message,
                         self._format_agent_message,
                     )
+                    if formatted_group and tool_msgs:
+                        formatted_msgs.extend(
+                            await self._format_tool_sequence(tool_msgs),
+                        )
+                        tool_msgs.clear()
                     formatted_msgs.extend(formatted_group)
                     if has_history:
                         is_first_agent_message = False
 
+        if tool_msgs:
+            formatted_msgs.extend(await self._format_tool_sequence(tool_msgs))
         return formatted_msgs
 
     async def _format_tool_sequence(
