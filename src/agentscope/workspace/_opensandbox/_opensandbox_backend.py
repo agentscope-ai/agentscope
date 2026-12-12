@@ -11,6 +11,7 @@ from :class:`BackendBase`, which implements them via ``exec_shell``.
 
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import shlex
 from collections.abc import Awaitable, Callable
@@ -122,8 +123,24 @@ class OpenSandboxBackend(BackendBase):
         await self._ensure_lease()
         command_line = " ".join(shlex.quote(arg) for arg in command)
         opts = self._make_run_opts(cwd=cwd or self._workdir, timeout=timeout)
+        execution_id: str | None = None
+
+        async def capture_execution_id(execution: Any) -> None:
+            nonlocal execution_id
+            execution_id = getattr(execution, "id", None)
+
         try:
-            res = await self._sandbox.commands.run(command_line, opts=opts)
+            from opensandbox.models.execd import ExecutionHandlers
+        except ImportError:
+            handlers = None
+        else:
+            handlers = ExecutionHandlers(on_init=capture_execution_id)
+        try:
+            res = await self._sandbox.commands.run(
+                command_line,
+                opts=opts,
+                handlers=handlers,
+            )
             # The SDK leaves ``exit_code`` unset when the run's outcome is
             # unknown (e.g. killed); report it as -1 rather than success.
             return ExecResult(
@@ -131,6 +148,15 @@ class OpenSandboxBackend(BackendBase):
                 stdout=self._execution_stream_bytes(res, "stdout"),
                 stderr=self._execution_stream_bytes(res, "stderr"),
             )
+        except asyncio.CancelledError:
+            if execution_id is not None:
+                try:
+                    await asyncio.shield(
+                        self._sandbox.commands.interrupt(execution_id),
+                    )
+                except BaseException:  # noqa: BLE001
+                    pass
+            raise
         except Exception as e:  # noqa: BLE001
             return ExecResult(
                 exit_code=-1,

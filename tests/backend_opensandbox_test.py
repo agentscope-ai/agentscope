@@ -17,6 +17,7 @@ and reusing its already-wired :class:`OpenSandboxBackend` (``ws._backend``),
 which avoids duplicating the sandbox bring-up logic here.
 """
 
+import asyncio
 import os
 import stat
 import tempfile
@@ -199,6 +200,31 @@ class TestOpenSandboxBackendExitCode(IsolatedAsyncioTestCase):
             result,
             ExecResult(exit_code=-1, stdout=b"", stderr=b""),
         )
+
+    async def test_cancellation_interrupts_remote_execution(self) -> None:
+        """Canceling a run must stop the command in the remote sandbox."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        execution = SimpleNamespace(id="exec-1", exit_code=0, stdout=b"", stderr=b"")
+        commands = SimpleNamespace()
+
+        async def run(*args: Any, handlers: Any = None, **kwargs: Any) -> Any:
+            await handlers.on_init(execution)
+            started.set()
+            await release.wait()
+            return execution
+
+        commands.run = run
+        commands.interrupt = AsyncMock()
+        backend = OpenSandboxBackend(SimpleNamespace(commands=commands), "/workspace")
+
+        task = asyncio.create_task(backend.exec_shell(["sleep", "60"]))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        commands.interrupt.assert_awaited_once_with("exec-1")
 
 
 class TestOpenSandboxOverwrite(IsolatedAsyncioTestCase):
