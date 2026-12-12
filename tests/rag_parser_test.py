@@ -30,7 +30,11 @@ from agentscope.rag import (
     ExcelParser,
 )
 from agentscope.rag._parser._excel import _restore_native_excel_values
-from agentscope.rag._parser._utils import _guess_image_media_type
+from agentscope.rag._parser._utils import (
+    _guess_image_media_type,
+    _table_to_json,
+    _table_to_markdown,
+)
 
 
 # Smallest valid PNG ever — a single transparent pixel.  Used wherever
@@ -4836,3 +4840,32 @@ class GuessImageMediaTypeTest(IsolatedAsyncioTestCase):
             _guess_image_media_type(b"not an image at all"),
             "image/jpeg",
         )
+
+
+class TableToMarkdownRaggedTest(IsolatedAsyncioTestCase):
+    """Ragged tables keep every cell in the Markdown rendering."""
+
+    async def test_row_wider_than_header_keeps_cells(self) -> None:
+        """Cells beyond the header width are not dropped."""
+        table = [["H1", "H2"], ["a", "b", "c", "d"]]
+        self.assertEqual(
+            _table_to_markdown(table),
+            "| H1 | H2 |  |  |\n"
+            "| --- | --- | --- | --- |\n"
+            "| a | b | c | d |\n",
+        )
+        markdown = _table_to_markdown(table)
+        for cell in json.loads(_table_to_json(table).split("\n", 1)[1])[1]:
+            self.assertIn(cell, markdown)
+
+    async def test_empty_header_keeps_data_rows(self) -> None:
+        """An empty header row no longer drops the whole table."""
+        self.assertEqual(
+            _table_to_markdown([[], ["a", "b"]]),
+            "|  |  |\n| --- | --- |\n| a | b |\n",
+        )
+
+    async def test_all_empty_rows_render_nothing(self) -> None:
+        """A table without any cells renders as the empty string."""
+        self.assertEqual(_table_to_markdown([[]]), "")
+        self.assertEqual(_table_to_markdown([]), "")
