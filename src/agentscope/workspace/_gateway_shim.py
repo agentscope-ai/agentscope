@@ -68,7 +68,10 @@ if auth_token:
     req.add_header("Authorization", "Bearer " + auth_token)
 
 try:
-    with urllib.request.urlopen(req) as resp:
+    # Loopback-only gateway traffic must bypass HTTP_PROXY/ALL_PROXY so
+    # sandbox proxy settings cannot break calls or leak the bearer token.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req) as resp:
         status = int(resp.status)
         resp_body = resp.read()
 except urllib.error.HTTPError as e:
