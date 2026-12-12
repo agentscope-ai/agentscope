@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=protected-access
 """Regression tests for the session SSE replay/live seam."""
 
 import asyncio
@@ -558,6 +559,84 @@ class SessionEventStreamTest(IsolatedAsyncioTestCase):
                         connection_pool=redis.connection_pool,
                     ) as bus:
                         await self._assert_replay_then_live(bus)
+
+    async def _open(
+        self,
+        bus: MessageBus,
+        after: str | None,
+    ) -> AsyncGenerator[str, None]:
+        """Open the route's stream and read up to the live events."""
+        response = await stream_session_events(
+            session_id="s",
+            agent_id="a",
+            user_id="u",
+            storage=_Storage(),  # type: ignore[arg-type]
+            message_bus=bus,
+            after=after,
+            replay_notice=True,
+        )
+        stream = response.body_iterator
+        self.assertEqual(await anext(stream), ": replay-complete\n\n")
+        return stream
+
+    async def test_stalled_client_is_closed_and_can_resume(self) -> None:
+        """Buffer one replay window for a stalled client, then close."""
+        key = MessageBusKeys.session_events("s")
+        with patch.object(MessageBusKeys, "SESSION_REPLAY_MAX_LEN", 4):
+            for bus in (InMemoryMessageBus(), _LegacyBus()):
+                with self.subTest(bus=type(bus).__name__):
+                    async with asyncio.timeout(5):
+                        after = await publish_session_event(bus, "s", {"n": 0})
+                        stream = await self._open(bus, after)
+                        async with aclosing(stream):
+                            ids = [
+                                await publish_session_event(bus, "s", {"n": n})
+                                for n in range(1, 8)
+                            ]
+                            # The bus must stop buffering for it as well.
+                            while bus._subscribers[key]:
+                                await asyncio.sleep(0)
+                            self.assertEqual(
+                                [_decode(frame) async for frame in stream],
+                                [{"n": n} for n in range(1, 5)],
+                            )
+                        resumed = await stream_session_events(
+                            session_id="s",
+                            agent_id="a",
+                            user_id="u",
+                            storage=_Storage(),  # type: ignore[arg-type]
+                            message_bus=bus,
+                            after=ids[3],
+                        )
+                        async with aclosing(resumed.body_iterator) as stream:
+                            self.assertEqual(
+                                [
+                                    _decode(await anext(stream))
+                                    for _ in range(3)
+                                ],
+                                [{"n": n} for n in range(5, 8)],
+                            )
+
+    async def test_burst_does_not_close_a_reading_client(self) -> None:
+        """Publishing several windows at once is not a slow client."""
+        with patch.object(MessageBusKeys, "SESSION_REPLAY_MAX_LEN", 4):
+            async with asyncio.timeout(5):
+                bus = InMemoryMessageBus()
+                after = await publish_session_event(bus, "s", {"n": 0})
+                stream = await self._open(bus, after)
+
+                async def read() -> list[dict]:
+                    return [_decode(await anext(stream)) for _ in range(20)]
+
+                async with aclosing(stream):
+                    reader = asyncio.create_task(read())
+                    await asyncio.sleep(0)
+                    for number in range(1, 21):
+                        await publish_session_event(bus, "s", {"n": number})
+                    self.assertEqual(
+                        await reader,
+                        [{"n": n} for n in range(1, 21)],
+                    )
 
     async def test_contiguous_live_frames_do_not_reread_the_log(self) -> None:
         """Read only for a gap, even if publishers deliver out of order."""

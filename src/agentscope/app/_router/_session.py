@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 from collections import OrderedDict
+from contextlib import aclosing
 from typing import AsyncGenerator, Awaitable, Callable
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
+from ..._logging import logger
 from ..._utils._common import _generate_id
 from ..access import ResourceKind
 from ..deps import (
@@ -895,6 +897,44 @@ def _subscribe_session_events(
     return subscribe(key, on_ready=on_ready, on_barrier=on_barrier)
 
 
+async def _until_reader_lags(
+    events: AsyncGenerator[dict, None],
+    queue: asyncio.Queue,
+    session_id: str,
+) -> AsyncGenerator[dict, None]:
+    """Forward ``events`` until a full replay window waits in ``queue``.
+
+    Args:
+        events (`AsyncGenerator[dict, None]`):
+            The live subscription. It is closed on return, so that the bus
+            stops buffering for the reader too.
+        queue (`asyncio.Queue`):
+            Events the reader has not taken yet.
+        session_id (`str`):
+            The session being streamed, for the log message.
+
+    Yields:
+        `dict`:
+            Each event received while the reader keeps up.
+    """
+    limit = MessageBusKeys.SESSION_REPLAY_MAX_LEN
+    async with aclosing(events):
+        async for evt in events:
+            if queue.qsize() >= limit:
+                # A burst can fill the queue before a healthy reader had a
+                # turn to take anything from it.
+                await asyncio.sleep(0)
+            if queue.qsize() >= limit:
+                logger.warning(
+                    "Closing the event stream of session %s: the client is "
+                    "%d events behind.",
+                    session_id,
+                    limit,
+                )
+                return
+            yield evt
+
+
 class _SessionBarrierTimeout(TimeoutError):
     """The subscription could not confirm delivery before replay."""
 
@@ -1278,15 +1318,21 @@ async def stream_session_events(
         async def _feeder() -> None:
             """Read from the bus subscription and forward to the queue.
 
-            Pushes ``None`` as a sentinel when the subscription ends
-            (which in practice only happens if the bus shuts down).
+            Pushes ``None`` as a sentinel when the subscription ends: the
+            bus shut down, or the client fell a full replay window behind.
+            A slow client still gets the buffered events before the stream
+            closes, and can then resume from its persisted cursor.
             """
             try:
-                async for evt in _subscribe_session_events(
-                    message_bus,
-                    events_key,
-                    ready.set,
-                    register_barrier,
+                async for evt in _until_reader_lags(
+                    _subscribe_session_events(
+                        message_bus,
+                        events_key,
+                        ready.set,
+                        register_barrier,
+                    ),
+                    queue,
+                    session_id,
                 ):
                     if legacy_barrier.consume(evt):
                         continue
