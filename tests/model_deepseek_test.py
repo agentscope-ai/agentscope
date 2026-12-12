@@ -471,7 +471,7 @@ class TestDeepSeekNonStream(IsolatedAsyncioTestCase):
                 "arguments": '{"path": "/home/user/proj", "recursive": tr',
             },
         ]
-        for reason in ("insufficient_system_resource", "aborted", None):
+        for reason in ("insufficient_system_resource", "aborted"):
             with self.subTest(finish_reason=reason):
                 self.mock_client.chat.completions.create = AsyncMock(
                     return_value=_mock_completion(
@@ -481,8 +481,19 @@ class TestDeepSeekNonStream(IsolatedAsyncioTestCase):
                 )
                 with self.assertRaisesRegex(
                     RuntimeError,
-                    f"DeepSeek generation failed: {reason}\\.",
+                    f"Chat completion failed: {reason}\\.",
                 ):
+                    await self.model([])
+
+        for reason in (None, ""):
+            with self.subTest(finish_reason=reason):
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_mock_completion(
+                        tool_calls=truncated_tool_call,
+                        finish_reason=reason,
+                    ),
+                )
+                with self.assertRaisesRegex(EOFError, "finish_reason"):
                     await self.model([])
 
     async def test_terminal_finish_reasons_succeed(

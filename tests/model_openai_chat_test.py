@@ -73,6 +73,7 @@ def _mock_completion(
     reasoning: Any = None,
     response_id: str = "resp-1",
     audio: dict | None = None,
+    finish_reason: str | None = "stop",
 ) -> MagicMock:
     """Build a mock non-streaming ChatCompletion response."""
     msg = MagicMock()
@@ -94,6 +95,7 @@ def _mock_completion(
 
     choice = MagicMock()
     choice.message = msg
+    choice.finish_reason = finish_reason
 
     resp = MagicMock()
     resp.id = response_id
@@ -537,6 +539,40 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 ],
             ),
         )
+
+    async def test_interrupted_finish_reason_raises(
+        self,
+    ) -> None:
+        """Non-streaming responses reject missing and non-terminal reasons."""
+        truncated_tool_call = [
+            {
+                "id": "call_1",
+                "name": "delete_files",
+                "arguments": '{"path": "/home/user/proj", "recursive": tr',
+            },
+        ]
+        for reason in (None, ""):
+            with self.subTest(finish_reason=reason):
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_mock_completion(
+                        tool_calls=truncated_tool_call,
+                        finish_reason=reason,
+                    ),
+                )
+                with self.assertRaisesRegex(EOFError, "finish_reason"):
+                    await self.model([])
+
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=_mock_completion(
+                tool_calls=truncated_tool_call,
+                finish_reason="aborted",
+            ),
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Chat completion failed: aborted\.",
+        ):
+            await self.model([])
 
 
 class TestOpenAIChatAudioFormat(IsolatedAsyncioTestCase):

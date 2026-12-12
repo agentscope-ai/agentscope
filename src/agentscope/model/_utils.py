@@ -34,9 +34,19 @@ _CHAT_TERMINAL_REASONS = (
 )
 
 
-def _chat_finish_reason(choices: list) -> FinishedReason:
+def _chat_finish_reason(
+    choices: list,
+    *,
+    require_terminal: bool = False,
+) -> FinishedReason:
     """Normalize the finish reason of the selected chat choice."""
     reason = getattr(choices[0], "finish_reason", None) if choices else None
+    if require_terminal and choices and reason not in _CHAT_TERMINAL_REASONS:
+        if not reason:
+            raise EOFError(
+                "Chat completion response ended without a finish_reason.",
+            )
+        raise RuntimeError(f"Chat completion failed: {reason}.")
     if reason in ("content_filter", "sensitive"):
         return FinishedReason.CONTENT_FILTER
     if reason == "length":

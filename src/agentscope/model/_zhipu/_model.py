@@ -14,11 +14,7 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import (
-    _CHAT_TERMINAL_REASONS,
-    _chat_finish_reason,
-    _iter_chat_choices,
-)
+from .._utils import _chat_finish_reason, _iter_chat_choices
 from ..._utils._common import _generate_id
 from ...credential import ZhipuCredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
@@ -509,9 +505,6 @@ class ZhipuChatModel(ChatModelBase):
                 )
                 if blocked_error is not None:
                     raise blocked_error
-            reason = getattr(choice, "finish_reason", None)
-            if reason not in _CHAT_TERMINAL_REASONS:
-                raise RuntimeError(f"Zhipu generation failed: {reason}.")
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -545,7 +538,10 @@ class ZhipuChatModel(ChatModelBase):
 
         resp_kwargs: dict[str, Any] = {
             "content": content_blocks,
-            "finished_reason": _chat_finish_reason(response.choices),
+            "finished_reason": _chat_finish_reason(
+                response.choices,
+                require_terminal=True,
+            ),
             "is_last": True,
             "usage": usage,
         }
