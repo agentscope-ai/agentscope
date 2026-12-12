@@ -1,4 +1,8 @@
-import type { ContentBlock, ToolCallBlock, ToolResultBlock } from '@agentscope-ai/agentscope/message';
+import type {
+	ContentBlock,
+	ToolCallBlock,
+	ToolResultBlock,
+} from '@agentscope-ai/agentscope/message';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 
 export interface FileTarget {
@@ -238,7 +242,11 @@ export function extractFileChanges(
 		if (!isShellToolName(call.name)) continue;
 		// Shell commands may still write deliverables when the process exits
 		// non-zero after printing a saved path; skip only non-terminal states.
-		if (result.state === 'running' || result.state === 'interrupted' || result.state === 'denied') {
+		if (
+			result.state === 'running' ||
+			result.state === 'interrupted' ||
+			result.state === 'denied'
+		) {
 			continue;
 		}
 		let cwd: string | null = null;
