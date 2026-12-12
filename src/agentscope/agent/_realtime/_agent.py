@@ -144,6 +144,10 @@ class _ClientDelegation:
     timeout_task: asyncio.Task[None] | None = None
     expiring: bool = False
 
+    def __post_init__(self) -> None:
+        if self.agent is not None:
+            self.agent.state.track_context_pruning()
+
 
 class RealtimeAgent:
     """A voice agent: a realtime model on one side, a transport on the
@@ -1342,6 +1346,7 @@ class RealtimeAgent:
             self._activate_next_client_delegation()
             return
         delegation.agent = agent
+        agent.state.track_context_pruning()
         delegation.prompt_id = delegation.prompt.id
         delegation.baseline_ids = {
             message.id for message in agent.state.context
@@ -1864,16 +1869,28 @@ class RealtimeAgent:
         # messages added or extended while it runs belong to the parent.
         owned_ids = delegation.baseline_ids | delegation.synced_ids
         delegation.synced_ids = projected.keys() - delegation.baseline_ids
+        pruned_ids = backend_state.pruned_message_ids
+        pending = self.state.pruned_message_ids
         context = []
         for message in self.state.context:
             if message.id in owned_ids:
                 replacement = projected.pop(message.id, None)
                 if replacement is not None:
                     context.append(replacement)
+                elif (
+                    pending is not None
+                    and pruned_ids
+                    and message.id in pruned_ids
+                ):
+                    # Compaction retires a message from the model window
+                    # while its previously saved history remains readable.
+                    pending.add(message.id)
             else:
                 context.append(message)
         context.extend(projected.values())
         self.state.context = context
+        if pruned_ids:
+            pruned_ids.clear()
 
     def _finish_client_delegation(self, delegation_id: str) -> None:
         """Drop routing state after a delegated task reaches a result."""

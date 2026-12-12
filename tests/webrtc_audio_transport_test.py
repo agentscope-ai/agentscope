@@ -17,9 +17,11 @@ import numpy as np
 from aiortc import MediaStreamTrack
 from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame as AVAudioFrame
+from compress_context_test import _make_usage_recording_compression_agent
 from fastapi import HTTPException
 
 from agentscope.agent import RealtimeAgent, TurnAggregator
+from agentscope.agent._realtime._agent import _ClientDelegation
 from agentscope.credential import GeminiCredential
 from agentscope.app._router._realtime import _create_realtime_offer
 from agentscope.app._router._schema import (
@@ -33,7 +35,12 @@ from agentscope.app._service._webrtc_audio_transport import (
 from agentscope.app._service._webrtc_session import WebRTCSession
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app._bus_ops import enqueue_chat_input
-from agentscope.app.storage import CredentialRecord, RealtimeModelConfig
+from agentscope.app.storage import (
+    AsyncSQLAlchemyStorage,
+    CredentialRecord,
+    RealtimeModelConfig,
+    SessionConfig,
+)
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
     DataBlockDeltaEvent,
@@ -65,6 +72,7 @@ from agentscope.realtime import (
 from agentscope.realtime import _events as me
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
+from agentscope.types import ReplyFinishedReason
 
 
 class _FakeDataChannel:
@@ -145,7 +153,7 @@ class _FakeAgent:
         context_message = (
             _FakeMessage(message) if isinstance(message, dict) else message
         )
-        self.state = SimpleNamespace(context=[context_message])
+        self.state = AgentState.model_construct(context=[context_message])
         self.events = event if isinstance(event, list) else [event]
 
     async def __aenter__(self) -> "_FakeAgent":
@@ -1785,6 +1793,64 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_delegated_compression_preserves_saved_history(
+        self,
+    ) -> None:
+        """Reload compacted state and complete history from one session."""
+        backend = _make_usage_recording_compression_agent()
+        reply = backend.state.context[1]
+        reply.finished_reason = ReplyFinishedReason.COMPLETED
+        backend.state.context.append(UserMsg("user", "partial", id="draft"))
+        agent = RealtimeAgent(
+            "Friday",
+            "Be brief.",
+            OpenAILiveModel("gpt-live-1", OpenAICredential(api_key="fake")),
+            state=backend.state.model_copy(deep=True),
+        )
+        delegation = _ClientDelegation(
+            "task",
+            UserMsg("user", "Task"),
+            0,
+            agent=backend,
+            baseline_ids={msg.id for msg in backend.state.context},
+        )
+        async with AsyncSQLAlchemyStorage(
+            "sqlite+aiosqlite:///:memory:",
+        ) as storage:
+            session = _make_session(
+                agent_factory=AsyncMock(),
+                storage=storage,
+                message_bus=InMemoryMessageBus(),
+                on_closed=lambda _: None,
+            )
+            session.agent = agent
+            await storage.upsert_session(
+                "alice",
+                "agent-1",
+                SessionConfig(workspace_id="test"),
+                agent.state,
+                session_id="session-1",
+            )
+            await session._persist_state()
+            before, _ = await storage.list_messages("alice", "session-1")
+            self.assertEqual([m.id for m in before], ["1", "2", "3", "draft"])
+            # The same checkpoint must still delete a withdrawn draft.
+            backend.state.context.pop()
+            await backend.compress_context()
+            agent._sync_delegation_state(delegation)
+            snapshot = agent.state.model_copy(deep=True)
+            await session._checkpoint_state("1-0", snapshot)
+            await session._persist_state()
+
+            row = await storage.get_session("alice", "agent-1", "session-1")
+            assert row is not None
+            self.assertTrue(row.state.summary)
+            self.assertEqual([m.id for m in row.state.context], ["2", "3"])
+            history, _ = await storage.list_messages("alice", "session-1")
+            self.assertEqual([m.id for m in history], ["1", "2", "3"])
+            self.assertEqual(history[0].get_text_content(), "1" * 120)
+            self.assertEqual(set(session._persisted_messages), {"2", "3"})
+
     async def test_pruned_live_segments_remain_in_message_history(
         self,
     ) -> None:
@@ -2436,7 +2502,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 await super().update_session_state(**kwargs)
 
         agent = AsyncMock()
-        agent.state = SimpleNamespace(context=[])
+        agent.state = AgentState()
         agent.__aenter__.side_effect = RuntimeError("Setup failed.")
         agent.drain_events = MagicMock(return_value=iter(()))
         storage = BlockingStorage(message_bus)
