@@ -466,7 +466,10 @@ class DeepSeekChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
-            "finished_reason": _chat_finish_reason(response.choices),
+            "finished_reason": _chat_finish_reason(
+                response.choices,
+                require_terminal=True,
+            ),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

@@ -45,6 +45,7 @@ def _mock_completion(
     tool_calls: Any = None,
     reasoning: Any = None,
     response_id: str = "deepseek-1",
+    finish_reason: str | None = "stop",
 ) -> MagicMock:
     """Build a mock non-streaming ChatCompletion response."""
     msg = MagicMock()
@@ -63,6 +64,7 @@ def _mock_completion(
         msg.tool_calls = tc_mocks
 
     choice = MagicMock()
+    choice.finish_reason = finish_reason
     choice.message = msg
 
     resp = MagicMock()
@@ -457,6 +459,66 @@ class TestDeepSeekNonStream(IsolatedAsyncioTestCase):
                 ],
             ),
         )
+
+    async def test_interrupted_finish_reason_raises(
+        self,
+    ) -> None:
+        """Non-terminal finish reasons raise instead of returning COMPLETED."""
+        truncated_tool_call = [
+            {
+                "id": "call_1",
+                "name": "delete_files",
+                "arguments": '{"path": "/home/user/proj", "recursive": tr',
+            },
+        ]
+        for reason in ("insufficient_system_resource", "aborted"):
+            with self.subTest(finish_reason=reason):
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_mock_completion(
+                        tool_calls=truncated_tool_call,
+                        finish_reason=reason,
+                    ),
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    f"Chat completion failed: {reason}\\.",
+                ):
+                    await self.model([])
+
+        for reason in (None, ""):
+            with self.subTest(finish_reason=reason):
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_mock_completion(
+                        tool_calls=truncated_tool_call,
+                        finish_reason=reason,
+                    ),
+                )
+                with self.assertRaisesRegex(EOFError, "finish_reason"):
+                    await self.model([])
+
+    async def test_terminal_finish_reasons_succeed(
+        self,
+    ) -> None:
+        """Recognized terminal finish reasons still parse normally."""
+        from agentscope.model import FinishedReason
+
+        cases = [
+            ("stop", FinishedReason.COMPLETED),
+            ("length", FinishedReason.LENGTH),
+            ("tool_calls", FinishedReason.COMPLETED),
+            ("content_filter", FinishedReason.CONTENT_FILTER),
+        ]
+        self.model.raise_on_content_filter = False
+        for reason, expected in cases:
+            with self.subTest(finish_reason=reason):
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_mock_completion(
+                        text="Partial or complete output",
+                        finish_reason=reason,
+                    ),
+                )
+                result = await self.model([])
+                self.assertEqual(result.finished_reason, expected)
 
 
 # ---------------------------------------------------------------------------
