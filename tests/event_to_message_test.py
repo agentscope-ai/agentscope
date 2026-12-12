@@ -23,6 +23,8 @@ Coverage
 * Missing block  → warning, no crash
 """
 import base64
+import io
+import wave
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -30,6 +32,7 @@ from unittest.mock import patch
 
 from utils import AnyString
 
+from agentscope._utils._audio import _build_streaming_wav_header
 from agentscope.event import (
     ConfirmResult,
     CustomEvent,
@@ -1091,6 +1094,42 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """No teardown needed."""
+
+
+class DataBlockReplayTest(TestCase):
+    """Tests for reconstructing streamed audio from events."""
+
+    def test_wav_sizes_are_finalized_at_block_end(self) -> None:
+        """Keep the live header until the last PCM chunk has arrived."""
+        msg = AssistantMsg("agent", [], id=_REPLY_ID)
+        msg.append_event(
+            DataBlockStartEvent(
+                reply_id=msg.id,
+                block_id=_B_DATA,
+                media_type="audio/wav",
+            ),
+        )
+        header = _build_streaming_wav_header(sample_rate=16000)
+        pcm = bytes(range(8))
+        for chunk in (header + pcm[:2], pcm[2:]):
+            msg.append_event(
+                DataBlockDeltaEvent(
+                    reply_id=msg.id,
+                    block_id=_B_DATA,
+                    media_type="audio/wav",
+                    data=base64.b64encode(chunk).decode("ascii"),
+                ),
+            )
+        block = msg.get_content_blocks("data")[0]
+        self.assertEqual(base64.b64decode(block.source.data), header + pcm)
+
+        msg.append_event(DataBlockEndEvent(reply_id=msg.id, block_id=_B_DATA))
+        audio = base64.b64decode(block.source.data)
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            self.assertEqual(wav.getnframes(), len(pcm) // 2)
+            self.assertEqual(wav.getframerate(), 16000)
+            self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+        self.assertEqual(int.from_bytes(audio[4:8], "little"), len(audio) - 8)
 
 
 class HintBlockReplayTest(TestCase):
