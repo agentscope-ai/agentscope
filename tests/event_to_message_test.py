@@ -63,6 +63,7 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    DataBlock,
     HintBlock,
     Msg,
     ToolCallBlock,
@@ -1120,7 +1121,8 @@ class DataBlockReplayTest(TestCase):
                     data=base64.b64encode(chunk).decode("ascii"),
                 ),
             )
-        block = msg.get_content_blocks("data")[0]
+        block = msg.content[0]
+        self.assertIsInstance(block, DataBlock)
         self.assertEqual(base64.b64decode(block.source.data), header + pcm)
 
         msg.append_event(DataBlockEndEvent(reply_id=msg.id, block_id=_B_DATA))
