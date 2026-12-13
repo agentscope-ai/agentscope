@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The AGUI middleware class."""
-from typing import TYPE_CHECKING, Any
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Callable
 
 from starlette.types import ASGIApp
 
@@ -41,6 +42,14 @@ else:
     AGUIBaseEvent = Any
 
 
+class _AGUIStreamState:
+    """Isolated per-stream conversion state for one AG-UI SSE response."""
+
+    def __init__(self) -> None:
+        self.last_model_name: str = "model_call"
+        self.tool_result_buffers: dict[tuple[str, str], list[str]] = {}
+
+
 class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
     """The middleware that converts the AgentScope events into AGUI
     protocol."""
@@ -52,11 +61,48 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             app: The ASGI application to wrap.
         """
         super().__init__(app)
-        # Per-instance state; safe under typical single-stream usage
-        # but not across concurrent requests.  Use contextvars if
-        # concurrency is needed.
-        self._last_model_name: str = "model_call"
-        self._tool_result_buffers: dict[tuple[str, str], list[str]] = {}
+        # Fallback state used only when callers invoke ``_convert_to_protocol``
+        # directly outside ``_convert_stream`` (e.g., unit tests). Streamed
+        # HTTP responses bind a fresh ``_AGUIStreamState`` for each synchronous
+        # conversion call so concurrent requests remain isolated while
+        # preserving subclass overrides of ``_convert_to_protocol``.
+        self._default_state = _AGUIStreamState()
+        self._active_state_var: ContextVar[
+            _AGUIStreamState | None
+        ] = ContextVar(
+            f"agui_stream_state_{id(self)}",
+            default=None,
+        )
+
+    @property
+    def _active_state(self) -> _AGUIStreamState:
+        state = self._active_state_var.get()
+        return self._default_state if state is None else state
+
+    @property
+    def _last_model_name(self) -> str:
+        return self._active_state.last_model_name
+
+    @_last_model_name.setter
+    def _last_model_name(self, value: str) -> None:
+        self._active_state.last_model_name = value
+
+    @property
+    def _tool_result_buffers(self) -> dict[tuple[str, str], list[str]]:
+        return self._active_state.tool_result_buffers
+
+    def _create_stream_converter(self) -> Callable[[AgentEvent], dict]:
+        """Allocate isolated conversion state for a single SSE stream."""
+        state = _AGUIStreamState()
+
+        def _convert(event: AgentEvent) -> dict:
+            token = self._active_state_var.set(state)
+            try:
+                return self._convert_to_protocol(event)
+            finally:
+                self._active_state_var.reset(token)
+
+        return _convert
 
     def _convert_to_protocol(self, event: AgentEvent) -> dict:
         """Convert the AgentScope events into AGUI protocol."""
@@ -68,11 +114,12 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
         )
 
     # pylint: disable=too-many-return-statements
-    def _to_agui_event(  # noqa: C901
+    def _to_agui_event(
         self,
         event: AgentEvent,
-    ) -> "AGUIBaseEvent":
+    ) -> "AGUIBaseEvent":  # noqa: C901
         """Convert an AgentScope event to an AGUI event."""
+        active_state = self._active_state
 
         from ag_ui.core.events import (
             CustomEvent as AGUICustomEvent,
@@ -138,14 +185,14 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             )
 
         if isinstance(event, ModelCallStartEvent):
-            self._last_model_name = event.model_name
+            active_state.last_model_name = event.model_name
             return AGUIStepStartedEvent(
                 step_name=event.model_name,
             )
 
         if isinstance(event, ModelCallEndEvent):
             return AGUIStepFinishedEvent(
-                step_name=self._last_model_name,
+                step_name=active_state.last_model_name,
             )
 
         if isinstance(event, TextBlockStartEvent):
@@ -211,7 +258,7 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             )
 
         if isinstance(event, ToolResultTextDeltaEvent):
-            self._tool_result_buffers.setdefault(
+            active_state.tool_result_buffers.setdefault(
                 (event.reply_id, event.tool_call_id),
                 [],
             ).append(event.delta)
@@ -228,7 +275,7 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
 
         if isinstance(event, ToolResultEndEvent):
             content = "".join(
-                self._tool_result_buffers.pop(
+                active_state.tool_result_buffers.pop(
                     (event.reply_id, event.tool_call_id),
                     [],
                 ),

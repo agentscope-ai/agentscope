@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 """Test cases for AGUI protocol middleware."""
 
+import asyncio
 import json
 from typing import AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -11,6 +12,8 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
+from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
 
 from agentscope.app.middleware import AGUIProtocolMiddleware
 from agentscope.event import (
@@ -204,6 +207,442 @@ class AGUIProtocolStreamTest(IsolatedAsyncioTestCase):
         self.assertEqual(data["type"], "REPLY_START")
         self.assertEqual(data["session_id"], "sess_1")
         self.assertNotIn("RUN_STARTED", response.text)
+
+    async def test_convert_stream_closes_original_stream_on_early_aclose(
+        self,
+    ) -> None:
+        """Closing _convert_stream early must close original_stream."""
+        closed = False
+
+        async def original() -> AsyncGenerator[str, None]:
+            nonlocal closed
+            try:
+                ev = ModelCallStartEvent(
+                    session_id="s1",
+                    reply_id="r1",
+                    model_name="model-a",
+                )
+                yield f"data: {ev.model_dump_json()}\n\n"
+                yield ":\n\n"
+            finally:
+                await asyncio.sleep(0)
+                closed = True
+
+        orig_gen = original()
+        conv_gen = self.mw._convert_stream(orig_gen)
+        first = await anext(conv_gen)
+        self.assertIn(b"STEP_STARTED", first)
+
+        await conv_gen.aclose()
+        self.assertTrue(closed)
+
+    async def test_dispatch_backpressure_disconnect_closes_stream_and_runs_bg(
+        self,
+    ) -> None:
+        """Disconnect during send() closes wrapped stream and preserves bg."""
+        original_closed = asyncio.Event()
+        bg_ran = asyncio.Event()
+
+        async def original() -> AsyncGenerator[str, None]:
+            try:
+                ev = ModelCallStartEvent(
+                    session_id="s1",
+                    reply_id="r1",
+                    model_name="model-a",
+                )
+                yield f"data: {ev.model_dump_json()}\n\n"
+                yield ":\n\n"
+            finally:
+                await asyncio.sleep(0)
+                original_closed.set()
+
+        async def call_next(_request: object) -> StreamingResponse:
+            return StreamingResponse(
+                original(),
+                media_type="text/event-stream",
+                background=BackgroundTask(bg_ran.set),
+            )
+
+        response = await self.mw.dispatch(MagicMock(), call_next)
+
+        disconnected = asyncio.Event()
+        received: list[bytes] = []
+
+        async def receive() -> dict:
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                received.append(message["body"])
+                disconnected.set()
+                await asyncio.Event().wait()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/stream",
+            "raw_path": b"/stream",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await response(scope, receive, send)
+
+        self.assertEqual(len(received), 1)
+        self.assertIn(b"STEP_STARTED", received[0])
+        self.assertTrue(original_closed.is_set())
+        self.assertTrue(bg_ran.is_set())
+
+    async def test_dispatch_closes_custom_stream_once_across_asgi_modes(
+        self,
+    ) -> None:
+        """Close non-idempotent custom streams exactly once in all modes."""
+
+        class _SingleCloseStream:
+            def __init__(self, chunks: list[str]) -> None:
+                self._chunks = list(chunks)
+                self.close_count = 0
+
+            def __aiter__(self) -> "_SingleCloseStream":
+                return self
+
+            async def __anext__(self) -> str:
+                if not self._chunks:
+                    raise StopAsyncIteration
+                return self._chunks.pop(0)
+
+            async def aclose(self) -> None:
+                """Record stream closure and fail on duplicate close."""
+                self.close_count += 1
+                if self.close_count > 1:
+                    raise RuntimeError("stream closed more than once")
+
+        ev = ModelCallStartEvent(
+            session_id="s1",
+            reply_id="r1",
+            model_name="model-a",
+        )
+        chunk = f"data: {ev.model_dump_json()}\n\n"
+
+        def _make_scope(spec_version: str) -> dict:
+            return {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": spec_version},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/stream",
+                "raw_path": b"/stream",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+
+        async def _noop_receive() -> dict:
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        # 1. Normal completion must close the custom iterator exactly once.
+        normal_stream = _SingleCloseStream([chunk])
+
+        async def _call_normal(_request: object) -> StreamingResponse:
+            return StreamingResponse(
+                normal_stream,
+                media_type="text/event-stream",
+            )
+
+        normal_resp = await self.mw.dispatch(MagicMock(), _call_normal)
+        sent_normal: list[dict] = []
+
+        async def _send_ok(message: dict) -> None:
+            sent_normal.append(message)
+
+        await normal_resp(_make_scope("2.4"), _noop_receive, _send_ok)
+        self.assertEqual(normal_stream.close_count, 1)
+        self.assertTrue(
+            any(
+                m.get("type") == "http.response.body"
+                and b"STEP_STARTED" in m.get("body", b"")
+                for m in sent_normal
+            ),
+        )
+
+        # 2. ASGI 2.4 send() raising OSError -> ClientDisconnect still closes
+        #    the wrapped stream once.
+        err_stream = _SingleCloseStream([chunk, ":\n\n"])
+
+        async def _call_err(_request: object) -> StreamingResponse:
+            return StreamingResponse(
+                err_stream,
+                media_type="text/event-stream",
+            )
+
+        err_resp = await self.mw.dispatch(MagicMock(), _call_err)
+
+        async def _send_oserror(message: dict) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                raise OSError("client disconnected")
+
+        with self.assertRaises(ClientDisconnect):
+            await err_resp(_make_scope("2.4"), _noop_receive, _send_oserror)
+        self.assertEqual(err_stream.close_count, 1)
+
+        # 3. ASGI 2.4 task cancellation during send() still closes once.
+        cancel_stream = _SingleCloseStream([chunk, ":\n\n"])
+
+        async def _call_cancel(_request: object) -> StreamingResponse:
+            return StreamingResponse(
+                cancel_stream,
+                media_type="text/event-stream",
+            )
+
+        cancel_resp = await self.mw.dispatch(MagicMock(), _call_cancel)
+        send_started = asyncio.Event()
+
+        async def _send_hang(message: dict) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                send_started.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            cancel_resp(_make_scope("2.4"), _noop_receive, _send_hang),
+        )
+        await send_started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(cancel_stream.close_count, 1)
+
+    async def test_asgi_entrypoint_closes_proxy_stream_on_asgi_24_disconnect(
+        self,
+    ) -> None:
+        """Real BaseHTTPMiddleware ASGI 2.4 disconnect closes proxy stream."""
+        app = FastAPI()
+        observed_streams: list[object] = []
+
+        class _TrackingAGUI(AGUIProtocolMiddleware):
+            async def _iter_converted_stream(
+                self,
+                original_stream: AsyncGenerator,
+                close_original: object,
+            ) -> AsyncGenerator[bytes, None]:
+                observed_streams.append(original_stream)
+                inner = super()._iter_converted_stream(
+                    original_stream,
+                    close_original,  # type: ignore[arg-type]
+                )
+                try:
+                    async for chunk in inner:
+                        yield chunk
+                finally:
+                    await self._close_stream(inner)
+
+        ev = ModelCallStartEvent(
+            session_id="s24",
+            reply_id="r24",
+            model_name="model-24",
+        )
+
+        @app.get("/stream")
+        async def stream_endpoint() -> StreamingResponse:
+            async def gen() -> AsyncGenerator[str, None]:
+                yield f"data: {ev.model_dump_json()}\n\n"
+                await asyncio.Event().wait()
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        mw_app = _TrackingAGUI(app)
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/stream",
+            "raw_path": b"/stream",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        async def _receive() -> dict:
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(message: dict) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                raise OSError("broken pipe")
+
+        with self.assertRaises(ClientDisconnect):
+            await mw_app(scope, _receive, _send)
+
+        self.assertEqual(len(observed_streams), 1)
+        proxy_stream = observed_streams[0]
+        self.assertIsNone(getattr(proxy_stream, "ag_frame", None))
+
+    async def test_subclass_override_convert_to_protocol_is_dispatched(
+        self,
+    ) -> None:
+        """Subclasses overriding _convert_to_protocol still run in streams."""
+
+        class _CustomAGUI(AGUIProtocolMiddleware):
+            def _convert_to_protocol(self, event: object) -> dict:
+                base = super()._convert_to_protocol(
+                    event,  # type: ignore[arg-type]
+                )
+                return {
+                    "type": "CUSTOM_WRAP",
+                    "innerType": base["type"],
+                    "lastModel": self._last_model_name,
+                }
+
+        custom_mw = _CustomAGUI(app=MagicMock())
+        ev_start = ModelCallStartEvent(
+            session_id="s1",
+            reply_id="r1",
+            model_name="custom-model",
+        )
+        ev_end = ModelCallEndEvent(
+            session_id="s1",
+            reply_id="r1",
+            input_tokens=1,
+            output_tokens=1,
+        )
+        body = await _collect_stream(
+            custom_mw,
+            [
+                f"data: {ev_start.model_dump_json()}\n\n",
+                f"data: {ev_end.model_dump_json()}\n\n",
+            ],
+        )
+        frames = [
+            json.loads(part.removeprefix("data: ").strip())
+            for part in body.strip().split("\n\n")
+            if part.strip()
+        ]
+        self.assertEqual(frames[0]["type"], "CUSTOM_WRAP")
+        self.assertEqual(frames[0]["innerType"], "STEP_STARTED")
+        self.assertEqual(frames[0]["lastModel"], "custom-model")
+        self.assertEqual(frames[1]["innerType"], "STEP_FINISHED")
+        self.assertEqual(frames[1]["lastModel"], "custom-model")
+        # Default fallback state must remain untouched by streamed responses.
+        self.assertEqual(custom_mw._last_model_name, "model_call")
+
+    async def test_concurrent_streams_isolate_model_name_and_tool_buffers(
+        self,
+    ) -> None:
+        """Concurrent and interleaved streams must not share mutable state."""
+        ev_a_start = ModelCallStartEvent(
+            session_id="sA",
+            reply_id="rA",
+            model_name="model-A",
+        )
+        ev_b_start = ModelCallStartEvent(
+            session_id="sB",
+            reply_id="rB",
+            model_name="model-B",
+        )
+        ev_a_end = ModelCallEndEvent(
+            session_id="sA",
+            reply_id="rA",
+            input_tokens=10,
+            output_tokens=5,
+        )
+        ev_b_end = ModelCallEndEvent(
+            session_id="sB",
+            reply_id="rB",
+            input_tokens=20,
+            output_tokens=8,
+        )
+
+        async def stream_a() -> AsyncGenerator[str, None]:
+            yield f"data: {ev_a_start.model_dump_json()}\n\n"
+            yield f"data: {ev_a_end.model_dump_json()}\n\n"
+
+        async def stream_b() -> AsyncGenerator[str, None]:
+            yield f"data: {ev_b_start.model_dump_json()}\n\n"
+            yield f"data: {ev_b_end.model_dump_json()}\n\n"
+
+        # Interleave both streams on the same event-loop task to catch both
+        # instance-attribute sharing and ContextVar leakage across generators.
+        conv_a = self.mw._convert_stream(stream_a())
+        conv_b = self.mw._convert_stream(stream_b())
+
+        a_start = json.loads(
+            (await anext(conv_a)).decode().removeprefix("data: ").strip(),
+        )
+        b_start = json.loads(
+            (await anext(conv_b)).decode().removeprefix("data: ").strip(),
+        )
+        a_end = json.loads(
+            (await anext(conv_a)).decode().removeprefix("data: ").strip(),
+        )
+        b_end = json.loads(
+            (await anext(conv_b)).decode().removeprefix("data: ").strip(),
+        )
+        await conv_a.aclose()
+        await conv_b.aclose()
+
+        self.assertEqual(a_start["stepName"], "model-A")
+        self.assertEqual(a_end["stepName"], "model-A")
+        self.assertEqual(b_start["stepName"], "model-B")
+        self.assertEqual(b_end["stepName"], "model-B")
+
+    async def test_aborted_stream_does_not_leak_tool_result_buffers(
+        self,
+    ) -> None:
+        """Disconnecting before ToolResultEndEvent must not retain deltas."""
+        delta = ToolResultTextDeltaEvent(
+            session_id="sC",
+            reply_id="rC",
+            tool_call_id="tc_leak",
+            delta="stale-from-aborted",
+        )
+
+        async def aborted_stream() -> AsyncGenerator[str, None]:
+            yield f"data: {delta.model_dump_json()}\n\n"
+            yield ":\n\n"
+
+        conv = self.mw._convert_stream(aborted_stream())
+        await anext(conv)
+        await conv.aclose()
+
+        self.assertDictEqual(self.mw._tool_result_buffers, {})
+
+        # A subsequent stream with the same key must not inherit stale deltas.
+        fresh_delta = ToolResultTextDeltaEvent(
+            session_id="sC",
+            reply_id="rC",
+            tool_call_id="tc_leak",
+            delta="fresh-output",
+        )
+        fresh_end = ToolResultEndEvent(
+            session_id="sC",
+            reply_id="rC",
+            tool_call_id="tc_leak",
+            state=ToolResultState.SUCCESS,
+        )
+        body = await _collect_stream(
+            self.mw,
+            [
+                f"data: {fresh_delta.model_dump_json()}\n\n",
+                f"data: {fresh_end.model_dump_json()}\n\n",
+            ],
+        )
+        frames = [
+            json.loads(part.removeprefix("data: ").strip())
+            for part in body.strip().split("\n\n")
+            if part.strip()
+        ]
+        self.assertEqual(frames[-1]["type"], "TOOL_CALL_RESULT")
+        self.assertEqual(frames[-1]["content"], "fresh-output")
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
