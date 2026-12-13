@@ -218,8 +218,9 @@ class FeishuChannel(ChannelBase):
                     await self._refresh_token()
                     if self._bot_open_id is None:
                         info = await self._api("GET", f"{_API}/bot/v3/info")
+                        bot_info = (info or {}).get("bot")
                         self._bot_open_id = (
-                            (info or {}).get("bot", {}).get("open_id")
+                            bot_info.get("open_id") if isinstance(bot_info, dict) else None
                         )
                     self._ws_thread = self._launch_ws_thread()
                     while (
@@ -504,7 +505,8 @@ class FeishuChannel(ChannelBase):
         # Only cache a non-empty result, so a missing scope / not-yet-named
         # group is retried on the next message rather than stuck empty.
         data = await self._api("GET", f"{_API}/im/v1/chats/{chat_id}")
-        name = (data or {}).get("data", {}).get("name", "") or ""
+        chat_data = (data or {}).get("data")
+        name = (chat_data.get("name") if isinstance(chat_data, dict) else None) or ""
         if name:
             self._chat_name_cache[chat_id] = name
         return name
@@ -522,7 +524,8 @@ class FeishuChannel(ChannelBase):
         if cached is not None:
             return cached
         data = await self._api("GET", f"{_API}/im/v1/chats/{chat_id}")
-        mode = (data or {}).get("data", {}).get("chat_mode", "")
+        chat_data = (data or {}).get("data")
+        mode = (chat_data.get("chat_mode") if isinstance(chat_data, dict) else None) or ""
         kind = {"group": ChatKind.GROUP, "p2p": ChatKind.PRIVATE}.get(mode)
         if kind is not None:
             self._chat_kind_cache[chat_id] = kind
@@ -543,8 +546,9 @@ class FeishuChannel(ChannelBase):
             "GET",
             f"{_API}/contact/v3/users/{open_id}?user_id_type=open_id",
         )
-        name = (data or {}).get("data", {}).get("user", {}).get("name", "")
-        name = name or ""
+        user_root = (data or {}).get("data")
+        user_info = user_root.get("user") if isinstance(user_root, dict) else None
+        name = (user_info.get("name") if isinstance(user_info, dict) else None) or ""
         if name:
             self._user_name_cache[open_id] = name
         else:
@@ -895,7 +899,8 @@ class FeishuChannel(ChannelBase):
         )
         if not created or created.get("code") != 0:
             return None
-        card_id = created.get("data", {}).get("card_id")
+        card_data = created.get("data")
+        card_id = card_data.get("card_id") if isinstance(card_data, dict) else None
         if not card_id:
             return None
         sent = await self._send(
@@ -998,7 +1003,8 @@ class FeishuChannel(ChannelBase):
             {"reaction_type": {"emoji_type": emoji_type}},
         )
         if data and data.get("code") == 0:
-            return data.get("data", {}).get("reaction_id")
+            resp_data = data.get("data")
+            return resp_data.get("reaction_id") if isinstance(resp_data, dict) else None
         return None
 
     async def remove_reaction(
