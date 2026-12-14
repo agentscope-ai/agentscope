@@ -1442,9 +1442,13 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
         # Repaired to a dict rather than crashing.
         self.assertIsInstance(tool_use["input"], dict)
 
-    async def test_tool_call_with_partial_container(self) -> None:
-        """Preserve completed values in interrupted tool-call history."""
+    async def test_tool_call_with_repaired_input(self) -> None:
+        """Preserve repaired arguments in tool-call history."""
         for raw, content in (
+            (
+                '{"content":{"value":None,"count":3}}',
+                {"value": None, "count": 3},
+            ),
             (r'{"content":"line\n"', "line\n"),
             (r'{"content":"line\n",}', "line\n"),
             (r'{"content":"line\n",', "line\n"),

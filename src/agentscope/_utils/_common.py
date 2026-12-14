@@ -122,7 +122,7 @@ def _bare_value_reference(error: json.JSONDecodeError) -> dict | None:
 
     text = error.doc
     word = _BARE_VALUE.match(text, error.pos)
-    if not word or word[0].lower() in ("true", "false", "null"):
+    if not word or word[0].lower() in ("true", "false", "null", "none"):
         return None
 
     quoted = f'{text[:error.pos]}"{word[0]}"{text[word.end():]}'

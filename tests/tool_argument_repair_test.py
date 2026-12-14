@@ -129,6 +129,8 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                 {"quoted": "tru, ", "items": ["tru", 2]},
             ),
             ('{"enabled": False, "n": 3}', {"enabled": False, "n": 3}),
+            ('{"value": None, "count": 3}', {"value": None, "count": 3}),
+            ('{"value": "None", "count": 3}', {"value": "None", "count": 3}),
             ('{"value": tru', {"value": "tru"}),
             ('{"a": 1, "b": [1, 2', {"a": 1, "b": [1, 2]}),
         ]
@@ -315,6 +317,7 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
         cases: list[tuple[str, dict[str, Any], list[Any]]] = [
             ('{"value":{"b":nul}}', {"type": "object"}, []),
             ('{"value":truee}', {"type": "boolean"}, []),
+            ('{"value":None}', {"type": "null"}, [None]),
             ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
             (
                 r'{"value":{"content":"line\n","items":[1 2,3]}}',
