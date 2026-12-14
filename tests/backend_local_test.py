@@ -14,14 +14,18 @@ module runs on Windows too.  Only the handful of cases that genuinely
 rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
+import asyncio
 import os
 import stat
 import sys
 import tempfile
 import unittest
+from typing import AsyncIterator
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+import aiofiles
 
 from agentscope.tool import BackendBase, ExecResult, LocalBackend
 from agentscope.tool._builtin._backend import _normalize_newlines
@@ -341,6 +345,245 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
             {
                 "content": b"old",
                 "staging_files": [],
+            },
+        )
+
+    async def test_write_stream_roundtrip_and_overwrite(self) -> None:
+        """``write_stream`` writes chunks atomically and cleans up staging."""
+        path = os.path.join(self.temp_dir.name, "nested", "stream.bin")
+
+        async def _chunks(parts: list[bytes]) -> AsyncIterator[bytes]:
+            for part in parts:
+                yield part
+
+        await self.backend.write_stream(path, _chunks([b"hello ", b"world"]))
+        first_content = await self.backend.read_file(path)
+
+        await self.backend.write_stream(path, _chunks([b"replaced"]))
+        self.assertEqual(
+            {
+                "first": first_content,
+                "second": await self.backend.read_file(path),
+                "entries": os.listdir(os.path.dirname(path)),
+            },
+            {
+                "first": b"hello world",
+                "second": b"replaced",
+                "entries": ["stream.bin"],
+            },
+        )
+
+    async def test_write_stream_failure_preserves_existing_and_omits_new(
+        self,
+    ) -> None:
+        """A failing stream leaves existing files intact and new paths gone."""
+        existing = os.path.join(self.temp_dir.name, "doc.txt")
+        fresh = os.path.join(self.temp_dir.name, "new.txt")
+        await self.backend.write_file(existing, b"original complete document")
+        initial_inode = os.stat(existing).st_ino
+
+        async def _failing_stream() -> AsyncIterator[bytes]:
+            yield b"partial replacement"
+            raise OSError("upload source failed")
+
+        for target in (existing, fresh):
+            with self.assertRaisesRegex(OSError, "upload source failed"):
+                await self.backend.write_stream(target, _failing_stream())
+
+        self.assertEqual(
+            {
+                "existing_content": await self.backend.read_file(existing),
+                "existing_inode": os.stat(existing).st_ino,
+                "fresh_exists": os.path.exists(fresh),
+                "entries": os.listdir(self.temp_dir.name),
+            },
+            {
+                "existing_content": b"original complete document",
+                "existing_inode": initial_inode,
+                "fresh_exists": False,
+                "entries": ["doc.txt"],
+            },
+        )
+
+    async def test_write_stream_cancelled_preserves_existing_and_cleans_up(
+        self,
+    ) -> None:
+        """Cancelling a stream mid-write preserves the target and cleans up."""
+        existing = os.path.join(self.temp_dir.name, "doc.txt")
+        await self.backend.write_file(existing, b"original complete document")
+        initial_inode = os.stat(existing).st_ino
+        chunk_written = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _cancellable_stream() -> AsyncIterator[bytes]:
+            yield b"partial replacement"
+            chunk_written.set()
+            await release.wait()
+
+        task = asyncio.create_task(
+            self.backend.write_stream(existing, _cancellable_stream()),
+        )
+        await chunk_written.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(
+            {
+                "content": await self.backend.read_file(existing),
+                "inode": os.stat(existing).st_ino,
+                "entries": os.listdir(self.temp_dir.name),
+            },
+            {
+                "content": b"original complete document",
+                "inode": initial_inode,
+                "entries": ["doc.txt"],
+            },
+        )
+
+    async def test_write_file_failure_preserves_existing_and_omits_new(
+        self,
+    ) -> None:
+        """A mid-write failure in ``write_file`` never corrupts the target."""
+        existing = os.path.join(self.temp_dir.name, "doc.txt")
+        fresh = os.path.join(self.temp_dir.name, "new.txt")
+        await self.backend.write_file(existing, b"original complete document")
+        initial_inode = os.stat(existing).st_ino
+
+        real_open = aiofiles.open
+
+        class _FailingWriteFile:
+            def __init__(self, fd: int, mode: str) -> None:
+                self._cm = real_open(fd, mode)
+                self._file = None
+
+            async def __aenter__(self) -> "_FailingWriteFile":
+                self._file = await self._cm.__aenter__()
+                return self
+
+            async def write(self, data: bytes) -> int:
+                """Write a partial prefix and fail with a disk-full error."""
+                assert self._file is not None
+                await self._file.write(data[:4])
+                raise OSError("disk full")
+
+            async def __aexit__(
+                self,
+                exc_type: object,
+                exc_val: object,
+                exc_tb: object,
+            ) -> None:
+                await self._cm.__aexit__(exc_type, exc_val, exc_tb)
+
+        with patch(
+            "agentscope.tool._builtin._backend.aiofiles.open",
+            side_effect=_FailingWriteFile,
+        ):
+            for target in (existing, fresh):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    await self.backend.write_file(target, b"replacement")
+
+        self.assertEqual(
+            {
+                "existing_content": await self.backend.read_file(existing),
+                "existing_inode": os.stat(existing).st_ino,
+                "fresh_exists": os.path.exists(fresh),
+                "entries": os.listdir(self.temp_dir.name),
+            },
+            {
+                "existing_content": b"original complete document",
+                "existing_inode": initial_inode,
+                "fresh_exists": False,
+                "entries": ["doc.txt"],
+            },
+        )
+
+    @unittest.skipIf(_IS_WINDOWS, "POSIX mode bits are required")
+    async def test_write_file_and_stream_modes(self) -> None:
+        """New files honor umask and overwrites preserve existing mode bits."""
+        reference = os.path.join(self.temp_dir.name, "reference.txt")
+        with open(reference, "wb") as handle:
+            handle.write(b"ref")
+        expected_default_mode = stat.S_IMODE(os.stat(reference).st_mode)
+
+        fresh = os.path.join(self.temp_dir.name, "fresh.txt")
+        await self.backend.write_file(fresh, b"fresh")
+
+        script = os.path.join(self.temp_dir.name, "run.sh")
+        await self.backend.write_file(script, b"#!/bin/sh\necho 1\n")
+        os.chmod(script, 0o755)
+        await self.backend.write_file(script, b"#!/bin/sh\necho 2\n")
+        mode_after_write_file = stat.S_IMODE(os.stat(script).st_mode)
+
+        async def _script_stream() -> AsyncIterator[bytes]:
+            yield b"#!/bin/sh\necho 3\n"
+
+        await self.backend.write_stream(script, _script_stream())
+        mode_after_write_stream = stat.S_IMODE(os.stat(script).st_mode)
+
+        secret = os.path.join(self.temp_dir.name, "secret.env")
+        await self.backend.write_file(secret, b"TOKEN=1\n")
+        os.chmod(secret, 0o600)
+        await self.backend.write_file(secret, b"TOKEN=2\n")
+
+        self.assertEqual(
+            {
+                "fresh_mode": stat.S_IMODE(os.stat(fresh).st_mode),
+                "script_after_write_file": mode_after_write_file,
+                "script_after_write_stream": mode_after_write_stream,
+                "secret_mode": stat.S_IMODE(os.stat(secret).st_mode),
+            },
+            {
+                "fresh_mode": expected_default_mode,
+                "script_after_write_file": 0o755,
+                "script_after_write_stream": 0o755,
+                "secret_mode": 0o600,
+            },
+        )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership is required")
+    async def test_write_file_ignores_fchown_permission_error(self) -> None:
+        """General ``write_file`` tolerates ``fchown`` permission errors."""
+        path = os.path.join(self.temp_dir.name, "shared.txt")
+        await self.backend.write_file(path, b"old")
+        existing_stat = os.stat(path)
+        fake_other_owner = os.stat_result(
+            (
+                existing_stat.st_mode,
+                existing_stat.st_ino,
+                existing_stat.st_dev,
+                existing_stat.st_nlink,
+                existing_stat.st_uid + 1,
+                existing_stat.st_gid + 1,
+                existing_stat.st_size,
+                existing_stat.st_atime,
+                existing_stat.st_mtime,
+                existing_stat.st_ctime,
+            ),
+        )
+        real_stat = os.stat
+        with (
+            patch(
+                "agentscope.tool._builtin._backend.os.stat",
+                side_effect=lambda p, *a, **kw: (
+                    fake_other_owner if p == path else real_stat(p, *a, **kw)
+                ),
+            ),
+            patch(
+                "agentscope.tool._builtin._backend.os.fchown",
+                side_effect=PermissionError("chown denied"),
+            ),
+        ):
+            await self.backend.write_file(path, b"updated")
+
+        self.assertEqual(
+            {
+                "content": await self.backend.read_file(path),
+                "entries": os.listdir(self.temp_dir.name),
+            },
+            {
+                "content": b"updated",
+                "entries": ["shared.txt"],
             },
         )
 
