@@ -230,8 +230,9 @@ class RAGFlowKnowledgeBase(KnowledgeBaseBase):
         """Upload a source file and start RAGFlow's asynchronous parser.
 
         The returned document is not necessarily searchable yet.  Poll
-        :meth:`list_documents` until its ``metadata['run']`` becomes
-        ``'DONE'`` before requiring read-after-write retrieval.
+        :meth:`list_documents` until its ``metadata['ingestion_status']`` is
+        ``'COMPLETED'`` (``metadata['run'] == 'DONE'`` on older servers)
+        before requiring read-after-write retrieval.
         """
         data = await self._request(
             "POST",
@@ -289,6 +290,7 @@ class RAGFlowKnowledgeBase(KnowledgeBaseBase):
                 metadata={
                     field: document[field]
                     for field in (
+                        "ingestion_status",
                         "run",
                         "progress",
                         "progress_msg",
