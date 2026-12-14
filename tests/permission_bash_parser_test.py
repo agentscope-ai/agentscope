@@ -929,6 +929,183 @@ class BashParserTransferOptionsTest(IsolatedAsyncioTestCase):
     sys.platform == "win32",
     "Bash tool is not supported on Windows",
 )
+class BashParserTeePathsTest(unittest.TestCase):
+    """Test how tee file operands are recognized by both parsers."""
+
+    def setUp(self) -> None:
+        """Create a fresh parser for each case."""
+        self.parser = BashCommandParser()
+
+    def test_tee_command(self) -> None:
+        """Test file path extraction from tee commands.
+
+        ``tee`` writes to each of its file operands and to nothing else. In
+        ``echo <key> | tee -a <file>`` the pipe is not a redirection and no
+        other word names a file, so without the ``tee`` operands the command
+        yields no path at all and the dangerous-path check cannot see the
+        write target.
+        """
+        test_cases = [
+            ("tee out.txt", [("tee", "out.txt")]),
+            ("tee -a out.txt", [("tee", "out.txt")]),
+            ("tee --append out.txt", [("tee", "out.txt")]),
+            ("tee -ai out.txt", [("tee", "out.txt")]),
+            (
+                "tee --append a.txt b.txt",
+                [("tee", "a.txt"), ("tee", "b.txt")],
+            ),
+            (
+                "echo key | tee -a /etc/crontab",
+                [("tee", "/etc/crontab")],
+            ),
+            (
+                "cat f | tee -a a.txt b.txt",
+                [("tee", "a.txt"), ("tee", "b.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    def test_tee_command_reads_are_unchanged(self) -> None:
+        """``tee``'s stdin operand is a read, not a write target."""
+        test_cases = [
+            ("tee", []),
+            ("tee < input.txt", [("redirect", "input.txt")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    def test_tee_command_fallback_parser(self) -> None:
+        """Both parsers must keep tee operands within their command."""
+        test_cases = [
+            ("echo hi | tee /etc/crontab", [("tee", "/etc/crontab")]),
+            ("tee -a a.txt b.txt", [("tee", "a.txt"), ("tee", "b.txt")]),
+            ("tee a.txt | cat b.txt", [("tee", "a.txt")]),
+            ("tee -- -report.txt", [("tee", "-report.txt")]),
+            ("tee -a -", [("tee", "-")]),
+            ("tee < input.txt", [("redirect", "input.txt")]),
+            ("echo tee a.txt", []),
+            ("python report.py tee out.txt", []),
+            ("if true; then tee out.txt; fi", [("tee", "out.txt")]),
+            ("! tee out.txt", [("tee", "out.txt")]),
+            ("if true; then ! VAR=x tee out.txt; fi", [("tee", "out.txt")]),
+            ("python report.py then tee out.txt", []),
+            ("'!' tee out.txt", []),
+            ("tee out\\\nput.txt", [("tee", "output.txt")]),
+            ("env VAR=x tee out.txt", []),
+            ("VAR='two words' tee out.txt", [("tee", "out.txt")]),
+            ("'VAR=x' tee out.txt", []),
+            ("echo ok <<< note", []),
+            ("echo ok <<< note > log.txt", [("redirect", "log.txt")]),
+            (
+                "cat <<'END'\n# ignored\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "tee a.txt <<-END\n\ttee body.txt\n\tEND\ntee after.txt",
+                [("tee", "a.txt"), ("tee", "after.txt")],
+            ),
+            ("echo ok # note;touch report.txt", []),
+            (
+                "echo ok # note|tee ignored.txt\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                'tee report#1.txt "#also;literal"',
+                [("tee", "report#1.txt"), ("tee", "#also;literal")],
+            ),
+            (r"tee before\ #tag", [("tee", "before #tag")]),
+            (
+                "tee 'a|b'|cat b.txt;tee -a c.txt",
+                [("tee", "a|b"), ("tee", "c.txt")],
+            ),
+            (
+                "tee -- -a\ntee -a b.txt",
+                [("tee", "-a"), ("tee", "b.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        expected,
+                    )
+
+    def test_fallback_consumes_heredocs_in_order(self) -> None:
+        """Resume parsing only after all pending here-documents end."""
+        command = (
+            "cat <<FIRST <<SECOND\n"
+            "tee a.txt\nFIRST\ntee b.txt\nSECOND\ntee after.txt"
+        )
+        with mock.patch.object(self.parser, "parser", None):
+            self.assertEqual(
+                self.parser.extract_file_paths(command),
+                [("tee", "after.txt")],
+            )
+
+    def test_fallback_heredoc_delimiter_tabs(self) -> None:
+        """Distinguish delimiter tabs from optional indentation."""
+        cases = [
+            ("cat <<-'\tEND'\n\tEND\n", [("redirect", "after.txt")]),
+            ("cat <<-'END'\n\tEND\n", [("redirect", "after.txt")]),
+            ("cat <<-'\tEND'\nEND\n", []),
+        ]
+        with mock.patch.object(self.parser, "parser", None):
+            for heredoc, expected in cases:
+                with self.subTest(heredoc=heredoc):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(
+                            heredoc + "echo ok > after.txt\n",
+                        ),
+                        expected,
+                    )
+
+    def test_fallback_line_continuations(self) -> None:
+        """Join shell lines only where quoting permits it."""
+        cases = [
+            (
+                "cat <<END\nE\\\nND\necho ok > log.txt",
+                [("redirect", "log.txt")],
+            ),
+            (
+                "cat <<-END\n\tE\\\nND\necho ok > log.txt",
+                [("redirect", "log.txt")],
+            ),
+            (
+                "cat <<'END'\nE\\\nND\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "cat <<END\nbody\\\\\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "cat <<END\nbody\\\nEND\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            ('tee "out\\\nput.txt"', [("tee", "output.txt")]),
+            ("tee 'out\\\nput.txt'", [("tee", "out\\\nput.txt")]),
+            ('tee "out\\\\\nput.txt"', [("tee", "out\\\nput.txt")]),
+        ]
+        with mock.patch.object(self.parser, "parser", None):
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(command),
+                        expected,
+                    )
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
 class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     """Test extract_file_paths() method."""
 

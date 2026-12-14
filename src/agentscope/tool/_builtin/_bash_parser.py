@@ -38,6 +38,18 @@ SAFE_COMMANDS: Set[str] = {
     "grep",
 }
 
+_COMMAND_INTRODUCERS = {
+    "!",
+    "{",
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
+}
+
 _FILE_COMMANDS = {
     "rm",
     "mv",
@@ -1045,59 +1057,173 @@ class BashCommandParser:
             `List[Tuple[str, str]]`:
                 List of tuples (command_name, file_path)
         """
-        paths = []
-        lexer = shlex.shlex(command, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        if self._os_name == "nt":
-            lexer.quotes = '"'
-            lexer.escape = ""
+        paths: List[Tuple[str, str]] = []
         try:
-            tokens = list(lexer)
+            for parts in self._fallback_commands(command):
+                paths.extend(self._fallback_command_paths(parts))
         except ValueError:
             return []
-        i = 0
+        return paths
 
-        while i < len(tokens):
-            token = tokens[i]
-
-            # Check for output redirections
-            if token in [">", ">>", "2>", "&>"]:
-                if i + 1 < len(tokens):
-                    path = tokens[i + 1]
-                    paths.append(("redirect", path))
-                i += 2
+    def _fallback_commands(
+        self,
+        command: str,
+    ) -> Iterator[list[tuple[str, str]]]:
+        """Read shell words and operators, skipping literal input data."""
+        # Consume a whole word before testing for a comment at its boundary.
+        word = (
+            r"""(?:[^ \t\r\n|;&()<>'"\\]|\\[\s\S]|'[^']*'|"""
+            r'"(?:\\[\s\S]|[^"\\])*")+'
+        )
+        ignored = r"[ \t\r]+|\#[^\n]*|\\\n"
+        if self._os_name == "nt":
+            word = r'(?:[^ \t\r\n|;&()<>"]|"[^"]*")+'
+            ignored = r"[ \t\r]+"
+        token = re.compile(
+            rf"(?P<ignored>{ignored})"
+            r"|(?P<redirect>&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&?))"
+            r"|(?P<boundary>[|;&()\n])"
+            rf"|(?P<word>{word})",
+        )
+        parts: list[tuple[str, str]] = []
+        heredocs: list[tuple[str, bool, bool]] = []
+        pos = 0
+        redirect = ""
+        while pos < len(command):
+            match = token.match(command, pos)
+            if match is None:
+                raise ValueError("Incomplete shell word")
+            pos = match.end()
+            raw = match.group()
+            if match.lastgroup == "ignored":
+                continue
+            if match.lastgroup == "boundary":
+                if parts:
+                    yield parts
+                    parts = []
+                if raw == "\n" and heredocs:
+                    pos = self._skip_heredocs(command, pos, heredocs)
+                    heredocs.clear()
+                redirect = ""
+                continue
+            if match.lastgroup == "redirect":
+                redirect = raw.lstrip("0123456789")
                 continue
 
-            # Check for file-manipulating commands
-            if token in [
-                "rm",
-                "mv",
-                "cp",
-                "ln",
-                "chmod",
-                "chown",
-                "sed",
-                "touch",
-                "mkdir",
-                "rmdir",
-            ]:
-                cmd_name = token
-                args = tokens[i + 1 :]
-                if cmd_name in _TRANSFER_FLAGS:
-                    operands, _, _ = _transfer_operands(cmd_name, args)
-                    for candidates in operands.values():
-                        paths.extend((cmd_name, arg) for arg in candidates)
-                else:
-                    paths.extend(
-                        (cmd_name, arg)
-                        for arg in args
-                        if not arg.startswith("-")
-                    )
-                break
+            if self._os_name != "nt":
+                if "\\\n" in raw:
+                    raw = self._join_word_lines(raw)
+                # Unquoted shell keywords can introduce another command.
+                if not parts and not redirect and raw in _COMMAND_INTRODUCERS:
+                    continue
+            lexer = shlex.shlex(raw, posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            if self._os_name == "nt":
+                lexer.quotes = '"'
+                lexer.escape = ""
+            value = next(lexer, None)
+            if value is None:
+                continue
+            if redirect in ("<<", "<<-"):
+                # Quoting the delimiter disables here-document line joining.
+                join_lines = self._os_name != "nt" and raw == value
+                heredocs.append((value, redirect == "<<-", join_lines))
+            elif not redirect:
+                assignment = re.match(r"[A-Za-z_][A-Za-z_0-9]*\+?=", raw)
+                parts.append(("assignment" if assignment else "word", value))
+            elif redirect != "<<<" and not (
+                redirect in ("<&", ">&") and re.fullmatch(r"\d+-?|-", value)
+            ):
+                parts.append(("redirect", value))
+            redirect = ""
+        if parts:
+            yield parts
 
-            i += 1
+    @staticmethod
+    def _join_word_lines(word: str) -> str:
+        """Remove active line continuations while retaining shell quoting."""
+        chars = iter(word)
+        result = []
+        quote = ""
+        for char in chars:
+            if char == "\\" and quote != "'":
+                escaped = next(chars, "")
+                if escaped != "\n":
+                    result.extend((char, escaped))
+                continue
+            if char == quote:
+                quote = ""
+            elif not quote and char in ("'", '"'):
+                quote = char
+            result.append(char)
+        return "".join(result)
 
+    @staticmethod
+    def _skip_heredocs(
+        command: str,
+        pos: int,
+        heredocs: list[tuple[str, bool, bool]],
+    ) -> int:
+        """Consume pending here-documents in shell declaration order."""
+        for delimiter, strip_tabs, join_lines in heredocs:
+            fragments = []
+            while pos < len(command):
+                end = command.find("\n", pos)
+                if end == -1:
+                    end = len(command)
+                line = command[pos:end]
+                pos = min(end + 1, len(command))
+                if join_lines and end < len(command):
+                    slashes = len(line) - len(line.rstrip("\\"))
+                    if slashes % 2:
+                        fragments.append(line[:-1])
+                        continue
+                if fragments:
+                    fragments.append(line)
+                    line = "".join(fragments)
+                    fragments.clear()
+                if line == delimiter or (
+                    strip_tabs and line.lstrip("\t") == delimiter
+                ):
+                    break
+        return pos
+
+    @staticmethod
+    def _fallback_command_paths(
+        parts: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        """Extract paths from one command, keeping redirects separate."""
+        paths: list[tuple[str, str]] = []
+        owner = ""
+        options = True
+        command_position = True
+        transfer_args = []
+        for kind, word in parts:
+            if kind == "redirect":
+                paths.append((kind, word))
+            elif not owner:
+                if kind == "assignment" and command_position:
+                    continue
+                if word in _FILE_COMMANDS and (
+                    word != "tee" or command_position
+                ):
+                    owner = word
+                command_position = False
+            elif owner in _TRANSFER_FLAGS:
+                transfer_args.append(word)
+            elif owner == "tee" and options and word == "--":
+                options = False
+            elif (
+                not options
+                or not word.startswith("-")
+                or (owner, word) == ("tee", "-")
+            ):
+                paths.append((owner, word))
+        if owner in _TRANSFER_FLAGS:
+            operands, _, _ = _transfer_operands(owner, transfer_args)
+            for candidates in operands.values():
+                paths.extend((owner, arg) for arg in candidates)
         return paths
 
     def extract_redirections(self, command: str) -> List[str]:
