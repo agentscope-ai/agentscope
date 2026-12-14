@@ -74,6 +74,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Iterator, Literal, Self
+from weakref import WeakValueDictionary
 
 import anyio
 from pydantic import AnyUrl, TypeAdapter, ValidationError
@@ -232,6 +233,10 @@ class MCPPersistenceError(RuntimeError):
 
 class MCPConcurrentMutationError(RuntimeError):
     """Raised when an MCP disappears before an update can commit."""
+
+
+class _MCPListingScope:
+    """Identity shared by in-flight listings until their session is cleared."""
 
 
 @asynccontextmanager
@@ -423,6 +428,10 @@ class WorkspaceBase:
             dict[str, list[MCPToolSummary]],
         ] = {}
         self._mcp_instances = {}
+        self._mcp_listing_scopes: WeakValueDictionary[
+            tuple[str, str],
+            _MCPListingScope,
+        ] = WeakValueDictionary()
         self._mcp_connecting: dict[
             tuple[str, str, str],
             tuple[asyncio.Task[MCPClient], asyncio.Event],
@@ -753,6 +762,11 @@ class WorkspaceBase:
                 The owning session. ``None`` means the legacy ``""``.
         """
         agent_id, session_id = agent_id or "", session_id or ""
+        scope = (agent_id, session_id)
+        listing = self._mcp_listing_scopes.setdefault(
+            scope,
+            _MCPListingScope(),
+        )
         clients = []
         for lookup in self.iter_mcp_management_lookups(
             agent_id=agent_id,
@@ -760,6 +774,8 @@ class WorkspaceBase:
             fallback_timeout=None,
         ):
             client, error = await lookup
+            if self._mcp_listing_scopes.get(scope) is not listing:
+                return []
             if error is None and client.enabled:
                 clients.append(client)
         return clients
@@ -773,18 +789,30 @@ class WorkspaceBase:
     ) -> Iterator[Awaitable[tuple[MCPClient, Exception | None]]]:
         """Yield independent lookups over one snapshot of the session."""
         scope = (agent_id, session_id)
+        listing = self._mcp_listing_scopes.setdefault(
+            scope,
+            _MCPListingScope(),
+        )
         source = self._mcp_specs.get(scope, self.default_mcps)
         specs = self._declared_specs(*scope)
         current_specs = {spec.name: spec for spec in specs}
+
+        def check_scope() -> None:
+            if self._mcp_listing_scopes.get(scope) is not listing:
+                raise MCPConcurrentMutationError(
+                    "MCP session was cleared during listing.",
+                )
 
         async def resolve(
             spec: MCPClient,
         ) -> tuple[MCPClient, Exception | None]:
             nonlocal source, current_specs
-            if not spec.enabled:
-                return spec, None
             try:
+                if not spec.enabled:
+                    check_scope()
+                    return spec, None
                 async with self._mcp_lookup_lock(fallback_timeout):
+                    check_scope()
                     # Mutations replace a session's declaration list. Refresh
                     # the name index if a mutation beat us to the lock.
                     latest = self._mcp_specs.get(scope, self.default_mcps)
@@ -809,6 +837,7 @@ class WorkspaceBase:
                     spec,
                     fallback_timeout,
                 )
+                check_scope()
                 return client, None
             except Exception as exc:
                 return spec, exc
@@ -1352,6 +1381,10 @@ class WorkspaceBase:
         prefix: tuple[str, ...] = (),
     ) -> None:
         """Drain unfinished handshakes before changing their registration."""
+        if not prefix:
+            self._mcp_listing_scopes.clear()
+        elif len(prefix) == 2:
+            self._mcp_listing_scopes.pop((prefix[0], prefix[1]), None)
         pending = [
             entry
             for key, entry in self._mcp_connecting.items()

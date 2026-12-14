@@ -2114,6 +2114,71 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             ["c"],
         )
 
+    async def test_listing_stops_after_workspace_close(self) -> None:
+        """Closing a workspace retires the entire in-flight list."""
+        await self._check_listing_teardown(purge=False)
+
+    async def test_listing_stops_after_session_purge(self) -> None:
+        """A purged list cannot start connections in a new session."""
+        await self._check_listing_teardown(purge=True)
+
+    async def test_purge_invalidates_only_old_management_lookups(self) -> None:
+        """Delayed management queries cannot attach to a recreated session."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        scope = {"agent_id": "agent", "session_id": "reset"}
+        old = ws.iter_mcp_management_lookups(**scope, fallback_timeout=2)
+        other = ws.iter_mcp_management_lookups(
+            agent_id="agent",
+            session_id="other",
+            fallback_timeout=2,
+        )
+        await ws.purge_session(**scope)
+        fresh = ws.iter_mcp_management_lookups(**scope, fallback_timeout=2)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            results = await asyncio.gather(*old, *other, *fresh)
+            self.assertEqual(
+                [str(error) if error else None for _, error in results],
+                ["MCP session was cleared during listing.", None, None],
+            )
+            self.assertCountEqual(
+                [call.args[2] for call in start.await_args_list],
+                ["other", "reset"],
+            )
+
+    async def _check_listing_teardown(self, *, purge: bool) -> None:
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp(n) for n in ("ready", "slow", "last")
+            ],
+        )
+        scope = {"agent_id": "agent", "session_id": "session"}
+        entered = asyncio.Event()
+        names = []
+
+        async def connect(spec: MCPClient, *_args: str) -> MCPClient:
+            names.append(spec.name)
+            if spec.name == "slow":
+                entered.set()
+                await asyncio.Event().wait()
+            return spec.copy_for_session()
+
+        with patch.object(ws, "_connect_mcp", side_effect=connect):
+            listing = asyncio.create_task(ws.list_mcps(**scope))
+            await asyncio.wait_for(entered.wait(), 2)
+            if purge:
+                await ws.purge_session(**scope)
+            else:
+                await ws.close()
+            self.assertEqual(
+                (await asyncio.wait_for(listing, 2), names, ws._mcp_instances),
+                ([], ["ready", "slow"], {}),
+            )
+        if purge:
+            self.assertEqual(
+                [client.name for client in await ws.list_mcps(**scope)],
+                ["ready", "slow", "last"],
+            )
+
     async def test_same_client_added_to_two_sessions(self) -> None:
         """Pausing one registration leaves the other live handle enabled."""
         ws = await self._workspace()
