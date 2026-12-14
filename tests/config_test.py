@@ -2,7 +2,15 @@
 """Unittests for the config module."""
 import asyncio
 import threading
+from contextvars import Context
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 import agentscope
 from agentscope import _config
@@ -49,6 +57,40 @@ def sync_task(field: str) -> None:
 
 class ConfigTest(IsolatedAsyncioTestCase):
     """Unittests for the config module."""
+
+    async def test_tracing_in_fresh_context(self) -> None:
+        """New contexts use the tracing default unless disabled locally."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+        @agentscope.tracing.trace(name="request")
+        async def request() -> str:
+            return "ok"
+
+        with (
+            patch.dict(vars(_config)),
+            patch(
+                "opentelemetry.trace.get_tracer_provider",
+                return_value=provider,
+            ),
+            patch("agentscope.tracing.setup_tracing"),
+            patch("agentscope.setup_logger"),
+        ):
+            # A provider installed by another library is not an opt-in.
+            await Context().run(asyncio.create_task, request())
+            self.assertEqual(len(exporter.get_finished_spans()), 0)
+
+            agentscope.init(tracing_url="http://localhost:4318/v1/traces")
+            await Context().run(asyncio.create_task, request())
+            self.assertEqual(len(exporter.get_finished_spans()), 1)
+
+            _config.trace_enabled = False
+            await asyncio.create_task(request())
+            self.assertEqual(len(exporter.get_finished_spans()), 1)
+            await Context().run(asyncio.create_task, request())
+            self.assertEqual(len(exporter.get_finished_spans()), 2)
 
     async def test_config_attributes(self) -> None:
         """Test the config attributes."""

@@ -21,6 +21,7 @@ class _ConfigCls:
         self._project = project
         self._name = name
         self._trace_enabled = trace_enabled
+        self.trace_enabled_by_default = False
 
     @property
     def run_id(self) -> str:
@@ -64,8 +65,8 @@ class _ConfigCls:
 
     @property
     def trace_enabled(self) -> bool:
-        """Get whether tracing is enabled."""
-        return self._trace_enabled.get()
+        """Use the process default unless this context overrides it."""
+        return self._trace_enabled.get(self.trace_enabled_by_default)
 
     @trace_enabled.setter
     def trace_enabled(self, value: bool) -> None:
