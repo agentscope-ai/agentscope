@@ -12,7 +12,7 @@ import os
 import warnings
 import zipfile
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -20,6 +20,7 @@ from utils import AnyString
 
 from agentscope.message import DataBlock
 from agentscope.rag import (
+    ApproxTokenChunker,
     Chunk,
     ImageParser,
     PDFParser,
@@ -2198,6 +2199,153 @@ class PPTParserAlternateContentTest(IsolatedAsyncioTestCase):
                 self._text_section("After"),
             ],
         )
+
+
+class PPTParserMergedTableTest(IsolatedAsyncioTestCase):
+    """Covered cells of a merged table never contribute indexed text."""
+
+    @staticmethod
+    def _text_section(text: str) -> dict[str, Any]:
+        """Return the dump of a text section on slide 1 of ``merged.pptx``."""
+        return {
+            "content": {
+                "type": "text",
+                "text": text,
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            },
+            "source": "merged.pptx",
+            "metadata": {"slide": 1},
+        }
+
+    @staticmethod
+    def _build_table_deck(
+        rows: list[list[str]],
+        merges: list[tuple[tuple[int, int], tuple[int, int]]],
+    ) -> bytes:
+        """Build a deck whose single slide holds one table.
+
+        The merges are applied before the text is written: ``merge()``
+        moves covered-cell text into the merge-origin cell, so text
+        written afterwards is what survives in a covered cell.
+
+        Args:
+            rows (`list[list[str]]`):
+                The cell text, row by row; ``rows[0]`` is the header row.
+            merges (`list[tuple[tuple[int, int], tuple[int, int]]]`):
+                ``((row, col), (row, col))`` pairs naming opposite
+                corners of each region to merge.
+
+        Returns:
+            `bytes`: The PPTX file.
+        """
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])  # blank
+        table = slide.shapes.add_table(
+            rows=len(rows),
+            cols=len(rows[0]),
+            left=Inches(1),
+            top=Inches(1),
+            width=Inches(6),
+            height=Inches(3),
+        ).table
+        for start, end in merges:
+            table.cell(*start).merge(table.cell(*end))
+        for row_idx, values in enumerate(rows):
+            for col_idx, text in enumerate(values):
+                table.cell(row_idx, col_idx).text = text
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        return buffer.getvalue()
+
+    async def test_merged_table_skips_covered_cell_text(self) -> None:
+        """Covered cells of a merged region contribute no indexed text."""
+        pptx_bytes = self._build_table_deck(
+            [
+                ["Category", "Status", "Value"],
+                ["Visible merged cell", "Hidden horizontal cell", "10"],
+                ["Hidden vertical cell", "Hidden interior cell", "20"],
+            ],
+            [((1, 0), (2, 1))],
+        )
+        expected_text: dict[Literal["markdown", "json"], str] = {
+            "markdown": (
+                "<slide index=1>\n"
+                "| Category | Status | Value |\n"
+                "| --- | --- | --- |\n"
+                "| Visible merged cell |  | 10 |\n"
+                "|  |  | 20 |\n\n"
+                "</slide>"
+            ),
+            "json": (
+                "<slide index=1>\n"
+                "<system-info>A table loaded as a JSON array:</system-info>\n"
+                '[["Category", "Status", "Value"], '
+                '["Visible merged cell", "", "10"], '
+                '["", "", "20"]]\n'
+                "</slide>"
+            ),
+        }
+        for table_format, text in expected_text.items():
+            with self.subTest(table_format=table_format):
+                sections = await PPTParser(
+                    include_image=False,
+                    table_format=table_format,
+                ).parse(pptx_bytes, "merged.pptx")
+                expected = self._text_section(text)
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    [expected],
+                )
+
+                chunks = await ApproxTokenChunker().chunk(sections)
+                self.assertEqual(
+                    [chunk.model_dump() for chunk in chunks],
+                    [{**expected, "chunk_index": 0, "total_chunks": 1}],
+                )
+
+    async def test_merged_table_header_and_single_axis_merges(self) -> None:
+        """Header and single-axis merges keep the columns aligned."""
+        pptx_bytes = self._build_table_deck(
+            [
+                [" Shared\vnote ", "Hidden header cell", "Amount"],
+                ["Alpha", "Beta", "Visible vertical"],
+                ["Gamma", "Delta", "Hidden vertical cell"],
+            ],
+            [((0, 0), (0, 1)), ((1, 2), (2, 2))],
+        )
+        expected_text: dict[Literal["markdown", "json"], str] = {
+            "markdown": (
+                "| Shared<br>note |  | Amount |\n"
+                "| --- | --- | --- |\n"
+                "| Alpha | Beta | Visible vertical |\n"
+                "| Gamma | Delta |  |\n"
+            ),
+            "json": (
+                "<system-info>A table loaded as a JSON array:</system-info>\n"
+                '[[" Shared\\nnote ", "", "Amount"], '
+                '["Alpha", "Beta", "Visible vertical"], '
+                '["Gamma", "Delta", ""]]'
+            ),
+        }
+        for table_format, text in expected_text.items():
+            with self.subTest(table_format=table_format):
+                sections = await PPTParser(
+                    include_image=False,
+                    separate_table=True,
+                    slide_prefix=None,
+                    slide_suffix=None,
+                    table_format=table_format,
+                ).parse(pptx_bytes, "merged.pptx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    [self._text_section(text)],
+                )
 
 
 class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
