@@ -53,6 +53,7 @@ from ._gateway_shim import (
 )
 
 if TYPE_CHECKING:
+    from ..mcp._config import MCPToolSummary
     from ..tool import BackendBase, ExecResult
 
 
@@ -321,6 +322,7 @@ class GatewayMCPClient(MCPClient):
         self._pending_registration = None
         self._registration_generation += 1
         self._cached_tools = None
+        self._cached_tools_filtered = False
         self._is_connected = connected
         if connected:
             spec = self.model_dump(include={"enable_tools", "disable_tools"})
@@ -396,6 +398,7 @@ class GatewayMCPClient(MCPClient):
         self._registration_generation += 1
         self._registration_id = registration_id
         self._cached_tools = None
+        self._cached_tools_filtered = False
         self._is_connected = True
 
     async def close(self, ignore_errors: bool = True) -> None:
@@ -539,8 +542,15 @@ class GatewayMCPClient(MCPClient):
         self._runtime_headers = dict(request_headers)
         self._runtime_headers_generation += 1
         self._cached_tools = None
+        self._cached_tools_filtered = False
 
     # ── tool discovery ────────────────────────────────────────────
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Return cached summaries only when they cover the full catalog."""
+        if self._cached_tools_filtered:
+            return None
+        return super().cached_tool_summaries()
 
     def get_model_tool_name(self, name: str) -> str:
         """Return the gateway alias advertised to the model."""

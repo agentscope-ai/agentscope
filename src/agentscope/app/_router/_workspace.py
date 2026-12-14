@@ -148,7 +148,7 @@ async def list_mcps(
             else:
                 raw_tools = await client.list_raw_tools()
             summaries = client.summarize_tools(raw_tools)
-            if include_disabled:
+            if include_disabled and not read_only:
                 await workspace.remember_mcp_catalog(
                     client,
                     summaries,
