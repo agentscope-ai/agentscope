@@ -476,6 +476,96 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
 
                 self.assertEqual(len(requests), budget + 1)
 
+    async def test_sdk_retryable_statuses_recover_within_budget(
+        self,
+    ) -> None:
+        """408/409 and ``x-should-retry: true`` still retry once.
+
+        Disabling the SDK retries must not narrow which responses
+        retry: with ``max_retries=1`` an error-then-success transport
+        recovers on request 2 for the statuses the SDK retries
+        (408/409) and when the server asks via ``x-should-retry``,
+        while ``x-should-retry: false`` stops even a 429 at once.
+        """
+        import httpx
+        import openai
+
+        cases = [
+            (408, {}, True),
+            (409, {}, True),
+            (400, {"x-should-retry": "true"}, True),
+            (429, {"x-should-retry": "false"}, False),
+            (400, {}, False),
+        ]
+        for status, headers, recovers in cases:
+            with self.subTest(status=status, headers=headers):
+                requests = []
+
+                def handle(request: httpx.Request) -> httpx.Response:
+                    requests.append(request)
+                    if len(requests) == 1:
+                        return httpx.Response(
+                            status,
+                            headers=headers,
+                            json={
+                                "error": {
+                                    "message": "fixture",
+                                    "type": "fixture_error",
+                                },
+                            },
+                        )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "object": "list",
+                            "model": "text-embedding-3-small",
+                            "data": [
+                                {
+                                    "object": "embedding",
+                                    "index": 0,
+                                    "embedding": [0.1, 0.2],
+                                },
+                            ],
+                            "usage": {
+                                "prompt_tokens": 1,
+                                "total_tokens": 1,
+                            },
+                        },
+                    )
+
+                real_client = openai.AsyncClient
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle),
+                ) as local:
+
+                    def factory(**kwargs: Any) -> openai.AsyncClient:
+                        return real_client(**kwargs, http_client=local)
+
+                    with patch("openai.AsyncClient", side_effect=factory):
+                        model = OpenAIEmbeddingModel(
+                            credential=OpenAICredential(
+                                api_key="sk-test",
+                                base_url="https://embedding.invalid/v1",
+                            ),
+                            model="text-embedding-3-small",
+                            dimensions=2,
+                            max_retries=1,
+                            retry_delay=0,
+                        )
+                        if recovers:
+                            result = await model(["sample"])
+                            self.assertEqual(
+                                result["embeddings"],
+                                [[0.1, 0.2]],
+                            )
+                            self.assertEqual(len(requests), 2)
+                        else:
+                            with self.assertRaises(
+                                openai.APIStatusError,
+                            ):
+                                await model(["sample"])
+                            self.assertEqual(len(requests), 1)
+
     async def test_cache_isolated_by_base_url(self) -> None:
         """Different endpoints do not share cached embedding vectors."""
         import httpx

@@ -194,6 +194,17 @@ class EmbeddingModelBase(Generic[InputT]):
         """
         return ()
 
+    @classmethod
+    def _is_retryable_error(cls, error: Exception) -> bool:
+        """Return whether ``error`` should trigger a retry.
+
+        Defaults to an ``isinstance`` check against
+        :meth:`_get_retryable_exceptions`.  Subclasses whose provider
+        decides retryability per response (status code, headers) can
+        override this instead of widening the exception tuple.
+        """
+        return isinstance(error, tuple(cls._get_retryable_exceptions()))
+
     # ------------------------------------------------------------------
     # Public API — batching + concurrent retry
     # ------------------------------------------------------------------
@@ -374,14 +385,13 @@ class EmbeddingModelBase(Generic[InputT]):
             **kwargs:
                 Forwarded to :meth:`_call_api`.
         """
-        retryable = tuple(self._get_retryable_exceptions())
         last_error: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
             try:
                 return await self._call_api(inputs, **kwargs)
             except Exception as e:
-                if not isinstance(e, retryable):
+                if not self._is_retryable_error(e):
                     raise
                 last_error = e
                 if attempt < self.max_retries:

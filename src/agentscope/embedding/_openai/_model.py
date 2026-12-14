@@ -115,8 +115,34 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         return (
             openai.APIConnectionError,
             openai.APITimeoutError,
+            openai.ConflictError,
             openai.RateLimitError,
             openai.InternalServerError,
+        )
+
+    @classmethod
+    def _is_retryable_error(cls, error: Exception) -> bool:
+        """Mirror the OpenAI SDK's own retry decision.
+
+        The SDK client runs with ``max_retries=0`` so this loop is the
+        only retry owner; keep its semantics instead of narrowing
+        them: an ``x-should-retry`` response header wins either way,
+        otherwise 408/409/429 and 5xx statuses (and connection
+        errors) retry within the ``max_retries + 1`` budget.
+        """
+        import openai
+
+        if isinstance(error, openai.APIConnectionError):
+            return True
+        if not isinstance(error, openai.APIStatusError):
+            return False
+        should_retry = error.response.headers.get("x-should-retry")
+        if should_retry == "true":
+            return True
+        if should_retry == "false":
+            return False
+        return error.status_code in (408, 409, 429) or (
+            error.status_code >= 500
         )
 
     async def _call_api(
