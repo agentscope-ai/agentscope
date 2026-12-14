@@ -5,6 +5,17 @@ import type { MCPClient, MCPClientStatus, Skill } from '@/api';
 import { ApiError } from '@/api/client';
 import type { UploadOptions } from '@/api/workspace';
 
+function pausedMcp(row: MCPClientStatus): MCPClientStatus {
+	return {
+		...row,
+		enabled: false,
+		is_healthy: false,
+		error: null,
+		tool_catalog_read_only: true,
+		tools: row.tools.map(({ name, raw_name, description, enabled }) => ({ name, raw_name, description, enabled })),
+	};
+}
+
 export function useWorkspace(
 	agentId: string | null,
 	sessionId: string | null,
@@ -22,12 +33,25 @@ export function useWorkspace(
 	const activeSession = useRef<typeof session | null>(null);
 	const mcpRequestGeneration = useRef(0);
 	const hasMcpDeclarations = useRef(false);
+	const pausedDuringFetch = useRef(new Set<string>());
 
 	const fetchMcps = useCallback(async (visit: typeof session, initial: boolean) => {
 		if (activeSession.current !== visit || !visit.agentId || !visit.sessionId) return;
 		const generation = ++mcpRequestGeneration.current;
+		const paused = new Set<string>();
+		pausedDuringFetch.current = paused;
 		const isCurrent = () =>
 			activeSession.current === visit && generation === mcpRequestGeneration.current;
+		const applyRows = (rows: MCPClientStatus[]) => {
+			if (paused.size === 0) {
+				setMcps(rows);
+				return;
+			}
+			setMcps((current) => {
+				const preserved = new Map(current.filter((mcp) => !mcp.enabled).map((mcp) => [mcp.name, mcp]));
+				return rows.map((row) => paused.has(row.name) ? preserved.get(row.name) ?? pausedMcp(row) : row);
+			});
+		};
 		if (!initial) setRefreshing(true);
 		setMcpError(null);
 		try {
@@ -39,13 +63,13 @@ export function useWorkspace(
 				);
 				if (!isCurrent()) return;
 				hasMcpDeclarations.current = true;
-				setMcps(specs);
+				applyRows(specs);
 				setLoading(false);
 				if (specs.length === 0) return;
 				setRefreshing(true);
 			}
 			const result = await workspaceApi.mcp.listForManagement(visit.agentId, visit.sessionId);
-			if (isCurrent()) setMcps(result);
+			if (isCurrent()) applyRows(result);
 		} catch (e) {
 			if (isCurrent()) setMcpError(e as Error);
 		} finally {
@@ -148,14 +172,32 @@ export function useWorkspace(
 			if (!agentId || !sessionId) throw new Error('No agent/session selected');
 			await workspaceApi.mcp.setEnabled(agentId, sessionId, mcpName, enabled);
 			if (activeSession.current !== session) return;
-			setMcps((current) =>
-				current.map((mcp) =>
-					mcp.name === mcpName ? { ...mcp, enabled, is_healthy: null, error: null } : mcp,
-				),
-			);
-			void refetch();
+			const knownCatalog = mcps.find((mcp) => mcp.name === mcpName && mcp.tool_catalog_available);
+			setMcps((current) => current.map((mcp) => {
+				if (mcp.name !== mcpName) return mcp;
+				if (enabled) return { ...mcp, enabled, is_healthy: null, error: null };
+				return pausedMcp(mcp.tool_catalog_available ? mcp : knownCatalog ?? mcp);
+			}));
+			if (enabled) {
+				void refetch();
+				return;
+			}
+			// An older health check can still finish for the other rows.
+			const paused = pausedDuringFetch.current;
+			paused.add(mcpName);
+			if (knownCatalog) return;
+			// The backend may have a cached catalog even if discovery failed in the panel.
+			const isCurrent = () => activeSession.current === session && pausedDuringFetch.current === paused;
+			void workspaceApi.mcp.listForManagement(agentId, sessionId, true).then((rows) => {
+				const row = rows.find((mcp) => mcp.name === mcpName);
+				if (isCurrent() && row && !row.enabled) {
+					setMcps((current) => current.map((mcp) => mcp.name === mcpName ? row : mcp));
+				}
+			}).catch((e) => {
+				if (isCurrent()) setMcpError(e as Error);
+			});
 		},
-		[agentId, sessionId, refetch, session],
+		[agentId, sessionId, mcps, refetch, session],
 	);
 
 	const setMcpToolEnabled = useCallback(

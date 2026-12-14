@@ -1936,6 +1936,29 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
         # A scope that only read defaults leaves no trace on disk.
         self.assertFalse(os.path.exists(self.mcp_file))
 
+    async def test_declaration_snapshot_copies_each_spec_once(self) -> None:
+        """Snapshots isolate nested settings and preserve empty sessions."""
+        seed = self._make_mcp("seed")
+        seed.disable_tools = ["hidden"]
+        ws = await self._workspace(default_mcps=[seed])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                if stored:
+                    ws._mcp_specs[("agent", "session")] = [seed]
+                with patch.object(
+                    MCPClient,
+                    "model_validate",
+                    wraps=MCPClient.model_validate,
+                ) as validate:
+                    (snapshot,) = ws.list_mcp_specs(**scope)
+                self.assertEqual(snapshot.model_dump(), seed.model_dump())
+                validate.assert_called_once()
+                snapshot.disable_tools.append("other")
+                self.assertEqual(seed.disable_tools, ["hidden"])
+        ws._mcp_specs[("agent", "session")] = []
+        self.assertEqual(ws.list_mcp_specs(**scope), [])
+
     async def test_tool_state_update_is_scoped_and_persistent(self) -> None:
         """A tool toggle materializes only its session declaration."""
         ws = await self._workspace(default_mcps=[self._make_mcp("seed")])

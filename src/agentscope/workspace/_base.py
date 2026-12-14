@@ -691,10 +691,7 @@ class WorkspaceBase:
         declared = self._mcp_specs.get((agent_id, session_id))
         if declared is not None:
             return declared
-        return [
-            MCPClient.model_validate(m.model_dump(mode="json"))
-            for m in self.default_mcps
-        ]
+        return self.list_mcp_specs(agent_id=agent_id, session_id=session_id)
 
     def list_mcp_specs(
         self,
@@ -703,9 +700,10 @@ class WorkspaceBase:
         session_id: str,
     ) -> list[MCPClient]:
         """Snapshot session declarations without opening any connections."""
+        specs = self._mcp_specs.get((agent_id, session_id), self.default_mcps)
         return [
             MCPClient.model_validate(spec.model_dump(mode="json"))
-            for spec in self._declared_specs(agent_id, session_id)
+            for spec in specs
         ]
 
     def get_mcp_catalog(
