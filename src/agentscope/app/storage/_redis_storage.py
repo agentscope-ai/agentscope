@@ -1716,13 +1716,22 @@ class RedisStorage(StorageBase):
         session_id: str,
         page_size: int,
     ) -> AsyncIterator[list[Msg]]:
-        """Read disjoint list ranges back from the initial tail position."""
+        """Scan newest first, amortizing LRANGE seeks across older pages."""
         key = self._message_key(user_id, session_id)
         length = await self._client.llen(key)
-        for end in range(length, 0, -page_size):
-            start = max(0, end - page_size)
+        # Probe the tail cheaply. Then spread the remaining scan over at
+        # most 64 seeks, each linear in distance from a list end.
+        older_batch = max(page_size, (length + 63) // 64)
+        end = length
+        batch = page_size
+        while end > 0:
+            start = max(0, end - batch)
             rows = await self._client.lrange(key, start, end - 1)
-            yield [Msg.model_validate_json(raw) for raw in rows]
+            for stop in range(len(rows), 0, -page_size):
+                page = rows[max(0, stop - page_size) : stop]
+                yield [Msg.model_validate_json(raw) for raw in page]
+            end = start
+            batch = older_batch
 
     # ------------------------------------------------------------------
     # Anchored history

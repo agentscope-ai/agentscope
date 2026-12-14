@@ -2,13 +2,15 @@ import { useInfiniteQuery } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 
 import { ApiError, getBaseUrl, getUserId } from '@/api/client';
-import { sessionApi } from '@/api/session';
+import { sessionApi, type MessageWindow } from '@/api/session';
 import type { Msg } from '@/api/types';
 
 interface Page {
 	anchor: string;
 	direction: 'around' | 'older' | 'newer';
 }
+
+type HistoryWindow = MessageWindow & { liveIds?: string[] };
 
 /** Keep the browsed history window independent of the live subscription. */
 export function useSearchHistory(
@@ -39,12 +41,17 @@ export function useSearchHistory(
 				return undefined;
 			return {
 				pages: [
-					{ messages: live, before: hasEarlierMessages ? live[0].id : null, after: null },
+					{
+						messages: [],
+						liveIds: live.map((msg) => msg.id),
+						before: hasEarlierMessages ? live[0].id : null,
+						after: null,
+					},
 				],
 				pageParams: [initialPage],
 			};
 		},
-		queryFn: ({ pageParam, signal }) =>
+		queryFn: ({ pageParam, signal }): Promise<HistoryWindow> =>
 			sessionApi.messageWindow(
 				sessionId!,
 				agentId!,
@@ -60,14 +67,25 @@ export function useSearchHistory(
 		staleTime: Infinity,
 		retry: false,
 	});
-	const windowMessages = useMemo(() => {
+	const saved = useMemo(() => {
 		if (!history.data) return undefined;
+		// A live-seeded window has no next page. Its original IDs bound the
+		// visible tail while replies stream and optimistic sends settle.
+		const ids = history.data.pages.at(-1)?.liveIds;
+		const liveIds = ids && new Set(ids);
 		const messages = new Map<string, Msg>();
 		for (const page of history.data.pages) {
-			for (const msg of page.messages) messages.set(msg.id, msg);
+			for (const msg of page.messages) {
+				if (!liveIds?.has(msg.id)) messages.set(msg.id, msg);
+			}
 		}
-		return [...messages.values()];
+		return { messages: [...messages.values()], liveIds };
 	}, [history.data]);
+	const windowMessages = useMemo(() => {
+		if (!saved?.liveIds) return saved?.messages;
+		const { messages, liveIds } = saved;
+		return messages.concat(live.filter((msg) => liveIds.has(msg.id)));
+	}, [saved, live]);
 	if (selection.scope !== scope || selection.target !== target) {
 		const inWindow =
 			selection.scope === scope && windowMessages?.some((msg) => msg.id === target);

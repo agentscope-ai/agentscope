@@ -86,6 +86,37 @@ class RedisSearchTest(IsolatedAsyncioTestCase):
                     [call(key, size - 100, size - 1)],
                 )
 
+    async def test_long_list_bounds_seeks(self) -> None:
+        """Scan an uneven list in small newest-first pages with few seeks."""
+        store = RedisStorage()
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        store._client = redis
+        self.addAsyncCleanup(redis.aclose)
+        key = store._message_key("user", "session")
+        size, page_size = 1147, 7
+        await redis.rpush(
+            key,
+            *(
+                UserMsg("u", "text", id=str(i)).model_dump_json()
+                for i in range(size)
+            ),
+        )
+        ids = []
+        with patch.object(redis, "lrange", wraps=redis.lrange) as reads:
+            async for page in store.iter_message_pages(
+                "user",
+                "session",
+                page_size,
+            ):
+                self.assertLessEqual(len(page), page_size)
+                ids.extend(int(msg.id) for msg in reversed(page))
+        self.assertEqual(ids, list(reversed(range(size))))
+        self.assertEqual(
+            reads.call_args_list[0],
+            call(key, size - page_size, size - 1),
+        )
+        self.assertLessEqual(reads.call_count, 65)
+
 
 class SessionSearchTest(IsolatedAsyncioTestCase):
     """Search the same persisted records used by chat history."""
