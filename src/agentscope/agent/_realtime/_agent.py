@@ -2487,7 +2487,6 @@ class RealtimeAgent:
                         if (
                             not work.pending
                             and work.model_done
-                            and not self._closing
                             and self._reply_id == reply_id
                         ):
                             self._finish_reply(ReplyFinishedReason.COMPLETED)
@@ -2697,13 +2696,12 @@ class RealtimeAgent:
                 state=state,
             ),
         )
-        if self._closing:
-            return
-        # The result starts more model work. An IDLE received before this
-        # send cannot complete the reply, and a completion received during
-        # the send must not be overwritten after it returns.
+        # An IDLE preceding this result cannot acknowledge it, even if close
+        # skips the send. Preserve any completion received during the send.
         if work := self._background_tools.get(reply_id):
             work.model_done = False
+        if self._closing:
+            return
         if self._reply_id == reply_id:
             await self.model.push_tool_result(block)
         else:
