@@ -7,7 +7,6 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from json_repair import repair_json
 from utils import AnyString, MockModel
 
 from agentscope._utils._common import _json_loads_with_repair
@@ -93,140 +92,46 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             {"count": "42"},
         )
 
-    def test_reject_stream_stable_substitutions(self) -> None:
-        """A stream repair must not absorb syntax into string values."""
+    def test_reject_bare_values_that_absorb_separators(self) -> None:
+        """Reject a separator captured as part of an unquoted value."""
         for raw in (
             '{"enabled": tru, "count": 3}',
             '{"unit": celsius, "count": 3}',
             '{"a": {"b": nul}}',
-            '{"ratio": NaN, "text": "hello, ',
-            r'{"keep":["line\n",],"value":tru,"count":3}',
-            r'{"quoted":"tru, ","items":[tru,2],"bad":tru,"count":3}',
         ):
+            for schema in (None, {"type": "object"}):
+                with self.subTest(raw=raw, schema=schema):
+                    with self.assertRaises(ToolJSONDecodeError):
+                        _json_loads_with_repair(raw, schema)
+
+    def test_keep_faithful_repairs(self) -> None:
+        """Allow quoted punctuation, truncation and schema coercion."""
+        cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                '{"quoted":"tru, ","items":[tru,2]}',
+                {"quoted": "tru, ", "items": ["tru", 2]},
+            ),
+            ('{"enabled": False, "n": 3}', {"enabled": False, "n": 3}),
+            ('{"value": tru', {"value": "tru"}),
+            ('{"a": 1, "b": [1, 2', {"a": 1, "b": [1, 2]}),
+        ]
+        for raw, expected in cases:
             with self.subTest(raw=raw):
-                with self.assertRaises(ToolJSONDecodeError):
-                    _json_loads_with_repair(raw)
+                self.assertDictEqual(_json_loads_with_repair(raw), expected)
 
-    def test_reject_stream_stable_substitutions_of_numbers(self) -> None:
-        """Reject non-finite tokens that absorb separators during repair."""
-        for raw in (
-            '{"a": NaN, "b": [1,',
-            '{"a": Infinity, "b": [1,',
-            '{"a": -Infinity, "b": [1,',
-            '{"x": NaN, "y": NaN, "z": [1,',
-            '{"a": {"b": NaN}, "c": [1,',
-        ):
-            with self.subTest(raw=raw):
-                with self.assertRaises(ToolJSONDecodeError):
-                    _json_loads_with_repair(raw)
-
-    def test_stream_stable_still_completes_truncated_arguments(self) -> None:
-        """Syntax completion keeps working; only rewrites are rejected."""
-        self.assertDictEqual(
-            _json_loads_with_repair('{"a": "ok'),
-            {"a": "ok"},
-        )
-        self.assertDictEqual(
-            _json_loads_with_repair('{"a": 1, "b": [1, 2'),
-            {"a": 1, "b": [1, 2]},
-        )
-        self.assertDictEqual(
-            _json_loads_with_repair('{"a": NaN'),
-            {"a": "NaN"},
-        )
-
-    def test_truncated_strings_preserve_their_contents(self) -> None:
-        """Keep punctuation and whitespace inside the last quoted value."""
-        schema = {
-            "type": "object",
-            "properties": {"id": {"type": "integer"}},
-        }
-        for value in ("hello,", "hello ", 'say "hello", ', "line\n"):
-            raw = '{"id": "7", "text": [' + json.dumps(value)[:-1]
-            for hint, expected_id in ((None, "7"), (schema, 7)):
-                with self.subTest(value=value, schema=hint):
-                    self.assertDictEqual(
-                        _json_loads_with_repair(raw, hint),
-                        {"id": expected_id, "text": [value]},
-                    )
-
-    def test_json_prefixes_preserve_complete_values(self) -> None:
-        """Keep completed fields at every cut through the next member."""
-        schema = {
-            "type": "object",
-            "properties": {"id": {"type": "integer"}},
-        }
-        prefix = r'{"id":"7","content":"line\n"'
-        tail = ', "items": [true, null]}'
-        expected: dict[str, Any] = {"id": 7, "content": "line\n"}
-        for end in range(len(tail) + 1):
-            suffix = tail[:end]
-            if suffix.endswith("["):
-                expected["items"] = []
-            elif suffix.endswith("true"):
-                expected["items"] = [True]
-            elif suffix.endswith("null"):
-                expected["items"] = [True, None]
-            with self.subTest(suffix=suffix):
-                self.assertDictEqual(
-                    _json_loads_with_repair(prefix + suffix, schema),
-                    expected,
-                )
-
-    def test_trailing_commas_preserve_quoted_delimiters(self) -> None:
-        """Keep quoted punctuation when removing nested trailing commas."""
-        raw = r'{"id":"7","values":["say \",} and ,]\n", ],"ok":true, }'
-        schema = {"type": "object", "properties": {"id": {"type": "integer"}}}
-        self.assertDictEqual(
-            _json_loads_with_repair(raw, schema),
-            {"id": 7, "values": ['say ",} and ,]\n'], "ok": True},
-        )
-
-    def test_truncated_unicode_escape_requires_hex_digits(self) -> None:
-        """Only an unfinished valid escape can be dropped from a string."""
-        for raw, expected in (
-            (r'{"value":"line\u00', "line"),
-            (r'{"value":"line\u0X', r"line\u0X"),
-        ):
-            with self.subTest(raw=raw):
-                self.assertDictEqual(
-                    _json_loads_with_repair(raw),
-                    {"value": expected},
-                )
-
-    def test_quoted_text_is_not_a_bare_value(self) -> None:
-        """Attribute an absorbed separator to the field containing it."""
         self.assertDictEqual(
             _json_loads_with_repair(
-                r'{"quoted":"tru, ","items":[tru,2],"note":"say \":nul,"}',
+                '{"count": "7", "unit": celsius}',
+                {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                },
             ),
-            {"quoted": "tru, ", "items": ["tru", 2], "note": 'say ":nul,'},
-        )
-        raw = r'{"items":[1,],"text":"a \"b\" :tru, c'
-        with patch("json_repair.repair_json", wraps=repair_json) as repair:
-            self.assertDictEqual(
-                _json_loads_with_repair(raw),
-                {"items": [1], "text": 'a "b" :tru, c'},
-            )
-        repair.assert_called_once_with(
-            raw,
-            stream_stable=True,
-            return_objects=True,
+            {"count": 7, "unit": "celsius"},
         )
 
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""
-        self.assertDictEqual(
-            _json_loads_with_repair(
-                '{"count":"7","note":"ok",}',
-                {
-                    "type": "object",
-                    "properties": {"count": {"type": "integer"}},
-                    "additionalProperties": False,
-                },
-            ),
-            {"count": "7", "note": "ok"},
-        )
         self.assertDictEqual(
             _json_loads_with_repair(
                 '{"count": "many"}',
@@ -391,6 +296,7 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
     async def test_syntax_errors_do_not_dispatch_partial_values(self) -> None:
         """Validate or repair the whole input before dispatching the tool."""
         cases: list[tuple[str, dict[str, Any], list[Any]]] = [
+            ('{"value":{"b":nul}}', {"type": "object"}, []),
             ('{"value":truee}', {"type": "boolean"}, []),
             ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
             (

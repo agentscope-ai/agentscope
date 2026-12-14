@@ -12,8 +12,6 @@ from datetime import datetime
 from typing import Any, Callable, Final
 from urllib.parse import unquote
 
-from pydantic_core import from_json
-
 from .._logging import logger
 from ..exception import ToolJSONDecodeError
 
@@ -27,11 +25,8 @@ _NAMED_SCHEMA_MAPS = _SCHEMA_MAP_KEYWORDS | {"$defs", "definitions"}
 _INSTANCE_VALUE_KEYWORDS = frozenset(
     {"default", "const", "enum", "examples"},
 )
-# Match escape pairs and individual quotes without looking for a closing quote.
-_ARGUMENT_TOKENS = re.compile(
-    r"""\\[\s\S]|["']|[:\[,][ \t\r\n]*"""
-    r"(?P<word>[+-]?[^\W\d][\w.-]*)(?=[ \t\r\n]*(?P<end>[,}\]]))",
-)
+
+_BARE_VALUE = re.compile(r"[A-Za-z_][\w.-]*(?=[ \t\r\n]*[,}\]])")
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
@@ -120,83 +115,22 @@ def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     return False
 
 
-def _mark_bare_values(text: str) -> tuple[str, dict[str, tuple[str, str]]]:
-    """Label each bare word to locate its source separator in a test parse."""
-    quote = ""
-    parts = []
-    last_end = 0
-    labels: dict[str, tuple[str, str]] = {}
-    prefix = ""
-    for match in _ARGUMENT_TOKENS.finditer(text):
-        if match[0] in ('"', "'"):
-            if quote == match[0]:
-                quote = ""
-            elif not quote:
-                quote = match[0]
-        elif not quote and (word := match["word"]):
-            if word.lower() in ("true", "false", "null"):
-                continue
-            start, end = match.span("word")
-            if not labels:
-                prefix = uuid.uuid4().hex
-            label = f"{prefix}:{start}"
-            parts.extend((text[last_end:start], f'"{label}"'))
-            last_end = end
-            labels[label] = (word, match["end"])
-    if parts:
-        parts.append(text[last_end:])
-        return "".join(parts), labels
-    return text, labels
-
-
-def _absorbed_separator(
-    value: Any,
-    reference: Any,
-    labels: dict[str, tuple[str, str]],
-) -> bool:
-    """Check corresponding fields for a bare word plus its source separator."""
-    if isinstance(value, dict) and isinstance(reference, dict):
-        return any(
-            _absorbed_separator(item, reference[key], labels)
-            for key, item in value.items()
-            if key in reference
-        )
-    if isinstance(value, list) and isinstance(reference, list):
-        return any(
-            _absorbed_separator(item, other, labels)
-            for item, other in zip(value, reference)
-        )
-    if (
-        isinstance(value, str)
-        and isinstance(reference, str)
-        and reference in labels
-    ):
-        word, separator = labels[reference]
-        if word in ("-Infinity", "+Infinity") and value.startswith("Infinity"):
-            word = "Infinity"
-        if value.startswith(word):
-            return value[len(word) :].lstrip().startswith(separator)
-    return False
-
-
-def _recover_json_prefix(error: json.JSONDecodeError) -> Any:
-    """Recover values only when the input ends within a JSON document."""
-    # The strict reader waits for four digits before checking a Unicode escape.
-    if error.msg == "Invalid \\uXXXX escape" and not re.fullmatch(
-        r"u[0-9a-fA-F]{0,4}",
-        error.doc[error.pos :],
-    ):
+def _bare_value_reference(error: json.JSONDecodeError) -> dict | None:
+    """Parse the entire object after quoting just the first invalid value."""
+    if error.msg != "Expecting value":
         return None
+
+    text = error.doc
+    word = _BARE_VALUE.match(text, error.pos)
+    if not word or word[0].lower() in ("true", "false", "null"):
+        return None
+
+    quoted = f'{text[:error.pos]}"{word[0]}"{text[word.end():]}'
     try:
-        from_json(error.doc, allow_inf_nan=False)
-    except ValueError as exc:
-        if str(exc).startswith("EOF while parsing "):
-            return from_json(
-                error.doc,
-                allow_partial="trailing-strings",
-                allow_inf_nan=False,
-            )
-    return None
+        reference = json.loads(quoted)
+    except json.JSONDecodeError:
+        return None
+    return reference if isinstance(reference, dict) else None
 
 
 def _json_loads_with_repair(
@@ -233,7 +167,7 @@ def _json_loads_with_repair(
         return {}
 
     parsed = None
-    repair_input = json_str
+    reference = None
     error_message = "Error: Failed to parse your tool arguments."
     try:
         # Loads directly. A valid dict still goes through the repair below
@@ -259,65 +193,47 @@ def _json_loads_with_repair(
             else:
                 return parsed
     except json.JSONDecodeError as e:
+        reference = _bare_value_reference(e)
         error_message = (
             f"Error: When decoding your tool arguments from JSON format "
             f"to a Python dictionary, a JSONDecodeError was raised with "
             f"message: {str(e)}."
         )
-        try:
-            recovered = _recover_json_prefix(e)
-            if isinstance(recovered, dict):
-                repair_input = json.dumps(recovered, allow_nan=False)
-                if schema is None:
-                    return recovered
-                parsed = recovered
-        except ValueError:
-            pass
 
     try:
         # Try to repair with json_repair
         from json_repair import repair_json
 
-        source = parsed
-        if parsed is None:
-            source = repair_json(
+        try:
+            res = repair_json(
                 json_str,
                 stream_stable=True,
+                schema=schema,
                 return_objects=True,
             )
-            if isinstance(source, dict):
-                marked, labels = _mark_bare_values(json_str)
-                if labels:
-                    reference = repair_json(
-                        marked,
+        except ValueError:
+            # The repair is best-effort. Leave arguments that it cannot fix
+            # to the caller's schema validation, whose error message is more
+            # helpful for the agent.
+            res = parsed
+
+        if isinstance(res, dict):
+            if reference is not None:
+                # Compare syntax before any schema-guided type conversions.
+                repaired = res
+                if schema is not None:
+                    repaired = repair_json(
+                        json_str,
                         stream_stable=True,
                         return_objects=True,
                     )
-                    if _absorbed_separator(source, reference, labels):
-                        raise ValueError("bare value absorbed a separator")
-                if schema is not None:
-                    repair_input = json.dumps(source, allow_nan=False)
+                if repaired != reference:
+                    raise ValueError("Repair changed a bare argument value.")
 
-        if schema is None and isinstance(source, dict):
-            res = source
-        else:
-            try:
-                res = repair_json(
-                    repair_input,
-                    stream_stable=True,
-                    schema=schema,
-                    return_objects=True,
-                )
-            except ValueError:
+            if isinstance(parsed, dict) and _has_dropped_keys(parsed, res):
+                # Dropping arguments, e.g. under `additionalProperties:
+                # false`, is a rewrite rather than a type repair.
                 res = parsed
-
-        if isinstance(res, dict):
-            if (
-                res is not source
-                and isinstance(source, dict)
-                and _has_dropped_keys(source, res)
-            ):
-                res = source
 
             try:
                 # NaN and Infinity are accepted as numbers by jsonschema, but
