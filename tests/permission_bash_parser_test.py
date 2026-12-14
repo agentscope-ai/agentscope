@@ -997,6 +997,23 @@ class BashParserTeePathsTest(unittest.TestCase):
                 [("tee", "after.txt")],
             )
 
+    def test_fallback_heredoc_delimiter_tabs(self) -> None:
+        """Distinguish delimiter tabs from optional indentation."""
+        cases = [
+            ("cat <<-'\tEND'\n\tEND\n", [("redirect", "after.txt")]),
+            ("cat <<-'END'\n\tEND\n", [("redirect", "after.txt")]),
+            ("cat <<-'\tEND'\nEND\n", []),
+        ]
+        with mock.patch.object(self.parser, "parser", None):
+            for heredoc, expected in cases:
+                with self.subTest(heredoc=heredoc):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(
+                            heredoc + "echo ok > after.txt\n",
+                        ),
+                        expected,
+                    )
+
     def test_fallback_line_continuations(self) -> None:
         """Join shell lines only where quoting permits it."""
         cases = [

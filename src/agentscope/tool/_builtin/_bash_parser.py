@@ -1067,7 +1067,9 @@ class BashCommandParser:
                     fragments.append(line)
                     line = "".join(fragments)
                     fragments.clear()
-                if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                if line == delimiter or (
+                    strip_tabs and line.lstrip("\t") == delimiter
+                ):
                     break
         return pos
 
