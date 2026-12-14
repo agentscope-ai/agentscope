@@ -2675,7 +2675,7 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
 
 
 class BashParserReadOnlyOptionTest(unittest.TestCase):
-    """Read-only classification of ``rg`` / ``tree`` options (#3249).
+    """Read-only classification of search command options.
 
     These exercise only the pure command classifier (no shell is executed),
     so they also run on Windows, where the Bash tool itself is unavailable.
@@ -2683,6 +2683,29 @@ class BashParserReadOnlyOptionTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.parser = BashCommandParser()
+
+    def test_ag_and_ack_pager_options(self) -> None:
+        """Only static searches with understood options are read-only."""
+        expected = {
+            "ag": True,
+            "ack needle": True,
+            "ag\t-i needle": True,
+            "ack -w needle": True,
+            "ag -G --pager needle": True,
+            "ack -- --pager": True,
+            "ag --pager cat needle": False,
+            "ag --pager=cat needle": False,
+            "ack --pager cat needle": False,
+            "ack --pager=cat needle": False,
+            "ag -G": False,
+            "ack --unknown needle": False,
+            'ag "$QUERY"': False,
+            "ack '$QUERY'": True,
+        }
+        self.assertEqual(
+            {cmd: self.parser.is_read_only_command(cmd) for cmd in expected},
+            expected,
+        )
 
     def test_rg_pre_is_not_read_only(self) -> None:
         """``rg --pre <program>`` runs a program on every searched file."""

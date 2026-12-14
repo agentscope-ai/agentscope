@@ -118,6 +118,25 @@ class _PosixSandboxBackend(BackendBase):
 class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
     """Test analysis reuse over the lifetime of a permission check."""
 
+    async def test_pager_search_permissions(self) -> None:
+        """Only ordinary searches take the read-only permission path."""
+        bash = Bash(backend=_PosixSandboxBackend())
+        context = PermissionContext()
+        for command, expected in (
+            ("ag -G --pager needle", PermissionBehavior.ALLOW),
+            ("ack needle", PermissionBehavior.ALLOW),
+            ("ag --pager=cat needle", PermissionBehavior.PASSTHROUGH),
+            ("ack --pager cat needle", PermissionBehavior.PASSTHROUGH),
+        ):
+            with self.subTest(command=command):
+                tool_input = {"command": command}
+                decision = await bash.check_permissions(tool_input, context)
+                read_only = await bash.check_read_only(tool_input)
+                self.assertEqual(
+                    (read_only, decision.behavior),
+                    (expected == PermissionBehavior.ALLOW, expected),
+                )
+
     async def test_transfer_analysis_once_per_subcommand(self) -> None:
         """Share operand analysis within each individual permission check."""
         context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)

@@ -550,7 +550,7 @@ class BashCommandParser:
             ):
                 return False
 
-        if cmd.startswith(("rg ", "tree ")):
+        if cmd.startswith(("rg ", "tree ", "ag ", "ag\t", "ack ", "ack\t")):
             return self._is_read_only_search_command(cmd)
 
         # Check if it starts with a read-only prefix
@@ -577,11 +577,12 @@ class BashCommandParser:
 
     @staticmethod
     def _is_read_only_search_command(cmd: str) -> bool:
-        """Allow common rg/tree invocations with literal arguments."""
+        """Allow search commands with literal arguments and known options."""
         if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
             return False
         args = iter(shlex.split(cmd))
-        if next(args) == "rg":
+        command = next(args)
+        if command == "rg":
             flags = {
                 "-n",
                 "-i",
@@ -593,6 +594,11 @@ class BashCommandParser:
                 "--pretty",
             }
             options_with_value = {"-e", "--regexp", "-g", "--glob"}
+        elif command in {"ag", "ack"}:
+            flags = {"-i", "-l", "-v", "-w"}
+            options_with_value = (
+                {"-G", "--file-search-regex"} if command == "ag" else set()
+            )
         else:
             flags = {"-a", "-d", "-f"}
             options_with_value = {"-I", "-P", "-L"}
