@@ -275,7 +275,6 @@ READ_ONLY_COMMANDS = {
     "rg",
     "ag",
     "ack",
-    "find",
     "tree",
     "pwd",
     "which",
@@ -306,29 +305,85 @@ READ_ONLY_COMMANDS = {
     "pip show",
 }
 
-FIND_MUTATING_PREDICATES = {
-    "-delete",
-    "-exec",
-    "-execdir",
-    "-fls",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-ok",
-    "-okdir",
-}
-
 # Only split shell text whose words have literal values. Quoted globs are
 # literal; unquoted globs, expansions and line continuations need review.
-_LITERAL_SHELL_TEXT = re.compile(
-    r"""(?:
+_LITERAL_SHELL_PART = r"""
         [\w./:+,=@% \t-]             # Unquoted literal or word separator
         | '[^']*'                    # Single-quoted literal
         | "(?:[^"$`\\!]|\\[^\n$`!])*"  # Static double-quoted literal
         | \\[^\n]                     # One escaped character
-    )+""",
+"""
+_LITERAL_SHELL_TEXT = re.compile(rf"(?:{_LITERAL_SHELL_PART})+", re.VERBOSE)
+# A standalone exclamation mark is also a literal find expression operator.
+_LITERAL_FIND_TEXT = re.compile(
+    rf"(?:{_LITERAL_SHELL_PART}|(?<=[ \t])!(?=[ \t]|\Z))+",
     re.VERBOSE,
 )
+
+# Read-only find predicates grouped by the number of operands they consume.
+FIND_NO_VALUE_PREDICATES = {
+    "!",
+    "(",
+    ")",
+    ",",
+    "-a",
+    "-and",
+    "-o",
+    "-or",
+    "-not",
+    "-daystart",
+    "-depth",
+    "-empty",
+    "-executable",
+    "-false",
+    "-ls",
+    "-mount",
+    "-nogroup",
+    "-nouser",
+    "-print",
+    "-print0",
+    "-prune",
+    "-quit",
+    "-readable",
+    "-true",
+    "-writable",
+    "-xdev",
+}
+
+FIND_VALUE_PREDICATES = {
+    "-printf",
+    "-name",
+    "-iname",
+    "-lname",
+    "-ilname",
+    "-path",
+    "-wholename",
+    "-ipath",
+    "-regex",
+    "-iregex",
+    "-regextype",
+    "-type",
+    "-xtype",
+    "-perm",
+    "-size",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-mmin",
+    "-mtime",
+    "-amin",
+    "-atime",
+    "-cmin",
+    "-ctime",
+    "-inum",
+    "-samefile",
+    "-maxdepth",
+    "-mindepth",
+    "-newer",
+    "-anewer",
+    "-cnewer",
+}
 
 
 # Include quoted and concatenated operands so no target is silently lost.
@@ -479,8 +534,8 @@ class BashCommandParser:
         if cmd in READ_ONLY_COMMANDS:
             return True
 
-        if self._is_mutating_find_command(cmd):
-            return False
+        if cmd == "find" or cmd.startswith(("find ", "find\t")):
+            return self._is_read_only_find_command(cmd)
 
         # ``git grep -O<cmd>`` runs a command, ``--output=<file>`` writes one
         if cmd.startswith("git "):
@@ -552,29 +607,35 @@ class BashCommandParser:
                 return False
         return True
 
-    def _is_mutating_find_command(self, cmd: str) -> bool:
-        """Check if a find command contains mutating predicates via AST."""
-        try:
-            tree = self.parser.parse(bytes(cmd, "utf8"))
-        except Exception:
+    @staticmethod
+    def _is_read_only_find_command(cmd: str) -> bool:
+        """Allow literal paths followed by known read-only find predicates."""
+        if not _LITERAL_FIND_TEXT.fullmatch(cmd):
             return False
-
-        root = tree.root_node
-        cmd_node = self._find_first_simple_command(root)
-        if cmd_node is None:
+        args = iter(shlex.split(cmd)[1:])
+        in_options = True
+        in_expression = False
+        for arg in args:
+            if in_options:
+                if arg in {"-H", "-L", "-P"}:
+                    continue
+                in_options = False
+                if arg == "--":
+                    continue
+            if not in_expression:
+                if not arg.startswith("-") and arg not in {"!", "(", ")"}:
+                    continue
+                in_expression = True
+            if arg in FIND_NO_VALUE_PREDICATES:
+                continue
+            if arg in FIND_VALUE_PREDICATES or re.fullmatch(
+                r"-newer[aBcm][aBcmt]",
+                arg,
+            ):
+                if next(args, None) is not None:
+                    continue
             return False
-
-        name_node = cmd_node.child_by_field_name("name")
-        if name_node is None or name_node.text.decode("utf8") != "find":
-            return False
-
-        for child in cmd_node.children:
-            if child.type == "word":
-                text = child.text.decode("utf8")
-                if text in FIND_MUTATING_PREDICATES:
-                    return True
-
-        return False
+        return True
 
     def extract_file_paths(
         self,
