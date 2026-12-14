@@ -97,6 +97,9 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
 
         self.client: openai.AsyncClient = openai.AsyncClient(
             api_key=credential.api_key.get_secret_value(),
+            # EmbeddingModelBase owns retry budgeting. Disable the SDK's
+            # independent retries so requests are not multiplied.
+            max_retries=0,
             **client_kwargs,
         )
         self.pass_dimensions = pass_dimensions

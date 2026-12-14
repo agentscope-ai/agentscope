@@ -424,6 +424,59 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         self.assertEqual(result["embeddings"], [[0.1]])
         self.assertEqual(mock_client.embeddings.create.await_count, 2)
 
+    async def test_sdk_retries_are_disabled(self) -> None:
+        """The SDK must not multiply the model retry budget."""
+        import httpx
+        import openai
+
+        requests = 0
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal requests
+            requests += 1
+            return httpx.Response(
+                429,
+                headers={"retry-after-ms": "1"},
+                json={
+                    "error": {
+                        "message": "fixture",
+                        "type": "rate_limit_error",
+                    },
+                },
+            )
+
+        real_client = openai.AsyncClient
+
+        def create_client(**kwargs: Any) -> openai.AsyncClient:
+            return real_client(
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle),
+                ),
+                **kwargs,
+            )
+
+        client: openai.AsyncClient | None = None
+        try:
+            with patch("openai.AsyncClient", side_effect=create_client):
+                model = OpenAIEmbeddingModel(
+                    credential=OpenAICredential(
+                        api_key="test-key",
+                        base_url="https://embedding.invalid/v1",
+                    ),
+                    model="text-embedding-3-small",
+                    dimensions=2,
+                    max_retries=0,
+                    retry_delay=0,
+                )
+                client = model.client
+                with self.assertRaises(openai.RateLimitError):
+                    await model(["sample"])
+        finally:
+            if client is not None:
+                await client.close()
+
+        self.assertEqual(requests, 1)
+
     async def test_cache_isolated_by_base_url(self) -> None:
         """Different endpoints do not share cached embedding vectors."""
         import httpx
