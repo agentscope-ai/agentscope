@@ -3,13 +3,16 @@ import { useCallback } from 'react';
 
 import { sessionApi } from '../api';
 import type { SessionView, CreateSessionRequest, UpdateSessionRequest } from '../api';
+import { getBaseUrl, getUserId } from '../api/client';
 
 /** Stable empty list, so `sessions` keeps its identity between renders. */
 const NO_SESSIONS: SessionView[] = [];
 
 /** Every agent's session list, so one mutation refreshes all of them. */
 const SESSIONS_KEY = ['sessions'];
-export const SESSION_SEARCH_KEY = ['session-search'] as const;
+const SESSION_SEARCH_KEY = ['session-search'] as const;
+export const sessionSearchKey = (agentId?: string | null) =>
+	[...SESSION_SEARCH_KEY, getBaseUrl(), getUserId(), agentId] as const;
 
 /**
  * Manages session views for a given agent.

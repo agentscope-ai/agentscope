@@ -13,6 +13,7 @@ import type {
 import { AssistantMsg, UserMsg } from '@agentscope-ai/agentscope/message';
 import type { Msg, ContentBlock } from '@agentscope-ai/agentscope/message';
 import type { ToolCallBlock, ToolResultBlock } from '@agentscope-ai/agentscope/message';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState, useCallback, useRef, useEffect, useMemo, useLayoutEffect } from 'react';
 import { toast } from 'sonner';
 
@@ -26,6 +27,7 @@ import {
 	type ChatInputTerminalValue,
 	useChatQueue,
 } from '@/hooks/useChatQueue';
+import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
@@ -201,6 +203,7 @@ export function useMessages(
 	},
 ) {
 	const { t } = useTranslation();
+	const queryClient = useQueryClient();
 	const sessionName = options?.sessionName || sessionId;
 	const onSendAccepted = options?.onSendAccepted;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
@@ -346,8 +349,16 @@ export function useMessages(
 					optionsRef.current?.onTeamUpdated?.();
 				} else if (custom.name === 'state_updated' && custom.value) {
 					optionsRef.current?.onStateUpdated?.(custom.value as Record<string, unknown>);
-				} else if (custom.name === 'session_updated') {
-					optionsRef.current?.onSessionUpdated?.();
+				} else if (custom.name === 'session_updated' || custom.name === 'messages_saved') {
+					if (custom.name === 'session_updated') optionsRef.current?.onSessionUpdated?.();
+					const filters = {
+						queryKey: sessionSearchKey(agentId),
+						type: 'active' as const,
+					};
+					// An initial search in flight may have read the previous snapshot.
+					void queryClient
+						.cancelQueries(filters)
+						.then(() => queryClient.invalidateQueries(filters));
 				} else if (custom.name === 'subagent_require_user_confirm') {
 					// A team member is asking for confirmation; show (or
 					// refresh) its card on this leader view. Dedup by
@@ -567,6 +578,7 @@ export function useMessages(
 			clearInterruptTimer,
 			startItem,
 			applyQueueSnapshot,
+			queryClient,
 			retireItem,
 			removeUnstartedInput,
 			t,

@@ -251,6 +251,43 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             **kwargs,
         )
 
+    async def test_saved_event_follows_reply_write(self) -> None:
+        """Notify search once the completed chat reply is readable."""
+        writing = asyncio.Event()
+        release = asyncio.Event()
+        save = self.storage.upsert_message
+        key = MessageBusKeys.session_events(self.session.id)
+
+        async def delay_reply(user: str, sid: str, msg: Msg) -> None:
+            if msg.role == "assistant":
+                writing.set()
+                await release.wait()
+            await save(user, sid, msg)
+
+        with patch.object(self.storage, "upsert_message", delay_reply):
+            task = asyncio.create_task(self._run(UserMsg("u", "hello")))
+            try:
+                await asyncio.wait_for(writing.wait(), 3)
+                events = [event for _, event in await self.bus.log_read(key)]
+                self.assertEqual(events[-1]["type"], "REPLY_END")
+                self.assertFalse(
+                    any(
+                        event.get("name") == "messages_saved"
+                        for event in events
+                    ),
+                )
+            finally:
+                release.set()
+                await task
+        self.assertEqual(
+            [
+                (event["type"], event["value"])
+                for _, event in await self.bus.log_read(key)
+                if event.get("name") == "messages_saved"
+            ],
+            [("CUSTOM", {})],
+        )
+
     async def test_persist_partial_and_completed_audio(self) -> None:
         """Checkpoint interleaved blocks even without the final block end."""
 
