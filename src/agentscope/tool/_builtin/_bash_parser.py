@@ -931,60 +931,90 @@ class BashCommandParser:
             `List[Tuple[str, str]]`:
                 List of tuples (command_name, file_path)
         """
-        paths = []
-        lexer = shlex.shlex(command, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        if self._os_name == "nt":
-            lexer.quotes = '"'
-            lexer.escape = ""
+        paths: List[Tuple[str, str]] = []
         try:
-            tokens = list(lexer)
+            for parts in self._fallback_commands(command):
+                paths.extend(self._fallback_command_paths(parts))
         except ValueError:
             return []
-        i = 0
+        return paths
 
-        while i < len(tokens):
-            token = tokens[i]
-
-            # Check for output redirections
-            if token in [">", ">>", "2>", "&>"]:
-                if i + 1 < len(tokens):
-                    path = tokens[i + 1]
-                    paths.append(("redirect", path))
-                i += 2
+    def _fallback_commands(
+        self,
+        command: str,
+    ) -> Iterator[list[tuple[str, str]]]:
+        """Split unquoted shell operators before shlex removes quoting."""
+        quoted = r'''\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"'''
+        if self._os_name == "nt":
+            quoted = r'"[^"]*"'
+        operators = (
+            r"(?P<redirect>&>>?|(?:(?<!\S)\d+)?(?:<>|>>|>\||[<>]&?))"
+            r"|(?P<boundary>[|;&()\n]|\Z)"
+        )
+        parts: list[tuple[str, str]] = []
+        start = 0
+        redirect = ""
+        for match in re.finditer(f"{quoted}|{operators}", command):
+            if match.lastgroup is None:
                 continue
-
-            # Check for file-manipulating commands
-            if token in [
-                "rm",
-                "mv",
-                "cp",
-                "ln",
-                "chmod",
-                "chown",
-                "sed",
-                "touch",
-                "mkdir",
-                "rmdir",
-                "tee",
-            ]:
-                cmd_name = token
-                args = tokens[i + 1 :]
-                if cmd_name in _TRANSFER_FLAGS:
-                    operands, _, _ = _transfer_operands(cmd_name, args)
-                    for candidates in operands.values():
-                        paths.extend((cmd_name, arg) for arg in candidates)
+            lexer = shlex.shlex(command[start : match.start()], posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            if self._os_name == "nt":
+                lexer.quotes = '"'
+                lexer.escape = ""
+            for word in lexer:
+                if redirect:
+                    if not (
+                        redirect.endswith(("<&", ">&"))
+                        and re.fullmatch(r"\d+-?|-", word)
+                    ):
+                        parts.append(("redirect", word))
+                    redirect = ""
                 else:
-                    paths.extend(
-                        (cmd_name, arg)
-                        for arg in args
-                        if not arg.startswith("-")
-                    )
-                break
+                    parts.append(("word", word))
+            start = match.end()
+            redirect = match["redirect"] or ""
+            if match.lastgroup == "boundary" and parts:
+                yield parts
+                parts = []
 
-            i += 1
-
+    @staticmethod
+    def _fallback_command_paths(
+        parts: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        """Extract paths from one command, keeping redirects separate."""
+        paths: list[tuple[str, str]] = []
+        owner = ""
+        options = True
+        tee_is_argument = False
+        transfer_args = []
+        for kind, word in parts:
+            if kind == "redirect":
+                paths.append((kind, word))
+            elif not owner:
+                # Keep scanning unknown wrappers as the fallback always did.
+                # A literal "tee" passed to echo or cat is just an argument.
+                if word in SAFE_COMMANDS:
+                    tee_is_argument = True
+                elif word in _FILE_COMMANDS and (
+                    word != "tee" or not tee_is_argument
+                ):
+                    owner = word
+            elif owner in _TRANSFER_FLAGS:
+                transfer_args.append(word)
+            elif owner == "tee" and options and word == "--":
+                options = False
+            elif (
+                not options
+                or not word.startswith("-")
+                or (owner, word) == ("tee", "-")
+            ):
+                paths.append((owner, word))
+        if owner in _TRANSFER_FLAGS:
+            operands, _, _ = _transfer_operands(owner, transfer_args)
+            for candidates in operands.values():
+                paths.extend((owner, arg) for arg in candidates)
         return paths
 
     def extract_redirections(self, command: str) -> List[str]:

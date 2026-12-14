@@ -1046,13 +1046,19 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
             ),
         )
 
-        decision = await engine.check_permission(
-            Bash(),
-            {"command": "echo x | tee ~/.bashrc"},
-        )
-
-        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
-        self.assertTrue(decision.bypass_immune)
+        for target, expected in (
+            ("out.txt", (PermissionBehavior.ALLOW, False)),
+            ("~/.bashrc", (PermissionBehavior.ASK, True)),
+        ):
+            with self.subTest(target=target):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": f"tee {target}"},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    expected,
+                )
 
     async def test_tee_into_ordinary_file_is_unchanged(self) -> None:
         """A ``tee`` write to an unprotected path keeps the normal flow."""
@@ -1061,9 +1067,9 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
             {"command": "echo x | tee out.txt"},
         )
 
-        self.assertNotEqual(
-            decision.behavior,
-            PermissionBehavior.ALLOW,
+        self.assertEqual(
+            (decision.behavior, decision.bypass_immune),
+            (PermissionBehavior.ASK, False),
         )
 
     async def test_compound_command_all_read_only(self) -> None:

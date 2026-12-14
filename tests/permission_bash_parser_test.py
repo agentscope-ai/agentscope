@@ -928,16 +928,32 @@ class BashParserTeePathsTest(unittest.TestCase):
                 self.assertEqual(result, expected)
 
     def test_tee_command_fallback_parser(self) -> None:
-        """The token fallback must extract tee targets too."""
+        """Both parsers must keep tee operands within their command."""
         test_cases = [
             ("echo hi | tee /etc/crontab", [("tee", "/etc/crontab")]),
             ("tee -a a.txt b.txt", [("tee", "a.txt"), ("tee", "b.txt")]),
+            ("tee a.txt | cat b.txt", [("tee", "a.txt")]),
+            ("tee -- -report.txt", [("tee", "-report.txt")]),
+            ("tee -a -", [("tee", "-")]),
+            ("tee < input.txt", [("redirect", "input.txt")]),
+            ("echo tee a.txt", []),
+            (
+                "tee 'a|b'|cat b.txt;tee -a c.txt",
+                [("tee", "a|b"), ("tee", "c.txt")],
+            ),
+            (
+                "tee -- -a\ntee -a b.txt",
+                [("tee", "-a"), ("tee", "b.txt")],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
-                # pylint: disable=protected-access
-                result = self.parser._extract_paths_fallback(cmd)
-                self.assertEqual(result, expected)
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        expected,
+                    )
 
 
 @unittest.skipIf(
