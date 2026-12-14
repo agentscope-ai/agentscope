@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from utils import AnyString
 
-from agentscope.message import DataBlock
+from agentscope.message import DataBlock, TextBlock
 from agentscope.rag import (
     Chunk,
     ImageParser,
@@ -2078,6 +2078,44 @@ class PPTParserTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+
+class PPTParserTextFrameTest(IsolatedAsyncioTestCase):
+    """Coverage for whitespace in PowerPoint text frames."""
+
+    async def test_interior_blank_paragraphs_are_preserved(self) -> None:
+        """Keep gaps inside text frames, but omit blank frames and edges."""
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        layout = prs.slide_layouts[6]
+        for text in ("\n  one  \n\n   \n  two\vthree  \n", "\n \n"):
+            slide = prs.slides.add_slide(layout)
+            box = slide.shapes.add_textbox(
+                Inches(0.5),
+                Inches(0.5),
+                Inches(4),
+                Inches(2),
+            )
+            box.text_frame.text = text
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        sections = await PPTParser(include_image=False).parse(
+            buffer.getvalue(),
+            "blank_paragraphs.pptx",
+        )
+
+        self.assertEqual(len(sections), 1)
+        section = sections[0]
+        assert isinstance(section.content, TextBlock)
+        self.assertEqual(
+            section.content.text,
+            "<slide index=1>\none\n\n\ntwo\nthree\n</slide>",
+        )
+        self.assertEqual(section.source, "blank_paragraphs.pptx")
+        self.assertEqual(section.metadata, {"slide": 1})
 
 
 class PPTParserAlternateContentTest(IsolatedAsyncioTestCase):

@@ -158,6 +158,8 @@ class PPTParser(ParserBase):
     - **Text** shapes and **table** shapes contribute to one running
       text section.  When ``separate_table=True`` a table closes the
       running section and starts a new one of its own.
+      Blank paragraphs within a text frame are preserved between non-empty
+      paragraphs, but ignored at the start and end of the frame.
     - **Picture** shapes emit a standalone :class:`Section` whose
       ``content`` is a :class:`DataBlock` holding the base64-encoded
       image bytes.
@@ -390,11 +392,10 @@ class PPTParser(ParserBase):
             # 3. Text frames.
             if getattr(shape, "has_text_frame", False):
                 try:
-                    parts = [
+                    text = "\n".join(
                         _normalise_breaks(para.text).strip()
                         for para in shape.text_frame.paragraphs
-                        if para.text.strip()
-                    ]
+                    ).strip("\n")
                 except Exception as e:  # pylint: disable=broad-except
                     logger.warning(
                         "Failed to extract text from shape in slide %d: %s",
@@ -402,8 +403,8 @@ class PPTParser(ParserBase):
                         e,
                     )
                     return False
-                if parts:
-                    text_buffer.append("\n".join(parts))
+                if text:
+                    text_buffer.append(text)
                     return True
             return False
 
