@@ -28,6 +28,27 @@ else:
 _DEFAULT_MAX_TOKENS = 8192
 
 
+def _has_cache_control(body: dict[str, Any]) -> bool:
+    """Check for explicit request or block-level cache controls."""
+
+    def marked(blocks: Any) -> bool:
+        return isinstance(blocks, (list, tuple)) and any(
+            "cache_control" in block
+            or (
+                block.get("type") == "tool_result"
+                and marked(block.get("content"))
+            )
+            for block in blocks
+        )
+
+    return (
+        "cache_control" in body
+        or marked(body.get("tools"))
+        or marked(body.get("system"))
+        or any(marked(msg["content"]) for msg in body.get("messages", ()))
+    )
+
+
 def _total_input_tokens(usage: Any) -> int:
     """The input tokens of an Anthropic usage, including the cached ones.
 
@@ -77,6 +98,17 @@ class AnthropicChatModel(ChatModelBase):
                 "completion."
             ),
             gt=0,
+        )
+
+        prompt_caching: bool = Field(
+            default=False,
+            title="Prompt Caching",
+            description=(
+                "Enable Anthropic's automatic 5-minute prompt caching for "
+                "repeated prefixes. Cache writes cost more than ordinary "
+                "input tokens. Explicit cache_control settings take "
+                "precedence."
+            ),
         )
 
         thinking_enable: bool | None = Field(
@@ -359,6 +391,19 @@ class AnthropicChatModel(ChatModelBase):
             formatted_messages = formatted_messages[1:]
 
         kwargs["messages"] = formatted_messages
+
+        # Automatic caching follows the last eligible block. Don't mix it
+        # with explicit breakpoints: a fifth slot or conflicting TTL is a 400.
+        if (
+            getattr(self.parameters, "prompt_caching", False)
+            and not _has_cache_control(kwargs)
+            and not _has_cache_control(extra_body)
+        ):
+            # Older SDKs don't accept cache_control as a named argument.
+            kwargs["extra_body"] = {
+                **extra_body,
+                "cache_control": {"type": "ephemeral"},
+            }
 
         start_datetime = datetime.now()
 
