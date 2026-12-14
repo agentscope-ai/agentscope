@@ -120,6 +120,45 @@ class RedisSearchTest(IsolatedAsyncioTestCase):
         )
         self.assertLessEqual(reads.call_count, 65)
 
+    async def test_deep_search_caps_each_read(self) -> None:
+        """Read at most 512 payloads at a time, including on a deep hit."""
+        store = RedisStorage()
+        rows = [UserMsg("u", "later").model_dump_json()] * 64000
+        rows[0] = UserMsg("u", "needle", id="oldest").model_dump_json()
+        redis = AsyncMock()
+        store._client = redis
+        redis.llen.return_value = len(rows)
+        redis.lrange.side_effect = lambda _key, start, end: rows[
+            start : end + 1
+        ]
+        request = AsyncMock()
+        request.is_disconnected.return_value = False
+
+        match = await _find_message_match(
+            request,
+            store,
+            "user",
+            "session",
+            "needle",
+        )
+        self.assertEqual(
+            match.model_dump(),
+            {
+                "message_id": "oldest",
+                "prefix": "",
+                "match": "needle",
+                "suffix": "",
+            },
+        )
+        sizes = [
+            end - start + 1
+            for (_key, start, end), _ in redis.lrange.call_args_list
+        ]
+        self.assertEqual(
+            (sizes[:2], max(sizes), sum(sizes)),
+            ([100, 200], 512, len(rows)),
+        )
+
 
 class SessionSearchTest(IsolatedAsyncioTestCase):
     """Search the same persisted records used by chat history."""
