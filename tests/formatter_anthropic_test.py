@@ -1446,6 +1446,7 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
         """Preserve completed values in interrupted tool-call history."""
         for raw, content in (
             (r'{"content":"line\n"', "line\n"),
+            (r'{"content":"line\n",}', "line\n"),
             (r'{"content":"line\n",', "line\n"),
             (r'{"content":"line\n","next"', "line\n"),
             (r'{"content":["line\n"  ', ["line\n"]),

@@ -27,6 +27,11 @@ _NAMED_SCHEMA_MAPS = _SCHEMA_MAP_KEYWORDS | {"$defs", "definitions"}
 _INSTANCE_VALUE_KEYWORDS = frozenset(
     {"default", "const", "enum", "examples"},
 )
+# Match strings intact; a trailing comma must follow a value's last character.
+_STRING_OR_TRAILING_COMMA = re.compile(
+    r'"[^"\\]*(?:\\.[^"\\]*)*"'
+    r'|(?<=[0-9el"}\]])[ \t\r\n]*,(?=[ \t\r\n]*[}\]])',
+)
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
@@ -115,19 +120,31 @@ def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     return False
 
 
-def _is_truncated_json(error: json.JSONDecodeError) -> bool:
-    """Check that a strict parser reached EOF before completing the value."""
+def _recover_json_syntax(error: json.JSONDecodeError) -> Any:
+    """Recover a truncated value or a document with trailing commas."""
+    if error.doc[error.pos : error.pos + 1] in (",", "]", "}"):
+        cleaned = _STRING_OR_TRAILING_COMMA.sub(
+            lambda match: match[0].removesuffix(","),
+            error.doc,
+        )
+        if cleaned != error.doc:
+            return json.loads(cleaned)
     # The strict reader waits for four digits before checking a Unicode escape.
     if error.msg == "Invalid \\uXXXX escape" and not re.fullmatch(
         r"u[0-9a-fA-F]{0,4}",
         error.doc[error.pos :],
     ):
-        return False
+        return None
     try:
         from_json(error.doc, allow_inf_nan=False)
     except ValueError as exc:
-        return str(exc).startswith("EOF while parsing ")
-    return False
+        if str(exc).startswith("EOF while parsing "):
+            return from_json(
+                error.doc,
+                allow_partial="trailing-strings",
+                allow_inf_nan=False,
+            )
+    return None
 
 
 def _json_loads_with_repair(
@@ -195,20 +212,15 @@ def _json_loads_with_repair(
             f"to a Python dictionary, a JSONDecodeError was raised with "
             f"message: {str(e)}."
         )
-        if _is_truncated_json(e):
-            try:
-                partial = from_json(
-                    json_str,
-                    allow_partial="trailing-strings",
-                    allow_inf_nan=False,
-                )
-                if isinstance(partial, dict):
-                    repair_input = json.dumps(partial, allow_nan=False)
-                    if schema is None:
-                        return partial
-                    parsed = partial
-            except ValueError:
-                pass
+        try:
+            recovered = _recover_json_syntax(e)
+            if isinstance(recovered, dict):
+                repair_input = json.dumps(recovered, allow_nan=False)
+                if schema is None:
+                    return recovered
+                parsed = recovered
+        except ValueError:
+            pass
 
     try:
         # Try to repair with json_repair

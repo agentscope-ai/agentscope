@@ -98,6 +98,7 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             '{"enabled": tru, "count": 3}',
             '{"a": {"b": nul}}',
             '{"ratio": NaN, "text": "hello, ',
+            r'{"keep":["line\n",],"value":tru,"count":3}',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(ToolJSONDecodeError):
@@ -167,6 +168,15 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                     _json_loads_with_repair(prefix + suffix, schema),
                     expected,
                 )
+
+    def test_trailing_commas_preserve_quoted_delimiters(self) -> None:
+        """Keep quoted punctuation when removing nested trailing commas."""
+        raw = r'{"id":"7","values":["say \",} and ,]\n", ],"ok":true, }'
+        schema = {"type": "object", "properties": {"id": {"type": "integer"}}}
+        self.assertDictEqual(
+            _json_loads_with_repair(raw, schema),
+            {"id": 7, "values": ['say ",} and ,]\n'], "ok": True},
+        )
 
     def test_truncated_unicode_escape_requires_hex_digits(self) -> None:
         """Only an unfinished valid escape can be dropped from a string."""
@@ -348,6 +358,7 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
         for raw, schema, expected in (
             ('{"value":truee}', {"type": "boolean"}, []),
             ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
+            (r'{"value":"line\n",}', {"type": "string"}, ["line\n"]),
         ):
             with self.subTest(raw=raw):
                 tool = _RecordTool(schema)
