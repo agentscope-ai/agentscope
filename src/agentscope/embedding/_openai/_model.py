@@ -148,11 +148,12 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             "base_url": str(self.client.base_url),
             "api_kwargs": api_kwargs,
         }
+        cached = None
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached:
+            if cached is not None and len(cached) == len(inputs):
                 return EmbeddingResponse(
                     embeddings=[_decode_embedding(value) for value in cached],
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -189,6 +190,7 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             await self.embedding_cache.store(
                 identifier=cache_identifier,
                 embeddings=embeddings,
+                overwrite=cached is not None,
             )
 
         return EmbeddingResponse(
