@@ -424,6 +424,58 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         self.assertEqual(result["embeddings"], [[0.1]])
         self.assertEqual(mock_client.embeddings.create.await_count, 2)
 
+    async def test_sdk_retries_do_not_multiply_batch_retries(self) -> None:
+        """One batch sends exactly ``max_retries + 1`` HTTP requests.
+
+        The OpenAI SDK retries each attempt by default, which used to
+        multiply with the ``EmbeddingModelBase`` retry loop: with
+        ``max_retries`` of 0, 1 and 3 a single batch sent 3, 6 and 12
+        requests instead of 1, 2 and 4.
+        """
+        import httpx
+        import openai
+
+        for budget in (0, 1, 3):
+            with self.subTest(max_retries=budget):
+                requests = []
+
+                def handle(request: httpx.Request) -> httpx.Response:
+                    requests.append(request)
+                    return httpx.Response(
+                        429,
+                        headers={"retry-after-ms": "1"},
+                        json={
+                            "error": {
+                                "message": "fixture",
+                                "type": "rate_limit_error",
+                            },
+                        },
+                    )
+
+                real_client = openai.AsyncClient
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle),
+                ) as local:
+
+                    def factory(**kwargs: Any) -> openai.AsyncClient:
+                        return real_client(**kwargs, http_client=local)
+
+                    with patch("openai.AsyncClient", side_effect=factory):
+                        model = OpenAIEmbeddingModel(
+                            credential=OpenAICredential(
+                                api_key="test-key",
+                                base_url="https://embedding.invalid/v1",
+                            ),
+                            model="text-embedding-3-small",
+                            dimensions=2,
+                            max_retries=budget,
+                            retry_delay=0,
+                        )
+                        with self.assertRaises(openai.RateLimitError):
+                            await model(["sample"])
+
+                self.assertEqual(len(requests), budget + 1)
+
     async def test_cache_isolated_by_base_url(self) -> None:
         """Different endpoints do not share cached embedding vectors."""
         import httpx

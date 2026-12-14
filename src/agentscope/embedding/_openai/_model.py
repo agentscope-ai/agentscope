@@ -95,8 +95,13 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         if getattr(credential, "organization", None) is not None:
             client_kwargs["organization"] = credential.organization
 
+        # ``EmbeddingModelBase`` already retries each batch up to
+        # ``max_retries`` times. Disable the SDK's own retries so the
+        # two loops do not multiply the number of HTTP requests
+        # (e.g. ``max_retries=0`` still sent 3 requests per batch).
         self.client: openai.AsyncClient = openai.AsyncClient(
             api_key=credential.api_key.get_secret_value(),
+            max_retries=0,
             **client_kwargs,
         )
         self.pass_dimensions = pass_dimensions
