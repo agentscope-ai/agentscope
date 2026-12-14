@@ -2651,6 +2651,9 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
             "cp 'chmod' '777'",
             "cp chmod 777",
             "sudo cp 'chmod' '777'",
+            "exec -a label cp 'chmod' '777'",
+            "command -pv dd",
+            "env -u MODE",
             "cp '>' '/dev/null'",
             "cat < '/dev/null'",
         ]

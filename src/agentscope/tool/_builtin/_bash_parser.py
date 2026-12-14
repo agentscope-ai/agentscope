@@ -53,6 +53,20 @@ _FILE_COMMANDS = {
     "rmdir",
 }
 
+# Options that preserve direct command invocation, grouped by value arity.
+_WRAPPER_OPTIONS: dict[str, tuple[set[str], set[str]]] = {
+    "env": (
+        {"-i", "--ignore-environment"},
+        {"-u", "--unset", "-C", "--chdir"},
+    ),
+    "sudo": (
+        {"-n", "--non-interactive", "-H", "--set-home"},
+        {"-u", "--user", "-g", "--group"},
+    ),
+    "command": ({"-p"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+}
+
 # Safe environment variables that can be skipped when extracting command prefix
 SAFE_ENV_VARS = {
     "NODE_ENV",
@@ -1294,38 +1308,27 @@ class BashCommandParser:
         name = node.child_by_field_name("name")
         if name is None or not name.named_children:
             return None
-        program = self._dangerous_command_word(name.named_children[0])
-        executable = (program or "").rsplit("/", 1)[-1]
-        args = (
-            self._dangerous_command_word(word)
-            for word in self._command_arg_words(node)
-        )
-        argv: list[Optional[str]] = [executable]
-        wrappers = ("sudo", "env", "command", "exec")
-        while executable in wrappers:
-            child = next(args, None)
-            if executable == "env":
-                while child in ("-i", "--ignore-environment"):
-                    child = next(args, None)
-            if child == "--":
-                child = next(args, None)
-            if executable == "env":
-                while child and not child.startswith("-") and "=" in child:
-                    child = next(args, None)
-            executable = (child or "").rsplit("/", 1)[-1]
-            argv.append(executable)
-        start = len(argv) - 1
-        argv.extend(args)
-        unresolved = start > 0 and (
-            not executable or executable.startswith("-") or "=" in executable
-        )
-        # An opaque wrapper option can leave the executable position unknown.
-        candidates = range(len(argv) if unresolved else start + 1)
+        nodes = [name.named_children[0], *self._command_arg_words(node)]
+        args = [self._dangerous_command_word(word) for word in nodes]
+        index = 0
+        chain = []
+        while True:
+            executable = (args[index] or "").rsplit("/", 1)[-1]
+            chain.append(executable)
+            if executable not in _WRAPPER_OPTIONS:
+                break
+            child = self._wrapper_command_index(executable, args, index + 1)
+            if child is None:
+                return f"Cannot determine the command invoked by {executable}"
+            if child == len(args):
+                return None
+            index = child
+        argv = [*chain, *args[index + 1 :]]
         for pattern in DANGEROUS_COMMANDS:
             words = pattern.split()
             if words[0] == ">":
                 continue
-            for offset in candidates:
+            for offset in range(len(chain)):
                 if argv[offset] != words[0]:
                     continue
                 if len(words) == 1:
@@ -1342,20 +1345,75 @@ class BashCommandParser:
 
         # Opaque commands may run their arguments as shell code.
         if executable not in _FILE_COMMANDS | SAFE_COMMANDS:
-            spelling = " ".join(node.text.decode("utf8").split())
-            raw = f"{executable}\n{spelling}"
-            spellings = [raw]
-            if unresolved:
-                spellings.extend(arg for arg in argv if arg)
+            spelling = (
+                " ".join(word.text.decode("utf8") for word in nodes[index:])
+                if index
+                else node.text.decode("utf8")
+            )
+            raw = f"{executable}\n{' '.join(spelling.split())}"
             for pattern in DANGEROUS_COMMANDS:
                 regex = re.escape(pattern)
                 if pattern == "sudo rm":
                     regex = rf"\b{regex}(?=$|[\s;&|()<>])"
                 elif " " not in pattern and len(pattern) <= 4:
                     regex = rf"\b{regex}\b"
-                if any(re.search(regex, text) for text in spellings):
+                if re.search(regex, raw):
                     return pattern
         return None
+
+    @staticmethod
+    def _wrapper_command_index(
+        wrapper: str,
+        argv: list[Optional[str]],
+        index: int,
+    ) -> Optional[int]:
+        """Return the delegated command index, or None for opaque options."""
+        flags, value_options = _WRAPPER_OPTIONS[wrapper]
+        while index < len(argv):
+            arg = argv[index]
+            if arg is None:
+                return None
+            if arg == "--":
+                index += 1
+                break
+            if not arg.startswith("-"):
+                break
+            index += 1
+            needs_value = False
+            if arg.startswith("--"):
+                option, equals, _ = arg.partition("=")
+                if option in value_options:
+                    needs_value = not equals
+                elif option not in flags or equals:
+                    return None
+            elif arg == "-":
+                if wrapper != "env":
+                    return None
+            else:
+                for pos, char in enumerate(arg[1:], start=2):
+                    option = f"-{char}"
+                    if wrapper == "command" and option in ("-v", "-V"):
+                        return len(argv)
+                    if option in value_options:
+                        needs_value = pos == len(arg)
+                        break
+                    if option not in flags:
+                        return None
+            if needs_value:
+                if index == len(argv) or argv[index] is None:
+                    return None
+                index += 1
+        if wrapper in ("env", "sudo"):
+            while index < len(argv) and "=" in (argv[index] or ""):
+                if wrapper == "sudo" and not re.match(
+                    r"[A-Za-z_][A-Za-z0-9_]*=",
+                    argv[index] or "",
+                ):
+                    return None
+                index += 1
+        if index < len(argv) and argv[index] is None:
+            return None
+        return index
 
     @classmethod
     def _dangerous_command_word(cls, word: Node) -> Optional[str]:

@@ -1169,6 +1169,11 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             "cp 'chmod' '777'",
             "env -- cp 'chmod' '777'",
             "env -i -- MODE=test cp 'chmod' '777'",
+            "env -u MODE cp 'chmod' '777'",
+            "env --unset=MODE cp 'chmod' '777'",
+            "env -u dd make",
+            "sudo -n cp 'chmod' '777'",
+            "env -iuMODE sudo -nu root -- cp 'chmod' '777'",
             "env -- sudo -- cp 'chmod' '777'",
             "sudo 'rmdir' example",
             "sudo -- rmdir example",
@@ -1182,6 +1187,46 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
                 self.assertEqual(
                     (decision.behavior, decision.bypass_immune),
                     (PermissionBehavior.ALLOW, False),
+                )
+
+    async def test_wrapper_safety_decisions(self) -> None:
+        """Distinguish a known dangerous command from an opaque wrapper."""
+        engine = PermissionEngine(PermissionContext())
+        for wrapper in ("env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{wrapper}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        dangerous = "Command contains dangerous pattern: chmod 777"
+        for command, reason in (
+            ("env -u MODE chmod '777' file", dangerous),
+            ("sudo -n chmod '777' file", dangerous),
+            (
+                "env --unknown cp 'chmod' '777'",
+                "Cannot determine the command invoked by env",
+            ),
+            ("sudo -u", "Cannot determine the command invoked by sudo"),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        decision.bypass_immune,
+                        decision.message,
+                    ),
+                    (
+                        PermissionBehavior.ASK,
+                        True,
+                        f"Permission required: {reason}",
+                    ),
                 )
 
     async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
