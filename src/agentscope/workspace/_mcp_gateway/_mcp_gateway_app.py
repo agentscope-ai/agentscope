@@ -290,8 +290,9 @@ def _build_app(
         agent_id: str = "",
         session_id: str = "",
         include_disabled: bool = False,
+        registration_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        client = _lookup(agent_id, session_id, name)
+        client = _lookup(agent_id, session_id, name, registration_id)
         list_all = getattr(client, "list_all_raw_tools", None)
         if include_disabled and list_all is not None:
             raw = await list_all()
@@ -304,8 +305,9 @@ def _build_app(
         name: str,
         agent_id: str = "",
         session_id: str = "",
+        registration_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        client = _lookup(agent_id, session_id, name)
+        client = _lookup(agent_id, session_id, name, registration_id)
         list_all = getattr(client, "list_all_raw_tools", None)
         if list_all is None:
             raise HTTPException(

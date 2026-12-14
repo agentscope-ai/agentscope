@@ -320,6 +320,7 @@ class GatewayMCPClient(MCPClient):
         self._registration_id = registration_id
         self._pending_registration = None
         self._registration_generation += 1
+        self._cached_tools = None
         self._is_connected = connected
         if connected:
             spec = self.model_dump(include={"enable_tools", "disable_tools"})
@@ -600,7 +601,11 @@ class GatewayMCPClient(MCPClient):
     ) -> list[mcp.types.Tool]:
         """Fetch descriptors from a route with the requested guarantees."""
         assert self._gateway is not None
+        registration = self._registration_generation
+        self._require_registration(registration)
         params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         route = "tool-catalog" if require_catalog else "tools"
         if include_disabled:
             params["include_disabled"] = "true"
@@ -611,6 +616,7 @@ class GatewayMCPClient(MCPClient):
                 f"/mcps/{self.name}/{route}",
                 params=params,
             )
+            self._require_registration(registration)
             if status >= 400:
                 detail = _safe_detail(status, body)
                 if require_catalog and detail == "HTTP 404: Not Found":
@@ -676,6 +682,17 @@ class GatewayMCPClient(MCPClient):
 
     # ── helpers ───────────────────────────────────────────────────
 
+    def _require_registration(self, generation: int) -> None:
+        """Reject tools and discovery responses from expired registrations."""
+        if (
+            not self.is_connected
+            or generation != self._registration_generation
+        ):
+            raise RuntimeError(
+                f"The gateway registration for MCP {self.name!r} "
+                "is no longer active. Refresh the tool list.",
+            )
+
     def _wrap_tool(self, tool: mcp.types.Tool) -> GatewayMCPTool:
         """Build a :class:`GatewayMCPTool` bound to this client's
         gateway facade.
@@ -684,14 +701,7 @@ class GatewayMCPClient(MCPClient):
         generation = self._registration_generation
 
         def check_registration() -> None:
-            if (
-                not self.is_connected
-                or generation != self._registration_generation
-            ):
-                raise RuntimeError(
-                    f"The gateway registration for MCP {self.name!r} "
-                    "is no longer active. Refresh the tool list.",
-                )
+            self._require_registration(generation)
             self._require_enabled()
 
         return GatewayMCPTool(

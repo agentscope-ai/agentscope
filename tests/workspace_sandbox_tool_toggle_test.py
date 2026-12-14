@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi import FastAPI
-from mcp.types import Tool
+from mcp.types import Tool, ToolAnnotations
 
 from agentscope.app._router import _workspace as routes
 from agentscope.mcp import HttpMCPConfig, MCPClient
@@ -21,8 +21,8 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 )
 
 
-class SandboxToolToggleTest(IsolatedAsyncioTestCase):
-    """Only loading the session's list may register a cold sandbox MCP."""
+class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
+    """Connect a workspace to the in-process gateway and management API."""
 
     async def asyncSetUp(self) -> None:
         spec = MCPClient(
@@ -80,6 +80,10 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
             ),
         )
         self.scope = {"agent_id": "agent", "session_id": "session"}
+
+
+class SandboxToolToggleTest(_SandboxGatewayTestCase):
+    """Only loading the session's list may register a cold sandbox MCP."""
 
     async def toggle(self, name: str) -> httpx.Response:
         """Disable the requested MCP's read tool in the current session."""
@@ -764,3 +768,65 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "session was cleared"):
                 await adding
             self.assertEqual(self.calls, [("POST", "/mcps")])
+
+
+class SandboxCatalogRegistrationTest(_SandboxGatewayTestCase):
+    """Tool metadata must belong to the registration serving the call."""
+
+    async def test_late_discovery_cannot_build_replacement_tool(self) -> None:
+        """A delayed get_tool must not combine two registrations."""
+        await self._check_late_catalog(full_catalog=False)
+
+    async def test_late_full_catalog_cannot_replace_new_metadata(self) -> None:
+        """A delayed management response must not overwrite the live cache."""
+        await self._check_late_catalog(full_catalog=True)
+
+    async def _check_late_catalog(self, full_catalog: bool) -> None:
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+        old = Tool(
+            name="read",
+            inputSchema={"type": "object", "properties": {"old": {}}},
+            annotations=ToolAnnotations(readOnlyHint=True),
+        )
+        new = Tool(
+            name="read",
+            inputSchema={"type": "object", "properties": {"new": {}}},
+            annotations=ToolAnnotations(readOnlyHint=False),
+        )
+        discover = AsyncMock(return_value=[old])
+        self.enterContext(patch.object(MCPClient, "_discover_tools", discover))
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        (listed,) = await gateway.list_mcps(**self.scope)
+
+        async def reconnect_before_delivery(
+            method: str,
+            path: str,
+            **kwargs: Any,
+        ) -> tuple[int, bytes]:
+            old_response = await relay(method, path, **kwargs)
+            self.assertEqual(old_response[0], 200)
+            with patch.object(gateway, "exec_request", relay):
+                await proxy.close(ignore_errors=False)
+                discover.return_value = [new]
+                await proxy.connect()
+                self.assertEqual(await proxy.list_all_raw_tools(), [new])
+            return old_response
+
+        with patch.object(gateway, "exec_request", reconnect_before_delivery):
+            with self.assertRaisesRegex(RuntimeError, "registration"):
+                if full_catalog:
+                    await proxy.list_all_raw_tools()
+                else:
+                    await proxy.get_tool("read")
+
+        with self.assertRaisesRegex(RuntimeError, "409"):
+            if full_catalog:
+                await listed.list_all_raw_tools()
+            else:
+                await listed.list_raw_tools()
+        handle = await proxy.get_tool("read")
+        self.assertEqual(
+            (handle.input_schema, handle.is_read_only),
+            ({**new.input_schema, "required": []}, False),
+        )

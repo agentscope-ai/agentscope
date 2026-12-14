@@ -230,7 +230,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             is_stateful=False,
             mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
         )
-        proxy.attach(Mock(exec_request=request))
+        proxy.attach(Mock(exec_request=request), connected=True)
         for listing in (proxy.list_raw_tools, proxy.list_all_raw_tools):
             with self.subTest(listing=listing.__name__):
                 request.reset_mock()
