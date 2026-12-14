@@ -168,6 +168,18 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                     expected,
                 )
 
+    def test_truncated_unicode_escape_requires_hex_digits(self) -> None:
+        """Only an unfinished valid escape can be dropped from a string."""
+        for raw, expected in (
+            (r'{"value":"line\u00', "line"),
+            (r'{"value":"line\u0X', r"line\u0X"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertDictEqual(
+                    _json_loads_with_repair(raw),
+                    {"value": expected},
+                )
+
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""
         self.assertDictEqual(
@@ -330,6 +342,48 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
 
 class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
     """Unittest for repairing the arguments within an agent reply."""
+
+    async def test_syntax_errors_do_not_dispatch_partial_values(self) -> None:
+        """Validate or repair the whole input before dispatching the tool."""
+        for raw, schema, expected in (
+            ('{"value":truee}', {"type": "boolean"}, []),
+            ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
+        ):
+            with self.subTest(raw=raw):
+                tool = _RecordTool(schema)
+                call = ToolCallBlock(id="call_0", name="record", input=raw)
+                model = MockModel()
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="Done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="Record the value.",
+                    model=model,
+                    toolkit=Toolkit(tools=[tool]),
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+                await agent.reply(UserMsg(name="user", content="Record"))
+                result = agent.state.context[-1].get_content_blocks(
+                    "tool_result",
+                )[0]
+                self.assertEqual(
+                    result.state,
+                    "success" if expected else "error",
+                )
+                self.assertListEqual(tool.executed, expected)
+                self.assertListEqual(
+                    tool.permission_inputs,
+                    [{"value": value} for value in expected],
+                )
 
     async def test_repaired_arguments_reach_permission_and_execution(
         self,

@@ -115,6 +115,21 @@ def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     return False
 
 
+def _is_truncated_json(error: json.JSONDecodeError) -> bool:
+    """Check that a strict parser reached EOF before completing the value."""
+    # The strict reader waits for four digits before checking a Unicode escape.
+    if error.msg == "Invalid \\uXXXX escape" and not re.fullmatch(
+        r"u[0-9a-fA-F]{0,4}",
+        error.doc[error.pos :],
+    ):
+        return False
+    try:
+        from_json(error.doc, allow_inf_nan=False)
+    except ValueError as exc:
+        return str(exc).startswith("EOF while parsing ")
+    return False
+
+
 def _json_loads_with_repair(
     json_str: str,
     schema: dict | None = None,
@@ -180,8 +195,7 @@ def _json_loads_with_repair(
             f"to a Python dictionary, a JSONDecodeError was raised with "
             f"message: {str(e)}."
         )
-        # Partial parsing would ignore extra data after a complete root.
-        if e.msg != "Extra data":
+        if _is_truncated_json(e):
             try:
                 partial = from_json(
                     json_str,
