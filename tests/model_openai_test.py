@@ -4,6 +4,7 @@
 from typing import AsyncGenerator, Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch, AsyncMock
+import httpx
 from pydantic import BaseModel
 
 from agentscope.model import OpenAIChatModel, ChatResponse
@@ -599,10 +600,10 @@ class TestOpenAIChatModel(IsolatedAsyncioTestCase):
             # Skip the response_format attempt; go straight to fallback.
             model._structured_output_fallback = True
 
-            http_response = Mock()
-            http_response.status_code = 400
-            http_response.request = Mock()
-            http_response.headers = {}
+            http_response = httpx.Response(
+                400,
+                request=httpx.Request("POST", "https://example.test"),
+            )
             bad_request = openai.BadRequestError(
                 message=(
                     "tool_choice required is not supported in thinking " "mode"
@@ -666,7 +667,7 @@ class TestOpenAIChatModel(IsolatedAsyncioTestCase):
             # Skip response_format; go straight to tool-call fallback.
             model._structured_output_fallback = True
 
-            http_request = Mock()
+            http_request = httpx.Request("POST", "https://example.test")
 
             class _LazyApiErrorStream:
                 """Mirrors openai SDK behaviour where SSE error events
@@ -762,10 +763,10 @@ class TestOpenAIChatModel(IsolatedAsyncioTestCase):
             model.client = mock_client
             model._structured_output_fallback = True
 
-            http_response = Mock()
-            http_response.status_code = 400
-            http_response.request = Mock()
-            http_response.headers = {}
+            http_response = httpx.Response(
+                400,
+                request=httpx.Request("POST", "https://example.test"),
+            )
             sync_400 = openai.BadRequestError(
                 message=(
                     "The tool_choice parameter does not support being "

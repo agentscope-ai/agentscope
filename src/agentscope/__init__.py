@@ -34,10 +34,7 @@ _config = _ConfigCls(
         "created_at",
         default=datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
     ),
-    trace_enabled=ContextVar(
-        "trace_enabled",
-        default=False,
-    ),
+    trace_enabled=ContextVar("trace_enabled"),
 )
 
 from . import exception
@@ -153,7 +150,7 @@ def init(
         from .tracing import setup_tracing
 
         setup_tracing(endpoint=endpoint)
-        _config.trace_enabled = True
+        _config.trace_enabled_by_default = True
 
 
 __all__ = [
