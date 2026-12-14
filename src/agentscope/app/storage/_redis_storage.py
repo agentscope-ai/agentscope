@@ -1719,8 +1719,8 @@ class RedisStorage(StorageBase):
         """Scan newest first, amortizing LRANGE seeks across older pages."""
         key = self._message_key(user_id, session_id)
         length = await self._client.llen(key)
-        # Probe the tail cheaply. Then spread the remaining scan over at
-        # most 64 seeks, each linear in distance from a list end.
+        # Grow near the tail to limit overfetch on recent hits. Deep scans
+        # use length-proportional batches to amortize list traversal.
         older_batch = max(page_size, (length + 63) // 64)
         end = length
         batch = page_size
@@ -1731,7 +1731,7 @@ class RedisStorage(StorageBase):
                 page = rows[max(0, stop - page_size) : stop]
                 yield [Msg.model_validate_json(raw) for raw in page]
             end = start
-            batch = older_batch
+            batch = min(batch * 2, older_batch)
 
     # ------------------------------------------------------------------
     # Anchored history

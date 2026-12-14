@@ -73,18 +73,30 @@ export function useSearchHistory(
 		// visible tail while replies stream and optimistic sends settle.
 		const ids = history.data.pages.at(-1)?.liveIds;
 		const liveIds = ids && new Set(ids);
-		const messages = new Map<string, Msg>();
+		const messages: Msg[] = [];
+		const positions = new Map<string, number>();
 		for (const page of history.data.pages) {
 			for (const msg of page.messages) {
-				if (!liveIds?.has(msg.id)) messages.set(msg.id, msg);
+				if (liveIds?.has(msg.id)) continue;
+				const index = positions.get(msg.id) ?? messages.length;
+				positions.set(msg.id, index);
+				messages[index] = msg;
 			}
 		}
-		return { messages: [...messages.values()], liveIds };
+		return { messages, positions, liveIds };
 	}, [history.data]);
 	const windowMessages = useMemo(() => {
-		if (!saved?.liveIds) return saved?.messages;
-		const { messages, liveIds } = saved;
-		return messages.concat(live.filter((msg) => liveIds.has(msg.id)));
+		if (!saved) return undefined;
+		let updated: Msg[] | undefined;
+		for (const msg of live) {
+			const index = saved.positions.get(msg.id);
+			if (index !== undefined && saved.messages[index] !== msg) {
+				(updated ??= saved.messages.slice())[index] = msg;
+			} else if (saved.liveIds?.has(msg.id)) {
+				(updated ??= saved.messages.slice()).push(msg);
+			}
+		}
+		return updated ?? saved.messages;
 	}, [saved, live]);
 	if (selection.scope !== scope || selection.target !== target) {
 		const inWindow =

@@ -112,8 +112,11 @@ class RedisSearchTest(IsolatedAsyncioTestCase):
                 ids.extend(int(msg.id) for msg in reversed(page))
         self.assertEqual(ids, list(reversed(range(size))))
         self.assertEqual(
-            reads.call_args_list[0],
-            call(key, size - page_size, size - 1),
+            reads.call_args_list[:2],
+            [
+                call(key, size - page_size, size - 1),
+                call(key, size - 3 * page_size, size - page_size - 1),
+            ],
         )
         self.assertLessEqual(reads.call_count, 65)
 
