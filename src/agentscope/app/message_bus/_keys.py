@@ -260,6 +260,24 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         """
         return cls._INBOX_CONSUMER.format(sid=session_id)
 
+    _INBOX_INFLIGHT = "agentscope:inbox:inflight:{sid}"
+
+    @classmethod
+    def inbox_inflight(cls, session_id: str) -> str:
+        """Per-session queue holding claimed-but-unpersisted payloads.
+
+        A run moves entries here with :meth:`MessageBus.queue_move` via
+        :func:`~agentscope.app._bus_ops.claim_inbox` and drops them with
+        :func:`~agentscope.app._bus_ops.ack_inbox` once the turn that
+        consumed them has been checkpointed. A run that dies in between
+        leaves them here for
+        :func:`~agentscope.app._bus_ops.recover_inbox` to put back on
+        :meth:`inbox`. Entries here never expire on their own: only an
+        ack or a session purge removes them, so a session that stays
+        idle for a day still recovers its work.
+        """
+        return cls._INBOX_INFLIGHT.format(sid=session_id)
+
     # ------------------------------------------------------------------
     # Session user-input queue
     # ------------------------------------------------------------------

@@ -705,6 +705,9 @@ class SessionService:
             MessageBusKeys.inbox(session_id),
         )
         await self._bus.queue_delete(
+            MessageBusKeys.inbox_inflight(session_id),
+        )
+        await self._bus.queue_delete(
             MessageBusKeys.chat_inputs(session_id),
         )
         await self._bus.registry_del(
