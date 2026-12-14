@@ -53,6 +53,29 @@ _FILE_COMMANDS = {
     "rmdir",
 }
 
+# Options that preserve direct command invocation, grouped by value arity.
+# A flag ending in "=" takes its value in the same argument.
+_WRAPPER_OPTIONS: dict[str, tuple[set[str], set[str]]] = {
+    "env": (
+        {"-i", "--ignore-environment", "-v", "--debug"},
+        {"-u", "--unset", "-C", "--chdir"},
+    ),
+    "sudo": (
+        {
+            "-n",
+            "--non-interactive",
+            "-H",
+            "--set-home",
+            "-E",
+            "--preserve-env",
+            "--preserve-env=",
+        },
+        {"-u", "--user", "-g", "--group"},
+    ),
+    "command": ({"-p"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+}
+
 # Safe environment variables that can be skipped when extracting command prefix
 SAFE_ENV_VARS = {
     "NODE_ENV",
@@ -1349,38 +1372,212 @@ class BashCommandParser:
         return None
 
     def check_dangerous_command(self, command: str) -> Optional[str]:
-        """Check if command contains dangerous patterns.
-
-        Uses word-boundary aware matching to avoid false positives like
-        'git add' matching 'dd' pattern.
+        """Check for dangerous commands and output redirections.
 
         Args:
             command (`str`):
-                The bash command to check
+                The Bash command to check.
 
         Returns:
             `Optional[str]`:
-                The matched dangerous pattern if found, None otherwise
+                The matched pattern or a parse error requiring review.
+                Return None if no dangerous operation was found.
         """
+        root = self.file_root(command)
+        if root.has_error:
+            return "Cannot statically analyze Bash syntax"
 
-        # Normalize command for matching
-        normalized = " ".join(command.split())
-
-        # Check each dangerous pattern
-        for pattern in DANGEROUS_COMMANDS:
-            # For single-word patterns like "dd", use word boundary matching
-            # to avoid false positives (e.g., "git add" shouldn't match "dd")
-            if " " not in pattern and len(pattern) <= 4:
-                # Single word pattern - use word boundaries
-                regex = r"\b" + re.escape(pattern) + r"\b"
-                if re.search(regex, normalized):
-                    return pattern
+        for node in self._nodes_of_type(root, "command", "file_redirect"):
+            if node.type == "file_redirect":
+                target, _ = self._redirect_words(node)
+                if target is None or target.prev_sibling is None:
+                    continue
+                operator = target.prev_sibling.type
+                if operator in (">", ">>", ">|", "&>", "&>>", ">&"):
+                    path = self._dangerous_command_word(target)
+                    if path is not None and path.startswith("/dev/"):
+                        return "> /dev/"
             else:
-                # Multi-word pattern or longer pattern - use substring match
-                if pattern in normalized:
+                pattern = self._dangerous_command_pattern(node)
+                if pattern is not None:
+                    return pattern
+        return None
+
+    def _dangerous_command_pattern(self, node: Node) -> Optional[str]:
+        """Match an executable and its arguments within a simple command."""
+        name = node.child_by_field_name("name")
+        if name is None or not name.named_children:
+            return None
+        nodes = [name.named_children[0], *self._command_arg_words(node)]
+        args = [self._dangerous_command_word(word) for word in nodes]
+        index = 0
+        chain = []
+        while True:
+            executable = (args[index] or "").rsplit("/", 1)[-1]
+            chain.append(executable)
+            if executable not in _WRAPPER_OPTIONS:
+                break
+            child = self._wrapper_command_index(executable, args, index + 1)
+            if child is None:
+                return f"Cannot determine the command invoked by {executable}"
+            if child == len(args):
+                return None
+            index = child
+        argv = [*chain, *args[index + 1 :]]
+        for pattern in DANGEROUS_COMMANDS:
+            words = pattern.split()
+            if words[0] == ">":
+                continue
+            for offset in range(len(chain)):
+                if argv[offset] != words[0]:
+                    continue
+                if len(words) == 1:
+                    return pattern
+                end = offset + len(words) - 1
+                if end >= len(argv) or argv[offset + 1 : end] != words[1:-1]:
+                    continue
+                value = argv[end] or ""
+                if value == words[-1] or (
+                    words[-1] in {"-rf", "-R", "777"}
+                    and value.startswith(words[-1])
+                ):
                     return pattern
 
+        # Opaque commands may run their arguments as shell code.
+        if executable not in _FILE_COMMANDS | SAFE_COMMANDS:
+            spelling = (
+                " ".join(word.text.decode("utf8") for word in nodes[index:])
+                if index
+                else node.text.decode("utf8")
+            )
+            raw = f"{executable}\n{' '.join(spelling.split())}"
+            for pattern in DANGEROUS_COMMANDS:
+                regex = re.escape(pattern)
+                if pattern == "sudo rm":
+                    regex = rf"\b{regex}(?=$|[\s;&|()<>])"
+                elif " " not in pattern and len(pattern) <= 4:
+                    regex = rf"\b{regex}\b"
+                if re.search(regex, raw):
+                    return pattern
         return None
+
+    @staticmethod
+    def _wrapper_command_index(
+        wrapper: str,
+        argv: list[Optional[str]],
+        index: int,
+    ) -> Optional[int]:
+        """Return the delegated command index, or None for opaque options."""
+        if index + 1 == len(argv) and (wrapper, argv[index]) in {
+            ("env", "--help"),
+            ("env", "--version"),
+            ("sudo", "--version"),
+            ("sudo", "-V"),
+        }:
+            return len(argv)
+        flags, value_options = _WRAPPER_OPTIONS[wrapper]
+        while index < len(argv):
+            arg = argv[index]
+            if arg is None:
+                return None
+            if arg == "--":
+                index += 1
+                break
+            if not arg.startswith("-"):
+                break
+            index += 1
+            needs_value = False
+            if arg.startswith("--"):
+                option, equals, _ = arg.partition("=")
+                if option in value_options:
+                    needs_value = not equals
+                elif f"{option}{equals}" not in flags:
+                    return None
+            elif arg == "-":
+                if wrapper != "env":
+                    return None
+            else:
+                for pos, char in enumerate(arg[1:], start=2):
+                    option = f"-{char}"
+                    if wrapper == "command" and option in ("-v", "-V"):
+                        return len(argv)
+                    if option in value_options:
+                        needs_value = pos == len(arg)
+                        break
+                    if option not in flags:
+                        return None
+            if needs_value:
+                if index == len(argv) or argv[index] is None:
+                    return None
+                index += 1
+        if wrapper in ("env", "sudo"):
+            while index < len(argv) and "=" in (argv[index] or ""):
+                if wrapper == "sudo" and not re.match(
+                    r"[A-Za-z_][A-Za-z0-9_]*=",
+                    argv[index] or "",
+                ):
+                    return None
+                index += 1
+        if index < len(argv) and argv[index] is None:
+            return None
+        return index
+
+    @classmethod
+    def _dangerous_command_word(cls, word: Node) -> Optional[str]:
+        """Read a literal argument without expanding shell expressions."""
+        if word.type == "concatenation":
+            fragments = []
+            for child in word.named_children:
+                value = cls._dangerous_command_word(child)
+                if value is None:
+                    return None
+                fragments.append(value)
+            return "".join(fragments)
+        if word.type == "ansi_c_string":
+            decoded = re.sub(
+                rb"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|"
+                rb"U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)",
+                cls._decode_ansi_c_escape,
+                word.text[2:-1],
+                flags=re.DOTALL,
+            )
+            return decoded.split(b"\0", 1)[0].decode("utf8", "surrogateescape")
+        return cls._literal_sed_arg(word)
+
+    @staticmethod
+    def _decode_ansi_c_escape(match: re.Match[bytes]) -> bytes:
+        """Decode an escape within a Bash ANSI-C quoted word."""
+        escape = match[1]
+        marker = escape[:1]
+        if marker in (b"x", b"u", b"U") and len(escape) > 1:
+            code = int(escape[1:], 16)
+            if marker == b"x":
+                return bytes([code])
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                return match[0]
+            return chr(code).encode("utf8")
+        if marker in b"01234567":
+            return bytes([int(escape, 8) & 0xFF])
+        if marker == b"c" and len(escape) == 2:
+            if escape == b"c?":
+                return b"\x7f"
+            return bytes([escape[1] & 0x1F])
+        return {
+            b"a": b"\a",
+            b"b": b"\b",
+            b"e": b"\x1b",
+            b"E": b"\x1b",
+            b"f": b"\f",
+            b"n": b"\n",
+            b"r": b"\r",
+            b"t": b"\t",
+            b"v": b"\v",
+            b"\\": b"\\",
+            b"'": b"'",
+            b'"': b'"',
+            b"?": b"?",
+            b"\n": b"",
+        }.get(escape, match[0])
 
     def check_sed_constraints(
         self,
@@ -1408,19 +1605,19 @@ class BashCommandParser:
         if root.has_error:
             return "sed command has invalid shell syntax"
 
-        for node in self._command_nodes(root):
+        for node in self._nodes_of_type(root, "command"):
             error = self._check_sed_command(node, dangerous_files)
             if error is not None:
                 return error
         return None
 
     @staticmethod
-    def _command_nodes(root: Node) -> Iterator[Node]:
-        """Yield simple commands in source order, including nested ones."""
+    def _nodes_of_type(root: Node, *types: str) -> Iterator[Node]:
+        """Yield matching nodes in source order, including nested ones."""
         pending = [root]
         while pending:
             node = pending.pop()
-            if node.type == "command":
+            if node.type in types:
                 yield node
             pending.extend(reversed(node.named_children))
 
@@ -1844,7 +2041,7 @@ class BashCommandParser:
                 return "Command parsing failed, cannot verify file targets"
             # Expansion can change argv before an option consumes its value.
             # Inspect the original words before selecting file operands.
-            for node in self._command_nodes(root):
+            for node in self._nodes_of_type(root, "command"):
                 name = node.child_by_field_name("name")
                 if name is None:
                     continue

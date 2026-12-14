@@ -1126,6 +1126,123 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             or "dangerous pattern" in decision.message,
         )
 
+    async def test_quoted_dangerous_command_not_bypassed_by_allow_rule(
+        self,
+    ) -> None:
+        """Allow rule for ``chmod:*`` does not authorize ``chmod '777'``.
+
+        Quoting is removed by the shell, so the quoted spelling runs the
+        same command as the unquoted one and must stay bypass-immune.
+        """
+        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="chmod:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+
+        decision = await engine.check_permission(
+            Bash(),
+            {"command": "chmod '777' /tmp/x"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("chmod 777", decision.message)
+
+    async def test_literal_operands_respect_allow_rules(self) -> None:
+        """Only the delegated executable and its options can flag a command."""
+        engine = PermissionEngine(PermissionContext())
+        for prefix in ("cp", "env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{prefix}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        for command in (
+            "cp 'chmod' '777'",
+            "env --help",
+            "env --version",
+            "env -v true",
+            "env --debug true",
+            "sudo --version",
+            "sudo -V",
+            "sudo -E true",
+            "sudo --preserve-env true",
+            "sudo --preserve-env=LANG,TERM true",
+            "env -- cp 'chmod' '777'",
+            "env -i -- MODE=test cp 'chmod' '777'",
+            "env -u MODE cp 'chmod' '777'",
+            "env --unset=MODE cp 'chmod' '777'",
+            "env -u dd make",
+            "sudo -n cp 'chmod' '777'",
+            "env -iuMODE sudo -nu root -- cp 'chmod' '777'",
+            "env -- sudo -- cp 'chmod' '777'",
+            "sudo 'rmdir' example",
+            "sudo -- rmdir example",
+            "sudo rm-helper example",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ALLOW, False),
+                )
+
+    async def test_wrapper_safety_decisions(self) -> None:
+        """Distinguish a known dangerous command from an opaque wrapper."""
+        engine = PermissionEngine(PermissionContext())
+        for wrapper in ("env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{wrapper}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        dangerous = "Command contains dangerous pattern: chmod 777"
+        for command, reason in (
+            ("env -v chmod '777' file", dangerous),
+            ("env --debug chmod '777' file", dangerous),
+            ("sudo -E chmod '777' file", dangerous),
+            ("sudo --preserve-env chmod '777' file", dangerous),
+            ("sudo --preserve-env=LANG,TERM chmod '777' file", dangerous),
+            ("env -u MODE chmod '777' file", dangerous),
+            ("sudo -n chmod '777' file", dangerous),
+            (
+                "env --unknown cp 'chmod' '777'",
+                "Cannot determine the command invoked by env",
+            ),
+            ("sudo -u", "Cannot determine the command invoked by sudo"),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        decision.bypass_immune,
+                        decision.message,
+                    ),
+                    (
+                        PermissionBehavior.ASK,
+                        True,
+                        f"Permission required: {reason}",
+                    ),
+                )
+
     async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
         self,
     ) -> None:
