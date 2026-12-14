@@ -273,11 +273,67 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
         self.workspace.max_live_stateful_mcps = 1
         with patch.object(MCPClient, "connect", AsyncMock()):
             await self.host.get("/workspace/mcp", params=self.scope)
+            (proxy,) = await self.workspace.list_mcps(**self.scope)
+            other = {**self.scope, "session_id": "other"}
+            with patch.object(
+                type(proxy),
+                "close",
+                AsyncMock(side_effect=RuntimeError("Gateway busy")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Gateway busy"):
+                    await self.workspace.get_mcp_client("files", **other)
+                self.assertEqual(self.calls.count(("POST", "/mcps")), 1)
+                self.assertIs(
+                    await self.workspace.get_mcp_client("files", **self.scope),
+                    proxy,
+                )
             await self.host.get(
                 "/workspace/mcp",
-                params={**self.scope, "session_id": "other"},
+                params=other,
             )
         self.assertIn(("DELETE", "/mcps/files"), self.calls)
         self.calls.clear()
         response = await self.toggle("files")
         self.assertEqual((response.status_code, self.calls), (503, []))
+
+    async def test_remove_queued_registration(self) -> None:
+        """A cleared registration cannot start a delayed gateway POST."""
+        self.workspace.max_live_stateful_mcps = 1
+        self.workspace.default_mcps[0].is_stateful = True
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def connect(_client: MCPClient) -> None:
+            entered.set()
+            await asyncio.wait_for(release.wait(), 3)
+
+        with patch.object(MCPClient, "connect", connect):
+            first = asyncio.create_task(
+                self.workspace.get_mcp_client("files", session_id="first"),
+            )
+            await asyncio.wait_for(entered.wait(), 1)
+            queued = asyncio.create_task(
+                self.workspace.list_mcps(session_id="second"),
+            )
+            extra = self.workspace.default_mcps[0].copy_for_session()
+            extra.name = "extra"
+            adding = asyncio.create_task(
+                self.workspace.add_mcp(extra, session_id="third"),
+            )
+            await asyncio.sleep(0)
+            try:
+                await asyncio.wait_for(
+                    self.workspace.remove_mcp("files", session_id="second"),
+                    1,
+                )
+                self.assertEqual(await queued, [])
+                await self.workspace.purge_session(
+                    agent_id="",
+                    session_id="third",
+                )
+                self.assertEqual(self.calls, [("POST", "/mcps")])
+            finally:
+                release.set()
+                await first
+            with self.assertRaisesRegex(RuntimeError, "session was cleared"):
+                await asyncio.wait_for(adding, 1)
+            self.assertEqual(self.calls, [("POST", "/mcps")])

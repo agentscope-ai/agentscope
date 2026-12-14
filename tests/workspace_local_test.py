@@ -2650,6 +2650,143 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             {"cap=0": 0, "cap=1": 1, "cap=None": 40},
         )
 
+    async def test_stateful_capacity_before_opening_transport(self) -> None:
+        """Count both handshakes and connected transports at their peak."""
+        # Each subtest drains its tasks before the next iteration.
+        # pylint: disable=cell-var-from-loop
+        for cap, explicit, same_session in (
+            (1, False, False),
+            (2, False, False),
+            (1, True, False),
+            (1, False, True),
+        ):
+            with self.subTest(cap=cap, add=explicit, same=same_session):
+                first = self._make_stateful_mcp("first")
+                second = self._make_stateful_mcp("second")
+                defaults = [first, self._make_mcp("stateless")]
+                if not explicit:
+                    defaults.append(second)
+                ws = await self._workspace(
+                    default_mcps=defaults,
+                    max_live_stateful_mcps=cap,
+                )
+                entered, peer, release = (
+                    asyncio.Event(),
+                    asyncio.Event(),
+                    asyncio.Event(),
+                )
+                active: set[str] = set()
+                peaks = []
+
+                async def connect(client: MCPClient) -> None:
+                    active.add(client.name)
+                    peaks.append(len(active))
+                    if client.name == "first":
+                        entered.set()
+                        await release.wait()
+                    else:
+                        peer.set()
+                    client._is_connected = True
+
+                async def close(client: MCPClient, **_kwargs: bool) -> None:
+                    active.remove(client.name)
+                    client._is_connected = False
+
+                with (
+                    patch.object(MCPClient, "connect", connect),
+                    patch.object(MCPClient, "close", close),
+                ):
+                    one = asyncio.create_task(
+                        ws.get_mcp_client("first", session_id="one"),
+                    )
+                    await asyncio.wait_for(entered.wait(), 2)
+                    scope = {"session_id": "one" if same_session else "two"}
+                    two = asyncio.create_task(
+                        ws.add_mcp(second, **scope)
+                        if explicit
+                        else ws.get_mcp_client("second", **scope),
+                    )
+                    parallel = cap == 2 or same_session
+                    try:
+                        if parallel:
+                            await asyncio.wait_for(peer.wait(), 2)
+                        else:
+                            probe = await asyncio.wait_for(
+                                ws.get_mcp_client(
+                                    "stateless",
+                                    session_id="three",
+                                ),
+                                2,
+                            )
+                            self.assertEqual(probe.name, "stateless")
+                    finally:
+                        release.set()
+                        await asyncio.wait_for(asyncio.gather(one, two), 2)
+                    self.assertEqual(
+                        (peaks, active),
+                        ([1, 2], {"first", "second"})
+                        if parallel
+                        else ([1, 1], {"second"}),
+                    )
+                    await ws.close()
+
+    async def test_waiting_session_recovers_after_aborted_handshake(
+        self,
+    ) -> None:
+        """Failure or removal releases the slot for a queued session."""
+        # pylint: disable=cell-var-from-loop
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                ws = await self._workspace(
+                    default_mcps=[
+                        self._make_stateful_mcp("blocked"),
+                        self._make_stateful_mcp("healthy"),
+                        self._make_mcp("stateless"),
+                    ],
+                    max_live_stateful_mcps=1,
+                )
+                entered, release = asyncio.Event(), asyncio.Event()
+                calls = []
+
+                async def connect(client: MCPClient) -> None:
+                    calls.append(client.name)
+                    if client.name == "blocked":
+                        entered.set()
+                        await release.wait()
+                        raise RuntimeError("Handshake failed")
+
+                with patch.object(MCPClient, "connect", connect):
+                    first = asyncio.create_task(
+                        ws.get_mcp_client("blocked", session_id="first"),
+                    )
+                    await asyncio.wait_for(entered.wait(), 2)
+                    second = asyncio.create_task(
+                        ws.get_mcp_client("healthy", session_id="second"),
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            ws.get_mcp_client("stateless", session_id="third"),
+                            2,
+                        )
+                        self.assertEqual(calls, ["blocked"])
+                        if cancel:
+                            await ws.remove_mcp("blocked", session_id="first")
+                    finally:
+                        release.set()
+                        error, client = await asyncio.wait_for(
+                            asyncio.gather(
+                                first,
+                                second,
+                                return_exceptions=True,
+                            ),
+                            2,
+                        )
+                    self.assertIsInstance(error, RuntimeError)
+                    self.assertEqual(
+                        (calls, client.name),
+                        (["blocked", "healthy"], "healthy"),
+                    )
+
 
 class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
     """Per-agent skill partitions under ``skills/``.

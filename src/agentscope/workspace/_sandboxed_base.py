@@ -341,20 +341,12 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
-            specs = self._declared_specs(agent_id, session_id)
-            if any(m.name == mcp_client.name for m in specs):
-                raise ValueError(
-                    f"MCP {mcp_client.name!r} already exists for "
-                    f"agent={agent_id!r} session={session_id!r}.",
-                )
-            client = mcp_client
+        async with self._mcp_registration(
+            agent_id,
+            session_id,
+            mcp_client,
+        ) as (specs, client):
             if mcp_client.enabled:
-                await self._enforce_mcp_capacity(
-                    agent_id,
-                    session_id,
-                    mcp_client,
-                )
                 client = await self._connect_mcp(
                     mcp_client,
                     agent_id,
