@@ -54,15 +54,21 @@ async def wait_until_indexed(
             for summary in await knowledge.list_documents():
                 if summary.document_id != document_id:
                     continue
-                run = str(summary.metadata.get("run", "")).upper()
-                if run in {"FAIL", "CANCEL"}:
+                metadata = summary.metadata
+                status = str(
+                    metadata.get("ingestion_status")
+                    or metadata.get("run")
+                    or "",
+                ).upper()
+                if status in {"FAILED", "STOPPED", "FAIL", "CANCEL"}:
                     raise RuntimeError(
-                        f"RAGFlow indexing {run}: document {document_id!r}.",
+                        f"RAGFlow indexing {status}: "
+                        f"document {document_id!r}.",
                     )
-                if run == "DONE":
+                if status in {"COMPLETED", "DONE"}:
                     return
-                # Some responses report completion through progress alone.
-                if float(summary.metadata.get("progress", 0.0)) >= 1.0:
+                # Progress is a fallback only when no status is available.
+                if not status and float(metadata.get("progress") or 0) >= 1:
                     return
             await asyncio.sleep(poll_interval_sec)
 

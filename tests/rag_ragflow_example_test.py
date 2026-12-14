@@ -6,11 +6,100 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from examples.rag import ragflow_knowledge as example
 
 
 class RAGFlowExampleTest(unittest.IsolatedAsyncioTestCase):
     """Never search an unsuccessfully indexed document or leak its client."""
+
+    def _knowledge_for_polls(
+        self,
+        *statuses: dict[str, str | float],
+    ) -> example.RAGFlowKnowledgeBase:
+        """Serve each document status through the actual HTTP adapter."""
+        documents = iter(statuses)
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(
+                request.url.path,
+                "/api/v1/datasets/dataset-1/documents",
+            )
+            status = next(documents, None)
+            if status is None:
+                self.fail("Unexpected poll after terminal ingestion status")
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "docs": [
+                            {
+                                "id": "doc-1",
+                                "name": "cats.md",
+                                "chunk_count": 1,
+                                **status,
+                            },
+                        ],
+                    },
+                },
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch(
+            "agentscope.rag._ragflow.httpx.AsyncClient",
+            return_value=client,
+        ):
+            knowledge = example.RAGFlowKnowledgeBase(
+                "test-kb",
+                "Offline polling test",
+                example.RAGFlowConfig(
+                    api_key="test",
+                    base_url="https://ragflow.test",
+                    dataset_id="dataset-1",
+                ),
+            )
+        self.addAsyncCleanup(knowledge.aclose)
+        return knowledge
+
+    async def test_ingestion_failure_is_an_immediate_error(self) -> None:
+        """A terminal HTTP status takes precedence over full progress."""
+        for status in ("FAILED", "STOPPED"):
+            knowledge = self._knowledge_for_polls(
+                {"ingestion_status": status, "progress": 1.0},
+            )
+            with self.subTest(status=status), self.assertRaisesRegex(
+                RuntimeError,
+                status,
+            ):
+                await example.wait_until_indexed(knowledge, "doc-1")
+
+    async def test_completed_ingestion_does_not_require_progress(self) -> None:
+        """The modern completion status suffices without a progress value."""
+        knowledge = self._knowledge_for_polls(
+            {"ingestion_status": "COMPLETED"},
+        )
+        await example.wait_until_indexed(
+            knowledge,
+            "doc-1",
+            poll_interval_sec=0,
+        )
+
+    async def test_full_progress_does_not_end_active_ingestion(self) -> None:
+        """Do not search while the API still reports a nonterminal status."""
+        knowledge = self._knowledge_for_polls(
+            {"ingestion_status": "RUNNING", "progress": 1.0},
+            {"ingestion_status": "STOPPING", "progress": 1.0},
+            {"ingestion_status": "STOPPED", "progress": 1.0},
+        )
+        with self.assertRaisesRegex(RuntimeError, "STOPPED"):
+            await example.wait_until_indexed(
+                knowledge,
+                "doc-1",
+                poll_interval_sec=0,
+            )
 
     async def test_failed_and_cancelled_parsing_are_errors(self) -> None:
         """Failure takes precedence even if progress has reached one."""
