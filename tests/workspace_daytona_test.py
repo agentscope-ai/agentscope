@@ -520,6 +520,7 @@ class _FakeGatewayMCPClient:
         self._spec = spec
         self.name = str(spec["name"])
         self.is_stateful = bool(spec.get("is_stateful"))
+        self.enabled = bool(spec.get("enabled", True))
         self.connected = False
         self.closed = False
 

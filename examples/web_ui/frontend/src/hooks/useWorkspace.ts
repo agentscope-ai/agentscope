@@ -140,7 +140,7 @@ export function useWorkspace(
 					mcp.name === mcpName ? { ...mcp, enabled, is_healthy: null, error: null } : mcp,
 				),
 			);
-			await refetch();
+			void refetch();
 		},
 		[agentId, sessionId, refetch, session],
 	);

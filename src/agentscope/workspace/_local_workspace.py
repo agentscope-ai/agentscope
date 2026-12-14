@@ -729,7 +729,7 @@ class LocalWorkspace(WorkspaceBase):
                 (agent_id, session_id),
                 {},
             )
-            if mcp_client.enabled:
+            if mcp_client.enabled or mcp_client.is_connected:
                 await self._enforce_mcp_capacity(
                     agent_id,
                     session_id,
@@ -737,7 +737,7 @@ class LocalWorkspace(WorkspaceBase):
                 )
                 if mcp_client.is_stateful and not mcp_client.is_connected:
                     await mcp_client.connect()
-                live[mcp_client.name] = mcp_client
+            live[mcp_client.name] = mcp_client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
             declaration = MCPClient.model_validate(
@@ -775,6 +775,7 @@ class LocalWorkspace(WorkspaceBase):
                     session_id,
                 )
                 return
+            await self._cancel_mcp_connections((agent_id, session_id, name))
             instance = self._mcp_instances.get(
                 (agent_id, session_id),
                 {},

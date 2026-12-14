@@ -1505,6 +1505,52 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         (200, True, expected),
                     )
 
+    def test_slow_handshake_does_not_block_healthy_peer(self) -> None:
+        """The fast handshake can finish while the slow one is pending."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        specs = [
+            MCPClient(
+                name=name,
+                is_stateful=True,
+                mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+            )
+            for name in ("slow", "fast")
+        ]
+        fast_ready = asyncio.Event()
+
+        async def connect(client: MCPClient) -> None:
+            if client.name == "slow":
+                await asyncio.wait_for(fast_ready.wait(), 2)
+            else:
+                fast_ready.set()
+
+        with (
+            patch.object(workspace, "default_mcps", specs),
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.1),
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "list_all_raw_tools", return_value=[]),
+        ):
+            response = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            self.assertEqual(
+                (
+                    response.status_code,
+                    [
+                        (m["name"], m["is_healthy"], m["error"])
+                        for m in response.json()
+                    ],
+                ),
+                (200, [("slow", True, None), ("fast", True, None)]),
+            )
+
     def test_management_bounds_stalled_catalog(self) -> None:
         """Bound management discovery even without a finite HTTP timeout."""
 

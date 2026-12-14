@@ -48,6 +48,8 @@ class SandboxedWorkspaceBase(WorkspaceBase):
     :meth:`BackendBase.join_path`.
     """
 
+    _drain_mcp_handshake = True
+
     workdir: str
     """Agent-visible root directory for workspace file operations."""
 
@@ -221,16 +223,17 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         Idempotent — errors are swallowed so ``close`` is always
         safe to call.
         """
-        if self._gateway is not None:
-            try:
-                await self._gateway.aclose()
-            except Exception:
-                pass
-            self._gateway = None
-        # The gateway process dies with the sandbox, so the proxies
-        # need no individual close — just drop them.
-        self._mcp_instances.clear()
-        self._mcp_last_used.clear()
+        async with self._mcp_lock:
+            await self._cancel_mcp_connections()
+            if self._gateway is not None:
+                try:
+                    await self._gateway.aclose()
+                except Exception:
+                    pass
+                self._gateway = None
+            # The gateway process dies with the sandbox.
+            self._mcp_instances.clear()
+            self._mcp_last_used.clear()
 
         try:
             await self._teardown_backend()
@@ -413,6 +416,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                 (agent_id, session_id),
                 {},
             )
+            await self._cancel_mcp_connections((agent_id, session_id, name))
             instance = live.get(name)
             if instance is not None and instance.is_connected:
                 await instance.close(ignore_errors=False)

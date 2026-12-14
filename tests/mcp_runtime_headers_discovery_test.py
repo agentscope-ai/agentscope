@@ -4,6 +4,7 @@ import asyncio
 import socket
 import tempfile
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock
@@ -240,6 +241,40 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
                 self._assert_catalogue(await second.list_all_raw_tools(), "A")
                 self._assert_catalogue(await first.list_all_raw_tools(), "B")
                 self.assertEqual(self.tool_requests, ["B", "A", "B"])
+
+    async def test_resume_initially_disabled_client_with_headers(self) -> None:
+        """Deferred connections use the session's in-memory header."""
+        # pylint: disable-next=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
+        workspace = LocalWorkspace(workdir=workdir)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        for stateful in (False, True):
+            with self.subTest(stateful=stateful):
+                seed = MCPClient(
+                    name="header_catalogue",
+                    is_stateful=stateful,
+                    enabled=False,
+                    mcp_config=HttpMCPConfig(
+                        url=self.url,
+                        headers={"X-Tenant": "A"},
+                    ),
+                )
+                await seed.set_runtime_headers({"X-Tenant": "B"})
+                scope = {"session_id": str(stateful)}
+                registered = await workspace.add_mcp(seed, **scope)
+                self.assertFalse(registered.is_connected)
+                self.assertEqual(await workspace.list_mcps(**scope), [])
+                await workspace.set_mcp_enabled(seed.name, True, **scope)
+                (active,) = await workspace.list_mcps(**scope)
+                self.assertIs(registered, active)
+                self.tool_requests.clear()
+                self._assert_catalogue(await active.list_all_raw_tools(), "B")
+                self.assertEqual(self.tool_requests, ["B"])
+                persisted = (Path(workdir) / ".mcp").read_text(
+                    encoding="utf-8",
+                )
+                self.assertNotIn('"B"', persisted)
 
     async def test_management_allows_separate_http_requests(self) -> None:
         """Handshake and discovery each get the configured HTTP timeout."""

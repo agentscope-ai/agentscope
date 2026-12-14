@@ -349,6 +349,9 @@ class WorkspaceBase:
     _mcp_lock: asyncio.Lock
     """Guards mutation of the MCP dicts and the ``.mcp`` file."""
 
+    _drain_mcp_handshake = False
+    """Whether a remote registration must finish before it can be undone."""
+
     _equipped_partitions: set[str]
     """Partitions already equipped from the seed template, so the
     check costs nothing after an agent's first skill call."""
@@ -420,6 +423,10 @@ class WorkspaceBase:
             dict[str, list[MCPToolSummary]],
         ] = {}
         self._mcp_instances = {}
+        self._mcp_connecting: dict[
+            tuple[str, str, str],
+            tuple[asyncio.Task[MCPClient], asyncio.Event],
+        ] = {}
         self._mcp_last_used = {}
         self._equipped_partitions = set()
         self._mcp_lock = asyncio.Lock()
@@ -741,27 +748,23 @@ class WorkspaceBase:
                 The owning session. ``None`` means the legacy ``""``.
         """
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
-            self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
-            clients = []
-            for spec in self._declared_specs(agent_id, session_id):
-                if not spec.enabled:
-                    continue
-                client = await self._get_or_connect_mcp(
-                    spec,
-                    agent_id,
-                    session_id,
-                )
-                if client is not None:
-                    clients.append(client)
-            return clients
+        clients = []
+        for lookup in self.iter_mcp_management_lookups(
+            agent_id=agent_id,
+            session_id=session_id,
+            fallback_timeout=None,
+        ):
+            client, error = await lookup
+            if error is None and client.enabled:
+                clients.append(client)
+        return clients
 
     def iter_mcp_management_lookups(
         self,
         *,
         agent_id: str,
         session_id: str,
-        fallback_timeout: float,
+        fallback_timeout: float | None,
     ) -> Iterator[Awaitable[tuple[MCPClient, Exception | None]]]:
         """Yield independent lookups over one snapshot of the session."""
         scope = (agent_id, session_id)
@@ -790,13 +793,18 @@ class WorkspaceBase:
                     if not spec.enabled:
                         return spec, None
                     self._mcp_last_used[scope] = time.monotonic()
-                    client = await self._resolve_mcp_connection(
+                    lookup = self._start_mcp_connection(
                         spec,
                         agent_id,
                         session_id,
                         fallback_timeout,
                     )
-                    return client, None
+                client = await self._await_mcp_connection(
+                    lookup,
+                    spec,
+                    fallback_timeout,
+                )
+                return client, None
             except Exception as exc:
                 return spec, exc
 
@@ -849,58 +857,122 @@ class WorkspaceBase:
                             "Refresh the MCP list and retry.",
                         )
                     return cached
-                return await self._resolve_mcp_connection(
+                lookup = self._start_mcp_connection(
                     spec,
                     agent_id,
                     session_id,
                     fallback_timeout,
                 )
-        return None
+                break
+            else:
+                return None
+        client = await self._await_mcp_connection(
+            lookup,
+            spec,
+            fallback_timeout,
+        )
+        if not client.enabled:
+            raise MCPConcurrentMutationError(f"MCP {name!r} is disabled.")
+        return client
 
-    async def _resolve_mcp_connection(
+    @staticmethod
+    async def _await_mcp_connection(
+        lookup: MCPClient | asyncio.Task[MCPClient],
+        spec: MCPClient,
+        fallback_timeout: float | None,
+    ) -> MCPClient:
+        """Wait for a shared handshake independently of other callers."""
+        if not isinstance(lookup, asyncio.Task):
+            return lookup
+        try:
+            async with mcp_management_deadline(
+                spec,
+                "MCP connection",
+                fallback_timeout,
+            ):
+                return await asyncio.shield(lookup)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if lookup.cancelled() and caller and not caller.cancelling():
+                raise MCPConcurrentMutationError(
+                    "MCP registration changed during connection.",
+                ) from None
+            raise
+
+    def _start_mcp_connection(
         self,
         spec: MCPClient,
         agent_id: str,
         session_id: str,
         fallback_timeout: float | None,
-    ) -> MCPClient:
-        """Resolve a management connection under the workspace lock."""
-        async with mcp_management_deadline(
-            spec,
-            "MCP connection",
-            fallback_timeout,
-        ):
-            client = await self._get_or_connect_mcp(spec, agent_id, session_id)
-        if client is None:
-            raise RuntimeError(f"MCP {spec.name!r} is currently unavailable.")
-        return client
+    ) -> MCPClient | asyncio.Task[MCPClient]:
+        """Reserve one handshake per registration under the workspace lock."""
+        scope = (agent_id, session_id)
+        key = (*scope, spec.name)
+        pending = self._mcp_connecting.get(key)
+        if pending is not None and not pending[0].done():
+            return pending[0]
+        live = self._mcp_instances.get(scope, {}).get(spec.name)
+        if live is not None and (not live.is_stateful or live.is_connected):
+            return live
+        source = self._mcp_specs.get(scope, self.default_mcps)
+        handshake_done = asyncio.Event()
 
-    async def _get_or_connect_mcp(
-        self,
-        spec: MCPClient,
-        agent_id: str,
-        session_id: str,
-    ) -> MCPClient | None:
-        """Reuse or initialize a declared client while holding the MCP lock."""
-        live = self._mcp_instances.setdefault((agent_id, session_id), {})
-        if spec.name not in live:
-            await self._enforce_mcp_capacity(agent_id, session_id, spec)
+        async def connect() -> MCPClient:
             try:
-                live[spec.name] = await self._connect_mcp(
+                async with mcp_management_deadline(
                     spec,
-                    agent_id,
-                    session_id,
-                )
-            except Exception as e:
+                    "MCP connection",
+                    fallback_timeout,
+                ):
+                    if live is None:
+                        client = await self._connect_mcp(spec, *scope)
+                    else:
+                        client = live
+                        await client.connect()
+            finally:
+                handshake_done.set()
+            try:
+                async with self._mcp_lock:
+                    latest = self._mcp_specs.get(scope, self.default_mcps)
+                    if latest is not source:
+                        current = next(
+                            (s for s in latest if s.name == spec.name),
+                            None,
+                        )
+                        if current is None:
+                            raise MCPConcurrentMutationError(
+                                f"MCP {spec.name!r} was removed.",
+                            )
+                        if not current.enabled:
+                            await self._close_mcp_instance(client)
+                            return current
+                        client.enable_tools = current.enable_tools
+                        client.disable_tools = current.disable_tools
+                    await self._enforce_mcp_capacity(*scope, client)
+                    by_name = self._mcp_instances.setdefault(scope, {})
+                    by_name[spec.name] = client
+                    return client
+            except BaseException:
+                await self._close_mcp_instance(client)
+                raise
+
+        def finished(task: asyncio.Task[MCPClient]) -> None:
+            if self._mcp_connecting.get(key) == (task, handshake_done):
+                del self._mcp_connecting[key]
+            if not task.cancelled() and task.exception() is not None:
                 logger.warning(
                     "Failed to start MCP %r for agent=%r session=%r: %s",
                     spec.name,
                     agent_id,
                     session_id,
-                    e,
+                    task.exception(),
                 )
-                return None
-        return live[spec.name]
+
+        task = asyncio.create_task(connect())
+        self._mcp_connecting[key] = (task, handshake_done)
+        task.add_done_callback(finished)
+        return task
 
     async def _connect_mcp(
         self,
@@ -1154,6 +1226,7 @@ class WorkspaceBase:
                 The session being deleted.
         """
         async with self._mcp_lock:
+            await self._cancel_mcp_connections((agent_id, session_id))
             dropped = self._mcp_instances.pop((agent_id, session_id), {})
             for instance in list(dropped.values()):
                 await self._close_mcp_instance(instance)
@@ -1205,6 +1278,30 @@ class WorkspaceBase:
 
     # ── instance lifecycle ─────────────────────────────────────────
 
+    async def _cancel_mcp_connections(
+        self,
+        prefix: tuple[str, ...] = (),
+    ) -> None:
+        """Drain unfinished handshakes before changing their registration."""
+        pending = [
+            entry
+            for key, entry in self._mcp_connecting.items()
+            if key[: len(prefix)] == prefix and not entry[0].done()
+        ]
+        if not pending:
+            return
+        if self._drain_mcp_handshake:
+            # A gateway POST can take effect even if its caller is cancelled.
+            # Let it finish before closing the proxy or reusing its name.
+            await asyncio.gather(*(event.wait() for _, event in pending))
+        for task, _ in pending:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task, _ in pending),
+            return_exceptions=True,
+        )
+
     @staticmethod
     async def _close_mcp_instance(instance: MCPClient) -> None:
         """Close one live handle, downgrading failures to warnings.
@@ -1239,62 +1336,58 @@ class WorkspaceBase:
         if not incoming.is_stateful:
             return
         while True:
-            live_count = sum(
-                1
-                for by_name in self._mcp_instances.values()
-                for c in by_name.values()
-                if c.is_stateful
-            )
-            if live_count < self.max_live_stateful_mcps:
+            retained = []
+            for scope, by_name in self._mcp_instances.items():
+                for name, client in by_name.items():
+                    if client is incoming or not client.is_stateful:
+                        continue
+                    pending = self._mcp_connecting.get((*scope, name))
+                    if client.is_connected and (
+                        pending is None or pending[0].done()
+                    ):
+                        retained.append((scope, name))
+            if len(retained) < self.max_live_stateful_mcps:
                 return
 
-            victim_agent, victim_session, oldest = None, None, 0.0
-            for (
-                other_agent,
-                other_session,
-            ), by_name in self._mcp_instances.items():
-                if other_agent == agent_id and other_session == session_id:
-                    continue
-                if not any(c.is_stateful for c in by_name.values()):
-                    continue
-                used = self._mcp_last_used.get(
-                    (other_agent, other_session),
-                    0.0,
-                )
-                if victim_agent is None or used < oldest:
-                    victim_agent = other_agent
-                    victim_session = other_session
-                    oldest = used
-
-            if victim_agent is None or victim_session is None:
+            victim = min(
+                (
+                    entry
+                    for entry in retained
+                    if entry[0] != (agent_id, session_id)
+                ),
+                key=lambda entry: self._mcp_last_used.get(entry[0], 0.0),
+                default=None,
+            )
+            if victim is None:
                 logger.warning(
                     "All %d live stateful MCPs belong to agent=%r "
                     "session=%r; exceeding max_live_stateful_mcps to "
                     "start %r.",
-                    live_count,
+                    len(retained),
                     agent_id,
                     session_id,
                     incoming.name,
                 )
                 return
 
-            by_name = self._mcp_instances[(victim_agent, victim_session)]
-            name = next(n for n, c in by_name.items() if c.is_stateful)
+            victim_scope, name = victim
             logger.info(
                 "Evicting idle MCP %r (agent=%r session=%r) to stay "
                 "under max_live_stateful_mcps=%d.",
                 name,
-                victim_agent,
-                victim_session,
+                *victim_scope,
                 self.max_live_stateful_mcps,
             )
-            await self._close_mcp_instance(by_name.pop(name))
+            await self._close_mcp_instance(
+                self._mcp_instances[victim_scope].pop(name),
+            )
 
     async def _close_all_mcp_instances(self) -> None:
         """Close every live handle and drop the instance layer.
 
         Declarations survive — a later :meth:`list_mcps` rebuilds.
         """
+        await self._cancel_mcp_connections()
         for by_name in self._mcp_instances.values():
             for instance in list(by_name.values()):
                 await self._close_mcp_instance(instance)

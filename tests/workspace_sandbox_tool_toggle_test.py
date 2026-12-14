@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Exercise sandbox tool toggles through the host and gateway routes."""
+import asyncio
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -111,6 +112,40 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
         )
         updated = await self.host.get("/workspace/mcp", params=params)
         self.assertFalse(updated.json()[0]["tools"][0]["enabled"])
+
+    async def test_remove_during_gateway_registration(self) -> None:
+        """A late gateway POST cannot leave a removed name occupied."""
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def discover(_client: MCPClient) -> list:
+            entered.set()
+            await asyncio.wait_for(release.wait(), 2)
+            return []
+
+        with patch.object(MCPClient, "list_raw_tools", discover):
+            loading = asyncio.create_task(
+                self.workspace.list_mcps(**self.scope),
+            )
+            await asyncio.wait_for(entered.wait(), 1)
+            remove = asyncio.create_task(
+                self.workspace.remove_mcp("files", **self.scope),
+            )
+            await asyncio.sleep(0)
+            release.set()
+            await remove
+            self.assertEqual(await loading, [])
+            await self.workspace.add_mcp(
+                self.workspace.default_mcps[0],
+                **self.scope,
+            )
+            self.assertEqual(
+                self.calls,
+                [
+                    ("POST", "/mcps"),
+                    ("DELETE", "/mcps/files"),
+                    ("POST", "/mcps"),
+                ],
+            )
 
     async def test_server_pause_and_resume(self) -> None:
         """Cold and warm pauses suppress gateway discovery and dispatch."""

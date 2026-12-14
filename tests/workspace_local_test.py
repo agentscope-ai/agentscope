@@ -1863,6 +1863,7 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
 
 
 class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
+    # pylint: disable=too-many-public-methods
     """Per-``(agent_id, session_id)`` MCP scoping in LocalWorkspace.
 
     Covers:
@@ -2134,6 +2135,34 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             "X-Tenant",
             Path(self.mcp_file).read_text(encoding="utf-8"),
         )
+
+    async def test_pause_during_shared_handshake(self) -> None:
+        """A pause can commit while two callers await the same handshake."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        scope = {"agent_id": "a", "session_id": "s"}
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def connect(spec: MCPClient, *_args: str) -> MCPClient:
+            entered.set()
+            await asyncio.wait_for(release.wait(), 2)
+            return spec.copy_for_session()
+
+        with patch.object(ws, "_connect_mcp", side_effect=connect) as start:
+            workers = asyncio.gather(
+                *ws.iter_mcp_management_lookups(**scope, fallback_timeout=1),
+                ws.list_mcps(**scope),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                await ws.set_mcp_enabled("files", False, **scope)
+            finally:
+                release.set()
+                (client, error), runtime = await workers
+            self.assertEqual(
+                (client.enabled, error, runtime, ws._mcp_instances),
+                (False, None, [], {}),
+            )
+            start.assert_awaited_once()
 
     async def test_pause_allows_dispatched_call_to_finish(self) -> None:
         """A running call finishes, but retained tools reject new calls."""
