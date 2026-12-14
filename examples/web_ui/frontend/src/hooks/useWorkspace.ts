@@ -12,7 +12,12 @@ function pausedMcp(row: MCPClientStatus): MCPClientStatus {
 		is_healthy: false,
 		error: null,
 		tool_catalog_read_only: true,
-		tools: row.tools.map(({ name, raw_name, description, enabled }) => ({ name, raw_name, description, enabled })),
+		tools: row.tools.map(({ name, raw_name, description, enabled }) => ({
+			name,
+			raw_name,
+			description,
+			enabled,
+		})),
 	};
 }
 
@@ -48,8 +53,12 @@ export function useWorkspace(
 				return;
 			}
 			setMcps((current) => {
-				const preserved = new Map(current.filter((mcp) => !mcp.enabled).map((mcp) => [mcp.name, mcp]));
-				return rows.map((row) => paused.has(row.name) ? preserved.get(row.name) ?? pausedMcp(row) : row);
+				const preserved = new Map(
+					current.filter((mcp) => !mcp.enabled).map((mcp) => [mcp.name, mcp]),
+				);
+				return rows.map((row) =>
+					paused.has(row.name) ? (preserved.get(row.name) ?? pausedMcp(row)) : row,
+				);
 			});
 		};
 		if (!initial) setRefreshing(true);
@@ -172,12 +181,16 @@ export function useWorkspace(
 			if (!agentId || !sessionId) throw new Error('No agent/session selected');
 			await workspaceApi.mcp.setEnabled(agentId, sessionId, mcpName, enabled);
 			if (activeSession.current !== session) return;
-			const knownCatalog = mcps.find((mcp) => mcp.name === mcpName && mcp.tool_catalog_available);
-			setMcps((current) => current.map((mcp) => {
-				if (mcp.name !== mcpName) return mcp;
-				if (enabled) return { ...mcp, enabled, is_healthy: null, error: null };
-				return pausedMcp(mcp.tool_catalog_available ? mcp : knownCatalog ?? mcp);
-			}));
+			const knownCatalog = mcps.find(
+				(mcp) => mcp.name === mcpName && mcp.tool_catalog_available,
+			);
+			setMcps((current) =>
+				current.map((mcp) => {
+					if (mcp.name !== mcpName) return mcp;
+					if (enabled) return { ...mcp, enabled, is_healthy: null, error: null };
+					return pausedMcp(mcp.tool_catalog_available ? mcp : (knownCatalog ?? mcp));
+				}),
+			);
 			if (enabled) {
 				void refetch();
 				return;
@@ -187,15 +200,21 @@ export function useWorkspace(
 			paused.add(mcpName);
 			if (knownCatalog) return;
 			// The backend may have a cached catalog even if discovery failed in the panel.
-			const isCurrent = () => activeSession.current === session && pausedDuringFetch.current === paused;
-			void workspaceApi.mcp.listForManagement(agentId, sessionId, true).then((rows) => {
-				const row = rows.find((mcp) => mcp.name === mcpName);
-				if (isCurrent() && row && !row.enabled) {
-					setMcps((current) => current.map((mcp) => mcp.name === mcpName ? row : mcp));
-				}
-			}).catch((e) => {
-				if (isCurrent()) setMcpError(e as Error);
-			});
+			const isCurrent = () =>
+				activeSession.current === session && pausedDuringFetch.current === paused;
+			void workspaceApi.mcp
+				.listForManagement(agentId, sessionId, true)
+				.then((rows) => {
+					const row = rows.find((mcp) => mcp.name === mcpName);
+					if (isCurrent() && row && !row.enabled) {
+						setMcps((current) =>
+							current.map((mcp) => (mcp.name === mcpName ? row : mcp)),
+						);
+					}
+				})
+				.catch((e) => {
+					if (isCurrent()) setMcpError(e as Error);
+				});
 		},
 		[agentId, sessionId, mcps, refetch, session],
 	);
