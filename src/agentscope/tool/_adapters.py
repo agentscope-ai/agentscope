@@ -3,7 +3,6 @@
 import asyncio
 import inspect
 import json
-import re
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Callable, Any, AsyncGenerator, Generator
@@ -27,6 +26,7 @@ from ._utils import (
     _remove_title_field,
 )
 from .._logging import logger
+from ..mcp._utils import build_mcp_tool_name
 from ..message import (
     Base64Source,
     TextBlock,
@@ -108,7 +108,10 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        self.input_schema = input_schema or _extract_input_schema(func)
+        self.input_schema = input_schema or _extract_input_schema(
+            func,
+            skip_state_injected=is_state_injected,
+        )
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
@@ -116,10 +119,12 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
 
-        # Track positional-only parameters since the model uses named inputs.
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(func).parameters.values()
+            parameters = inspect.signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [
@@ -162,6 +167,13 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.
@@ -257,6 +269,7 @@ class MCPTool(ToolBase):
         middlewares: list[ToolMiddlewareBase] | None = None,
         stream_progress: bool = False,
         trust_annotations: bool = True,
+        check_enabled: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the MCPTool.
 
@@ -285,10 +298,13 @@ class MCPTool(ToolBase):
                 Whether to trust the tool annotations reported by the MCP
                 server. If `False`, the ``readOnlyHint`` annotation is
                 ignored and the tool is never treated as read-only.
+            check_enabled:
+                Check the owning server before starting a new call.
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
         self.stream_progress = stream_progress
+        self._check_enabled = check_enabled
 
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
         # mcp_name is validated in MCPClient.model_post_init;
@@ -296,9 +312,8 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = re.sub(r"[^a-zA-Z0-9_-]", "x", tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
-        if sanitized_tool != tool.name:
+        self.name = build_mcp_tool_name(mcp_name, tool.name)
+        if not self.name.endswith(f"__{tool.name}"):
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,
@@ -380,6 +395,7 @@ class MCPTool(ToolBase):
 
     async def call(
         self,
+        /,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
         """Return the final result, or stream when ``stream_progress=True``.
@@ -415,6 +431,8 @@ class MCPTool(ToolBase):
         kwargs: dict[str, Any],
     ) -> AsyncGenerator[ToolChunk, None]:
         """Run one MCP call and expose request-scoped progress updates."""
+        if self._check_enabled is not None:
+            self._check_enabled()
         # Progress is a snapshot; retain the newest 1024 pending updates.
         progress_queue: asyncio.Queue[ToolChunk] = asyncio.Queue(maxsize=1024)
         accepting_progress = True
@@ -532,6 +550,9 @@ class MCPTool(ToolBase):
                         await call_task
                     except asyncio.CancelledError:
                         pass
+                elif not call_task.cancelled():
+                    # The stream may close at a progress yield after a failure.
+                    call_task.exception()
 
     @staticmethod
     def _convert_mcp_content_to_blocks(
@@ -563,6 +584,19 @@ class MCPTool(ToolBase):
                         TextBlock(
                             text=content.resource.model_dump_json(
                                 indent=2,
+                            ),
+                        ),
+                    )
+                elif isinstance(
+                    content.resource,
+                    mcp.types.BlobResourceContents,
+                ):
+                    blocks.append(
+                        DataBlock(
+                            source=Base64Source(
+                                media_type=content.resource.mime_type
+                                or "application/octet-stream",
+                                data=content.resource.blob,
                             ),
                         ),
                     )

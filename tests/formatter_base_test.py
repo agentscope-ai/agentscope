@@ -1,0 +1,119 @@
+# -*- coding: utf-8 -*-
+"""Tests for replaying unsupported Base64 tool results."""
+import base64
+import multiprocessing
+import os
+import shutil
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
+
+from agentscope.formatter import OpenAIChatFormatter
+from agentscope.formatter._formatter_base import _MEDIA_LOCK
+from agentscope.message import Base64Source, DataBlock
+
+
+class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
+    """Exercise the shared fallback through a text-only formatter."""
+
+    def setUp(self) -> None:
+        """Isolate each test's exported files and cache."""
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.enterContext(patch.object(tempfile, "tempdir", str(self.root)))
+        self.enterContext(
+            patch("agentscope.formatter._formatter_base._MEDIA_CACHE", {}),
+        )
+        self.formatter = OpenAIChatFormatter(input_types=["text/plain"])
+        self.source = Base64Source(data="YWJj", media_type="audio/wav")
+        self.block = DataBlock(source=self.source)
+
+    def export(self) -> Path:
+        """Check the full fallback and return the exported path."""
+        result = self.formatter.convert_tool_result_to_string([self.block])
+        prefix = "<system-reminder>A(n) audio file is returned and "
+        prefix += "saved locally at: "
+        suffix = ".</system-reminder>"
+        path = Path(result[0].removeprefix(prefix).removesuffix(suffix))
+        self.assertEqual(result, (f"{prefix}{path}{suffix}", []))
+        return path
+
+    def test_replay_reuses_file_including_edits(self) -> None:
+        """Edits remain visible on replay of the same tool result."""
+        path = self.export()
+        self.assertEqual(path.read_bytes(), b"abc")
+        path.write_bytes(b"edited")
+        with patch.object(base64, "b64decode", side_effect=AssertionError):
+            self.assertEqual(self.export(), path)
+        self.assertEqual(path.read_bytes(), b"edited")
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_new_block_or_changed_input_gets_its_own_file(self) -> None:
+        """Keep edits local to a result and detect changed source data."""
+        first = self.export()
+        first.write_bytes(b"edited")
+        self.block = DataBlock(source=self.source)
+        second = self.export()
+        self.source.data = "ZGVm"
+        third = self.export()
+        self.assertEqual(
+            [path.read_bytes() for path in (first, second, third)],
+            [b"edited", b"abc", b"def"],
+        )
+
+    def test_missing_or_occupied_path_is_replaced(self) -> None:
+        """Export to a fresh path and leave a replacement directory alone."""
+        path = self.export()
+        for occupied in (False, True):
+            path.unlink()
+            if occupied:
+                path.mkdir()
+            new_path = self.export()
+            self.assertNotEqual(new_path, path)
+            self.assertEqual(path.is_dir(), occupied)
+            self.assertEqual(new_path.read_bytes(), b"abc")
+            self.assertEqual(self.export(), new_path)
+            path = new_path
+
+    def test_concurrent_first_use_writes_one_file(self) -> None:
+        """Concurrent replays must see the same complete file."""
+        gate = Barrier(8)
+
+        def replay() -> Path:
+            gate.wait(timeout=10)
+            return self.export()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(replay) for _ in range(8)]
+            paths = [future.result() for future in futures]
+        self.assertEqual(paths, [paths[0]] * 8)
+        self.assertEqual(list(self.root.iterdir()), [paths[0]])
+        self.assertEqual(paths[0].read_bytes(), b"abc")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Requires fork")
+    def test_worker_file_survives_exit(self) -> None:
+        """A fork worker can export under an inherited lock and exit."""
+        ctx = multiprocessing.get_context("fork")
+        reader, writer = ctx.Pipe(duplex=False)
+
+        def export() -> None:
+            writer.send(self.export())
+
+        with reader, writer:
+            worker = ctx.Process(target=export)
+            with _MEDIA_LOCK:
+                worker.start()
+            try:
+                self.assertTrue(reader.poll(20))
+                path = reader.recv()
+                worker.join(timeout=20)
+                self.assertEqual(worker.exitcode, 0)
+                self.assertEqual(path.read_bytes(), b"abc")
+            finally:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+                worker.close()

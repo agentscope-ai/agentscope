@@ -41,7 +41,11 @@ _MC_ALTERNATE_CONTENT = (
 )
 
 
-def _extract_text_from_paragraph(para: DocxParagraph) -> str:
+def _extract_text_from_paragraph(
+    para: DocxParagraph,
+    *,
+    preserve_whitespace: bool = False,
+) -> str:
     """Extract text from a paragraph, including any text box anchored to it.
 
     The paragraph's own runs come first, then each text box once, as its own
@@ -52,18 +56,22 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
     with readable Word text, retaining the fallback when its choices cannot
     supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
-    both the paragraph and its text boxes. Paragraph boundaries within each
-    text box are retained.
+    both the paragraph and its text boxes. Paragraph boundaries and interior
+    blank paragraphs within each text box are retained.
 
     Args:
         para (`DocxParagraph`):
             The python-docx paragraph to read.
+        preserve_whitespace (`bool`):
+            Keep leading and trailing whitespace in table cell text and
+            its text boxes, including blocks made up only of whitespace.
 
     Returns:
         `str`:
             The paragraph's text, with each text box on its own line.
     """
     from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
     paragraph_tag = qn("w:p")
@@ -77,7 +85,7 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
     root = para._element
 
     def iter_text(element: Any) -> Iterator[Any]:
-        """Visit text and inline separators in one readable branch."""
+        """Visit text, inline separators and blank text-box paragraphs."""
         if element.tag in removed_tags:
             # Deleted and moved-away runs do not belong to the current text.
             return
@@ -95,11 +103,19 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
                 texts = list(iter_text(branch))
                 # Separators alone must not hide a readable fallback.
                 if any(
-                    text.tag == text_tag and text.text and text.text.strip()
+                    text.tag == no_break_hyphen_tag
+                    or (text.tag == text_tag and (text.text or "").strip())
                     for text in texts
                 ):
                     break
             yield from texts
+        elif element.tag == text_box_tag:
+            for block in _body_elements(element):
+                if block.tag == paragraph_tag and _is_blank_paragraph(
+                    Paragraph(block, para),
+                ):
+                    yield block
+                yield from iter_text(block)
         else:
             for child in element:
                 yield from iter_text(child)
@@ -107,6 +123,13 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
     own_parts: list[str] = []
     text_boxes: dict[Any, dict[Any, list[str]]] = {}
     for element in iter_text(root):
+        if element.tag == paragraph_tag:
+            # A blank before any visible content does not start a block.
+            box = next(element.iterancestors(text_box_tag))
+            paragraphs = text_boxes.get(box)
+            if paragraphs is not None:
+                paragraphs.setdefault(element, [])
+            continue
         if element.tag == text_tag:
             value = element.text or ""
         elif element.tag == no_break_hyphen_tag:
@@ -139,22 +162,19 @@ def _extract_text_from_paragraph(para: DocxParagraph) -> str:
                 break
         parts.append(value)
 
-    own_text = "".join(own_parts)
-    if not own_text.strip() and not any(
-        "".join(parts).strip()
-        for paragraphs in text_boxes.values()
-        for parts in paragraphs.values()
-    ):
-        # Separator-only extraction must not hide other non-w:t content.
-        own_text = para.text
-    blocks = [
-        own_text,
-        *(
-            "\n".join("".join(parts) for parts in paragraphs.values())
-            for paragraphs in text_boxes.values()
-        ),
-    ]
-    return "\n".join(block.strip() for block in blocks if block.strip())
+    blocks = ["".join(own_parts)]
+    for paragraphs in text_boxes.values():
+        while not paragraphs[next(reversed(paragraphs))]:
+            paragraphs.popitem()
+        blocks.append(
+            "\n".join("".join(parts) for parts in paragraphs.values()),
+        )
+    if not preserve_whitespace:
+        blocks = [block.strip() for block in blocks]
+        if not any(blocks):
+            # Separator-only extraction must not hide other non-w:t content.
+            return para.text.strip()
+    return "\n".join(block for block in blocks if block)
 
 
 def _is_blank_paragraph(para: DocxParagraph) -> bool:
@@ -218,8 +238,13 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     continuation cells (``w:vMerge`` without ``val="restart"``) are kept
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
+
+    A cell paragraph that anchors a visible text box keeps its own text
+    first, then each box once on a separate line. Leading and trailing
+    whitespace in each block is preserved.
     """
     from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
     tab_tag = qn("w:tab")
@@ -245,6 +270,19 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             # Include paragraphs of tables nested in this cell and those
             # wrapped in content controls, but not text-box paragraphs.
             for p_elem in tc.xpath(".//w:p[not(ancestor::w:p)]"):
+                if p_elem.xpath(
+                    ".//w:txbxContent[not(ancestor::w:del"
+                    " or ancestor::w:moveFrom)]",
+                ):
+                    # Reading every w:t here would splice the text box
+                    # into the sentence and read its mc:Fallback copy too.
+                    para_text = _extract_text_from_paragraph(
+                        Paragraph(p_elem, table),
+                        preserve_whitespace=True,
+                    )
+                    if para_text:
+                        paragraphs.append(para_text)
+                    continue
                 text_parts: list[str] = []
                 for element in p_elem.iter():
                     if any(
@@ -276,7 +314,11 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                             for ancestor in element.iterancestors()
                         ):
                             text_parts.append("-")
-                    elif element.tag in break_tags:
+                    elif element.tag in break_tags and (
+                        element.tag == qn("w:cr")
+                        or element.get(qn("w:type"), "textWrapping")
+                        == "textWrapping"
+                    ):
                         if not any(
                             ancestor.tag == deleted_tag
                             for ancestor in element.iterancestors()

@@ -3,6 +3,7 @@
 
 
 from ._base import WorkspaceBase
+from ._lease import SandboxLeaseLost
 from ._local_workspace import LocalWorkspace
 from ._offload_protocol import Offloader
 from ._docker import DockerBackend, DockerWorkspace
@@ -16,6 +17,7 @@ from ._bubblewrap import BubblewrapBackend, BubblewrapWorkspace
 
 __all__ = [
     "WorkspaceBase",
+    "SandboxLeaseLost",
     "LocalWorkspace",
     "BubblewrapBackend",
     "BubblewrapWorkspace",

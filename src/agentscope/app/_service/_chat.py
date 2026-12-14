@@ -16,6 +16,7 @@ import base64
 import inspect
 import json
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Coroutine, Literal, Sequence, TYPE_CHECKING
 
@@ -42,6 +43,7 @@ from .._chat_input_store import (
     is_input_cancelled,
 )
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..channel import ChatKind
 from ..channel._approval import (
     prune_session_approvals,
@@ -119,7 +121,10 @@ from ...event import (
     ExternalExecutionResultEvent,
     UserInterruptEvent,
 )
-from ._errors import _classify_error, _classify_setup_error
+from ...exception._classification import (
+    _classify_error,
+    _classify_setup_error,
+)
 from ..._utils._common import _generate_id
 from ...message import AssistantMsg, Base64Source, HintBlock, Msg, UserMsg
 from ...permission import AdditionalWorkingDirectory
@@ -703,9 +708,9 @@ class ChatService:
         """
         if reply_msg.finished_reason is not None:
             logger.exception(
-                "Post-reply failure for session %r; the reply itself "
-                "completed.",
+                "Exception after reply ended for session %r (reason=%s).",
                 session_id,
+                reply_msg.finished_reason,
             )
             return None
 
@@ -738,9 +743,8 @@ class ChatService:
     ) -> None:
         """Tell a worker's team leader that the worker stopped early.
 
-        A member reports through ``TeamSay``; a member that failed or
-        was interrupted never got there, so without this the leader
-        waits forever for an answer that is not coming. Delivered as a
+        Members report through ``TeamSay``. An error, interruption, or
+        output limit can stop a worker before its final report. Delivered as a
         system reminder in the leader's inbox — not as a team message,
         because the member did not say this, the framework did — waking
         the leader when it is idle.
@@ -782,6 +786,12 @@ class ChatService:
                 f"what should happen to the task, or ask the member how "
                 f"far it got. Left unresolved, the member is stranded with "
                 f"work nobody is tracking."
+            )
+        elif finished_reason == ReplyFinishedReason.LENGTH:
+            reminder = (
+                f"Team member {worker_name!r} stopped at the model's output "
+                "limit. Check any earlier reports and follow up with the "
+                "member for the remaining work."
             )
         else:
             reminder = (
@@ -856,15 +866,20 @@ class ChatService:
                 The run's team identity; a worker's leader is told the
                 run never happened.
             worker_name (`str | None`, optional):
-                Display name used in that notification. Defaults to
-                ``agent_id`` when the agent record never loaded.
+                The agent's display name, used for the synthesized
+                reply and for the notification to its leader. Defaults
+                to ``agent_id`` when the agent record never loaded.
         """
         try:
+            # A real reply is named with the agent's display name, so the
+            # synthesized one must be too: it shares the transcript with
+            # them, and an id there reads as a second, unknown participant.
+            name = worker_name or agent_id
             reply_id = _generate_id()
             start_event = ReplyStartEvent(
                 session_id=session_id,
                 reply_id=reply_id,
-                name=agent_id,
+                name=name,
             )
             end_event = ReplyEndEvent(
                 session_id=session_id,
@@ -875,7 +890,7 @@ class ChatService:
 
             reply_msg = AssistantMsg(
                 id=reply_id,
-                name=agent_id,
+                name=name,
                 content=[],
             )
             checkpoint_cursor = ""
@@ -1267,9 +1282,12 @@ class ChatService:
         resumed_sop_run_id: str | None = None
         interrupted = False
 
-        async with self._message_bus.acquire_lock(
-            MessageBusKeys.session_lock(session_id),
-            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        async with (
+            self._message_bus.acquire_lock(
+                MessageBusKeys.session_lock(session_id),
+                ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+            ),
+            AsyncExitStack() as workspace_lease,
         ):
             # Bound before the try: an assembly failure reports through
             # them, and may happen before either is resolved.
@@ -1301,6 +1319,7 @@ class ChatService:
                         status_code=404,
                         detail=f"Agent {agent_id!r} not found.",
                     ) from exc
+                worker_name = agent_record.data.name
                 session_record = await self._storage.get_session(
                     user_id,
                     agent_id,
@@ -1323,7 +1342,6 @@ class ChatService:
                     # The queued interrupt may outlive its parked reply.
                     # Check under the session lock before touching state.
                     return
-                worker_name = agent_record.data.name
                 if (
                     isinstance(session_record.origin, SOPOrigin)
                     and sop_dispatch is None
@@ -1409,11 +1427,13 @@ class ChatService:
                         )
                     return
 
-                workspace = await self._workspace_manager.get_workspace(
-                    user_id,
-                    agent_id,
-                    session_id,
-                    session_record.config.workspace_id,
+                workspace = await workspace_lease.enter_async_context(
+                    self._workspace_manager.lease_workspace(
+                        user_id,
+                        agent_id,
+                        session_id,
+                        session_record.config.workspace_id,
+                    ),
                 )
 
                 # Add workspace working directory to the permission context
@@ -1606,8 +1626,8 @@ class ChatService:
                                     kb_id,
                                 )
                             )
-                            kb_manager = self._knowledge_base_manager
-                            knowledge = await kb_manager.get_knowledge(
+                            knowledge = await _get_ready_knowledge(
+                                self._knowledge_base_manager,
                                 kb_record.user_id,
                                 kb_id,
                             )
@@ -2232,6 +2252,21 @@ class ChatService:
                             requester_id=requester_id,
                             pending_bindings=pending_bindings,
                         )
+                        # Only live subscribers need this refresh hint.
+                        # Replaying it would restart searches on every visit.
+                        try:
+                            await self._message_bus.publish(
+                                MessageBusKeys.session_events(session_id),
+                                CustomEvent(
+                                    name="messages_saved",
+                                    value={},
+                                ).model_dump(mode="json"),
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Could not announce saved messages for %s.",
+                                session_id,
+                            )
                     finally:
                         try:
                             if active_reply_id is not None:
@@ -2241,8 +2276,8 @@ class ChatService:
                                     active_reply_id,
                                 )
                         finally:
-                            # A worker whose turn died never reached
-                            # ``TeamSay``. Sent from inside the shielded
+                            # A worker can stop before its final report.
+                            # Send the notification from inside the shielded
                             # write so an interrupt cannot drop it, and from
                             # a ``finally`` so a storage failure cannot
                             # either — the leader has to learn about the
@@ -2254,6 +2289,7 @@ class ChatService:
                                 if msg.finished_reason in (
                                     ReplyFinishedReason.ERROR,
                                     ReplyFinishedReason.INTERRUPTED,
+                                    ReplyFinishedReason.LENGTH,
                                 ):
                                     await self._notify_leader_of_failure(
                                         user_id,

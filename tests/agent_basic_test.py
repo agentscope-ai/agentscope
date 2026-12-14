@@ -138,6 +138,35 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "reply_id": reply_id,
         }
 
+    async def test_failed_reply_stream(self) -> None:
+        """Close the started reply with a safe error before propagating."""
+        failure = TimeoutError("private provider detail")
+        self.model.set_responses([failure])
+        events = []
+        with self.assertRaises(TimeoutError) as caught:
+            async for event in self.agent.reply_stream(UserMsg("user", "hi")):
+                events.append(event)
+
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(
+            [event.type for event in events],
+            ["REPLY_START", "MODEL_CALL_START", "REPLY_END"],
+        )
+        self.assertEqual(
+            events[-1].model_dump(),
+            {
+                **self._get_event_base(events[0].reply_id),
+                "type": "REPLY_END",
+                "session_id": self.agent.state.session_id,
+                "finished_reason": "error",
+                "error": {
+                    "type": "connection",
+                    "message": "Could not reach the model service "
+                    "— network error or timeout.",
+                },
+            },
+        )
+
     def _get_msg_base(self) -> dict:
         """Get the dict with the basic fields for message assertion."""
         return {
@@ -271,16 +300,21 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             [
                 [
                     ChatResponse(
-                        content=[TextBlock(text="Hello")],
+                        content=[TextBlock(id="greeting", text="Hello")],
                         is_last=False,
                     ),
                     ChatResponse(
-                        content=[TextBlock(text=" world")],
+                        content=[TextBlock(id="greeting", text=" world")],
                         is_last=False,
                     ),
-                    ChatResponse(content=[TextBlock(text="!")], is_last=False),
                     ChatResponse(
-                        content=[TextBlock(text="Hello world!")],
+                        content=[TextBlock(id="greeting", text="!")],
+                        is_last=False,
+                    ),
+                    ChatResponse(
+                        content=[
+                            TextBlock(id="greeting", text="Hello world!"),
+                        ],
                         is_last=True,
                     ),
                 ],
@@ -1371,7 +1405,6 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 "tool_call_id": tool_call_id_1,
                 "delta": '{"input": ',
             },
-            {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "TOOL_CALL_DELTA",
                 "tool_call_id": tool_call_id_1,
@@ -1388,6 +1421,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 "delta": '{"input": "test2"}',
             },
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_1},
+            {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_2},
             {
                 "type": "MODEL_CALL_END",

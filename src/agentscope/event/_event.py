@@ -165,6 +165,13 @@ class TextBlockStartEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the text block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Whether this block resumes the preceding text verbatim."""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat start events from older pickles as independent text."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class TextBlockDeltaEvent(EventBase):
@@ -407,6 +414,11 @@ class ToolResultDataDeltaEvent(EventBase):
                 "Exactly one of `data` or `url` must be provided.",
             )
         return self
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat data delta events from older pickles as unnamed."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("name", None)
 
 
 class ToolResultEndEvent(EventBase):

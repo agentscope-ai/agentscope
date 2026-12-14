@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from ..._logging import logger
 from ...message import DataBlock
 from ...rag import ApproxTokenChunker
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 
 if TYPE_CHECKING:
     from ..rag.blob_store import BlobStoreBase
@@ -56,6 +57,20 @@ def _filename_extension(filename: str) -> str:
     """Return the lower-cased extension of ``filename``, ``""`` if none."""
     _, dot, suffix = filename.rpartition(".")
     return f".{suffix}".lower() if dot and suffix else ""
+
+
+# Text and workbook formats that may be missing from the system MIME table.
+_EXTENSION_MEDIA_TYPES: dict[str, str] = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".rst": "text/x-rst",
+    ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+}
 
 
 def _build_parser_registry(
@@ -426,11 +441,11 @@ class IndexWorker:
             if parser is not None:
                 media_type = guessed_type
             else:
-                # Platform MIME tables may lack Office formats. Only
-                # infer a type from declarations when it is unambiguous.
+                # Prefer a unique parser declaration. Leave ties unresolved.
                 extension = _filename_extension(data.filename)
+                registry = self._parsers_by_media_type
                 matches = []
-                for known, candidate in self._parsers_by_media_type.items():
+                for known, candidate in registry.items():
                     extensions = getattr(
                         candidate,
                         "supported_extensions",
@@ -445,6 +460,10 @@ class IndexWorker:
                         matches.append((known, candidate))
                 if len(matches) == 1:
                     media_type, parser = matches[0]
+                elif not matches:
+                    mapped_type = _EXTENSION_MEDIA_TYPES.get(extension)
+                    if mapped_type is not None and mapped_type in registry:
+                        media_type, parser = mapped_type, registry[mapped_type]
         if not media_type:
             raise ValueError(
                 f"Cannot determine media type for {data.filename!r}.",
@@ -489,7 +508,8 @@ class IndexWorker:
             document_id,
             "indexing",
         )
-        knowledge = await self._manager.get_knowledge(
+        knowledge = await _get_ready_knowledge(
+            self._manager,
             user_id,
             knowledge_base_id,
         )
@@ -538,6 +558,9 @@ class IndexWorker:
                 "size_bytes": data.size,
             },
         )
+
+        # Insertion can succeed while the vector index is unavailable.
+        await knowledge.ensure_collection()
 
         # ---- ready ----
         await self._storage.update_knowledge_document_status(

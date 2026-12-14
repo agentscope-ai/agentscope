@@ -946,7 +946,10 @@ class ChatInputQueue:
                     payload["user_id"],
                     payload["agent_id"],
                 )
-                if submission is not None:
+                if submission is not None and submission.get("state") not in (
+                    "cancelled",
+                    "finished",
+                ):
                     submission["state"] = "claimed"
                     await self._bus.registry_set(
                         MessageBusKeys.chat_submissions(session_id),

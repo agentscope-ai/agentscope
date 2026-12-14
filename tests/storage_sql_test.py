@@ -13,13 +13,14 @@ import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
-from os import environ
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+from pytest import MonkeyPatch
 
 from alembic import command
 from alembic.config import Config
@@ -615,6 +616,65 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 "sess-1",
                 offset=1,
             )
+
+    async def test_tied_message_reads_use_insertion_order(self) -> None:
+        """Search, page iteration and windows agree when timestamps tie."""
+        await self.storage.upsert_session(
+            "user-1",
+            "agent-x",
+            _session_config(),
+            session_id="sess-1",
+        )
+        message_ids = ["z-first", "m-middle", "a-last"]
+        with patch.object(
+            sql_storage,
+            "_utcnow",
+            return_value=datetime(2026, 1, 1),
+        ):
+            for message_id in message_ids:
+                await self.storage.upsert_message(
+                    "user-1",
+                    "sess-1",
+                    UserMsg(id=message_id, name="u", content="needle"),
+                )
+
+        with self.subTest(read="page iteration"):
+            self.assertEqual(
+                [
+                    [msg.id for msg in page]
+                    async for page in self.storage.iter_message_pages(
+                        "user-1",
+                        "sess-1",
+                        page_size=1,
+                    )
+                ],
+                [[message_id] for message_id in reversed(message_ids)],
+            )
+
+        with self.subTest(read="search"):
+            pages = self.storage.iter_search_text_pages(
+                "user-1",
+                "sess-1",
+                "needle",
+            )
+            self.assertEqual(
+                [list(page) async for page in pages],
+                [[("a-last", "needle")]],
+            )
+
+        with self.subTest(read="window"):
+            window = await self.storage.read_message_window(
+                "user-1",
+                "agent-x",
+                "sess-1",
+                anchor="m-middle",
+                older=1,
+                newer=1,
+            )
+            self.assertIsNotNone(window)
+            self.assertEqual([msg.id for msg in window.messages], message_ids)
+            self.assertIsNone(window.before)
+            self.assertIsNone(window.after)
 
     async def test_messages_max_width_ids(self) -> None:
         """Composite key stores ids a concatenated key couldn't hold.
@@ -1372,6 +1432,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 "processing_node": "worker-A",
                 "status": "pending",
                 "lease_expires_at": "2026-01-01T12:05:00",
+                "retry_started_at": None,
                 "data": {
                     "filename": "f.txt",
                     "size": 42,
@@ -2150,7 +2211,8 @@ class VoiceProfileSQLTest(IsolatedAsyncioTestCase):
     async def test_migrations_accept_url_from_environment(self) -> None:
         """Environment URLs with percent signs reach the intended database."""
         self.config.set_main_option("sqlalchemy.url", "")
-        with patch.dict(environ, {"AGENTSCOPE_SQL_URL": self.url}):
+        with MonkeyPatch.context() as env:
+            env.setenv("AGENTSCOPE_SQL_URL", self.url)
             await asyncio.to_thread(command.upgrade, self.config, "head")
         self.assertEqual(
             self.config.get_main_option("sqlalchemy.url"),

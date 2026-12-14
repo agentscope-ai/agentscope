@@ -9,6 +9,7 @@ from typing import AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._service import ChatService
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
@@ -139,7 +140,7 @@ class _Access:
         return self.agent.model_copy(deep=True)
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle used during agent assembly."""
 
     async def get_workspace(
@@ -147,7 +148,7 @@ class _WorkspaceManager:
         user_id: str,
         agent_id: str,
         session_id: str,
-        workspace_id: str,
+        workspace_id: str | None = None,
     ) -> object:
         """Return the configured workspace without external I/O."""
         del user_id, agent_id, session_id
@@ -312,7 +313,7 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
         )
         service = ChatService(
             _Storage(session),
-            _WorkspaceManager(),
+            _WorkspaceManager("."),
             object(),
             object(),
             bus,
@@ -435,7 +436,7 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
         controller = _AgentController(bus)
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=_WorkspaceManager("."),
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=bus,

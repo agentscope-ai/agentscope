@@ -7,6 +7,7 @@ from typing import AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._service import ChatService
 from agentscope.app._bus_ops import enqueue_chat_input
@@ -79,7 +80,7 @@ class _Storage:
         """No prior reply exists in these assembly-only scenarios."""
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -214,7 +215,10 @@ class TestRunContextResolution(IsolatedAsyncioTestCase):
 
         toolkit_kwargs: dict = {}
 
+        manager = _WorkspaceManager(".")
+
         async def _get_toolkit(**kwargs: object) -> object:
+            self.assertTrue(manager._is_held(config.workspace_id))
             toolkit_kwargs.update(kwargs)
             return object()
 
@@ -230,7 +234,7 @@ class TestRunContextResolution(IsolatedAsyncioTestCase):
 
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=manager,
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=InMemoryMessageBus(),

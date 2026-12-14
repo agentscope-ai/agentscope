@@ -14,6 +14,7 @@ from rag_parser_test import (
     _make_pdf,
     _make_pptx_rich,
     _make_pptx_with_image,
+    _make_xlsx_simple,
 )
 from utils import AnyString
 
@@ -105,6 +106,9 @@ class _Knowledge:
     async def delete_document(self, document_id: str) -> None:
         """Accept the worker's cleanup call."""
         del document_id
+
+    async def ensure_collection(self) -> None:
+        """The in-memory collection is immediately searchable."""
 
     async def insert_document(
         self,
@@ -281,6 +285,13 @@ class _JsonParser(_Parser):
     extensions = [".json"]
 
 
+class _YamlParser(_Parser):
+    """Handle YAML uploads under the legacy media type."""
+
+    supported_media_types = ["application/x-yaml"]
+    extensions = [".yaml", ".yml"]
+
+
 class _OtherJsonParser(_JsonParser):
     """Declare a competing media type for the same extension."""
 
@@ -301,6 +312,46 @@ def _worker(
         node_id="test-node",
     )
     return worker, manager
+
+
+class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
+    """Both registered XML media types reach ``TextParser``."""
+
+    async def test_text_xml_routes_to_text_parser(self) -> None:
+        """Index XML sent with the ``text/xml`` media type."""
+        payload = b"<root>AgentScope</root>"
+        for content_type in (
+            "text/xml",
+            "text/xml; charset=UTF-8",
+            "application/xml",
+        ):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="example.xml",
+                    size=len(payload),
+                )
+                worker, manager = _worker(storage, [TextParser()])
+
+                with patch.multiple(
+                    storage,
+                    acquire_knowledge_document_lease=AsyncMock(
+                        return_value=True,
+                    ),
+                    release_knowledge_document_lease=AsyncMock(),
+                    create=True,
+                ):
+                    worker.blob_content = payload
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(storage.statuses[-1], "ready")
+                self.assertEqual(
+                    [
+                        c.content.text
+                        for c in manager.knowledge.inserted_chunks
+                    ],
+                    [payload.decode()],
+                )
 
 
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
@@ -512,17 +563,239 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                     },
                 )
 
+    async def test_xlsx_fallback_without_system_mime_mapping(self) -> None:
+        """Route generic .xlsx uploads to ExcelParser when MIME misses."""
+        xlsx_media_type = (
+            "application/vnd.openxmlformats-officedocument"
+            ".spreadsheetml.sheet"
+        )
+        payload = _make_xlsx_simple(
+            {"Metrics": [["Key", "Value"], ["Revenue", "42"]]},
+        )
+
+        for content_type in (None, "", "application/octet-stream"):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="REPORT.XLSX",
+                    size=len(payload),
+                )
+                worker, manager = _worker(
+                    storage,
+                    [TextParser(), ExcelParser()],
+                )
+                worker.blob_content = payload
+
+                with patch("mimetypes.guess_type", return_value=(None, None)):
+                    await worker.run_pipeline()
+
+                self.assertListEqual(
+                    storage.statuses,
+                    ["parsing", "chunking", "indexing", "ready"],
+                )
+                self.assertDictEqual(
+                    manager.knowledge.inserted_metadata,
+                    {
+                        "filename": "REPORT.XLSX",
+                        "media_type": xlsx_media_type,
+                        "size_bytes": len(payload),
+                    },
+                )
+                self.assertTrue(
+                    any(
+                        "Revenue" in chunk.content.text
+                        for chunk in manager.knowledge.inserted_chunks
+                    ),
+                )
+
+    async def test_excel_fallback_respects_boundaries_without_mime_mapping(
+        self,
+    ) -> None:
+        """Check legacy routing, explicit types, and missing parsers."""
+
+        class _MultiExcelParser(_Parser):
+            supported_media_types = [
+                (
+                    "application/vnd.openxmlformats-officedocument"
+                    ".spreadsheetml.sheet"
+                ),
+                "application/vnd.ms-excel",
+            ]
+            extensions = [".xls", ".xlsx"]
+
+        # .xls routes to a multi-type Excel parser when MIME lookup misses.
+        xls_storage = _Storage(
+            "application/octet-stream",
+            filename="BOOK.XLS",
+        )
+        xls_parser = _MultiExcelParser()
+        xls_worker, xls_manager = _worker(
+            xls_storage,
+            [TextParser(), xls_parser],
+        )
+        with patch("mimetypes.guess_type", return_value=(None, None)):
+            await xls_worker.run_pipeline()
+        self.assertListEqual(
+            xls_parser.calls,
+            [(b"# AgentScope", "BOOK.XLS")],
+        )
+        self.assertEqual(
+            xls_manager.knowledge.inserted_metadata["media_type"],
+            "application/vnd.ms-excel",
+        )
+
+        # Without an Excel parser registered, .xlsx must not invent a route.
+        no_excel_storage = _Storage(
+            "application/octet-stream",
+            filename="report.xlsx",
+        )
+        no_excel_worker, _ = _worker(no_excel_storage, [TextParser()])
+        with (
+            patch("mimetypes.guess_type", return_value=(None, None)),
+            self.assertRaisesRegex(
+                ValueError,
+                "No parser registered for media type "
+                "'application/octet-stream'",
+            ),
+        ):
+            await no_excel_worker.run_pipeline()
+
+        # Explicit unrelated type stays authoritative for .xlsx.
+        explicit_storage = _Storage("image/png", filename="report.xlsx")
+        explicit_worker, _ = _worker(explicit_storage, [ExcelParser()])
+        with (
+            patch("mimetypes.guess_type", return_value=(None, None)),
+            self.assertRaisesRegex(
+                ValueError,
+                "No parser registered for media type 'image/png'",
+            ),
+        ):
+            await explicit_worker.run_pipeline()
+
+    async def test_excel_prefers_unique_custom_parser(self) -> None:
+        """Honor the generic parser by MIME or by its unique extension."""
+
+        class _GenericWorkbookParser(_Parser):
+            supported_media_types = ["application/octet-stream"]
+            extensions = [".xlsx", ".xls"]
+
+        for filename in ("report.xlsx", "report.xls"):
+            for header in (None, "", "application/octet-stream"):
+                with self.subTest(filename=filename, content_type=header):
+                    custom = _GenericWorkbookParser()
+                    storage = _Storage(header, filename=filename)
+                    worker, manager = _worker(storage, [ExcelParser(), custom])
+                    with patch(
+                        "mimetypes.guess_type",
+                        return_value=(None, None),
+                    ):
+                        await worker.run_pipeline()
+
+                    self.assertEqual(
+                        custom.calls,
+                        [(b"# AgentScope", filename)],
+                    )
+                    self.assertEqual(
+                        manager.knowledge.inserted_metadata,
+                        {
+                            "filename": filename,
+                            "media_type": "application/octet-stream",
+                            "size_bytes": 7,
+                        },
+                    )
+
+    async def test_known_text_extension_without_system_mime_mapping(
+        self,
+    ) -> None:
+        """Resolve text formats the platform MIME table cannot name."""
+        payload = b"name: AgentScope\nenabled: true\n"
+        cases = (
+            ("config.yaml", "application/yaml"),
+            ("config.yml", "application/yaml"),
+            ("notes.md", "text/markdown"),
+            ("notes.markdown", "text/markdown"),
+            ("notes.rst", "text/x-rst"),
+        )
+        for content_type in (None, "application/octet-stream"):
+            for filename, expected in cases:
+                with self.subTest(
+                    content_type=content_type,
+                    filename=filename,
+                ):
+                    storage = _Storage(
+                        content_type,
+                        filename=filename,
+                        size=len(payload),
+                    )
+                    worker, manager = _worker(storage, [TextParser()])
+                    worker.blob_content = payload
+
+                    with patch(
+                        "mimetypes.guess_type",
+                        return_value=(None, None),
+                    ):
+                        with patch.multiple(
+                            storage,
+                            acquire_knowledge_document_lease=AsyncMock(
+                                return_value=True,
+                            ),
+                            release_knowledge_document_lease=AsyncMock(),
+                            create=True,
+                        ):
+                            await worker.process(
+                                "user-1",
+                                "kb-1",
+                                "doc-1",
+                            )
+
+                    self.assertEqual(storage.statuses[-1], "ready")
+                    self.assertEqual(
+                        manager.knowledge.inserted_metadata["media_type"],
+                        expected,
+                    )
+                    self.assertEqual(
+                        [
+                            c.content.text
+                            for c in manager.knowledge.inserted_chunks
+                        ],
+                        [payload.decode()],
+                    )
+
+    async def test_yaml_extension_prefers_unique_custom_parser(self) -> None:
+        """Prefer the sole single-type match over the built-in MIME map."""
+        for header in (None, "application/octet-stream"):
+            with self.subTest(content_type=header):
+                parser = _YamlParser()
+                storage = _Storage(header, filename="config.yaml")
+                worker, manager = _worker(storage, [TextParser(), parser])
+                worker.blob_content = b"key: 42"
+                with patch("mimetypes.guess_type", return_value=(None, None)):
+                    await worker.run_pipeline()
+
+                self.assertEqual(parser.calls, [(b"key: 42", "config.yaml")])
+                self.assertEqual(
+                    manager.knowledge.inserted_metadata,
+                    {
+                        "filename": "config.yaml",
+                        "media_type": "application/x-yaml",
+                        "size_bytes": 7,
+                    },
+                )
+
     async def test_ambiguous_extension_does_not_invent_media_type(
         self,
     ) -> None:
         """Reject ambiguous declarations without a filename MIME mapping."""
-        for parsers in (
-            [TextParser()],
-            [_JsonParser(), _OtherJsonParser()],
+        canonical_yaml = _YamlParser()
+        canonical_yaml.supported_media_types = ["application/yaml"]
+        for filename, parsers in (
+            ("data.json", [TextParser()]),
+            ("data.json", [_JsonParser(), _OtherJsonParser()]),
+            ("config.yaml", [_YamlParser(), canonical_yaml]),
         ):
             storage = _Storage(
                 "application/octet-stream",
-                filename="data.json",
+                filename=filename,
             )
             worker, manager = _worker(storage, parsers)
 
