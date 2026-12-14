@@ -9,6 +9,7 @@ const NO_SESSIONS: SessionView[] = [];
 
 /** Every agent's session list, so one mutation refreshes all of them. */
 const SESSIONS_KEY = ['sessions'];
+export const SESSION_SEARCH_KEY = ['session-search'] as const;
 
 /**
  * Manages session views for a given agent.
@@ -48,11 +49,11 @@ export function useSessions(agentId: string | null) {
 		staleTime: 0,
 	});
 
-	/** Drop every agent's list, so both mounts re-read after a write. */
-	const invalidate = useCallback(
-		() => queryClient.invalidateQueries({ queryKey: SESSIONS_KEY }),
-		[queryClient],
-	);
+	/** Refresh active searches in the background while callers wait for lists. */
+	const invalidate = useCallback(() => {
+		void queryClient.invalidateQueries({ queryKey: SESSION_SEARCH_KEY });
+		return queryClient.invalidateQueries({ queryKey: SESSIONS_KEY });
+	}, [queryClient]);
 
 	/**
 	 * Reload the session list.

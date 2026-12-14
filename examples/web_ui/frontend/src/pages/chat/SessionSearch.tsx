@@ -6,6 +6,7 @@ import { getBaseUrl, getUserId } from '@/api/client';
 import { sessionApi, type SessionSearchResult } from '@/api/session';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { SESSION_SEARCH_KEY } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 
 interface Props {
@@ -64,7 +65,7 @@ export function SessionSearch({ agentId, todayIds, onSelect, children }: Props) 
 		return () => clearTimeout(timer);
 	}, [keyword]);
 	const search = useQuery({
-		queryKey: ['sessions', 'search', getBaseUrl(), getUserId(), agentId, query],
+		queryKey: [...SESSION_SEARCH_KEY, getBaseUrl(), getUserId(), agentId, query],
 		queryFn: ({ signal }) => sessionApi.search(agentId!, query, { signal, silent: true }),
 		enabled: !!agentId && !!query && keyword === query,
 		staleTime: 0,
