@@ -938,6 +938,12 @@ class BashParserTeePathsTest(unittest.TestCase):
             ("tee < input.txt", [("redirect", "input.txt")]),
             ("echo tee a.txt", []),
             ("python report.py tee out.txt", []),
+            ("if true; then tee out.txt; fi", [("tee", "out.txt")]),
+            ("! tee out.txt", [("tee", "out.txt")]),
+            ("if true; then ! VAR=x tee out.txt; fi", [("tee", "out.txt")]),
+            ("python report.py then tee out.txt", []),
+            ("'!' tee out.txt", []),
+            ("tee out\\\nput.txt", [("tee", "output.txt")]),
             ("env VAR=x tee out.txt", []),
             ("VAR='two words' tee out.txt", [("tee", "out.txt")]),
             ("'VAR=x' tee out.txt", []),
@@ -990,6 +996,41 @@ class BashParserTeePathsTest(unittest.TestCase):
                 self.parser.extract_file_paths(command),
                 [("tee", "after.txt")],
             )
+
+    def test_fallback_line_continuations(self) -> None:
+        """Join shell lines only where quoting permits it."""
+        cases = [
+            (
+                "cat <<END\nE\\\nND\necho ok > log.txt",
+                [("redirect", "log.txt")],
+            ),
+            (
+                "cat <<-END\n\tE\\\nND\necho ok > log.txt",
+                [("redirect", "log.txt")],
+            ),
+            (
+                "cat <<'END'\nE\\\nND\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "cat <<END\nbody\\\\\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "cat <<END\nbody\\\nEND\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            ('tee "out\\\nput.txt"', [("tee", "output.txt")]),
+            ("tee 'out\\\nput.txt'", [("tee", "out\\\nput.txt")]),
+            ('tee "out\\\\\nput.txt"', [("tee", "out\\\nput.txt")]),
+        ]
+        with mock.patch.object(self.parser, "parser", None):
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(command),
+                        expected,
+                    )
 
 
 @unittest.skipIf(

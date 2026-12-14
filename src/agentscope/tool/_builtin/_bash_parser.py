@@ -38,6 +38,18 @@ SAFE_COMMANDS: Set[str] = {
     "grep",
 }
 
+_COMMAND_INTRODUCERS = {
+    "!",
+    "{",
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
+}
+
 _FILE_COMMANDS = {
     "rm",
     "mv",
@@ -960,7 +972,7 @@ class BashCommandParser:
             rf"|(?P<word>{word})",
         )
         parts: list[tuple[str, str]] = []
-        heredocs: list[tuple[str, bool]] = []
+        heredocs: list[tuple[str, bool, bool]] = []
         pos = 0
         redirect = ""
         while pos < len(command):
@@ -984,6 +996,12 @@ class BashCommandParser:
                 redirect = raw.lstrip("0123456789")
                 continue
 
+            if self._os_name != "nt":
+                if "\\\n" in raw:
+                    raw = self._join_word_lines(raw)
+                # Unquoted shell keywords can introduce another command.
+                if not parts and not redirect and raw in _COMMAND_INTRODUCERS:
+                    continue
             lexer = shlex.shlex(raw, posix=True)
             lexer.whitespace_split = True
             lexer.commenters = ""
@@ -992,7 +1010,9 @@ class BashCommandParser:
                 lexer.escape = ""
             value = next(lexer)
             if redirect in ("<<", "<<-"):
-                heredocs.append((value, redirect == "<<-"))
+                # Quoting the delimiter disables here-document line joining.
+                join_lines = self._os_name != "nt" and raw == value
+                heredocs.append((value, redirect == "<<-", join_lines))
             elif not redirect:
                 assignment = re.match(r"[A-Za-z_][A-Za-z_0-9]*\+?=", raw)
                 parts.append(("assignment" if assignment else "word", value))
@@ -1005,19 +1025,48 @@ class BashCommandParser:
             yield parts
 
     @staticmethod
+    def _join_word_lines(word: str) -> str:
+        """Remove active line continuations while retaining shell quoting."""
+        chars = iter(word)
+        result = []
+        quote = ""
+        for char in chars:
+            if char == "\\" and quote != "'":
+                escaped = next(chars, "")
+                if escaped != "\n":
+                    result.extend((char, escaped))
+                continue
+            if char == quote:
+                quote = ""
+            elif not quote and char in ("'", '"'):
+                quote = char
+            result.append(char)
+        return "".join(result)
+
+    @staticmethod
     def _skip_heredocs(
         command: str,
         pos: int,
-        heredocs: list[tuple[str, bool]],
+        heredocs: list[tuple[str, bool, bool]],
     ) -> int:
         """Consume pending here-documents in shell declaration order."""
-        for delimiter, strip_tabs in heredocs:
+        for delimiter, strip_tabs, join_lines in heredocs:
+            fragments = []
             while pos < len(command):
                 end = command.find("\n", pos)
                 if end == -1:
                     end = len(command)
                 line = command[pos:end]
                 pos = min(end + 1, len(command))
+                if join_lines and end < len(command):
+                    slashes = len(line) - len(line.rstrip("\\"))
+                    if slashes % 2:
+                        fragments.append(line[:-1])
+                        continue
+                if fragments:
+                    fragments.append(line)
+                    line = "".join(fragments)
+                    fragments.clear()
                 if (line.lstrip("\t") if strip_tabs else line) == delimiter:
                     break
         return pos
