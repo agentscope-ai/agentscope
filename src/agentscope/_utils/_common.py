@@ -128,7 +128,7 @@ def _bare_value_reference(error: json.JSONDecodeError) -> dict | None:
     quoted = f'{text[:error.pos]}"{word[0]}"{text[word.end():]}'
     try:
         reference = json.loads(quoted)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return reference if isinstance(reference, dict) else None
 
