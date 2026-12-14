@@ -23,6 +23,7 @@ reachability is required — the gateway only binds sandbox loopback.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import itertools
@@ -258,6 +259,7 @@ class GatewayMCPClient(MCPClient):
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
+    _registration_id: str | None = PrivateAttr(default=None)
     _pending_registration: tuple[str, dict[str, Any]] | None = PrivateAttr(
         default=None,
     )
@@ -308,6 +310,7 @@ class GatewayMCPClient(MCPClient):
         self._gateway = gateway
         self._agent_id = agent_id
         self._session_id = session_id
+        self._registration_id = None
         self._pending_registration = None
         self._registration_generation += 1
         self._is_connected = connected
@@ -320,8 +323,10 @@ class GatewayMCPClient(MCPClient):
 
     @property
     def registration_pending(self) -> bool:
-        """Whether the gateway may have committed an unacknowledged POST."""
-        return self._pending_registration is not None
+        """Whether a POST or DELETE needs reconciliation with the gateway."""
+        return self._pending_registration is not None or (
+            self._registration_id is not None and not self._is_connected
+        )
 
     async def connect(self) -> None:
         """Register this MCP on the gateway via ``POST /mcps``.
@@ -341,6 +346,10 @@ class GatewayMCPClient(MCPClient):
                 "Call close() before reconnecting.",
             )
         assert self._gateway is not None
+        if self._registration_id is not None:
+            # Finish an interrupted DELETE before using a fresh identity.
+            await self.close(ignore_errors=False)
+            self._require_enabled()
         # Retry the same payload if the original POST lost its response.
         for attempt in range(2):
             if self._pending_registration is None:
@@ -377,20 +386,21 @@ class GatewayMCPClient(MCPClient):
             body["disable_tools"],
         )
         self._registration_generation += 1
+        self._registration_id = registration_id
+        self._cached_tools = None
         self._is_connected = True
 
     async def close(self, ignore_errors: bool = True) -> None:
         """Deregister this MCP via ``DELETE /mcps/{name}``.
 
-        A scoped missing-registration response counts as success, allowing
-        retries after a successful DELETE whose response was lost. Strict
-        failures leave the connection flag set so the request can be retried.
+        Delete owned registrations by ID so a delayed retry cannot remove a
+        replacement. A scoped missing-registration response counts as success.
 
         Args:
             ignore_errors (`bool`, defaults to `True`):
                 Suppress "not connected" precondition, gateway errors,
-                and request exceptions. If `False`, propagate failures
-                without clearing the connection flag.
+                and request exceptions. Strict mode retains ownership on
+                failure so an uncertain deletion can be retried.
 
         Raises:
             `RuntimeError`:
@@ -408,8 +418,11 @@ class GatewayMCPClient(MCPClient):
             )
         assert self._gateway is not None
         path = f"/mcps/{self.name}"
+        registration_id = self._registration_id
         if self._pending_registration is not None:
-            path += f"/registrations/{self._pending_registration[0]}"
+            registration_id = self._pending_registration[0]
+        if registration_id is not None:
+            path += f"/registrations/{registration_id}"
         try:
             status, resp_body = await self._gateway.exec_request(
                 "DELETE",
@@ -419,6 +432,16 @@ class GatewayMCPClient(MCPClient):
                     "session_id": self._session_id,
                 },
             )
+        except (asyncio.CancelledError, Exception) as exc:
+            if registration_id is not None:
+                # The gateway may have deleted this ID. Reserve the slot,
+                # but never reuse its tools or replay its original POST.
+                self._registration_id = registration_id
+                self._is_connected = False
+                self._pending_registration = None
+            if not ignore_errors or isinstance(exc, asyncio.CancelledError):
+                raise
+        else:
             missing = False
             if status == 404:
                 try:
@@ -441,10 +464,8 @@ class GatewayMCPClient(MCPClient):
                     f"gateway failed to remove MCP {self.name!r}: "
                     f"{_safe_detail(status, resp_body)}",
                 )
-        except Exception:
-            if not ignore_errors:
-                raise
         self._is_connected = False
+        self._registration_id = None
         self._pending_registration = None
 
     async def set_runtime_headers(

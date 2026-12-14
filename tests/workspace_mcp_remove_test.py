@@ -94,7 +94,7 @@ class TestSandboxedMCPRemoval(IsolatedAsyncioTestCase):
             raise self.delete_failure
         if self.delete_failure is not None:
             return self.delete_failure
-        name = path.removeprefix("/mcps/")
+        name = path.removeprefix("/mcps/").partition("/registrations/")[0]
         key = (agent_id, session_id, name)
         if key not in self.registered:
             detail = (
@@ -191,7 +191,18 @@ class TestSandboxedMCPRemoval(IsolatedAsyncioTestCase):
                     with self.assertRaises(expected_error):
                         await self.workspace.remove_mcp("demo", **self.scope)
 
-                    self.assertEqual(self._snapshot(), before)
+                    expected = dict(before)
+                    if isinstance(failure, OSError):
+                        key = ("agent", "session", "demo")
+                        expected["connected"] = {
+                            **before["connected"],
+                            key: False,
+                        }
+                    self.assertEqual(self._snapshot(), expected)
+                    self.assertEqual(
+                        client.registration_pending,
+                        isinstance(failure, OSError),
+                    )
                     self.assertIs(
                         self.workspace._mcp_instances[("agent", "session")][
                             "demo"
@@ -229,7 +240,12 @@ class TestSandboxedMCPRemoval(IsolatedAsyncioTestCase):
                     self.delete_failure = OSError("response lost")
                     with self.assertRaises(OSError):
                         await self.workspace.remove_mcp("demo", **self.scope)
-                    self.assertEqual(self._snapshot(), before)
+                    expected = {
+                        **before,
+                        "connected": {("agent", "session", "demo"): False},
+                    }
+                    self.assertEqual(self._snapshot(), expected)
+                    self.assertTrue(client.registration_pending)
 
                     payload = {**missing.json(), **extra}
                     self.delete_failure = (

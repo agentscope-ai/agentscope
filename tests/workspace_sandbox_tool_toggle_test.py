@@ -225,6 +225,82 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
             ([], ["files"]),
         )
 
+    async def test_refresh_after_lost_eviction_response(self) -> None:
+        """The evicted session can recover without a retry from its peer."""
+        await self._check_interrupted_eviction(delete_late=False)
+
+    async def test_delayed_eviction_spares_replacement(self) -> None:
+        """A late DELETE cannot remove the replacement registration."""
+        await self._check_interrupted_eviction(delete_late=True)
+
+    async def _check_interrupted_eviction(self, delete_late: bool) -> None:
+        spec = self.workspace.default_mcps[0]
+        spec.is_stateful = True
+        spec.mcp_config.timeout = None
+        self.workspace.max_live_stateful_mcps = 1
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+        other = {**self.scope, "session_id": "other"}
+        with patch.object(MCPClient, "connect", AsyncMock()):
+            (original,) = await self.workspace.list_mcps(**self.scope)
+            old_tool = await original.get_tool("read")
+
+            async def lost(method: str, path: str, **kwargs: Any) -> tuple:
+                self.assertEqual(method, "DELETE")
+                if not delete_late:
+                    status, _ = await relay(method, path, **kwargs)
+                    self.assertEqual(status, 200)
+                return await asyncio.Future()
+
+            with patch.object(
+                gateway,
+                "exec_request",
+                side_effect=lost,
+            ) as lost_mock:
+                with self.assertRaises(TimeoutError):
+                    await self.workspace.get_mcp_client(
+                        "files",
+                        **other,
+                        fallback_timeout=0.05,
+                    )
+            lost_mock.assert_awaited_once()
+            deletion = lost_mock.await_args
+            self.assertEqual(
+                (original.is_connected, original.registration_pending),
+                (False, True),
+            )
+            with self.assertRaisesRegex(RuntimeError, "registration"):
+                await old_tool()
+            if delete_late:
+                # A peer must reclaim the uncertain slot before registering.
+                with patch.object(
+                    gateway,
+                    "exec_request",
+                    return_value=(503, b"busy"),
+                ) as retry:
+                    with self.assertRaisesRegex(RuntimeError, "503"):
+                        await self.workspace.get_mcp_client("files", **other)
+                    retry.assert_awaited_once_with(
+                        *deletion.args,
+                        **deletion.kwargs,
+                    )
+
+            params = {**self.scope, "include_disabled": True}
+            refreshed = await self.host.get("/workspace/mcp", params=params)
+            if delete_late:
+                status, _ = await relay(*deletion.args, **deletion.kwargs)
+                self.assertEqual(status, 200)
+            again = await self.host.get("/workspace/mcp", params=params)
+            for response in (refreshed, again):
+                (row,) = response.json()
+                names = [tool["raw_name"] for tool in row["tools"]]
+                self.assertEqual((row["is_healthy"], names), (True, ["read"]))
+            with self.assertRaisesRegex(RuntimeError, "registration"):
+                await old_tool()
+            peer = await self.remote.get("/mcps", params=other)
+            posts = self.calls.count(("POST", "/mcps"))
+            self.assertEqual((peer.json(), posts), ([], 2))
+
     async def test_remove_unacknowledged_explicit_add(self) -> None:
         """Removal can clean up an add that never committed a declaration."""
         extra = self.workspace.default_mcps[0].copy_for_session()
@@ -310,11 +386,15 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                 self.workspace.default_mcps[0],
                 **self.scope,
             )
+            removed_path = self.calls[1][1]
+            self.assertTrue(
+                removed_path.startswith("/mcps/files/registrations/"),
+            )
             self.assertEqual(
                 self.calls,
                 [
                     ("POST", "/mcps"),
-                    ("DELETE", "/mcps/files"),
+                    ("DELETE", removed_path),
                     ("POST", "/mcps"),
                 ],
             )
@@ -494,6 +574,7 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
         with patch.object(MCPClient, "connect", AsyncMock()):
             await self.host.get("/workspace/mcp", params=self.scope)
             (proxy,) = await self.workspace.list_mcps(**self.scope)
+            registration_id = proxy._registration_id
             other = {**self.scope, "session_id": "other"}
             with patch.object(
                 type(proxy),
@@ -511,7 +592,10 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                 "/workspace/mcp",
                 params=other,
             )
-        self.assertIn(("DELETE", "/mcps/files"), self.calls)
+        self.assertIn(
+            ("DELETE", f"/mcps/files/registrations/{registration_id}"),
+            self.calls,
+        )
         self.calls.clear()
         response = await self.toggle("files")
         self.assertEqual((response.status_code, self.calls), (503, []))
