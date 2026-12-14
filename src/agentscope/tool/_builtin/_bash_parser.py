@@ -1258,179 +1258,145 @@ class BashCommandParser:
         return None
 
     def check_dangerous_command(self, command: str) -> Optional[str]:
-        """Check if command contains dangerous patterns.
-
-        Uses word-boundary aware matching to avoid false positives like
-        'git add' matching 'dd' pattern. Matching runs against both the raw
-        command and its unquoted spelling, because the shell removes quoting
-        before executing: ``chmod '777' x`` runs exactly like ``chmod 777 x``.
+        """Check for dangerous commands and output redirections.
 
         Args:
             command (`str`):
-                The bash command to check
+                The Bash command to check.
 
         Returns:
             `Optional[str]`:
-                The matched dangerous pattern if found, None otherwise
+                The matched pattern or a parse error requiring review.
+                Return None if no dangerous operation was found.
         """
+        root = self.file_root(command)
+        if root.has_error:
+            return "Cannot statically analyze Bash syntax"
 
-        # Normalize command for matching
-        normalized = " ".join(command.split())
-
-        # Shell quoting is removed before execution, so a pattern must also
-        # be matched against the unquoted spelling: `chmod '777' x` and
-        # `echo x > '/dev/sda'` run like their unquoted forms.
-        unquoted = self._strip_shell_quotes(normalized)
-
-        # Check each dangerous pattern
-        for pattern in DANGEROUS_COMMANDS:
-            # For single-word patterns like "dd", use word boundary matching
-            # to avoid false positives (e.g., "git add" shouldn't match "dd")
-            if " " not in pattern and len(pattern) <= 4:
-                # Single word pattern - use word boundaries
-                regex = r"\b" + re.escape(pattern) + r"\b"
-                if re.search(regex, normalized) or (
-                    unquoted != normalized and re.search(regex, unquoted)
-                ):
-                    return pattern
+        for node in self._nodes_of_type(root, "command", "file_redirect"):
+            if node.type == "file_redirect":
+                target, _ = self._redirect_words(node)
+                if target is None or target.prev_sibling is None:
+                    continue
+                operator = target.prev_sibling.type
+                if operator in (">", ">>", ">|", "&>", "&>>", ">&"):
+                    path = self._dangerous_command_word(target)
+                    if path is not None and path.startswith("/dev/"):
+                        return "> /dev/"
             else:
-                # Multi-word pattern or longer pattern - use substring match
-                if pattern in normalized or (
-                    unquoted != normalized and pattern in unquoted
-                ):
+                pattern = self._dangerous_command_pattern(node)
+                if pattern is not None:
                     return pattern
-
         return None
 
-    @staticmethod
-    def _strip_shell_quotes(command: str) -> str:
-        """Remove shell quoting so patterns match what the shell executes.
-
-        Handles single quotes, double quotes, backslash escapes and ANSI-C
-        quoting (``$'...'``). Quotes with no closing partner are dropped as
-        well, so a truncated command cannot use them to hide a pattern. The
-        result is concatenated without adding spaces, which is what the shell
-        does with adjacent fragments such as ``chmod '-R'777 x``.
-
-        Args:
-            command (`str`):
-                The command to strip quoting from
-
-        Returns:
-            `str`:
-                The command with quoting removed
-        """
-
-        stripped = []
-        quote: Optional[str] = None
-        index = 0
-        while index < len(command):
-            char = command[index]
-            if quote is None:
-                if command.startswith("$'", index):
-                    # ANSI-C quoting: the shell expands the escapes below
-                    # before running the command, so ``$'\\x37\\x37\\x37'``
-                    # must read as ``777``.
-                    quote = "$'"
-                    index += 2
+    def _dangerous_command_pattern(self, node: Node) -> Optional[str]:
+        """Match an executable and its arguments within a simple command."""
+        name = node.child_by_field_name("name")
+        if name is None or not name.named_children:
+            return None
+        program = self._dangerous_command_word(name.named_children[0])
+        executable = (program or "").rsplit("/", 1)[-1]
+        args = [
+            self._dangerous_command_word(word)
+            for word in self._command_arg_words(node)
+        ]
+        argv = [executable, *args]
+        start = 0
+        wrappers = ("sudo", "env", "command", "exec")
+        while start < len(args) and executable in wrappers:
+            start += 1
+            executable = (argv[start] or "").rsplit("/", 1)[-1]
+            argv[start] = executable
+        for pattern in DANGEROUS_COMMANDS:
+            words = pattern.split()
+            if words[0] == ">":
+                continue
+            for offset in range(start + 1):
+                if argv[offset] != words[0]:
                     continue
-                if char in ("'", '"'):
-                    quote = char
-                elif char == "\\":
-                    # Skip the escape marker; the next character is literal.
-                    quote = "\\"
-                else:
-                    stripped.append(char)
-            elif quote == "\\":
-                stripped.append(char)
-                quote = None
-            elif quote == "$'":
-                if char == "'":
-                    quote = None
-                elif char == "\\" and index + 1 < len(command):
-                    decoded, index = BashCommandParser._decode_ansi_c_escape(
-                        command,
-                        index,
-                    )
-                    stripped.append(decoded)
-                    continue
-                else:
-                    stripped.append(char)
-            elif char == quote:
-                quote = None
-            else:
-                stripped.append(char)
-            index += 1
+                if len(words) == 1:
+                    return pattern
+                end = offset + len(words) - 1
+                if (
+                    end < len(argv)
+                    and argv[offset + 1 : end] == words[1:-1]
+                    and (argv[end] or "").startswith(words[-1])
+                ):
+                    return pattern
 
-        return "".join(stripped)
-
-    @staticmethod
-    def _decode_ansi_c_escape(
-        text: str,
-        index: int,
-    ) -> Tuple[str, int]:
-        """Decode one ANSI-C escape starting at ``text[index] == '\\\\'``.
-
-        Returns the decoded text and the index to resume from.
-        """
-
-        rest = text[index + 1 :]
-        simple = {
-            "a": "\a",
-            "b": "\b",
-            "e": "\x1b",
-            "E": "\x1b",
-            "f": "\f",
-            "n": "\n",
-            "r": "\r",
-            "t": "\t",
-            "v": "\v",
-            "\\": "\\",
-            "'": "'",
-            '"': '"',
-            "?": "?",
-        }
-        if not rest:
-            return "\\", index + 1
-        marker = rest[0]
-        if marker in simple:
-            return simple[marker], index + 2
-        if marker in ("x", "u", "U"):
-            digits = {"x": 2, "u": 4, "U": 8}[marker]
-            taken = 0
-            while (
-                taken < digits
-                and 1 + taken < len(rest)
-                and rest[1 + taken] in "0123456789abcdefABCDEF"
+        # Opaque commands may run their arguments as shell code.
+        if executable not in _FILE_COMMANDS | SAFE_COMMANDS:
+            spelling = " ".join(node.text.decode("utf8").split())
+            raw = f"{executable}\n{spelling}"
+            if start and (
+                not executable
+                or executable.startswith("-")
+                or "=" in executable
             ):
-                taken += 1
-            if taken == 0:
-                # No digits: the shell keeps the marker literally.
-                return marker, index + 2
-            code = int(rest[1 : 1 + taken], 16)
+                raw += "\n" + " ".join(arg or "" for arg in args)
+            for pattern in DANGEROUS_COMMANDS:
+                if " " not in pattern and len(pattern) <= 4:
+                    if re.search(r"\b" + re.escape(pattern) + r"\b", raw):
+                        return pattern
+                elif pattern in raw:
+                    return pattern
+        return None
+
+    @classmethod
+    def _dangerous_command_word(cls, word: Node) -> Optional[str]:
+        """Read a literal argument without expanding shell expressions."""
+        if word.type == "concatenation":
+            fragments = []
+            for child in word.named_children:
+                value = cls._dangerous_command_word(child)
+                if value is None:
+                    return None
+                fragments.append(value)
+            return "".join(fragments)
+        if word.type == "ansi_c_string":
+            decoded = re.sub(
+                rb"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|"
+                rb"U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)",
+                cls._decode_ansi_c_escape,
+                word.text[2:-1],
+                flags=re.DOTALL,
+            )
+            return decoded.split(b"\0", 1)[0].decode("utf8", "surrogateescape")
+        return cls._literal_sed_arg(word)
+
+    @staticmethod
+    def _decode_ansi_c_escape(match: re.Match[bytes]) -> bytes:
+        """Decode an escape within a Bash ANSI-C quoted word."""
+        escape = match[1]
+        marker = escape[:1]
+        if marker in (b"x", b"u", b"U") and len(escape) > 1:
+            code = int(escape[1:], 16)
+            if marker == b"x":
+                return bytes([code])
             if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
-                # ``\U`` reads up to eight hex digits, so it can name a value
-                # that is not a Unicode scalar: ``chr`` raises past U+10FFFF
-                # and a surrogate decodes to a lone surrogate. Keep the
-                # escape literal instead of raising, so the permission check
-                # returns a decision rather than aborting with a traceback.
-                return "\\" + rest[: 1 + taken], index + 2 + taken
-            return chr(code), index + 2 + taken
-        if marker in "01234567":
-            taken = 1
-            while (
-                taken < 3 and taken < len(rest) and rest[taken] in "01234567"
-            ):
-                taken += 1
-            return chr(int(rest[:taken], 8)), index + 1 + taken
-        if marker == "c":
-            # ``\cX`` stops output; the character itself still came from the
-            # command line, so keep it rather than dropping the rest.
-            return rest[1:2], index + 3
-        # Unrecognized escapes keep the backslash, as bash does.
-        return "\\" + marker, index + 2
+                return match[0]
+            return chr(code).encode("utf8")
+        if marker in b"01234567":
+            return bytes([int(escape, 8) & 0xFF])
+        if marker == b"c" and len(escape) == 2:
+            return bytes([escape[1] & 0x1F])
+        return {
+            b"a": b"\a",
+            b"b": b"\b",
+            b"e": b"\x1b",
+            b"E": b"\x1b",
+            b"f": b"\f",
+            b"n": b"\n",
+            b"r": b"\r",
+            b"t": b"\t",
+            b"v": b"\v",
+            b"\\": b"\\",
+            b"'": b"'",
+            b'"': b'"',
+            b"?": b"?",
+            b"\n": b"",
+        }.get(escape, match[0])
 
-    # pylint: disable=too-many-return-statements, too-many-branches
     def check_sed_constraints(
         self,
         command: str,
@@ -1457,19 +1423,19 @@ class BashCommandParser:
         if root.has_error:
             return "sed command has invalid shell syntax"
 
-        for node in self._command_nodes(root):
+        for node in self._nodes_of_type(root, "command"):
             error = self._check_sed_command(node, dangerous_files)
             if error is not None:
                 return error
         return None
 
     @staticmethod
-    def _command_nodes(root: Node) -> Iterator[Node]:
-        """Yield simple commands in source order, including nested ones."""
+    def _nodes_of_type(root: Node, *types: str) -> Iterator[Node]:
+        """Yield matching nodes in source order, including nested ones."""
         pending = [root]
         while pending:
             node = pending.pop()
-            if node.type == "command":
+            if node.type in types:
                 yield node
             pending.extend(reversed(node.named_children))
 
@@ -1893,7 +1859,7 @@ class BashCommandParser:
                 return "Command parsing failed, cannot verify file targets"
             # Expansion can change argv before an option consumes its value.
             # Inspect the original words before selecting file operands.
-            for node in self._command_nodes(root):
+            for node in self._nodes_of_type(root, "command"):
                 name = node.child_by_field_name("name")
                 if name is None:
                     continue

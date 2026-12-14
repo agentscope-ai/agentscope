@@ -1153,6 +1153,24 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
         self.assertTrue(decision.bypass_immune)
         self.assertIn("chmod 777", decision.message)
 
+    async def test_copy_operands_respect_allow_rule(self) -> None:
+        """File names in a copy command cannot form a second command."""
+        engine = PermissionEngine(PermissionContext())
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="cp:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+        decision = await engine.check_permission(
+            Bash(),
+            {"command": "cp 'chmod' '777'"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+        self.assertFalse(decision.bypass_immune)
+
     async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
         self,
     ) -> None:

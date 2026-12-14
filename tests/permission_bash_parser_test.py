@@ -2646,11 +2646,27 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
             "chmod '+x' script.sh",
             "kill '-l'",
             "echo 'hello world'",
+            "cp 'chmod' '777'",
+            "cp chmod 777",
+            "sudo cp 'chmod' '777'",
+            "cp '>' '/dev/null'",
+            "cat < '/dev/null'",
         ]
         for cmd in safe_commands:
             with self.subTest(cmd=cmd):
                 result = self.parser.check_dangerous_command(cmd)
                 self.assertIsNone(result, f"Expected '{cmd}' to be safe")
+
+    async def test_literal_argument_values(self) -> None:
+        """Decode each argument independently, including ANSI-C escapes."""
+        command = r"""printf "a\"b" 'next' $'\cA' $'\x'"""
+        root = self.parser.file_root(command)
+        words = root.named_children[0].children_by_field_name("argument")
+        self.assertEqual(
+            # pylint: disable-next=protected-access
+            [self.parser._dangerous_command_word(word) for word in words],
+            ['a"b', "next", "\x01", r"\x"],
+        )
 
     async def test_ansi_c_quoted_dangerous_patterns(self) -> None:
         """ANSI-C quoting is decoded by the shell before execution.
