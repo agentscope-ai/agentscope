@@ -129,13 +129,16 @@ READ_ONLY_COMMANDS = {
 
 # Only split shell text whose words have literal values. Quoted globs are
 # literal; unquoted globs, expansions and line continuations need review.
-_LITERAL_SHELL_TEXT = re.compile(
-    r"""(?:
+_LITERAL_SHELL_PART = r"""
         [\w./:+,=@% \t-]             # Unquoted literal or word separator
         | '[^']*'                    # Single-quoted literal
         | "(?:[^"$`\\!]|\\[^\n$`!])*"  # Static double-quoted literal
         | \\[^\n]                     # One escaped character
-    )+""",
+"""
+_LITERAL_SHELL_TEXT = re.compile(rf"(?:{_LITERAL_SHELL_PART})+", re.VERBOSE)
+# A standalone exclamation mark is also a literal find expression operator.
+_LITERAL_FIND_TEXT = re.compile(
+    rf"(?:{_LITERAL_SHELL_PART}|(?<=[ \t])!(?=[ \t]|\Z))+",
     re.VERBOSE,
 )
 
@@ -342,14 +345,19 @@ class BashCommandParser:
     @staticmethod
     def _is_read_only_find_command(cmd: str) -> bool:
         """Allow literal paths followed by known read-only find predicates."""
-        if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
+        if not _LITERAL_FIND_TEXT.fullmatch(cmd):
             return False
         args = iter(shlex.split(cmd)[1:])
+        in_options = True
         in_expression = False
         for arg in args:
-            if not in_expression:
+            if in_options:
                 if arg in {"-H", "-L", "-P"}:
                     continue
+                in_options = False
+                if arg == "--":
+                    continue
+            if not in_expression:
                 if not arg.startswith("-") and arg not in {"!", "(", ")"}:
                     continue
                 in_expression = True

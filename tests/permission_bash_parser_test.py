@@ -349,19 +349,6 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
             "find . -fprintf results.txt '%p\\n'",
             "find . -ok rm {} \\;",
             "find . -okdir rm {} \\;",
-        ]
-        for cmd in mutating_find_commands:
-            with self.subTest(cmd=cmd):
-                self.assertFalse(
-                    self.parser.is_read_only_command(cmd),
-                    f"Expected '{cmd}' to be non-read-only",
-                )
-
-    async def test_quoted_mutating_find_predicates_are_not_read_only(
-        self,
-    ) -> None:
-        """Quoted mutating find predicates still reach find as predicates."""
-        mutating_find_commands = [
             'find . "-delete"',
             "find . '-delete'",
             r"find . '-exec' rm {} \;",
@@ -401,6 +388,14 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
         """Only known predicates with static arguments qualify as read-only."""
         cases = {
             "find -L src tests -type f -print0": True,
+            "find . -maxdepth 0 ! -type f": True,
+            "find . -name !pattern": False,
+            "find . ! -unknown": False,
+            "find -- . -maxdepth 0 -print": True,
+            "find -L -- src tests -type f": True,
+            "find . -- -print": False,
+            "find -- -- . -print": False,
+            "find -- . -unknown": False,
             "find . -printf '-delete'": True,
             "find . -printf '-name' -print": True,
             "find . -printf '-name' -unknown": False,
