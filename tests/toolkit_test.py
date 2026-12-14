@@ -178,6 +178,29 @@ class ToolkitTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_tool_state_injection_is_opt_in(self) -> None:
+        """Only tools that opt in receive the current agent state."""
+        received = []
+
+        class RecordingTool(Tool1):
+            """Record the exact arguments passed by the toolkit."""
+
+            async def __call__(self, **kwargs: Any) -> ToolChunk:
+                """Capture the invocation before returning a result."""
+                received.append(kwargs)
+                return ToolChunk(content=[])
+
+        state = AgentState()
+        call = ToolCallBlock(id="call_1", name="tool_1", input="{}")
+        for inject in (False, True):
+            tool = RecordingTool()
+            tool.is_state_injected = inject
+            toolkit = Toolkit(tools=[tool])
+            async for _ in toolkit.call_tool(call, state):
+                pass
+
+        self.assertEqual(received, [{}, {"_agent_state": state}])
+
     async def test_tool(self) -> None:
         """Test executing a tool."""
         toolkit = Toolkit(tools=[Tool1(), Tool2()])
