@@ -104,6 +104,21 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                     with self.assertRaises(ToolJSONDecodeError):
                         _json_loads_with_repair(raw, schema)
 
+    def test_reference_value_error_falls_back_to_repair(self) -> None:
+        """A failed reference parse must not interrupt argument repair."""
+        loads = json.loads
+
+        def parse(text: str) -> Any:
+            if text == '{"value": "celsius"}':
+                raise ValueError("Integer exceeds the conversion limit")
+            return loads(text)
+
+        with patch("json.loads", side_effect=parse):
+            self.assertDictEqual(
+                _json_loads_with_repair('{"value": celsius}'),
+                {"value": "celsius"},
+            )
+
     def test_keep_faithful_repairs(self) -> None:
         """Allow quoted punctuation, truncation and schema coercion."""
         cases: list[tuple[str, dict[str, Any]]] = [
