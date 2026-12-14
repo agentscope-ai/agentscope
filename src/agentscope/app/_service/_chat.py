@@ -2252,16 +2252,15 @@ class ChatService:
                             requester_id=requester_id,
                             pending_bindings=pending_bindings,
                         )
-                        # REPLY_END can reach clients before the final write.
+                        # Only live subscribers need this refresh hint.
+                        # Replaying it would restart searches on every visit.
                         try:
-                            await publish_session_event(
-                                self._message_bus,
-                                session_id,
+                            await self._message_bus.publish(
+                                MessageBusKeys.session_events(session_id),
                                 CustomEvent(
                                     name="messages_saved",
                                     value={},
                                 ).model_dump(mode="json"),
-                                require_live_delivery=False,
                             )
                         except Exception:
                             logger.exception(

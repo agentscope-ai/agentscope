@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Search, X } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
 
 import { sessionApi, type SessionSearchResult } from '@/api/session';
 import { Button } from '@/components/ui/button';
@@ -13,6 +13,13 @@ interface Props {
 	todayIds: Set<string>;
 	onSelect: (sessionId: string, messageId?: string) => void;
 	children: ReactNode;
+}
+
+// Keep the confirmation card's window shortcuts out of the search controls.
+function stopConfirmationKeys(event: KeyboardEvent) {
+	if (event.key === 'Enter' || event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+		event.stopPropagation();
+	}
 }
 
 function ResultRow({
@@ -74,7 +81,7 @@ export function SessionSearch({ agentId, todayIds, onSelect, children }: Props) 
 	return (
 		<>
 			{agentId && (
-				<div className="relative mx-2 mb-2">
+				<div className="relative mx-2 mb-2" onKeyDown={stopConfirmationKeys}>
 					<Search
 						aria-hidden
 						className="pointer-events-none absolute left-2.5 top-2 size-4 text-muted-foreground"
@@ -107,7 +114,10 @@ export function SessionSearch({ agentId, todayIds, onSelect, children }: Props) 
 					)}
 				</div>
 			)}
-			<div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+			<div
+				className="no-scrollbar min-h-0 flex-1 overflow-y-auto"
+				onKeyDown={keyword ? stopConfirmationKeys : undefined}
+			>
 				{!keyword ? (
 					children
 				) : query !== keyword || search.isPending ? (
