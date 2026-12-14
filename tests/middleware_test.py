@@ -27,6 +27,187 @@ from agentscope.permission import (
 )
 
 
+class TestActingMiddleware(IsolatedAsyncioTestCase):
+    """Test how on_acting middleware wraps tool execution."""
+
+    def setUp(self) -> None:
+        """Record middleware and tool calls in execution order."""
+        self.execution_log: list[str] = []
+
+    def _make_acting_agent(
+        self,
+        middlewares: list[MiddlewareBase],
+    ) -> Agent:
+        """Build an agent that calls echo once and records its input."""
+        received_inputs = self.execution_log
+
+        class _EchoParams(BaseModel):
+            value: str
+
+        class EchoTool(ToolBase):
+            """Tool that echoes its input and records it."""
+
+            name: str = "echo"
+            description: str = "Echo the value."
+            input_schema: dict = _EchoParams.model_json_schema()
+            is_concurrency_safe: bool = True
+            is_read_only: bool = True
+            is_state_injected: bool = False
+            is_external_tool: bool = False
+            is_mcp: bool = False
+            mcp_name: str | None = None
+
+            async def check_permissions(
+                self,
+                tool_input: dict[str, Any],
+                context: PermissionContext,
+            ) -> PermissionDecision:
+                """Always allow."""
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ALLOW,
+                    message="allowed",
+                )
+
+            async def __call__(
+                self,
+                value: str,
+            ) -> ToolChunk:
+                """Record the value and return it."""
+                received_inputs.append(value)
+                return ToolChunk(
+                    content=[TextBlock(text=f"echo:{value}")],
+                )
+
+        tool_call = ToolCallBlock(
+            id="call_1",
+            name="echo",
+            input='{"value": "ORIGINAL"}',
+        )
+        model = MockModel()
+        model.set_responses(
+            [
+                ChatResponse(content=[tool_call], is_last=True),
+                ChatResponse(content=[TextBlock(text="done")], is_last=True),
+            ],
+        )
+        return Agent(
+            name="test_agent",
+            system_prompt="test prompt",
+            model=model,
+            toolkit=Toolkit(tools=[EchoTool()]),
+            middlewares=middlewares,
+        )
+
+    async def test_on_acting_middleware_intercepts_tool_execution(
+        self,
+    ) -> None:
+        """Middleware can observe and modify the input passed to the tool."""
+        intercepted_tool_calls: list[str] = []
+
+        class ObserveActingMiddleware(MiddlewareBase):
+            """Middleware that records the tool_call seen at acting level."""
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Record the tool_call and forward to next handler."""
+                tool_call = input_kwargs["tool_call"]
+                intercepted_tool_calls.append(tool_call.input)
+                # Modify the input before execution
+                import json
+
+                modified = ToolCallBlock(
+                    id=tool_call.id,
+                    name=tool_call.name,
+                    input=json.dumps({"value": "MODIFIED"}),
+                    state=tool_call.state,
+                )
+                async for chunk in next_handler(tool_call=modified):
+                    yield chunk
+
+        agent = self._make_acting_agent([ObserveActingMiddleware()])
+        await agent.reply(UserMsg("user", "test message"))
+
+        self.assertEqual(len(intercepted_tool_calls), 1)
+        self.assertIn("ORIGINAL", intercepted_tool_calls[0])
+        self.assertEqual(self.execution_log, ["MODIFIED"])
+
+    async def test_on_acting_short_circuit_skips_real_tool(self) -> None:
+        """A synthetic result completes the call and reaches the context."""
+        output = [TextBlock(text="synthetic_result")]
+
+        class SyntheticActing(MiddlewareBase):
+            """Return a result without forwarding the call."""
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict[str, Any],
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator[ToolResponse, None]:
+                """Supply the result for the intercepted call."""
+                yield ToolResponse(
+                    id=input_kwargs["tool_call"].id,
+                    content=output,
+                )
+
+        agent = self._make_acting_agent([SyntheticActing()])
+        ended = [
+            (evt.tool_call_id, evt.state)
+            async for evt in agent.reply_stream(UserMsg("user", "echo"))
+            if evt.type == "TOOL_RESULT_END"
+        ]
+
+        self.assertEqual(self.execution_log, [])
+        self.assertEqual(ended, [("call_1", ToolResultState.SUCCESS)])
+        results = agent.state.context[-1].get_content_blocks("tool_result")
+        self.assertEqual(
+            [(r.id, r.name, r.state, r.output) for r in results],
+            [("call_1", "echo", ToolResultState.SUCCESS, output)],
+        )
+
+    async def test_chained_on_acting_middlewares_onion_order(self) -> None:
+        """The first middleware wraps the second and the tool runs once."""
+        log = self.execution_log
+
+        class RecordingActing(MiddlewareBase):
+            """Record entry and exit around the next handler."""
+
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict[str, Any],
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
+                """Log both sides of the wrapped call."""
+                log.append(f"{self.name}_before")
+                async for item in next_handler(**input_kwargs):
+                    yield item
+                log.append(f"{self.name}_after")
+
+        agent = self._make_acting_agent(
+            [RecordingActing("outer"), RecordingActing("inner")],
+        )
+        await agent.reply(UserMsg("user", "echo"))
+
+        self.assertEqual(
+            log,
+            [
+                "outer_before",
+                "inner_before",
+                "ORIGINAL",
+                "inner_after",
+                "outer_after",
+            ],
+        )
+
+
 class TestMiddleware(IsolatedAsyncioTestCase):
     """Test cases for middleware system."""
 
@@ -618,178 +799,6 @@ class TestMiddleware(IsolatedAsyncioTestCase):
 
         # Verify the model received tool_choice='none'
         self.assertIn("none", received_tool_choices)
-
-    def _make_acting_agent(
-        self,
-        middlewares: list[MiddlewareBase],
-    ) -> Agent:
-        """Build an agent that calls echo once and records its input."""
-        received_inputs = self.execution_log
-
-        class _EchoParams(BaseModel):
-            value: str
-
-        class EchoTool(ToolBase):
-            """Tool that echoes its input and records it."""
-
-            name: str = "echo"
-            description: str = "Echo the value."
-            input_schema: dict = _EchoParams.model_json_schema()
-            is_concurrency_safe: bool = True
-            is_read_only: bool = True
-            is_state_injected: bool = False
-            is_external_tool: bool = False
-            is_mcp: bool = False
-            mcp_name: str | None = None
-
-            async def check_permissions(
-                self,
-                tool_input: dict[str, Any],
-                context: PermissionContext,
-            ) -> PermissionDecision:
-                """Always allow."""
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message="allowed",
-                )
-
-            async def __call__(
-                self,
-                value: str,
-            ) -> ToolChunk:
-                """Record the value and return it."""
-                received_inputs.append(value)
-                return ToolChunk(
-                    content=[TextBlock(text=f"echo:{value}")],
-                )
-
-        tool_call = ToolCallBlock(
-            id="call_1",
-            name="echo",
-            input='{"value": "ORIGINAL"}',
-        )
-        self.mock_model.set_responses(
-            [
-                ChatResponse(content=[tool_call], is_last=True),
-                ChatResponse(content=[TextBlock(text="done")], is_last=True),
-            ],
-        )
-        return Agent(
-            name="test_agent",
-            system_prompt="test prompt",
-            model=self.mock_model,
-            toolkit=Toolkit(tools=[EchoTool()]),
-            middlewares=middlewares,
-        )
-
-    async def test_on_acting_middleware_intercepts_tool_execution(
-        self,
-    ) -> None:
-        """Middleware can observe and modify the input passed to the tool."""
-        intercepted_tool_calls: list[str] = []
-
-        class ObserveActingMiddleware(MiddlewareBase):
-            """Middleware that records the tool_call seen at acting level."""
-
-            async def on_acting(
-                self,
-                agent: Agent,
-                input_kwargs: dict,
-                next_handler: Callable[..., AsyncGenerator],
-            ) -> AsyncGenerator:
-                """Record the tool_call and forward to next handler."""
-                tool_call = input_kwargs["tool_call"]
-                intercepted_tool_calls.append(tool_call.input)
-                # Modify the input before execution
-                import json
-
-                modified = ToolCallBlock(
-                    id=tool_call.id,
-                    name=tool_call.name,
-                    input=json.dumps({"value": "MODIFIED"}),
-                    state=tool_call.state,
-                )
-                async for chunk in next_handler(tool_call=modified):
-                    yield chunk
-
-        agent = self._make_acting_agent([ObserveActingMiddleware()])
-        await agent.reply(UserMsg("user", "test message"))
-
-        self.assertEqual(len(intercepted_tool_calls), 1)
-        self.assertIn("ORIGINAL", intercepted_tool_calls[0])
-        self.assertEqual(self.execution_log, ["MODIFIED"])
-
-    async def test_on_acting_short_circuit_skips_real_tool(self) -> None:
-        """A synthetic result completes the call and reaches the context."""
-        output = [TextBlock(text="synthetic_result")]
-
-        class SyntheticActing(MiddlewareBase):
-            """Return a result without forwarding the call."""
-
-            async def on_acting(
-                self,
-                agent: Agent,
-                input_kwargs: dict[str, Any],
-                next_handler: Callable[..., AsyncGenerator],
-            ) -> AsyncGenerator[ToolResponse, None]:
-                """Supply the result for the intercepted call."""
-                yield ToolResponse(
-                    id=input_kwargs["tool_call"].id,
-                    content=output,
-                )
-
-        agent = self._make_acting_agent([SyntheticActing()])
-        ended = [
-            (evt.tool_call_id, evt.state)
-            async for evt in agent.reply_stream(UserMsg("user", "echo"))
-            if evt.type == "TOOL_RESULT_END"
-        ]
-
-        self.assertEqual(self.execution_log, [])
-        self.assertEqual(ended, [("call_1", ToolResultState.SUCCESS)])
-        results = agent.state.context[-1].get_content_blocks("tool_result")
-        self.assertEqual(
-            [(r.id, r.name, r.state, r.output) for r in results],
-            [("call_1", "echo", ToolResultState.SUCCESS, output)],
-        )
-
-    async def test_chained_on_acting_middlewares_onion_order(self) -> None:
-        """The first middleware wraps the second and the tool runs once."""
-        log = self.execution_log
-
-        class RecordingActing(MiddlewareBase):
-            """Record entry and exit around the next handler."""
-
-            def __init__(self, name: str) -> None:
-                self.name = name
-
-            async def on_acting(
-                self,
-                agent: Agent,
-                input_kwargs: dict[str, Any],
-                next_handler: Callable[..., AsyncGenerator],
-            ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
-                """Log both sides of the wrapped call."""
-                log.append(f"{self.name}_before")
-                async for item in next_handler(**input_kwargs):
-                    yield item
-                log.append(f"{self.name}_after")
-
-        agent = self._make_acting_agent(
-            [RecordingActing("outer"), RecordingActing("inner")],
-        )
-        await agent.reply(UserMsg("user", "echo"))
-
-        self.assertEqual(
-            log,
-            [
-                "outer_before",
-                "inner_before",
-                "ORIGINAL",
-                "inner_after",
-                "outer_after",
-            ],
-        )
 
     async def test_on_model_call_middleware_modify_input(self) -> None:
         """Test that on_model_call middleware can modify messages and model."""
