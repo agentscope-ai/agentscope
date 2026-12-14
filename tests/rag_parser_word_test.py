@@ -1207,6 +1207,51 @@ class WordParserInlineSeparatorTest(IsolatedAsyncioTestCase):
     """Regression coverage for inline character elements such as tabs and
     breaks in Word paragraphs and table cells."""
 
+    async def test_positional_tabs_in_paragraph_and_cell(self) -> None:
+        """Preserve visible positional tabs without reviving deleted ones."""
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        doc = Document()
+        tab = (
+            '<w:ptab w:alignment="right" w:relativeTo="margin" '
+            'w:leader="none"/>'
+        )
+        for paragraph in (
+            doc.add_paragraph(),
+            doc.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0],
+        ):
+            paragraph._element.append(  # pylint: disable=protected-access
+                parse_xml(
+                    f'<w:r {nsdecls("w")}><w:t>Invoice</w:t>{tab}</w:r>',
+                ),
+            )
+            paragraph._element.append(  # pylint: disable=protected-access
+                parse_xml(
+                    f'<w:del {nsdecls("w")} w:id="1" w:author="test">'
+                    f"<w:r>{tab}</w:r></w:del>",
+                ),
+            )
+            paragraph.add_run("2026")
+        buffer = io.BytesIO()
+        doc.save(buffer)
+
+        sections = await WordParser(
+            include_image=False,
+            separate_table=True,
+            table_format="json",
+        ).parse(buffer.getvalue(), "demo.docx")
+
+        self.assertEqual(
+            [section.content.text for section in sections],
+            [
+                "Invoice\t2026",
+                "<system-info>A table loaded as a JSON array:</system-info>\n"
+                + json.dumps([["Invoice\t2026"]]),
+            ],
+        )
+
     async def test_table_cell_preserves_run_tab(self) -> None:
         """Keep ordinary and inserted tabs, excluding deleted tabs/settings."""
         from docx import Document
