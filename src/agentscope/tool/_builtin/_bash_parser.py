@@ -604,10 +604,25 @@ class BashCommandParser:
             }
             options_with_value = {"-e", "--regexp", "-g", "--glob"}
         elif command in {"ag", "ack"}:
-            flags = {"-i", "-l", "-v", "-w"}
-            options_with_value = (
-                {"-G", "--file-search-regex"} if command == "ag" else set()
-            )
+            flags = {
+                "-c",
+                "--count",
+                "-i",
+                "--ignore-case",
+                "-l",
+                "--files-with-matches",
+                "-Q",
+                "--literal",
+                "-v",
+                "--invert-match",
+                "-w",
+                "--word-regexp",
+                "--nopager",
+            }
+            options_with_value = set()
+            if command == "ag":
+                flags.update({"-F", "--fixed-strings"})
+                options_with_value = {"-G", "--file-search-regex"}
         else:
             flags = {"-a", "-d", "-f"}
             options_with_value = {"-I", "-P", "-L"}

@@ -121,9 +121,13 @@ class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
     async def test_pager_search_permissions(self) -> None:
         """Only ordinary searches take the read-only permission path."""
         bash = Bash(backend=_PosixSandboxBackend())
-        context = PermissionContext()
+        context = PermissionContext(mode=PermissionMode.EXPLORE)
+        engine = PermissionEngine(context)
         for command, expected in (
             ("ag -G --pager needle", PermissionBehavior.ALLOW),
+            ("ag -F needle", PermissionBehavior.ALLOW),
+            ("ack --ignore-case needle", PermissionBehavior.ALLOW),
+            ("ack --nopager needle", PermissionBehavior.ALLOW),
             ("ack needle", PermissionBehavior.ALLOW),
             ("ack 'two words'", PermissionBehavior.ALLOW),
             ("ag --pager=cat needle", PermissionBehavior.PASSTHROUGH),
@@ -133,9 +137,16 @@ class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
                 tool_input = {"command": command}
                 decision = await bash.check_permissions(tool_input, context)
                 read_only = await bash.check_read_only(tool_input)
+                explore = await engine.check_permission(bash, tool_input)
                 self.assertEqual(
                     (read_only, decision.behavior),
                     (expected == PermissionBehavior.ALLOW, expected),
+                )
+                self.assertEqual(
+                    explore.behavior,
+                    PermissionBehavior.ALLOW
+                    if expected == PermissionBehavior.ALLOW
+                    else PermissionBehavior.DENY,
                 )
 
     async def test_transfer_analysis_once_per_subcommand(self) -> None:
@@ -552,6 +563,8 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
         for command, expected in (
             (r"ag -i needle C:\docs", PermissionBehavior.ALLOW),
             ("ack\tneedle", PermissionBehavior.ALLOW),
+            ("ag -F needle", PermissionBehavior.ALLOW),
+            ("ack --ignore-case --nopager needle", PermissionBehavior.ALLOW),
             ("ag -G --pager needle", PermissionBehavior.ALLOW),
             ("ack --pager cat needle", PermissionBehavior.PASSTHROUGH),
             ("ack 'two words'", PermissionBehavior.PASSTHROUGH),
