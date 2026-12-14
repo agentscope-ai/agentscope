@@ -2632,6 +2632,8 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
             ("echo x > '/dev/sda'", "> /dev/"),
             ("rm '-rf' /tmp/x", "rm -rf"),
             ("sudo 'rm' file.txt", "sudo rm"),
+            ("sudo -- 'rm' file.txt", "sudo rm"),
+            ("env -- chmod '777' file.txt", "chmod 777"),
             (r"chmod \777 /tmp/x", "chmod 777"),
         ]
         for cmd, expected in test_cases:
@@ -2659,13 +2661,13 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
 
     async def test_literal_argument_values(self) -> None:
         """Decode each argument independently, including ANSI-C escapes."""
-        command = r"""printf "a\"b" 'next' $'\cA' $'\x'"""
+        command = r"""printf "a\"b" 'next' $'\cA' $'\c?' $'\x'"""
         root = self.parser.file_root(command)
         words = root.named_children[0].children_by_field_name("argument")
         self.assertEqual(
             # pylint: disable-next=protected-access
             [self.parser._dangerous_command_word(word) for word in words],
-            ['a"b', "next", "\x01", r"\x"],
+            ['a"b', "next", "\x01", "\x7f", r"\x"],
         )
 
     async def test_ansi_c_quoted_dangerous_patterns(self) -> None:

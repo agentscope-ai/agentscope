@@ -1153,23 +1153,36 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
         self.assertTrue(decision.bypass_immune)
         self.assertIn("chmod 777", decision.message)
 
-    async def test_copy_operands_respect_allow_rule(self) -> None:
-        """File names in a copy command cannot form a second command."""
+    async def test_literal_operands_respect_allow_rules(self) -> None:
+        """Only the delegated executable and its options can flag a command."""
         engine = PermissionEngine(PermissionContext())
-        engine.add_rule(
-            PermissionRule(
-                tool_name="Bash",
-                rule_content="cp:*",
-                behavior=PermissionBehavior.ALLOW,
-                source="test",
-            ),
-        )
-        decision = await engine.check_permission(
-            Bash(),
-            {"command": "cp 'chmod' '777'"},
-        )
-        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
-        self.assertFalse(decision.bypass_immune)
+        for prefix in ("cp", "env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{prefix}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        for command in (
+            "cp 'chmod' '777'",
+            "env -- cp 'chmod' '777'",
+            "env -i -- MODE=test cp 'chmod' '777'",
+            "env -- sudo -- cp 'chmod' '777'",
+            "sudo 'rmdir' example",
+            "sudo -- rmdir example",
+            "sudo rm-helper example",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ALLOW, False),
+                )
 
     async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
         self,

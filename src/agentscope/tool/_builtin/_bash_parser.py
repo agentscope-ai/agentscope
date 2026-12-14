@@ -1296,31 +1296,47 @@ class BashCommandParser:
             return None
         program = self._dangerous_command_word(name.named_children[0])
         executable = (program or "").rsplit("/", 1)[-1]
-        args = [
+        args = (
             self._dangerous_command_word(word)
             for word in self._command_arg_words(node)
-        ]
-        argv = [executable, *args]
-        start = 0
+        )
+        argv: list[Optional[str]] = [executable]
         wrappers = ("sudo", "env", "command", "exec")
-        while start < len(args) and executable in wrappers:
-            start += 1
-            executable = (argv[start] or "").rsplit("/", 1)[-1]
-            argv[start] = executable
+        while executable in wrappers:
+            child = next(args, None)
+            if executable == "env":
+                while child in ("-i", "--ignore-environment"):
+                    child = next(args, None)
+            if child == "--":
+                child = next(args, None)
+            if executable == "env":
+                while child and not child.startswith("-") and "=" in child:
+                    child = next(args, None)
+            executable = (child or "").rsplit("/", 1)[-1]
+            argv.append(executable)
+        start = len(argv) - 1
+        argv.extend(args)
+        unresolved = start > 0 and (
+            not executable or executable.startswith("-") or "=" in executable
+        )
+        # An opaque wrapper option can leave the executable position unknown.
+        candidates = range(len(argv) if unresolved else start + 1)
         for pattern in DANGEROUS_COMMANDS:
             words = pattern.split()
             if words[0] == ">":
                 continue
-            for offset in range(start + 1):
+            for offset in candidates:
                 if argv[offset] != words[0]:
                     continue
                 if len(words) == 1:
                     return pattern
                 end = offset + len(words) - 1
-                if (
-                    end < len(argv)
-                    and argv[offset + 1 : end] == words[1:-1]
-                    and (argv[end] or "").startswith(words[-1])
+                if end >= len(argv) or argv[offset + 1 : end] != words[1:-1]:
+                    continue
+                value = argv[end] or ""
+                if value == words[-1] or (
+                    words[-1] in {"-rf", "-R", "777"}
+                    and value.startswith(words[-1])
                 ):
                     return pattern
 
@@ -1328,17 +1344,16 @@ class BashCommandParser:
         if executable not in _FILE_COMMANDS | SAFE_COMMANDS:
             spelling = " ".join(node.text.decode("utf8").split())
             raw = f"{executable}\n{spelling}"
-            if start and (
-                not executable
-                or executable.startswith("-")
-                or "=" in executable
-            ):
-                raw += "\n" + " ".join(arg or "" for arg in args)
+            spellings = [raw]
+            if unresolved:
+                spellings.extend(arg for arg in argv if arg)
             for pattern in DANGEROUS_COMMANDS:
-                if " " not in pattern and len(pattern) <= 4:
-                    if re.search(r"\b" + re.escape(pattern) + r"\b", raw):
-                        return pattern
-                elif pattern in raw:
+                regex = re.escape(pattern)
+                if pattern == "sudo rm":
+                    regex = rf"\b{regex}(?=$|[\s;&|()<>])"
+                elif " " not in pattern and len(pattern) <= 4:
+                    regex = rf"\b{regex}\b"
+                if any(re.search(regex, text) for text in spellings):
                     return pattern
         return None
 
@@ -1379,6 +1394,8 @@ class BashCommandParser:
         if marker in b"01234567":
             return bytes([int(escape, 8) & 0xFF])
         if marker == b"c" and len(escape) == 2:
+            if escape == b"c?":
+                return b"\x7f"
             return bytes([escape[1] & 0x1F])
         return {
             b"a": b"\a",
