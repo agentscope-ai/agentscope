@@ -423,6 +423,7 @@ class LocalWorkspace(WorkspaceBase):
         closed explicitly. Stateless HTTP MCPs are skipped — they
         spin up an ad-hoc session per call and have nothing to close.
         """
+        self._mcp_listing_scopes.clear()
         async with self._mcp_lock:
             await self._close_all_mcp_instances()
         self.is_alive = False
@@ -436,6 +437,7 @@ class LocalWorkspace(WorkspaceBase):
         with ``.mcp`` gone, every agent/session is "never configured"
         again and inherits the defaults on its next ``list_mcps``.
         """
+        self._mcp_listing_scopes.clear()
         async with self._mcp_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
@@ -713,22 +715,30 @@ class LocalWorkspace(WorkspaceBase):
                 tool name ``mcp__{name}__{tool}``.
         """
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_registration(
-            agent_id,
-            session_id,
-            mcp_client,
-            copy_owned=True,
-        ) as (specs, mcp_client):
+        async with self._mcp_lookup_lock(None, (agent_id, session_id)):
+            specs = self._declared_specs(agent_id, session_id)
+            if any(m.name == mcp_client.name for m in specs):
+                raise ValueError(
+                    f"MCP {mcp_client.name!r} already exists for "
+                    f"agent={agent_id!r} session={session_id!r}.",
+                )
+            if any(m is mcp_client for m in self.default_mcps) or any(
+                clients.get(mcp_client.name) is mcp_client
+                for clients in self._mcp_instances.values()
+            ):
+                mcp_client = mcp_client.copy_for_session()
             live = self._mcp_instances.setdefault(
                 (agent_id, session_id),
                 {},
             )
-            if (
-                mcp_client.enabled
-                and mcp_client.is_stateful
-                and not mcp_client.is_connected
-            ):
-                await mcp_client.connect()
+            if mcp_client.enabled or mcp_client.is_connected:
+                await self._enforce_mcp_capacity(
+                    agent_id,
+                    session_id,
+                    mcp_client,
+                )
+                if mcp_client.is_stateful and not mcp_client.is_connected:
+                    await mcp_client.connect()
             live[mcp_client.name] = mcp_client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
@@ -767,7 +777,6 @@ class LocalWorkspace(WorkspaceBase):
                     session_id,
                 )
                 return
-            await self._cancel_mcp_connections((agent_id, session_id, name))
             instance = self._mcp_instances.get(
                 (agent_id, session_id),
                 {},

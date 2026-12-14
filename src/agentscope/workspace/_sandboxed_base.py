@@ -48,8 +48,6 @@ class SandboxedWorkspaceBase(WorkspaceBase):
     :meth:`BackendBase.join_path`.
     """
 
-    _drain_mcp_handshake = True
-
     workdir: str
     """Agent-visible root directory for workspace file operations."""
 
@@ -223,8 +221,8 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         Idempotent — errors are swallowed so ``close`` is always
         safe to call.
         """
+        self._mcp_listing_scopes.clear()
         async with self._mcp_lock:
-            await self._cancel_mcp_connections()
             if self._gateway is not None:
                 try:
                     await self._gateway.aclose()
@@ -251,6 +249,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         again and inherits the defaults on its next ``list_mcps``.
         """
         backend = self.get_backend()
+        self._mcp_listing_scopes.clear()
         async with self._mcp_lock, self._skill_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
@@ -341,12 +340,20 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_registration(
-            agent_id,
-            session_id,
-            mcp_client,
-        ) as (specs, client):
+        async with self._mcp_lookup_lock(None, (agent_id, session_id)):
+            specs = self._declared_specs(agent_id, session_id)
+            if any(m.name == mcp_client.name for m in specs):
+                raise ValueError(
+                    f"MCP {mcp_client.name!r} already exists for "
+                    f"agent={agent_id!r} session={session_id!r}.",
+                )
+            client = mcp_client
             if mcp_client.enabled:
+                await self._enforce_mcp_capacity(
+                    agent_id,
+                    session_id,
+                    mcp_client,
+                )
                 client = await self._connect_mcp(
                     mcp_client,
                     agent_id,
@@ -408,7 +415,6 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                 (agent_id, session_id),
                 {},
             )
-            await self._cancel_mcp_connections((agent_id, session_id, name))
             instance = live.get(name)
             if instance is not None and instance.is_connected:
                 await instance.close(ignore_errors=False)

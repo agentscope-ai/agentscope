@@ -2,7 +2,6 @@
 """Workspace router — manage MCP clients and skills on a workspace."""
 import asyncio
 import mimetypes
-from collections.abc import Awaitable
 from urllib.parse import quote
 
 from fastapi import (
@@ -174,19 +173,18 @@ async def list_mcps(
                 error=_describe_exception(e),
             )
 
-    async def collect_lookup(
-        lookup: Awaitable[tuple[MCPClient, Exception | None]],
-    ) -> MCPClientStatus:
-        client, error = await lookup
-        return await _collect(client, error)
-
     if include_disabled:
-        lookups = workspace.iter_mcp_management_lookups(
-            agent_id=agent_id,
-            session_id=session_id,
-            fallback_timeout=DEFAULT_HTTP_TIMEOUT,
-        )
-        requests = (collect_lookup(lookup) for lookup in lookups)
+        try:
+            rows = await workspace.list_mcp_status_clients(
+                **scope,
+                fallback_timeout=DEFAULT_HTTP_TIMEOUT,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        requests = (_collect(client, error) for client, error in rows)
     else:
         clients = await workspace.list_mcps(**scope)
         requests = (_collect(client) for client in clients)

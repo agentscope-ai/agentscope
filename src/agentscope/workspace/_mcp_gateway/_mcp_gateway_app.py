@@ -36,7 +36,6 @@ import argparse
 import asyncio
 import secrets
 from typing import Any
-from weakref import WeakValueDictionary
 
 import anyio
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -50,23 +49,7 @@ class _State:
 
     def __init__(self) -> None:
         self.clients: dict[tuple[str, str], dict[str, MCPClient]] = {}
-        self._locks: WeakValueDictionary[
-            tuple[str, str, str],
-            asyncio.Lock,
-        ] = WeakValueDictionary()
-
-    def registration_lock(
-        self,
-        agent_id: str,
-        session_id: str,
-        name: str,
-    ) -> asyncio.Lock:
-        """Serialize changes to one upstream registration."""
-        key = (agent_id, session_id, name)
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = self._locks[key] = asyncio.Lock()
-        return lock
+        self.lock = asyncio.Lock()
 
 
 async def _build_client(
@@ -163,17 +146,16 @@ def _build_app(
         name = body.get("name", "")
         if not name:
             raise HTTPException(400, "name required")
-        async with state.registration_lock(agent_id, session_id, name):
-            scope = (agent_id, session_id)
-            if name in state.clients.get(scope, {}):
+        async with state.lock:
+            by_name = state.clients.setdefault((agent_id, session_id), {})
+            if name in by_name:
                 raise HTTPException(
                     409,
                     f"{name!r} already exists for agent={agent_id!r} "
                     f"session={session_id!r}",
                 )
             try:
-                client = await _build_client(body, runtime_headers)
-                state.clients.setdefault(scope, {})[name] = client
+                by_name[name] = await _build_client(body, runtime_headers)
             except HTTPException:
                 raise
             except ValueError as e:
@@ -188,7 +170,7 @@ def _build_app(
         agent_id: str = "",
         session_id: str = "",
     ) -> dict[str, Any]:
-        async with state.registration_lock(agent_id, session_id, name):
+        async with state.lock:
             client = _lookup(agent_id, session_id, name)
             del state.clients[(agent_id, session_id)][name]
             if not state.clients[(agent_id, session_id)]:
@@ -213,7 +195,7 @@ def _build_app(
                 "headers must be a JSON object",
             )
         try:
-            async with state.registration_lock(agent_id, session_id, name):
+            async with state.lock:
                 client = _lookup(agent_id, session_id, name)
                 await client.set_runtime_headers(headers)
         except ValueError as e:

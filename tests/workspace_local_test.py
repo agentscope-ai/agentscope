@@ -2093,18 +2093,23 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             default_mcps=[self._make_mcp(n) for n in ("a", "b", "c")],
         )
         scope = {"agent_id": "agent", "session_id": "session"}
-        lookups = ws.iter_mcp_management_lookups(**scope, fallback_timeout=3)
-        await ws.remove_mcp("a", **scope)
-        await ws.set_mcp_enabled("b", False, **scope)
+        async with ws._mcp_lock:
+            remove = asyncio.create_task(ws.remove_mcp("a", **scope))
+            pause = asyncio.create_task(
+                ws.set_mcp_enabled("b", False, **scope),
+            )
+            lookup = asyncio.create_task(
+                ws.list_mcp_status_clients(**scope, fallback_timeout=3),
+            )
+            await asyncio.sleep(0)
         with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
-            rows = await asyncio.gather(*lookups)
+            _, _, rows = await asyncio.gather(remove, pause, lookup)
         self.assertEqual(
             [
                 (client.name, client.enabled, str(error) if error else None)
                 for client, error in rows
             ],
             [
-                ("a", True, "MCP 'a' was removed."),
                 ("b", False, None),
                 ("c", True, None),
             ],
@@ -2126,21 +2131,31 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
         """Delayed management queries cannot attach to a recreated session."""
         ws = await self._workspace(default_mcps=[self._make_mcp("files")])
         scope = {"agent_id": "agent", "session_id": "reset"}
-        old = ws.iter_mcp_management_lookups(**scope, fallback_timeout=2)
-        other = ws.iter_mcp_management_lookups(
-            agent_id="agent",
-            session_id="other",
-            fallback_timeout=2,
-        )
-        await ws.purge_session(**scope)
-        fresh = ws.iter_mcp_management_lookups(**scope, fallback_timeout=2)
-        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
-            results = await asyncio.gather(*old, *other, *fresh)
-            self.assertEqual(
-                [str(error) if error else None for _, error in results],
-                ["MCP session was cleared during listing.", None, None],
+        async with ws._mcp_lock:
+            old = asyncio.create_task(
+                ws.list_mcp_status_clients(**scope, fallback_timeout=2),
             )
-            self.assertCountEqual(
+            other = asyncio.create_task(
+                ws.list_mcps(agent_id="agent", session_id="other"),
+            )
+            await asyncio.sleep(0)
+            purge = asyncio.create_task(ws.purge_session(**scope))
+            await asyncio.sleep(0)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            self.assertEqual(await old, [])
+            await purge
+            fresh = await ws.list_mcp_status_clients(
+                **scope,
+                fallback_timeout=2,
+            )
+            self.assertEqual(
+                (
+                    [c.name for c in await other],
+                    [(c.name, e) for c, e in fresh],
+                ),
+                (["files"], [("files", None)]),
+            )
+            self.assertEqual(
                 [call.args[2] for call in start.await_args_list],
                 ["other", "reset"],
             )
@@ -2152,23 +2167,25 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             ],
         )
         scope = {"agent_id": "agent", "session_id": "session"}
-        entered = asyncio.Event()
+        entered, release = asyncio.Event(), asyncio.Event()
         names = []
 
         async def connect(spec: MCPClient, *_args: str) -> MCPClient:
             names.append(spec.name)
             if spec.name == "slow":
                 entered.set()
-                await asyncio.Event().wait()
+                await asyncio.wait_for(release.wait(), 2)
             return spec.copy_for_session()
 
         with patch.object(ws, "_connect_mcp", side_effect=connect):
             listing = asyncio.create_task(ws.list_mcps(**scope))
             await asyncio.wait_for(entered.wait(), 2)
-            if purge:
-                await ws.purge_session(**scope)
-            else:
-                await ws.close()
+            cleanup = asyncio.create_task(
+                ws.purge_session(**scope) if purge else ws.close(),
+            )
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(cleanup, 2)
             self.assertEqual(
                 (await asyncio.wait_for(listing, 2), names, ws._mcp_instances),
                 ([], ["ready", "slow"], {}),
@@ -2201,10 +2218,9 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             Path(self.mcp_file).read_text(encoding="utf-8"),
         )
 
-    async def test_pause_during_shared_handshake(self) -> None:
-        """A pause can commit while two callers await the same handshake."""
+    async def test_pause_queued_during_handshake(self) -> None:
+        """A pause queued before another lookup hides the new client."""
         ws = await self._workspace(default_mcps=[self._make_mcp("files")])
-        scope = {"agent_id": "a", "session_id": "s"}
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def connect(spec: MCPClient, *_args: str) -> MCPClient:
@@ -2213,20 +2229,14 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             return spec.copy_for_session()
 
         with patch.object(ws, "_connect_mcp", side_effect=connect) as start:
-            workers = asyncio.gather(
-                *ws.iter_mcp_management_lookups(**scope, fallback_timeout=1),
-                ws.list_mcps(**scope),
-            )
-            try:
-                await asyncio.wait_for(entered.wait(), 1)
-                await ws.set_mcp_enabled("files", False, **scope)
-            finally:
-                release.set()
-                (client, error), runtime = await workers
-            self.assertEqual(
-                (client.enabled, error, runtime, ws._mcp_instances),
-                (False, None, [], {}),
-            )
+            first = asyncio.create_task(ws.list_mcps())
+            await asyncio.wait_for(entered.wait(), 1)
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            second = asyncio.create_task(ws.list_mcps())
+            await asyncio.sleep(0)
+            release.set()
+            (live,), _, visible = await asyncio.gather(first, pause, second)
+            self.assertEqual((live.enabled, visible), (False, []))
             start.assert_awaited_once()
 
     async def test_pause_allows_dispatched_call_to_finish(self) -> None:
@@ -2715,6 +2725,56 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             {"cap=0": 0, "cap=1": 1, "cap=None": 40},
         )
 
+    async def test_timed_out_lookup_leaves_live_session_alone(self) -> None:
+        """An expired waiter cannot evict the connection it waited for."""
+        ws = await self._workspace(
+            default_mcps=[
+                MCPClient(
+                    name="files",
+                    is_stateful=True,
+                    mcp_config={"type": "stdio_mcp", "command": "unused"},
+                ),
+            ],
+            max_live_stateful_mcps=1,
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def connect(client: MCPClient) -> None:
+            events.append("connect")
+            entered.set()
+            await release.wait()
+            client._is_connected = True
+
+        async def close(client: MCPClient, **_kwargs: bool) -> None:
+            events.append("close")
+            client._is_connected = False
+
+        with (
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "close", close),
+        ):
+            first = asyncio.create_task(
+                ws.get_mcp_client("files", session_id="a"),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                with self.assertRaises(TimeoutError):
+                    await ws.get_mcp_client(
+                        "files",
+                        session_id="b",
+                        fallback_timeout=0.02,
+                    )
+            finally:
+                release.set()
+                client = await asyncio.wait_for(first, 2)
+            await asyncio.sleep(0)
+            self.assertEqual(
+                (events, client.is_connected, ws._mcp_instances),
+                (["connect"], True, {("", "a"): {"files": client}}),
+            )
+            await ws.close()
+
     async def test_stateful_capacity_before_opening_transport(self) -> None:
         """Count both handshakes and connected transports at their peak."""
         # Each subtest drains its tasks before the next iteration.
@@ -2735,11 +2795,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                     default_mcps=defaults,
                     max_live_stateful_mcps=cap,
                 )
-                entered, peer, release = (
-                    asyncio.Event(),
-                    asyncio.Event(),
-                    asyncio.Event(),
-                )
+                entered, release = asyncio.Event(), asyncio.Event()
                 active: set[str] = set()
                 peaks = []
 
@@ -2749,8 +2805,6 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                     if client.name == "first":
                         entered.set()
                         await release.wait()
-                    else:
-                        peer.set()
                     client._is_connected = True
 
                 async def close(client: MCPClient, **_kwargs: bool) -> None:
@@ -2771,26 +2825,14 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         if explicit
                         else ws.get_mcp_client("second", **scope),
                     )
-                    parallel = cap == 2 or same_session
-                    try:
-                        if parallel:
-                            await asyncio.wait_for(peer.wait(), 2)
-                        else:
-                            probe = await asyncio.wait_for(
-                                ws.get_mcp_client(
-                                    "stateless",
-                                    session_id="three",
-                                ),
-                                2,
-                            )
-                            self.assertEqual(probe.name, "stateless")
-                    finally:
-                        release.set()
-                        await asyncio.wait_for(asyncio.gather(one, two), 2)
+                    await asyncio.sleep(0)
+                    self.assertEqual(active, {"first"})
+                    release.set()
+                    await asyncio.wait_for(asyncio.gather(one, two), 2)
                     self.assertEqual(
                         (peaks, active),
                         ([1, 2], {"first", "second"})
-                        if parallel
+                        if cap == 2 or same_session
                         else ([1, 1], {"second"}),
                     )
                     await ws.close()
@@ -2798,7 +2840,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
     async def test_waiting_session_recovers_after_aborted_handshake(
         self,
     ) -> None:
-        """Failure or removal releases the slot for a queued session."""
+        """Failure or cancellation releases the slot for a queued session."""
         # pylint: disable=cell-var-from-loop
         for cancel in (False, True):
             with self.subTest(cancel=cancel):
@@ -2828,25 +2870,19 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                     second = asyncio.create_task(
                         ws.get_mcp_client("healthy", session_id="second"),
                     )
-                    try:
-                        await asyncio.wait_for(
-                            ws.get_mcp_client("stateless", session_id="third"),
-                            2,
-                        )
-                        self.assertEqual(calls, ["blocked"])
-                        if cancel:
-                            await ws.remove_mcp("blocked", session_id="first")
-                    finally:
-                        release.set()
-                        error, client = await asyncio.wait_for(
-                            asyncio.gather(
-                                first,
-                                second,
-                                return_exceptions=True,
-                            ),
-                            2,
-                        )
-                    self.assertIsInstance(error, RuntimeError)
+                    await asyncio.sleep(0)
+                    self.assertEqual(calls, ["blocked"])
+                    if cancel:
+                        first.cancel()
+                    release.set()
+                    error, client = await asyncio.wait_for(
+                        asyncio.gather(first, second, return_exceptions=True),
+                        2,
+                    )
+                    self.assertIsInstance(
+                        error,
+                        asyncio.CancelledError if cancel else RuntimeError,
+                    )
                     self.assertEqual(
                         (calls, client.name),
                         (["blocked", "healthy"], "healthy"),

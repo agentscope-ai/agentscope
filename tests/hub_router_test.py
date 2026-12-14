@@ -1505,8 +1505,8 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         (200, True, expected),
                     )
 
-    def test_slow_handshake_does_not_block_healthy_peer(self) -> None:
-        """The fast handshake can finish while the slow one is pending."""
+    def test_slow_handshake_preserves_peer_discovery_budget(self) -> None:
+        """A peer gets its own deadline and discovery runs outside the lock."""
         workspace = self._client.portal.call(
             self._client.app.state.workspace_service.resolve,
             "alice",
@@ -1521,19 +1521,31 @@ class HubRouterTest(_WorkspaceRouterTestCase):
             )
             for name in ("slow", "fast")
         ]
-        fast_ready = asyncio.Event()
+        fast_discovered = asyncio.Event()
 
         async def connect(client: MCPClient) -> None:
             if client.name == "slow":
-                await asyncio.wait_for(fast_ready.wait(), 2)
+                await asyncio.sleep(0.12)
+
+        async def discover(client: MCPClient) -> list[mcp_types.Tool]:
+            cached = await workspace.get_mcp_client(
+                client.name,
+                **self._scope,
+                connect_if_missing=False,
+                fallback_timeout=1,
+            )
+            self.assertIs(cached, client)
+            if client.name == "slow":
+                await asyncio.wait_for(fast_discovered.wait(), 1)
             else:
-                fast_ready.set()
+                fast_discovered.set()
+            return []
 
         with (
             patch.object(workspace, "default_mcps", specs),
-            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.1),
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.05),
             patch.object(MCPClient, "connect", connect),
-            patch.object(MCPClient, "list_all_raw_tools", return_value=[]),
+            patch.object(MCPClient, "list_all_raw_tools", discover),
         ):
             response = self._client.get(
                 "/workspace/mcp",
@@ -1550,6 +1562,31 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 ),
                 (200, [("slow", True, None), ("fast", True, None)]),
             )
+
+    def test_busy_workspace_returns_list_timeout(self) -> None:
+        """Contention yields one request error without reporting MCP health."""
+        portal = self._client.portal
+        workspace = portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        lock = workspace._mcp_lock  # pylint: disable=protected-access
+        portal.call(lock.acquire)
+        try:
+            with patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.05):
+                response = self._client.get(
+                    "/workspace/mcp",
+                    params={**self._scope, "include_disabled": True},
+                    headers=HEADERS,
+                )
+            self.assertEqual(
+                (response.status_code, response.json()),
+                (503, {"detail": "MCP lookup timed out after 0.05 seconds."}),
+            )
+        finally:
+            portal.call(lock.release)
 
     def test_management_bounds_stalled_catalog(self) -> None:
         """Bound management discovery even without a finite HTTP timeout."""

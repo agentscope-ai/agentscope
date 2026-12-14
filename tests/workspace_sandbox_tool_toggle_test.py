@@ -133,7 +133,10 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             release.set()
             await remove
-            self.assertEqual(await loading, [])
+            self.assertEqual(
+                [client.name for client in await loading],
+                ["files"],
+            )
             await self.workspace.add_mcp(
                 self.workspace.default_mcps[0],
                 **self.scope,
@@ -311,6 +314,9 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                 self.workspace.get_mcp_client("files", session_id="first"),
             )
             await asyncio.wait_for(entered.wait(), 1)
+            remove = asyncio.create_task(
+                self.workspace.remove_mcp("files", session_id="second"),
+            )
             queued = asyncio.create_task(
                 self.workspace.list_mcps(session_id="second"),
             )
@@ -320,20 +326,13 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                 self.workspace.add_mcp(extra, session_id="third"),
             )
             await asyncio.sleep(0)
-            try:
-                await asyncio.wait_for(
-                    self.workspace.remove_mcp("files", session_id="second"),
-                    1,
-                )
-                self.assertEqual(await queued, [])
-                await self.workspace.purge_session(
-                    agent_id="",
-                    session_id="third",
-                )
-                self.assertEqual(self.calls, [("POST", "/mcps")])
-            finally:
-                release.set()
-                await first
+            purge = asyncio.create_task(
+                self.workspace.purge_session(agent_id="", session_id="third"),
+            )
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, remove, purge), 2)
+            self.assertEqual(await queued, [])
             with self.assertRaisesRegex(RuntimeError, "session was cleared"):
-                await asyncio.wait_for(adding, 1)
+                await adding
             self.assertEqual(self.calls, [("POST", "/mcps")])

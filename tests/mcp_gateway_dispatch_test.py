@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """Round-trip upstream tool names through the sandbox gateway routes."""
-import asyncio
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -31,48 +30,6 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
     """Check the name and arguments received by the upstream SDK."""
-
-    async def test_register_different_servers_concurrently(self) -> None:
-        """A pending registration lets a peer register and disconnect."""
-        state = _State()
-        slow_started, release = asyncio.Event(), asyncio.Event()
-        http = await self.enterAsyncContext(
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=_build_app(state)),
-                base_url="http://gateway",
-            ),
-        )
-
-        async def discover(client: MCPClient) -> list:
-            if client.name == "slow":
-                slow_started.set()
-                await asyncio.wait_for(release.wait(), 2)
-            return []
-
-        def spec(name: str) -> dict:
-            return {
-                "name": name,
-                "is_stateful": False,
-                "mcp_config": {
-                    "type": "http_mcp",
-                    "url": "https://mcp.invalid",
-                },
-            }
-
-        with patch.object(MCPClient, "list_raw_tools", discover):
-            slow = asyncio.create_task(http.post("/mcps", json=spec("slow")))
-            try:
-                await asyncio.wait_for(slow_started.wait(), 1)
-                fast = await http.post("/mcps", json=spec("fast"))
-                removed = await http.delete("/mcps/fast")
-            finally:
-                release.set()
-                first = await slow
-            self.assertEqual(
-                (first.status_code, fast.status_code, removed.status_code),
-                (200, 200, 200),
-            )
-            self.assertEqual(list(state.clients[("", "")]), ["slow"])
 
     async def test_catalog_requires_an_explicit_gateway_route(self) -> None:
         """Management needs a complete catalog; normal listings stay usable."""
