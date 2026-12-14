@@ -1167,6 +1167,14 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             )
         for command in (
             "cp 'chmod' '777'",
+            "env --version",
+            "env -v true",
+            "env --debug true",
+            "sudo --version",
+            "sudo -V",
+            "sudo -E true",
+            "sudo --preserve-env true",
+            "sudo --preserve-env=LANG,TERM true",
             "env -- cp 'chmod' '777'",
             "env -i -- MODE=test cp 'chmod' '777'",
             "env -u MODE cp 'chmod' '777'",
@@ -1203,6 +1211,11 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             )
         dangerous = "Command contains dangerous pattern: chmod 777"
         for command, reason in (
+            ("env -v chmod '777' file", dangerous),
+            ("env --debug chmod '777' file", dangerous),
+            ("sudo -E chmod '777' file", dangerous),
+            ("sudo --preserve-env chmod '777' file", dangerous),
+            ("sudo --preserve-env=LANG,TERM chmod '777' file", dangerous),
             ("env -u MODE chmod '777' file", dangerous),
             ("sudo -n chmod '777' file", dangerous),
             (

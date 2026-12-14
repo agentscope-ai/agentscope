@@ -54,13 +54,22 @@ _FILE_COMMANDS = {
 }
 
 # Options that preserve direct command invocation, grouped by value arity.
+# A flag ending in "=" takes its value in the same argument.
 _WRAPPER_OPTIONS: dict[str, tuple[set[str], set[str]]] = {
     "env": (
-        {"-i", "--ignore-environment"},
+        {"-i", "--ignore-environment", "-v", "--debug"},
         {"-u", "--unset", "-C", "--chdir"},
     ),
     "sudo": (
-        {"-n", "--non-interactive", "-H", "--set-home"},
+        {
+            "-n",
+            "--non-interactive",
+            "-H",
+            "--set-home",
+            "-E",
+            "--preserve-env",
+            "--preserve-env=",
+        },
         {"-u", "--user", "-g", "--group"},
     ),
     "command": ({"-p"}, set()),
@@ -1368,6 +1377,12 @@ class BashCommandParser:
         index: int,
     ) -> Optional[int]:
         """Return the delegated command index, or None for opaque options."""
+        if index + 1 == len(argv) and (wrapper, argv[index]) in {
+            ("env", "--version"),
+            ("sudo", "--version"),
+            ("sudo", "-V"),
+        }:
+            return len(argv)
         flags, value_options = _WRAPPER_OPTIONS[wrapper]
         while index < len(argv):
             arg = argv[index]
@@ -1384,7 +1399,7 @@ class BashCommandParser:
                 option, equals, _ = arg.partition("=")
                 if option in value_options:
                     needs_value = not equals
-                elif option not in flags or equals:
+                elif f"{option}{equals}" not in flags:
                     return None
             elif arg == "-":
                 if wrapper != "env":
