@@ -273,8 +273,6 @@ READ_ONLY_COMMANDS = {
     "wc",
     "grep",
     "rg",
-    "ag",
-    "ack",
     "tree",
     "pwd",
     "which",
@@ -314,6 +312,8 @@ _LITERAL_SHELL_PART = r"""
         | \\[^\n]                     # One escaped character
 """
 _LITERAL_SHELL_TEXT = re.compile(rf"(?:{_LITERAL_SHELL_PART})+", re.VERBOSE)
+# cmd.exe and the search tool agree on these unquoted argument boundaries.
+_WINDOWS_LITERAL_SEARCH = re.compile(r"[a-zA-Z0-9_.:\\ \t-]+")
 # A standalone exclamation mark is also a literal find expression operator.
 _LITERAL_FIND_TEXT = re.compile(
     rf"(?:{_LITERAL_SHELL_PART}|(?<=[ \t])!(?=[ \t]|\Z))+",
@@ -497,6 +497,14 @@ class BashCommandParser:
                 True if the command (and all subcommands) are read-only,
                 False otherwise
         """
+        # Check the whole cmd.exe search before Bash parsing can discard text.
+        if self._os_name == "nt":
+            words = command.split()
+            if words and words[0] in {"ag", "ack"}:
+                if not _WINDOWS_LITERAL_SEARCH.fullmatch(command):
+                    return False
+                return self._has_read_only_search_options(iter(words))
+
         # Normalize command (strip leading/trailing whitespace)
         cmd = command.strip()
 
@@ -550,8 +558,12 @@ class BashCommandParser:
             ):
                 return False
 
-        if cmd.startswith(("rg ", "tree ", "ag ", "ag\t", "ack ", "ack\t")):
-            return self._is_read_only_search_command(cmd)
+        if cmd.startswith(("rg ", "tree ")) or (
+            self._os_name != "nt" and re.match(r"(?:ag|ack)(?:[ \t]|$)", cmd)
+        ):
+            if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
+                return False
+            return self._has_read_only_search_options(iter(shlex.split(cmd)))
 
         # Check if it starts with a read-only prefix
         for readonly_cmd in READ_ONLY_COMMANDS:
@@ -576,11 +588,8 @@ class BashCommandParser:
         return False
 
     @staticmethod
-    def _is_read_only_search_command(cmd: str) -> bool:
-        """Allow search commands with literal arguments and known options."""
-        if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
-            return False
-        args = iter(shlex.split(cmd))
+    def _has_read_only_search_options(args: Iterator[str]) -> bool:
+        """Allow known search options after literal arguments are split."""
         command = next(args)
         if command == "rg":
             flags = {
