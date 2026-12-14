@@ -943,41 +943,84 @@ class BashCommandParser:
         self,
         command: str,
     ) -> Iterator[list[tuple[str, str]]]:
-        """Split unquoted shell operators before shlex removes quoting."""
-        quoted = r'''\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"'''
+        """Read shell words and operators, skipping literal input data."""
+        # Consume a whole word before testing for a comment at its boundary.
+        word = (
+            r"""(?:[^ \t\r\n|;&()<>'"\\]|\\[\s\S]|'[^']*'|"""
+            r'"(?:\\[\s\S]|[^"\\])*")+'
+        )
+        ignored = r"[ \t\r]+|\#[^\n]*|\\\n"
         if self._os_name == "nt":
-            quoted = r'"[^"]*"'
-        operators = (
-            r"(?P<redirect>&>>?|(?:(?<!\S)\d+)?(?:<>|>>|>\||[<>]&?))"
-            r"|(?P<boundary>[|;&()\n]|\Z)"
+            word = r'(?:[^ \t\r\n|;&()<>"]|"[^"]*")+'
+            ignored = r"[ \t\r]+"
+        token = re.compile(
+            rf"(?P<ignored>{ignored})"
+            r"|(?P<redirect>&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&?))"
+            r"|(?P<boundary>[|;&()\n])"
+            rf"|(?P<word>{word})",
         )
         parts: list[tuple[str, str]] = []
-        start = 0
+        heredocs: list[tuple[str, bool]] = []
+        pos = 0
         redirect = ""
-        for match in re.finditer(f"{quoted}|{operators}", command):
-            if match.lastgroup is None:
+        while pos < len(command):
+            match = token.match(command, pos)
+            if match is None:
+                raise ValueError("Incomplete shell word")
+            pos = match.end()
+            raw = match.group()
+            if match.lastgroup == "ignored":
                 continue
-            lexer = shlex.shlex(command[start : match.start()], posix=True)
+            if match.lastgroup == "boundary":
+                if parts:
+                    yield parts
+                    parts = []
+                if raw == "\n" and heredocs:
+                    pos = self._skip_heredocs(command, pos, heredocs)
+                    heredocs.clear()
+                redirect = ""
+                continue
+            if match.lastgroup == "redirect":
+                redirect = raw.lstrip("0123456789")
+                continue
+
+            lexer = shlex.shlex(raw, posix=True)
             lexer.whitespace_split = True
             lexer.commenters = ""
             if self._os_name == "nt":
                 lexer.quotes = '"'
                 lexer.escape = ""
-            for word in lexer:
-                if redirect:
-                    if not (
-                        redirect.endswith(("<&", ">&"))
-                        and re.fullmatch(r"\d+-?|-", word)
-                    ):
-                        parts.append(("redirect", word))
-                    redirect = ""
-                else:
-                    parts.append(("word", word))
-            start = match.end()
-            redirect = match["redirect"] or ""
-            if match.lastgroup == "boundary" and parts:
-                yield parts
-                parts = []
+            value = next(lexer)
+            if redirect in ("<<", "<<-"):
+                heredocs.append((value, redirect == "<<-"))
+            elif not redirect:
+                assignment = re.match(r"[A-Za-z_][A-Za-z_0-9]*\+?=", raw)
+                parts.append(("assignment" if assignment else "word", value))
+            elif redirect != "<<<" and not (
+                redirect in ("<&", ">&") and re.fullmatch(r"\d+-?|-", value)
+            ):
+                parts.append(("redirect", value))
+            redirect = ""
+        if parts:
+            yield parts
+
+    @staticmethod
+    def _skip_heredocs(
+        command: str,
+        pos: int,
+        heredocs: list[tuple[str, bool]],
+    ) -> int:
+        """Consume pending here-documents in shell declaration order."""
+        for delimiter, strip_tabs in heredocs:
+            while pos < len(command):
+                end = command.find("\n", pos)
+                if end == -1:
+                    end = len(command)
+                line = command[pos:end]
+                pos = min(end + 1, len(command))
+                if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                    break
+        return pos
 
     @staticmethod
     def _fallback_command_paths(
@@ -987,20 +1030,19 @@ class BashCommandParser:
         paths: list[tuple[str, str]] = []
         owner = ""
         options = True
-        tee_is_argument = False
+        command_position = True
         transfer_args = []
         for kind, word in parts:
             if kind == "redirect":
                 paths.append((kind, word))
             elif not owner:
-                # Keep scanning unknown wrappers as the fallback always did.
-                # A literal "tee" passed to echo or cat is just an argument.
-                if word in SAFE_COMMANDS:
-                    tee_is_argument = True
-                elif word in _FILE_COMMANDS and (
-                    word != "tee" or not tee_is_argument
+                if kind == "assignment" and command_position:
+                    continue
+                if word in _FILE_COMMANDS and (
+                    word != "tee" or command_position
                 ):
                     owner = word
+                command_position = False
             elif owner in _TRANSFER_FLAGS:
                 transfer_args.append(word)
             elif owner == "tee" and options and word == "--":

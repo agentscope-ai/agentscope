@@ -937,6 +937,30 @@ class BashParserTeePathsTest(unittest.TestCase):
             ("tee -a -", [("tee", "-")]),
             ("tee < input.txt", [("redirect", "input.txt")]),
             ("echo tee a.txt", []),
+            ("python report.py tee out.txt", []),
+            ("env VAR=x tee out.txt", []),
+            ("VAR='two words' tee out.txt", [("tee", "out.txt")]),
+            ("'VAR=x' tee out.txt", []),
+            ("echo ok <<< note", []),
+            ("echo ok <<< note > log.txt", [("redirect", "log.txt")]),
+            (
+                "cat <<'END'\n# ignored\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "tee a.txt <<-END\n\ttee body.txt\n\tEND\ntee after.txt",
+                [("tee", "a.txt"), ("tee", "after.txt")],
+            ),
+            ("echo ok # note;touch report.txt", []),
+            (
+                "echo ok # note|tee ignored.txt\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                'tee report#1.txt "#also;literal"',
+                [("tee", "report#1.txt"), ("tee", "#also;literal")],
+            ),
+            (r"tee before\ #tag", [("tee", "before #tag")]),
             (
                 "tee 'a|b'|cat b.txt;tee -a c.txt",
                 [("tee", "a|b"), ("tee", "c.txt")],
@@ -954,6 +978,18 @@ class BashParserTeePathsTest(unittest.TestCase):
                         self.parser.extract_file_paths(cmd),
                         expected,
                     )
+
+    def test_fallback_consumes_heredocs_in_order(self) -> None:
+        """Resume parsing only after all pending here-documents end."""
+        command = (
+            "cat <<FIRST <<SECOND\n"
+            "tee a.txt\nFIRST\ntee b.txt\nSECOND\ntee after.txt"
+        )
+        with mock.patch.object(self.parser, "parser", None):
+            self.assertEqual(
+                self.parser.extract_file_paths(command),
+                [("tee", "after.txt")],
+            )
 
 
 @unittest.skipIf(
