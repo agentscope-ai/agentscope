@@ -19,6 +19,7 @@ from ..event import (
     RequireUserConfirmEvent,
     TextBlockDeltaEvent,
     TextBlockEndEvent,
+    TextBlockStartEvent,
     ThinkingBlockDeltaEvent,
     ThinkingBlockEndEvent,
     ThinkingBlockStartEvent,
@@ -126,6 +127,7 @@ class ConsoleRenderer:
         self._msg: Msg | None = None
         self._active_msgs: dict[str, Msg] = {}
         self._mid_stream = False
+        self._open_text_blocks: set[tuple[str, str]] = set()
 
     @property
     def last_msg(self) -> Msg | None:
@@ -140,6 +142,7 @@ class ConsoleRenderer:
         normal HITL pause: its pending replies are needed when resuming.
         """
         self._active_msgs.clear()
+        self._open_text_blocks.clear()
         self._msg = None
         self._break_line(quiet_ok=True)
 
@@ -166,10 +169,12 @@ class ConsoleRenderer:
             if self._show(1):
                 self._break_line()
                 self.console.print()
+        elif isinstance(event, TextBlockStartEvent):
+            self._render_text_start(event)
         elif isinstance(event, TextBlockDeltaEvent):
             self._stream(event.delta, quiet_ok=True)
         elif isinstance(event, TextBlockEndEvent):
-            self._break_line(quiet_ok=True)
+            self._render_text_end(event)
         elif isinstance(event, ToolCallEndEvent):
             self._render_tool_call(event)
         elif isinstance(event, ToolResultEndEvent):
@@ -254,6 +259,30 @@ class ConsoleRenderer:
             soft_wrap=True,
         )
         self._mid_stream = True
+
+    def _render_text_start(self, event: TextBlockStartEvent) -> None:
+        """Break the line before an independent text block.
+
+        ``reply_stream`` may start a second text block before ending
+        the first. Independent blocks are joined with a newline in
+        the stored message (see ``Msg.get_text_content``), so break
+        the streamed line here as well; a block marked
+        ``continues_text`` resumes the previous text verbatim and
+        must not be separated.
+        """
+        if not event.continues_text:
+            self._break_line(quiet_ok=True)
+        self._open_text_blocks.add((event.reply_id, event.block_id))
+
+    def _render_text_end(self, event: TextBlockEndEvent) -> None:
+        """End a text block, breaking the line once none remain open.
+
+        When blocks overlap, ending an earlier block must not split
+        the text of a later block that is still streaming.
+        """
+        self._open_text_blocks.discard((event.reply_id, event.block_id))
+        if not self._open_text_blocks:
+            self._break_line(quiet_ok=True)
 
     def _debug_line(self, text: str) -> None:
         """Print a dim single-line note under debug verbosity."""

@@ -84,6 +84,57 @@ class ConsoleRendererTest(TestCase):
         self.assertIn("Friday", self.output())
         self.assertIn("hello world", self.output())
 
+    def test_overlapping_text_blocks_keep_line_boundary(self) -> None:
+        """A second block starting before the first ends stays separate.
+
+        Independent blocks are joined with a newline in the stored
+        message, so the terminal must not print them joined; a block
+        marked ``continues_text`` resumes the text verbatim and must
+        not gain a separator. Ending the earlier block while the
+        later one is still open must not split the later block.
+        """
+        for continues, expected in (
+            (False, "New\nYork\n"),
+            (True, "NewYork\n"),
+        ):
+            with self.subTest(continues_text=continues):
+                buffer = StringIO()
+                renderer = ConsoleRenderer(
+                    verbosity="quiet",
+                    console=Console(
+                        file=buffer,
+                        width=100,
+                        highlight=False,
+                    ),
+                )
+                for event in [
+                    TextBlockStartEvent(reply_id=REPLY_ID, block_id="a"),
+                    TextBlockDeltaEvent(
+                        reply_id=REPLY_ID,
+                        block_id="a",
+                        delta="New",
+                    ),
+                    TextBlockStartEvent(
+                        reply_id=REPLY_ID,
+                        block_id="b",
+                        continues_text=continues,
+                    ),
+                    TextBlockDeltaEvent(
+                        reply_id=REPLY_ID,
+                        block_id="b",
+                        delta="York",
+                    ),
+                    TextBlockEndEvent(reply_id=REPLY_ID, block_id="a"),
+                    TextBlockEndEvent(reply_id=REPLY_ID, block_id="b"),
+                ]:
+                    renderer.render(event)
+                self.assertEqual(buffer.getvalue(), expected)
+                self.assertIsNotNone(renderer.last_msg)
+                self.assertEqual(
+                    renderer.last_msg.get_text_content() + "\n",
+                    expected,
+                )
+
     def test_interleaved_replies_preserve_tool_results(self) -> None:
         """A member reply must not discard its leader's pending result."""
         events = [
