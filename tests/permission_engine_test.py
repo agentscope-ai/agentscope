@@ -1167,6 +1167,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             )
         for command in (
             "cp 'chmod' '777'",
+            "env --help",
             "env --version",
             "env -v true",
             "env --debug true",

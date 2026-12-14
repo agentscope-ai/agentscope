@@ -1378,6 +1378,7 @@ class BashCommandParser:
     ) -> Optional[int]:
         """Return the delegated command index, or None for opaque options."""
         if index + 1 == len(argv) and (wrapper, argv[index]) in {
+            ("env", "--help"),
             ("env", "--version"),
             ("sudo", "--version"),
             ("sudo", "-V"),
