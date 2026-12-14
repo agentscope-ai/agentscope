@@ -1008,7 +1008,9 @@ class BashCommandParser:
             if self._os_name == "nt":
                 lexer.quotes = '"'
                 lexer.escape = ""
-            value = next(lexer)
+            value = next(lexer, None)
+            if value is None:
+                continue
             if redirect in ("<<", "<<-"):
                 # Quoting the delimiter disables here-document line joining.
                 join_lines = self._os_name != "nt" and raw == value
