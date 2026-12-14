@@ -1451,6 +1451,10 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             (r'{"content":"line\n","next"', "line\n"),
             (r'{"content":["line\n"  ', ["line\n"]),
             (r'{"content":["line\n",', ["line\n"]),
+            (
+                r'{"content":{"text":"line\n","items":[1 2,3]}}',
+                {"text": "line\n", "items": [1, 2, 3]},
+            ),
         ):
             with self.subTest(raw=raw):
                 block = ToolCallBlock(id="call_1", name="record", input=raw)

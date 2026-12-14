@@ -7,6 +7,7 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from json_repair import repair_json
 from utils import AnyString, MockModel
 
 from agentscope._utils._common import _json_loads_with_repair
@@ -96,9 +97,11 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
         """A stream repair must not absorb syntax into string values."""
         for raw in (
             '{"enabled": tru, "count": 3}',
+            '{"unit": celsius, "count": 3}',
             '{"a": {"b": nul}}',
             '{"ratio": NaN, "text": "hello, ',
             r'{"keep":["line\n",],"value":tru,"count":3}',
+            r'{"quoted":"tru, ","items":[tru,2],"bad":tru,"count":3}',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(ToolJSONDecodeError):
@@ -109,6 +112,7 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
         for raw in (
             '{"a": NaN, "b": [1,',
             '{"a": Infinity, "b": [1,',
+            '{"a": -Infinity, "b": [1,',
             '{"x": NaN, "y": NaN, "z": [1,',
             '{"a": {"b": NaN}, "c": [1,',
         ):
@@ -190,8 +194,39 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                     {"value": expected},
                 )
 
+    def test_quoted_text_is_not_a_bare_value(self) -> None:
+        """Attribute an absorbed separator to the field containing it."""
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                r'{"quoted":"tru, ","items":[tru,2],"note":"say \":nul,"}',
+            ),
+            {"quoted": "tru, ", "items": ["tru", 2], "note": 'say ":nul,'},
+        )
+        raw = r'{"items":[1,],"text":"a \"b\" :tru, c'
+        with patch("json_repair.repair_json", wraps=repair_json) as repair:
+            self.assertDictEqual(
+                _json_loads_with_repair(raw),
+                {"items": [1], "text": 'a "b" :tru, c'},
+            )
+        repair.assert_called_once_with(
+            raw,
+            stream_stable=True,
+            return_objects=True,
+        )
+
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"count":"7","note":"ok",}',
+                {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+            ),
+            {"count": "7", "note": "ok"},
+        )
         self.assertDictEqual(
             _json_loads_with_repair(
                 '{"count": "many"}',
@@ -355,11 +390,17 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
 
     async def test_syntax_errors_do_not_dispatch_partial_values(self) -> None:
         """Validate or repair the whole input before dispatching the tool."""
-        for raw, schema, expected in (
+        cases: list[tuple[str, dict[str, Any], list[Any]]] = [
             ('{"value":truee}', {"type": "boolean"}, []),
             ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
+            (
+                r'{"value":{"content":"line\n","items":[1 2,3]}}',
+                {"type": "object"},
+                [{"content": "line\n", "items": [1, 2, 3]}],
+            ),
             (r'{"value":"line\n",}', {"type": "string"}, ["line\n"]),
-        ):
+        ]
+        for raw, schema, expected in cases:
             with self.subTest(raw=raw):
                 tool = _RecordTool(schema)
                 call = ToolCallBlock(id="call_0", name="record", input=raw)
