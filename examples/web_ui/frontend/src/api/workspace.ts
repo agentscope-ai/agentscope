@@ -213,11 +213,11 @@ export const workspaceApi = {
 			}),
 
 		listForManagement: (agentId: string, sessionId: string) =>
-			client.get<MCPClientStatus[]>('/workspace/mcp', {
-				agent_id: agentId,
-				session_id: sessionId,
-				include_disabled: 'true',
-			}),
+			client.get<MCPClientStatus[]>(
+				'/workspace/mcp',
+				{ agent_id: agentId, session_id: sessionId, include_disabled: 'true' },
+				{ silent: true },
+			),
 
 		setEnabled: (agentId: string, sessionId: string, mcpName: string, enabled: boolean) =>
 			client.patch<void>(

@@ -940,6 +940,7 @@
 			"refreshing": "正在刷新",
 			"unhealthy": "该 MCP 无法连接",
 			"healthy": "连接正常",
+			"loadFailed": "加载 MCP 服务器失败",
 			"emptyTitle": "暂无 MCP 服务器",
 			"emptyDescription": "添加 MCP 服务器为工作区配备工具。",
 			"fromInstalled": "导入已安装的 MCP",

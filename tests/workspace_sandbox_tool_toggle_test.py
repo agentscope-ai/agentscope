@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 """Exercise sandbox tool toggles through the host and gateway routes."""
 import asyncio
+from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -149,6 +150,54 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                     ("POST", "/mcps"),
                 ],
             )
+
+    async def test_pause_after_resume_during_gateway_handshake(self) -> None:
+        """A pause commits before the management GET finishes registering."""
+        route = "/workspace/mcp/files"
+        for enabled in (False, True):
+            response = await self.host.patch(
+                route,
+                params=self.scope,
+                json={"enabled": enabled},
+            )
+            self.assertEqual(response.status_code, 204)
+        entered, release = asyncio.Event(), asyncio.Event()
+        register = self.workspace._connect_mcp
+
+        async def slow_register(*args: Any) -> MCPClient:
+            entered.set()
+            await release.wait()
+            return await register(*args)
+
+        with patch.object(self.workspace, "_connect_mcp", slow_register):
+            listing = asyncio.create_task(
+                self.host.get(
+                    "/workspace/mcp",
+                    params={**self.scope, "include_disabled": "true"},
+                ),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                paused = await asyncio.wait_for(
+                    self.host.patch(
+                        route,
+                        params=self.scope,
+                        json={"enabled": False},
+                    ),
+                    1,
+                )
+                self.assertEqual(paused.status_code, 204)
+                self.assertFalse(listing.done())
+            finally:
+                release.set()
+                result = await listing
+        (row,) = result.json()
+        self.assertEqual(
+            (result.status_code, row["enabled"], row["tools"], row["error"]),
+            (200, False, [], None),
+        )
+        self.assertEqual(self.calls, [("POST", "/mcps")])
+        self.assertEqual(await self.workspace.list_mcps(**self.scope), [])
 
     async def test_server_pause_and_resume(self) -> None:
         """Cold and warm pauses suppress gateway discovery and dispatch."""

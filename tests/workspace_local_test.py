@@ -2218,26 +2218,116 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             Path(self.mcp_file).read_text(encoding="utf-8"),
         )
 
-    async def test_pause_queued_during_handshake(self) -> None:
-        """A pause queued before another lookup hides the new client."""
-        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+    async def test_pause_commits_during_handshake(self) -> None:
+        """Pause both the connecting client and its queued peer."""
+        ws = await self._workspace(
+            default_mcps=[self._make_mcp(n) for n in ("files", "search")],
+        )
         entered, release = asyncio.Event(), asyncio.Event()
+        scope = {"agent_id": "agent", "session_id": "session"}
 
         async def connect(spec: MCPClient, *_args: str) -> MCPClient:
             entered.set()
-            await asyncio.wait_for(release.wait(), 2)
+            await release.wait()
             return spec.copy_for_session()
 
         with patch.object(ws, "_connect_mcp", side_effect=connect) as start:
-            first = asyncio.create_task(ws.list_mcps())
-            await asyncio.wait_for(entered.wait(), 1)
-            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
-            second = asyncio.create_task(ws.list_mcps())
-            await asyncio.sleep(0)
-            release.set()
-            (live,), _, visible = await asyncio.gather(first, pause, second)
-            self.assertEqual((live.enabled, visible), (False, []))
+            listing = asyncio.create_task(ws.list_mcps(**scope))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        ws.set_mcp_enabled("files", False, **scope),
+                        ws.set_mcp_enabled("search", False, **scope),
+                    ),
+                    1,
+                )
+                disk = self._read_mcp_file()["mcps"]["agent"]["session"]
+                self.assertEqual(
+                    [(m["name"], m["enabled"]) for m in disk],
+                    [("files", False), ("search", False)],
+                )
+                self.assertFalse(listing.done())
+            finally:
+                release.set()
+                visible = await listing
+            self.assertEqual(visible, [])
             start.assert_awaited_once()
+            with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                await ws.get_mcp_client("files", **scope)
+            await ws.set_mcp_enabled("files", True, **scope)
+            self.assertEqual(
+                [m.name for m in await ws.list_mcps(**scope)],
+                ["files"],
+            )
+            start.assert_awaited_once()
+
+    async def test_pause_write_overlaps_completed_handshake(self) -> None:
+        """A pause updates a handle published while persistence is busy."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        writing, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_write(path: str, data: bytes) -> None:
+            writing.set()
+            await release.wait()
+            await write(path, data)
+
+        with patch.object(backend, "write_file_atomic", delayed_write):
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                live = await asyncio.wait_for(ws.get_mcp_client("files"), 1)
+                self.assertTrue(live.enabled)
+            finally:
+                release.set()
+                await pause
+        self.assertFalse(live.enabled)
+        self.assertEqual(await ws.list_mcps(), [])
+
+    async def test_registration_keeps_concurrent_pause_on_cancel(self) -> None:
+        """A completed registration and a concurrent pause both reach disk."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        client = self._make_mcp("extra")
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        writing, release = asyncio.Event(), asyncio.Event()
+        registering = asyncio.Event()
+        append = ws._append_mcp_spec
+
+        async def delayed_write(path: str, data: bytes) -> None:
+            writing.set()
+            await release.wait()
+            await write(path, data)
+
+        async def append_spec(scope: tuple[str, str], spec: MCPClient) -> None:
+            registering.set()
+            await append(scope, spec)
+
+        with (
+            patch.object(backend, "write_file_atomic", delayed_write),
+            patch.object(ws, "_append_mcp_spec", append_spec),
+        ):
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                add = asyncio.create_task(ws.add_mcp(client))
+                await asyncio.wait_for(registering.wait(), 2)
+                add.cancel()
+            finally:
+                release.set()
+                await pause
+            with self.assertRaises(asyncio.CancelledError):
+                await add
+        self.assertEqual(await ws.list_mcps(), [client])
+        self.assertEqual(
+            [
+                (m["name"], m["enabled"])
+                for m in self._read_mcp_file()["mcps"][""][""]
+            ],
+            [("files", False), ("extra", True)],
+        )
 
     async def test_pause_allows_dispatched_call_to_finish(self) -> None:
         """A running call finishes, but retained tools reject new calls."""

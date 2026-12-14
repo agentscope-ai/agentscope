@@ -424,7 +424,7 @@ class LocalWorkspace(WorkspaceBase):
         spin up an ad-hoc session per call and have nothing to close.
         """
         self._mcp_listing_scopes.clear()
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             await self._close_all_mcp_instances()
         self.is_alive = False
 
@@ -438,7 +438,7 @@ class LocalWorkspace(WorkspaceBase):
         again and inherits the defaults on its next ``list_mcps``.
         """
         self._mcp_listing_scopes.clear()
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
             self._mcp_catalogs.clear()
@@ -745,8 +745,7 @@ class LocalWorkspace(WorkspaceBase):
             declaration = MCPClient.model_validate(
                 mcp_client.model_dump(mode="json"),
             )
-            self._mcp_specs[(agent_id, session_id)] = [*specs, declaration]
-            await self._save_mcp_file()
+            await self._append_mcp_spec((agent_id, session_id), declaration)
             return mcp_client
 
     async def remove_mcp(
@@ -767,7 +766,7 @@ class LocalWorkspace(WorkspaceBase):
                 The owning session. ``None`` means the legacy ``""``.
         """
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             specs = self._declared_specs(agent_id, session_id)
             if not any(m.name == name for m in specs):
                 logger.warning(

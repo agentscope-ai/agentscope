@@ -50,6 +50,8 @@ interface McpPanelProps {
 	loading?: boolean;
 	/** Whether existing MCP data is being refreshed. */
 	refreshing?: boolean;
+	error: Error | null;
+	onRetry: () => Promise<void>;
 	/**
 	 * Add one or more MCP servers to the workspace.
 	 *
@@ -458,6 +460,8 @@ export function McpPanel({
 	mcps,
 	loading = false,
 	refreshing = false,
+	error,
+	onRetry,
 	onAdd,
 	onAddFromLibrary,
 	onRemove,
@@ -517,7 +521,20 @@ export function McpPanel({
 				</InputGroupAddon>
 			</InputGroup>
 
-			{loading && mcps.length === 0 ? (
+			{error && (
+				<Alert>
+					<TriangleAlert />
+					<AlertTitle>{t('panel.mcp.loadFailed')}</AlertTitle>
+					<AlertDescription className="flex flex-col items-start gap-2">
+						<span className="break-words">{error.message}</span>
+						<Button variant="outline" size="sm" onClick={onRetry}>
+							<RefreshCw />
+							{t('error.retry')}
+						</Button>
+					</AlertDescription>
+				</Alert>
+			)}
+			{(loading || refreshing) && mcps.length === 0 ? (
 				<div className="flex flex-col gap-2" aria-label={t('panel.loading')}>
 					{[0, 1, 2].map((item) => (
 						<div key={item} className="rounded-lg border p-3">
@@ -531,7 +548,7 @@ export function McpPanel({
 						</div>
 					))}
 				</div>
-			) : filtered.length === 0 ? (
+			) : filtered.length === 0 && !error ? (
 				<PanelEmpty
 					icon={search ? SearchX : Unplug}
 					title={search ? t('panel.search.emptyTitle') : t('panel.mcp.emptyTitle')}

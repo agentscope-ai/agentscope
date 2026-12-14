@@ -20,7 +20,8 @@ export function useWorkspace(
 	const [loading, setLoading] = useState(false);
 	const [refreshing, setRefreshing] = useState(false);
 	const [skillsLoading, setSkillsLoading] = useState(false);
-	const [error, setError] = useState<Error | null>(null);
+	const [mcpError, setMcpError] = useState<Error | null>(null);
+	const [skillsError, setSkillsError] = useState<Error | null>(null);
 
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const activeSession = useRef<typeof session | null>(null);
@@ -32,12 +33,12 @@ export function useWorkspace(
 		const isCurrent = () =>
 			activeSession.current === visit && generation === mcpRequestGeneration.current;
 		if (!initial) setRefreshing(true);
-		setError(null);
+		setMcpError(null);
 		try {
 			const result = await workspaceApi.mcp.listForManagement(visit.agentId, visit.sessionId);
 			if (isCurrent()) setMcps(result);
 		} catch (e) {
-			if (isCurrent()) setError(e as Error);
+			if (isCurrent()) setMcpError(e as Error);
 		} finally {
 			if (isCurrent()) {
 				setLoading(false);
@@ -58,11 +59,12 @@ export function useWorkspace(
 			setSkills([]);
 			return;
 		}
+		setSkillsError(null);
 		setSkillsLoading(true);
 		try {
 			setSkills(await workspaceApi.skill.list(agentId, sessionId));
 		} catch (e) {
-			setError(e as Error);
+			setSkillsError(e as Error);
 		} finally {
 			setSkillsLoading(false);
 		}
@@ -71,6 +73,7 @@ export function useWorkspace(
 	useLayoutEffect(() => {
 		activeSession.current = mcpVisible ? session : null;
 		setMcps([]);
+		setMcpError(null);
 		setRefreshing(false);
 		setLoading(Boolean(mcpVisible && session.agentId && session.sessionId));
 		if (mcpVisible) void fetchMcps(session, true);
@@ -228,7 +231,8 @@ export function useWorkspace(
 		mcps,
 		loading,
 		refreshing,
-		error,
+		mcpError,
+		error: mcpError ?? skillsError,
 		refetch,
 		addMcps,
 		addMcpsFromLibrary,

@@ -222,7 +222,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         safe to call.
         """
         self._mcp_listing_scopes.clear()
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             if self._gateway is not None:
                 try:
                     await self._gateway.aclose()
@@ -250,7 +250,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         """
         backend = self.get_backend()
         self._mcp_listing_scopes.clear()
-        async with self._mcp_lock, self._skill_lock:
+        async with self._mcp_lock, self._mcp_config_lock, self._skill_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
             self._mcp_catalogs.clear()
@@ -366,8 +366,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                 live[client.name] = client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
-            self._mcp_specs[(agent_id, session_id)] = [*specs, mcp_client]
-            await self._save_mcp_file()
+            await self._append_mcp_spec((agent_id, session_id), mcp_client)
             return client
 
     async def remove_mcp(
@@ -401,7 +400,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             specs = self._declared_specs(agent_id, session_id)
             if not any(m.name == name for m in specs):
                 logger.warning(

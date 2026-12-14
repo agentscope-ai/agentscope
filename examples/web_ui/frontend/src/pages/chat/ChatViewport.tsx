@@ -394,6 +394,8 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		mcps,
 		loading: mcpsLoading,
 		refreshing: mcpsRefreshing,
+		mcpError,
+		refetch: refetchMcps,
 		addMcps,
 		addMcpsFromLibrary,
 		removeMcp,
@@ -575,6 +577,8 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 						mcps={mcps}
 						loading={mcpsLoading}
 						refreshing={mcpsRefreshing}
+						error={mcpError}
+						onRetry={refetchMcps}
 						onAdd={addMcps}
 						onAddFromLibrary={addMcpsFromLibrary}
 						onRemove={removeMcp}
@@ -666,6 +670,8 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 			mcps,
 			mcpsLoading,
 			mcpsRefreshing,
+			mcpError,
+			refetchMcps,
 			addMcps,
 			addMcpsFromLibrary,
 			removeMcp,

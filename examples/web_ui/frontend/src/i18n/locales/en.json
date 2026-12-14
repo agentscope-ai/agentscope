@@ -940,6 +940,7 @@
 			"refreshing": "Refreshing",
 			"unhealthy": "This MCP could not be reached",
 			"healthy": "Connected",
+			"loadFailed": "Could not load MCP servers",
 			"emptyTitle": "No MCP servers",
 			"emptyDescription": "Add an MCP server to equip the workspace with tools.",
 			"fromInstalled": "Installed MCPs",

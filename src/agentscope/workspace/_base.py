@@ -352,7 +352,11 @@ class WorkspaceBase:
     Turn-level granularity — tool calls do not reach the workspace."""
 
     _mcp_lock: asyncio.Lock
-    """Guards mutation of the MCP dicts and the ``.mcp`` file."""
+    """Serializes MCP transport lifecycle and capacity checks."""
+
+    _mcp_config_lock: asyncio.Lock
+    """Serializes declaration writes. Acquire after the transport lock
+    when both are needed; server toggles only need this lock."""
 
     _equipped_partitions: set[str]
     """Partitions already equipped from the seed template, so the
@@ -432,6 +436,7 @@ class WorkspaceBase:
         self._mcp_last_used = {}
         self._equipped_partitions = set()
         self._mcp_lock = asyncio.Lock()
+        self._mcp_config_lock = asyncio.Lock()
         self._skill_lock = asyncio.Lock()
 
     # ── derived paths ──────────────────────────────────────────────
@@ -723,7 +728,7 @@ class WorkspaceBase:
     ) -> None:
         """Keep a successful discovery only for its original registration."""
         key = (agent_id, session_id)
-        async with self._mcp_lock:
+        async with self._mcp_config_lock:
             live = self._mcp_instances.get(key, {}).get(client.name)
             if live is client and client.enabled:
                 self._mcp_catalogs.setdefault(key, {})[client.name] = catalog
@@ -776,14 +781,13 @@ class WorkspaceBase:
             if self._mcp_listing_scopes.get(scope) is not listing:
                 return []
             self._mcp_last_used[scope] = time.monotonic()
-            for spec in self._declared_specs(*scope):
-                if not spec.enabled:
-                    rows.append((spec, None))
-                    continue
+            specs = self._declared_specs(*scope)
+            for index, spec in enumerate(specs):
                 try:
                     client = await self._resolve_mcp_connection(
-                        spec,
-                        *scope,
+                        scope,
+                        specs,
+                        index,
                         fallback_timeout,
                     )
                     rows.append((client, None))
@@ -843,7 +847,8 @@ class WorkspaceBase:
         scope = (agent_id, session_id)
         async with self._mcp_lookup_lock(fallback_timeout, scope):
             self._mcp_last_used[scope] = time.monotonic()
-            for spec in self._declared_specs(agent_id, session_id):
+            specs = self._declared_specs(*scope)
+            for index, spec in enumerate(specs):
                 if spec.name != name:
                     continue
                 if not spec.enabled:
@@ -858,37 +863,60 @@ class WorkspaceBase:
                             "Refresh the MCP list and retry.",
                         )
                     return cached
-                return await self._resolve_mcp_connection(
-                    spec,
-                    agent_id,
-                    session_id,
+                client = await self._resolve_mcp_connection(
+                    scope,
+                    specs,
+                    index,
                     fallback_timeout,
                 )
+                if not client.enabled:
+                    raise MCPConcurrentMutationError(
+                        f"MCP {name!r} is disabled.",
+                    )
+                return client
         return None
 
     async def _resolve_mcp_connection(
         self,
-        spec: MCPClient,
-        agent_id: str,
-        session_id: str,
+        scope: tuple[str, str],
+        specs: list[MCPClient],
+        index: int,
         fallback_timeout: float | None,
     ) -> MCPClient:
-        """Resolve a management connection under the workspace lock."""
-        scope = (agent_id, session_id)
+        """Resolve a client under the transport lock, honoring late toggles."""
+
+        def current_spec() -> MCPClient:
+            # The transport lock keeps registrations in order. A toggle
+            # can replace the declaration at this index during network I/O.
+            return self._mcp_specs.get(scope, specs)[index]
+
+        spec = current_spec()
+        if not spec.enabled:
+            return spec
         live = self._mcp_instances.get(scope, {}).get(spec.name)
         if live is not None and (not live.is_stateful or live.is_connected):
             return live
-        async with mcp_management_deadline(
-            spec,
-            "MCP connection",
-            fallback_timeout,
-        ):
-            await self._enforce_mcp_capacity(*scope, spec)
-            if live is None:
-                live = await self._connect_mcp(spec, *scope)
-                self._mcp_instances.setdefault(scope, {})[spec.name] = live
-            else:
-                await live.connect()
+        try:
+            async with mcp_management_deadline(
+                spec,
+                "MCP connection",
+                fallback_timeout,
+            ):
+                await self._enforce_mcp_capacity(*scope, spec)
+                spec = current_spec()
+                if not spec.enabled:
+                    return spec
+                if live is None:
+                    live = await self._connect_mcp(spec, *scope)
+                    self._mcp_instances.setdefault(scope, {})[spec.name] = live
+                else:
+                    await live.connect()
+        except Exception:
+            spec = current_spec()
+            if not spec.enabled:
+                return spec
+            raise
+        live.enabled = current_spec().enabled
         return live
 
     async def _connect_mcp(
@@ -956,14 +984,15 @@ class WorkspaceBase:
             MCPPersistenceError:
                 The candidate declaration could not be atomically persisted.
         """
-        await self._update_mcp_enabled(
-            mcp_name,
-            enabled,
-            agent_id or "",
-            session_id or "",
-            tool_name=tool_name,
-            expected_client=expected_client,
-        )
+        async with self._mcp_lock:
+            await self._update_mcp_enabled(
+                mcp_name,
+                enabled,
+                agent_id or "",
+                session_id or "",
+                tool_name=tool_name,
+                expected_client=expected_client,
+            )
 
     async def _update_mcp_enabled(
         self,
@@ -977,7 +1006,7 @@ class WorkspaceBase:
     ) -> None:
         """Commit one server or tool toggle before updating live handles."""
         key = (agent_id, session_id)
-        async with self._mcp_lock:
+        async with self._mcp_config_lock:
             live = self._mcp_instances.get(key, {}).get(mcp_name)
             if expected_client is not None and live is not expected_client:
                 raise MCPConcurrentMutationError(
@@ -1026,17 +1055,11 @@ class WorkspaceBase:
             )
             # The backend may already have replaced .mcp when cancelled.
             # Hold the lock until the write and live state agree.
-            cancellation = None
-            with anyio.CancelScope() as scope:
-                while not write.done():
-                    try:
-                        await asyncio.shield(write)
-                    except asyncio.CancelledError as exc:
-                        cancellation = exc
-                        scope.shield = True
-            write.result()
+            cancellation = await self._finish_mcp_write(write)
 
             self._mcp_specs = candidate_mapping
+            # A cold handshake may have published its client during the write.
+            live = self._mcp_instances.get(key, {}).get(mcp_name)
             if live is not None:
                 if tool_name is None:
                     live.enabled = enabled
@@ -1143,7 +1166,7 @@ class WorkspaceBase:
                 The session being deleted.
         """
         self._mcp_listing_scopes.pop((agent_id, session_id), None)
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             dropped = self._mcp_instances.pop((agent_id, session_id), {})
             for instance in list(dropped.values()):
                 await self._close_mcp_instance(instance)
@@ -1285,6 +1308,41 @@ class WorkspaceBase:
 
     # ── MCP persistence (shared) ───────────────────────────────────
 
+    @staticmethod
+    async def _finish_mcp_write(
+        write: asyncio.Task[None],
+    ) -> asyncio.CancelledError | None:
+        """Finish a started commit before propagating cancellation."""
+        cancellation = None
+        with anyio.CancelScope() as scope:
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+                    scope.shield = True
+        write.result()
+        return cancellation
+
+    async def _append_mcp_spec(
+        self,
+        scope: tuple[str, str],
+        spec: MCPClient,
+    ) -> None:
+        """Append to the latest declarations after registration completes."""
+
+        async def append() -> None:
+            async with self._mcp_config_lock:
+                self._mcp_specs[scope] = [*self._declared_specs(*scope), spec]
+                await self._save_mcp_file()
+
+        # The live handle already belongs to the workspace at this point.
+        cancellation = await self._finish_mcp_write(
+            asyncio.create_task(append()),
+        )
+        if cancellation is not None:
+            raise cancellation
+
     async def _save_mcp_file(self) -> None:
         """Persist :attr:`_mcp_specs` to ``${workdir}/.mcp``.
 
@@ -1294,7 +1352,7 @@ class WorkspaceBase:
         :attr:`is_persistent` is ``False``; failures are logged, not
         raised — the in-memory copy stays authoritative.
 
-        Callers are expected to hold :attr:`_mcp_lock` already.
+        Callers are expected to hold :attr:`_mcp_config_lock` already.
         """
         await self._persist_mcp_specs(
             self._mcp_specs,
