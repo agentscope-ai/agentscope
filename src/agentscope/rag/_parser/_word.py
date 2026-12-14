@@ -109,13 +109,14 @@ def _extract_text_from_paragraph(
                 ):
                     break
             yield from texts
+        elif element.tag == text_box_tag:
+            for block in _body_elements(element):
+                if block.tag == paragraph_tag and _is_blank_paragraph(
+                    Paragraph(block, para),
+                ):
+                    yield block
+                yield from iter_text(block)
         else:
-            if (
-                element.tag == paragraph_tag
-                and element.getparent().tag == text_box_tag
-                and _is_blank_paragraph(Paragraph(element, para))
-            ):
-                yield element
             for child in element:
                 yield from iter_text(child)
 
@@ -124,7 +125,8 @@ def _extract_text_from_paragraph(
     for element in iter_text(root):
         if element.tag == paragraph_tag:
             # A blank before any visible content does not start a block.
-            paragraphs = text_boxes.get(element.getparent())
+            box = next(element.iterancestors(text_box_tag))
+            paragraphs = text_boxes.get(box)
             if paragraphs is not None:
                 paragraphs.setdefault(element, [])
             continue
