@@ -516,6 +516,8 @@ class _FakeGateway:
 class _FakeGatewayMCPClient:
     """Small gateway MCP client fake for add/remove tests."""
 
+    registration_pending = False
+
     def __init__(self, spec: dict[str, object]) -> None:
         self._spec = spec
         self.name = str(spec["name"])

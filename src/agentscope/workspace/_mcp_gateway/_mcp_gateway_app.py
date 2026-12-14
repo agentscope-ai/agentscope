@@ -34,6 +34,7 @@ gateway does not need).
 
 import argparse
 import asyncio
+import re
 import secrets
 from typing import Any
 
@@ -50,6 +51,9 @@ class _State:
     def __init__(self) -> None:
         self.clients: dict[tuple[str, str], dict[str, MCPClient]] = {}
         self.lock = asyncio.Lock()
+        self.registration_ids: dict[tuple[str, str, str], str] = {}
+        # One watermark per host process, including DELETE-before-POST.
+        self.retired: dict[str, int] = {}
 
 
 async def _build_client(
@@ -99,6 +103,16 @@ def _build_app(
             )
         return client
 
+    def registration_key(value: str) -> tuple[str, int]:
+        if not re.fullmatch(r"[0-9a-f]{32}-[0-9]+:[1-9][0-9]{0,19}", value):
+            raise HTTPException(400, "Invalid registration ID.")
+        owner, sequence = value.split(":")
+        return owner, int(sequence)
+
+    def retire(value: str) -> None:
+        owner, sequence = registration_key(value)
+        state.retired[owner] = max(sequence, state.retired.get(owner, 0))
+
     if auth_token:
 
         @app.middleware("http")
@@ -140,6 +154,7 @@ def _build_app(
         request: Request,
         agent_id: str = "",
         session_id: str = "",
+        registration_id: str = "",
     ) -> dict[str, Any]:
         body = await request.json()
         runtime_headers = body.pop("runtime_headers", None)
@@ -147,21 +162,70 @@ def _build_app(
         if not name:
             raise HTTPException(400, "name required")
         async with state.lock:
-            by_name = state.clients.setdefault((agent_id, session_id), {})
-            if name in by_name:
+            key = (agent_id, session_id, name)
+            if registration_id:
+                owner, sequence = registration_key(registration_id)
+                if state.registration_ids.get(key) == registration_id:
+                    return {"ok": True}
+                if sequence <= state.retired.get(owner, 0):
+                    raise HTTPException(410, "Registration attempt expired.")
+            scope = (agent_id, session_id)
+            if name in state.clients.get(scope, {}):
+                if registration_id:
+                    retire(registration_id)
                 raise HTTPException(
                     409,
                     f"{name!r} already exists for agent={agent_id!r} "
                     f"session={session_id!r}",
                 )
             try:
-                by_name[name] = await _build_client(body, runtime_headers)
+                client = await _build_client(body, runtime_headers)
+                state.clients.setdefault(scope, {})[name] = client
+                if registration_id:
+                    state.registration_ids[key] = registration_id
             except HTTPException:
                 raise
             except ValueError as e:
                 raise HTTPException(400, str(e)) from e
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(500, f"connect failed: {e}") from e
+            finally:
+                if registration_id and key not in state.registration_ids:
+                    retire(registration_id)
+        return {"ok": True}
+
+    async def remove_registration(
+        agent_id: str,
+        session_id: str,
+        name: str,
+    ) -> None:
+        client = _lookup(agent_id, session_id, name)
+        registration_id = state.registration_ids.pop(
+            (agent_id, session_id, name),
+            None,
+        )
+        if registration_id:
+            retire(registration_id)
+        del state.clients[(agent_id, session_id)][name]
+        if not state.clients[(agent_id, session_id)]:
+            del state.clients[(agent_id, session_id)]
+        if client.is_stateful and client.is_connected:
+            await client.close()
+
+    @app.delete("/mcps/{name}/registrations/{registration_id}")
+    async def _cancel_registration(
+        name: str,
+        registration_id: str,
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        async with state.lock:
+            retire(registration_id)
+            if (
+                state.registration_ids.get((agent_id, session_id, name))
+                == registration_id
+            ):
+                await remove_registration(agent_id, session_id, name)
         return {"ok": True}
 
     @app.delete("/mcps/{name}")
@@ -171,12 +235,7 @@ def _build_app(
         session_id: str = "",
     ) -> dict[str, Any]:
         async with state.lock:
-            client = _lookup(agent_id, session_id, name)
-            del state.clients[(agent_id, session_id)][name]
-            if not state.clients[(agent_id, session_id)]:
-                del state.clients[(agent_id, session_id)]
-            if client.is_stateful and client.is_connected:
-                await client.close()
+            await remove_registration(agent_id, session_id, name)
         return {"ok": True}
 
     @app.put("/mcps/{name}/runtime-headers", status_code=204)

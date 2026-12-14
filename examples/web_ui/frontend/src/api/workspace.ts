@@ -212,10 +212,15 @@ export const workspaceApi = {
 				session_id: sessionId,
 			}),
 
-		listForManagement: (agentId: string, sessionId: string) =>
+		listForManagement: (agentId: string, sessionId: string, declarationsOnly = false) =>
 			client.get<MCPClientStatus[]>(
 				'/workspace/mcp',
-				{ agent_id: agentId, session_id: sessionId, include_disabled: 'true' },
+				{
+					agent_id: agentId,
+					session_id: sessionId,
+					include_disabled: 'true',
+					declarations_only: String(declarationsOnly),
+				},
 				{ silent: true },
 			),
 

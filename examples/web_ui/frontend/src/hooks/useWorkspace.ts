@@ -5,17 +5,12 @@ import type { MCPClient, MCPClientStatus, Skill } from '@/api';
 import { ApiError } from '@/api/client';
 import type { UploadOptions } from '@/api/workspace';
 
-/** An enabled server has no health result until its first refresh finishes. */
-export type WorkspaceMcpStatus = Omit<MCPClientStatus, 'is_healthy'> & {
-	is_healthy: boolean | null;
-};
-
 export function useWorkspace(
 	agentId: string | null,
 	sessionId: string | null,
 	mcpVisible: boolean,
 ) {
-	const [mcps, setMcps] = useState<WorkspaceMcpStatus[]>([]);
+	const [mcps, setMcps] = useState<MCPClientStatus[]>([]);
 	const [skills, setSkills] = useState<Skill[]>([]);
 	const [loading, setLoading] = useState(false);
 	const [refreshing, setRefreshing] = useState(false);
@@ -26,6 +21,7 @@ export function useWorkspace(
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const activeSession = useRef<typeof session | null>(null);
 	const mcpRequestGeneration = useRef(0);
+	const hasMcpDeclarations = useRef(false);
 
 	const fetchMcps = useCallback(async (visit: typeof session, initial: boolean) => {
 		if (activeSession.current !== visit || !visit.agentId || !visit.sessionId) return;
@@ -35,6 +31,19 @@ export function useWorkspace(
 		if (!initial) setRefreshing(true);
 		setMcpError(null);
 		try {
+			if (!hasMcpDeclarations.current) {
+				const specs = await workspaceApi.mcp.listForManagement(
+					visit.agentId,
+					visit.sessionId,
+					true,
+				);
+				if (!isCurrent()) return;
+				hasMcpDeclarations.current = true;
+				setMcps(specs);
+				setLoading(false);
+				if (specs.length === 0) return;
+				setRefreshing(true);
+			}
 			const result = await workspaceApi.mcp.listForManagement(visit.agentId, visit.sessionId);
 			if (isCurrent()) setMcps(result);
 		} catch (e) {
@@ -72,6 +81,7 @@ export function useWorkspace(
 
 	useLayoutEffect(() => {
 		activeSession.current = mcpVisible ? session : null;
+		hasMcpDeclarations.current = false;
 		setMcps([]);
 		setMcpError(null);
 		setRefreshing(false);

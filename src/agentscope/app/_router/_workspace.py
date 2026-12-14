@@ -90,10 +90,11 @@ async def list_mcps(
     agent_id: str = Query(...),
     session_id: str = Query(...),
     include_disabled: bool = Query(False),
+    declarations_only: bool = Query(False),
     user_id: str = Depends(get_current_user_id),
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> list[MCPClientStatus]:
-    """Return all MCP clients with live tool list and health status."""
+    """List session MCPs with a cached snapshot or live discovery."""
     workspace = await workspace_service.resolve(
         user_id,
         agent_id,
@@ -111,7 +112,7 @@ async def list_mcps(
                 **base,
                 error=_describe_exception(connection_error),
             )
-        if not client.enabled:
+        if declarations_only or not client.enabled:
             catalog = workspace.get_mcp_catalog(client.name, **scope)
             return MCPClientStatus(
                 **base,
@@ -122,6 +123,7 @@ async def list_mcps(
                     )
                     for tool in catalog or []
                 ],
+                is_healthy=None if declarations_only else False,
                 tool_catalog_read_only=True,
                 tool_catalog_available=catalog is not None,
             )
@@ -173,6 +175,12 @@ async def list_mcps(
                 error=_describe_exception(e),
             )
 
+    if declarations_only:
+        return [
+            await _collect(spec)
+            for spec in workspace.list_mcp_specs(**scope)
+            if include_disabled or spec.enabled
+        ]
     if include_disabled:
         try:
             rows = await workspace.list_mcp_status_clients(

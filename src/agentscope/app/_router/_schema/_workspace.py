@@ -124,7 +124,7 @@ class UpdateMCPToolRequest(SetMCPEnabledRequest):
 class MCPClientStatus(MCPClient):
     """MCPClient enriched with live tool list and health status."""
 
-    is_healthy: bool = False
+    is_healthy: bool | None = False
     tool_catalog_read_only: bool = False
     tool_catalog_available: bool = False
     tools: list[ToolInfo] = Field(default_factory=list)

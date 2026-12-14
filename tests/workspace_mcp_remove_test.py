@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -19,6 +19,7 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _State,
     _build_app,
 )
+from agentscope.workspace._utils import _read_gateway_script_bytes
 
 
 class TestSandboxedMCPRemoval(IsolatedAsyncioTestCase):
@@ -40,6 +41,35 @@ class TestSandboxedMCPRemoval(IsolatedAsyncioTestCase):
         self.scope = {"agent_id": "agent", "session_id": "session"}
         self.registered: set[tuple[str, str, str]] = set()
         self.delete_failure: tuple[int, bytes] | Exception | None = None
+
+    async def test_existing_gateway_updated_before_launch(self) -> None:
+        """A prebuilt gateway receives the host registration protocol."""
+        with patch.object(
+            self.workspace,
+            "_gateway_home",
+            self.workspace.workdir,
+        ):
+            script = Path(self.workspace._gateway_script)
+            script.write_bytes(b"# older gateway")
+            with (
+                patch.object(
+                    self.workspace._backend,
+                    "exec_shell",
+                    AsyncMock(),
+                ),
+                patch.object(
+                    GatewayClient,
+                    "health",
+                    AsyncMock(return_value=True),
+                ),
+                patch.object(
+                    self.workspace,
+                    "_bootstrap_commands",
+                ) as bootstrap,
+            ):
+                await self.workspace._setup_mcp_gateway()
+            bootstrap.assert_not_called()
+            self.assertEqual(script.read_bytes(), _read_gateway_script_bytes())
 
     async def _request(
         self,

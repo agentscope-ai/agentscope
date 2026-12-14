@@ -178,6 +178,11 @@ class MCPClient(BaseModel):
     _runtime_headers: dict[str, str] = PrivateAttr(default_factory=dict)
 
     @property
+    def registration_pending(self) -> bool:
+        """Whether an unacknowledged remote registration needs recovery."""
+        return False
+
+    @property
     def is_connected(self) -> bool:
         """Whether the client is currently connected.
 

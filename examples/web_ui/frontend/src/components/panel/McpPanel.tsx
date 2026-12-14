@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 
-import type { MCPClient, MCPView, ToolInfo } from '@/api';
+import type { MCPClient, MCPClientStatus, MCPView, ToolInfo } from '@/api';
 import { AddMCPDialog } from '@/components/dialog/AddMCPDialog.tsx';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
 import { McpToolParameters } from '@/components/panel/McpToolParameters';
@@ -40,12 +40,11 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { useMCPs } from '@/hooks/useMCPs.ts';
-import type { WorkspaceMcpStatus } from '@/hooks/useWorkspace';
 import { useTranslation } from '@/i18n/useI18n.ts';
 
 interface McpPanelProps {
 	/** The MCP servers equipped in the workspace. */
-	mcps: WorkspaceMcpStatus[];
+	mcps: MCPClientStatus[];
 	/** Whether the MCP list is still loading. */
 	loading?: boolean;
 	/** Whether existing MCP data is being refreshed. */
@@ -76,7 +75,7 @@ interface ToolSelection {
 }
 
 interface McpRowProps extends ToolSelection {
-	mcp: WorkspaceMcpStatus;
+	mcp: MCPClientStatus;
 	refreshing: boolean;
 	/**
 	 * The same MCP in the user's library, matched by name. The workspace

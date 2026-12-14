@@ -591,7 +591,7 @@ export interface ToolInfo {
 
 export interface MCPClientStatus extends MCPClient {
 	enabled: boolean;
-	is_healthy: boolean;
+	is_healthy: boolean | null;
 	tool_catalog_read_only?: boolean;
 	tool_catalog_available: boolean;
 	tools: ToolInfo[];

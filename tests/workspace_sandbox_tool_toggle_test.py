@@ -40,7 +40,7 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                 AsyncMock(return_value=[Tool(name="read", inputSchema={})]),
             ),
         )
-        remote = await self.enterAsyncContext(
+        self.remote = await self.enterAsyncContext(
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=_build_app(_State())),
                 base_url="http://gateway",
@@ -56,7 +56,7 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
             body: dict | None = None,
         ) -> tuple[int, bytes]:
             self.calls.append((method, path))
-            result = await remote.request(
+            result = await self.remote.request(
                 method,
                 path,
                 params=params,
@@ -113,6 +113,174 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
         )
         updated = await self.host.get("/workspace/mcp", params=params)
         self.assertFalse(updated.json()[0]["tools"][0]["enabled"])
+
+    async def test_reconcile_timed_out_registration(self) -> None:
+        """Retry and remove work even when the first POST arrives last."""
+        for action in ("retry", "remove"):
+            for late in (False, True):
+                with self.subTest(action=action, late=late):
+                    await self._check_registration_timeout(action, late)
+
+    async def _check_registration_timeout(
+        self,
+        action: str,
+        late: bool,
+    ) -> None:
+        self.workspace.default_mcps[0].mcp_config.timeout = None
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+        scope = {**self.scope, "session_id": f"{action}-{late}"}
+        release = asyncio.Event()
+        if not late:
+            release.set()
+        sent = []
+
+        async def delayed(*args: Any, **kwargs: Any) -> tuple:
+            await release.wait()
+            return await relay(*args, **kwargs)
+
+        async def lose_reply(*args: Any, **kwargs: Any) -> tuple:
+            sent.append(
+                asyncio.create_task(delayed(*args, **kwargs)),
+            )
+            await asyncio.Event().wait()
+            return await sent[0]
+
+        with patch.object(gateway, "exec_request", lose_reply):
+            with self.assertRaises(TimeoutError):
+                await self.workspace.get_mcp_client(
+                    "files",
+                    **scope,
+                    fallback_timeout=0.05,
+                )
+        (original,) = sent
+        try:
+            if not late:
+                self.assertEqual((await original)[0], 200)
+            if action == "retry":
+                (client,) = await self.workspace.list_mcps(**scope)
+                self.assertTrue(client.is_connected)
+            # A delayed POST must stay retired after removal.
+            await self.workspace.remove_mcp("files", **scope)
+        finally:
+            release.set()
+            status, _ = await original
+        registered = await self.remote.get("/mcps", params=scope)
+        self.assertEqual(
+            (
+                status,
+                registered.json(),
+                self.workspace.list_mcp_specs(**scope),
+            ),
+            (410 if late else 200, [], []),
+        )
+        await self.workspace.add_mcp(
+            self.workspace.default_mcps[0],
+            **scope,
+        )
+        self.assertEqual(
+            len(await self.workspace.list_mcps(**scope)),
+            1,
+        )
+
+    async def test_registration_conflict_keeps_other_client(self) -> None:
+        """A new attempt cannot adopt or remove an unrelated registration."""
+        spec = self.workspace.default_mcps[0]
+        registered = await self.remote.post(
+            "/mcps",
+            params=self.scope,
+            json=spec.model_dump(mode="json"),
+        )
+        with self.assertRaisesRegex(RuntimeError, "409"):
+            await self.workspace.get_mcp_client(spec.name, **self.scope)
+        await self.workspace.remove_mcp(spec.name, **self.scope)
+        remaining = await self.remote.get("/mcps", params=self.scope)
+        self.assertEqual(
+            (registered.status_code, [m["name"] for m in remaining.json()]),
+            (200, [spec.name]),
+        )
+
+    async def test_eviction_reclaims_unacknowledged_registration(self) -> None:
+        """An uncertain stateful transport still occupies a capacity slot."""
+        spec = self.workspace.default_mcps[0]
+        spec.is_stateful = True
+        self.workspace.max_live_stateful_mcps = 1
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+
+        async def lose_response(*args: Any, **kwargs: Any) -> tuple:
+            await relay(*args, **kwargs)
+            raise OSError("Lost registration response")
+
+        with patch.object(MCPClient, "connect", AsyncMock()):
+            with patch.object(gateway, "exec_request", lose_response):
+                with self.assertRaisesRegex(OSError, "Lost registration"):
+                    await self.workspace.get_mcp_client("files", **self.scope)
+            other = {**self.scope, "session_id": "other"}
+            await self.workspace.get_mcp_client("files", **other)
+        before = await self.remote.get("/mcps", params=self.scope)
+        after = await self.remote.get("/mcps", params=other)
+        self.assertEqual(
+            (before.json(), [m["name"] for m in after.json()]),
+            ([], ["files"]),
+        )
+
+    async def test_remove_unacknowledged_explicit_add(self) -> None:
+        """Removal can clean up an add that never committed a declaration."""
+        extra = self.workspace.default_mcps[0].copy_for_session()
+        extra.name = "extra"
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+
+        async def lose_response(*args: Any, **kwargs: Any) -> tuple:
+            await relay(*args, **kwargs)
+            raise OSError("Lost registration response")
+
+        with patch.object(gateway, "exec_request", lose_response):
+            with self.assertRaisesRegex(OSError, "Lost registration"):
+                await self.workspace.add_mcp(extra, **self.scope)
+        await self.workspace.remove_mcp("extra", **self.scope)
+        remote = await self.remote.get("/mcps", params=self.scope)
+        specs = self.workspace.list_mcp_specs(**self.scope)
+        self.assertEqual(
+            (remote.json(), [m.name for m in specs]),
+            ([], ["files"]),
+        )
+
+    async def test_first_open_can_pause_while_lookup_is_locked(self) -> None:
+        """Declarations and pause both bypass the transport lock."""
+        async with self.workspace._mcp_lock:
+            params = {
+                **self.scope,
+                "include_disabled": True,
+                "declarations_only": True,
+            }
+            listed = await asyncio.wait_for(
+                self.host.get("/workspace/mcp", params=params),
+                1,
+            )
+            paused = await asyncio.wait_for(
+                self.host.patch(
+                    "/workspace/mcp/files",
+                    params=self.scope,
+                    json={"enabled": False},
+                ),
+                1,
+            )
+            after = await self.host.get("/workspace/mcp", params=params)
+        (row,) = listed.json()
+        self.assertEqual(
+            (
+                listed.status_code,
+                row["name"],
+                row["enabled"],
+                row["is_healthy"],
+                paused.status_code,
+                after.json()[0]["enabled"],
+                self.calls,
+            ),
+            (200, "files", True, None, 204, False, []),
+        )
 
     async def test_remove_during_gateway_registration(self) -> None:
         """A late gateway POST cannot leave a removed name occupied."""

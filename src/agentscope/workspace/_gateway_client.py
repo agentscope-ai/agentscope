@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
+import os
 import re
 import secrets
 import uuid
@@ -54,6 +56,10 @@ if TYPE_CHECKING:
 
 
 # ── tool ───────────────────────────────────────────────────────────
+
+
+_REGISTRATION_OWNER = uuid.uuid4().hex
+_REGISTRATION_SEQUENCE = itertools.count(1)
 
 
 def _gateway_tool_name(server: str, name: str) -> str:
@@ -252,6 +258,9 @@ class GatewayMCPClient(MCPClient):
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
+    _pending_registration: tuple[str, dict[str, Any]] | None = PrivateAttr(
+        default=None,
+    )
     _registration_generation: int = PrivateAttr(default=0)
     _registered_filters: tuple[
         list[str] | None,
@@ -299,6 +308,7 @@ class GatewayMCPClient(MCPClient):
         self._gateway = gateway
         self._agent_id = agent_id
         self._session_id = session_id
+        self._pending_registration = None
         self._registration_generation += 1
         self._is_connected = connected
         if connected:
@@ -307,6 +317,11 @@ class GatewayMCPClient(MCPClient):
                 spec["enable_tools"],
                 spec["disable_tools"],
             )
+
+    @property
+    def registration_pending(self) -> bool:
+        """Whether the gateway may have committed an unacknowledged POST."""
+        return self._pending_registration is not None
 
     async def connect(self) -> None:
         """Register this MCP on the gateway via ``POST /mcps``.
@@ -326,25 +341,37 @@ class GatewayMCPClient(MCPClient):
                 "Call close() before reconnecting.",
             )
         assert self._gateway is not None
-        body = self.model_dump(mode="json")
-        if self._runtime_headers:
-            # model_dump cannot carry them, and the gateway connects to
-            # the MCP server inside this request.
-            body["runtime_headers"] = self._runtime_headers
-        status, resp_body = await self._gateway.exec_request(
-            "POST",
-            "/mcps",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
-            body=body,
-        )
-        if status >= 400:
-            raise RuntimeError(
-                f"gateway failed to add MCP {self.name!r}: "
-                f"{_safe_detail(status, resp_body)}",
+        # Retry the same payload if the original POST lost its response.
+        for attempt in range(2):
+            if self._pending_registration is None:
+                registration_id = (
+                    f"{_REGISTRATION_OWNER}-{os.getpid()}:"
+                    f"{next(_REGISTRATION_SEQUENCE)}"
+                )
+                body = self.model_dump(mode="json")
+                if self._runtime_headers:
+                    body["runtime_headers"] = dict(self._runtime_headers)
+                self._pending_registration = registration_id, body
+            registration_id, body = self._pending_registration
+            status, resp_body = await self._gateway.exec_request(
+                "POST",
+                "/mcps",
+                params={
+                    "agent_id": self._agent_id,
+                    "session_id": self._session_id,
+                    "registration_id": registration_id,
+                },
+                body=body,
             )
+            self._pending_registration = None
+            if status < 400:
+                break
+            # A later deletion may have retired an unprocessed attempt.
+            if status != 410 or attempt == 1:
+                raise RuntimeError(
+                    f"gateway failed to add MCP {self.name!r}: "
+                    f"{_safe_detail(status, resp_body)}",
+                )
         self._registered_filters = (
             body["enable_tools"],
             body["disable_tools"],
@@ -373,17 +400,20 @@ class GatewayMCPClient(MCPClient):
                 If `ignore_errors` is `False`, underlying gateway request
                 exceptions propagate unchanged.
         """
-        if not self._is_connected:
+        if not self._is_connected and not self.registration_pending:
             if ignore_errors:
                 return
             raise RuntimeError(
                 f"MCP {self.name!r} is not connected. Call connect() first.",
             )
         assert self._gateway is not None
+        path = f"/mcps/{self.name}"
+        if self._pending_registration is not None:
+            path += f"/registrations/{self._pending_registration[0]}"
         try:
             status, resp_body = await self._gateway.exec_request(
                 "DELETE",
-                f"/mcps/{self.name}",
+                path,
                 params={
                     "agent_id": self._agent_id,
                     "session_id": self._session_id,
@@ -415,6 +445,7 @@ class GatewayMCPClient(MCPClient):
             if not ignore_errors:
                 raise
         self._is_connected = False
+        self._pending_registration = None
 
     async def set_runtime_headers(
         self,

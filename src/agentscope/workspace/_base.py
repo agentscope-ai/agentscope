@@ -857,7 +857,7 @@ class WorkspaceBase:
                     )
                 if not connect_if_missing:
                     cached = self._mcp_instances.get(scope, {}).get(name)
-                    if cached is None:
+                    if cached is None or cached.registration_pending:
                         raise RuntimeError(
                             f"MCP {name!r} is not loaded in this session. "
                             "Refresh the MCP list and retry.",
@@ -894,7 +894,12 @@ class WorkspaceBase:
         if not spec.enabled:
             return spec
         live = self._mcp_instances.get(scope, {}).get(spec.name)
-        if live is not None and (not live.is_stateful or live.is_connected):
+        pending = live is not None and live.registration_pending
+        if (
+            live is not None
+            and not pending
+            and (not live.is_stateful or live.is_connected)
+        ):
             return live
         try:
             async with mcp_management_deadline(
@@ -902,7 +907,8 @@ class WorkspaceBase:
                 "MCP connection",
                 fallback_timeout,
             ):
-                await self._enforce_mcp_capacity(*scope, spec)
+                if not pending:
+                    await self._enforce_mcp_capacity(*scope, spec)
                 spec = current_spec()
                 if not spec.enabled:
                     return spec
@@ -912,6 +918,12 @@ class WorkspaceBase:
                 else:
                     await live.connect()
         except Exception:
+            if (
+                pending
+                and live is not None
+                and not (live.registration_pending or live.is_connected)
+            ):
+                del self._mcp_instances[scope][spec.name]
             spec = current_spec()
             if not spec.enabled:
                 return spec
@@ -1224,7 +1236,7 @@ class WorkspaceBase:
 
         Unconnected clients (e.g. local stateless ones) are skipped.
         """
-        if not instance.is_connected:
+        if not (instance.is_connected or instance.registration_pending):
             return
         try:
             await instance.close()
@@ -1256,7 +1268,8 @@ class WorkspaceBase:
                 (scope, name)
                 for scope, clients in self._mcp_instances.items()
                 for name, client in clients.items()
-                if client.is_stateful and client.is_connected
+                if client.is_stateful
+                and (client.is_connected or client.registration_pending)
             ]
             used = len(retained)
             if used < self.max_live_stateful_mcps:
