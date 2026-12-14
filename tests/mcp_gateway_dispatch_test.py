@@ -31,6 +31,33 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
     """Check the name and arguments received by the upstream SDK."""
 
+    async def test_reusing_proxy_does_not_revive_old_tool(self) -> None:
+        """A handle survives a failed close and expires on deregistration."""
+        request = AsyncMock(
+            return_value=(200, b'[{"name":"read","inputSchema":{}}]'),
+        )
+        proxy = GatewayMCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        proxy.attach(Mock(exec_request=request), connected=True)
+        old_tool = await proxy.get_tool("read")
+        request.return_value = (503, b"busy")
+        with self.assertRaisesRegex(RuntimeError, "failed to remove"):
+            await proxy.close(ignore_errors=False)
+        request.return_value = (
+            200,
+            b'{"chunk":{"content":[],"state":"success"}}',
+        )
+        self.assertEqual((await old_tool()).state, "success")
+        await proxy.close(ignore_errors=False)
+        await proxy.connect()
+        request.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "registration"):
+            await old_tool()
+        request.assert_not_awaited()
+
     async def test_catalog_requires_an_explicit_gateway_route(self) -> None:
         """Management needs a complete catalog; normal listings stay usable."""
         client = MCPClient(

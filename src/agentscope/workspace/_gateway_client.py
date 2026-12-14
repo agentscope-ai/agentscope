@@ -184,9 +184,9 @@ class GatewayMCPTool(ToolBase):
         """Relay a tool call without interpreting its name as URL syntax.
 
         4xx / 5xx responses come back as ``ToolChunk(state=ERROR)`` so
-        the agent loop can reason about failure. Raises
-        :class:`RuntimeError` only if the gateway returns 2xx with no
-        ``chunk`` payload (protocol violation).
+        the agent loop can reason about failure. A paused server,
+        an expired registration, or a missing chunk in a successful
+        response raises :class:`RuntimeError`.
         """
         if self._check_enabled is not None:
             self._check_enabled()
@@ -252,6 +252,7 @@ class GatewayMCPClient(MCPClient):
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
+    _registration_generation: int = PrivateAttr(default=0)
     _registered_filters: tuple[
         list[str] | None,
         list[str] | None,
@@ -298,13 +299,14 @@ class GatewayMCPClient(MCPClient):
         self._gateway = gateway
         self._agent_id = agent_id
         self._session_id = session_id
+        self._registration_generation += 1
+        self._is_connected = connected
         if connected:
             spec = self.model_dump(include={"enable_tools", "disable_tools"})
             self._registered_filters = (
                 spec["enable_tools"],
                 spec["disable_tools"],
             )
-            self._is_connected = True
 
     async def connect(self) -> None:
         """Register this MCP on the gateway via ``POST /mcps``.
@@ -347,6 +349,7 @@ class GatewayMCPClient(MCPClient):
             body["enable_tools"],
             body["disable_tools"],
         )
+        self._registration_generation += 1
         self._is_connected = True
 
     async def close(self, ignore_errors: bool = True) -> None:
@@ -619,6 +622,19 @@ class GatewayMCPClient(MCPClient):
         gateway facade.
         """
         assert self._gateway is not None
+        generation = self._registration_generation
+
+        def check_registration() -> None:
+            if (
+                not self.is_connected
+                or generation != self._registration_generation
+            ):
+                raise RuntimeError(
+                    f"The gateway registration for MCP {self.name!r} "
+                    "is no longer active. Refresh the tool list.",
+                )
+            self._require_enabled()
+
         return GatewayMCPTool(
             mcp_name=self.name,
             tool=tool,
@@ -626,7 +642,7 @@ class GatewayMCPClient(MCPClient):
             agent_id=self._agent_id,
             session_id=self._session_id,
             trust_annotations=self.trust_annotations,
-            check_enabled=self._require_enabled,
+            check_enabled=check_registration,
         )
 
 

@@ -348,6 +348,62 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
         response = await self.toggle("files")
         self.assertEqual((response.status_code, self.calls), (503, []))
 
+    async def test_evicted_tool_cannot_dispatch_after_reconnection(
+        self,
+    ) -> None:
+        """Only the current registration's handles can dispatch on resume."""
+        self.workspace.default_mcps[0].is_stateful = True
+        self.workspace.max_live_stateful_mcps = 1
+        with patch.object(MCPClient, "connect", AsyncMock()):
+            (original,) = await self.workspace.list_mcps(**self.scope)
+            old_tool = await original.get_tool("read")
+            await self.workspace.list_mcps(agent_id="agent", session_id="peer")
+            (current,) = await self.workspace.list_mcps(**self.scope)
+            (tool,) = await current.list_tools()
+        self.assertEqual(
+            (original.is_connected, current.is_connected),
+            (False, True),
+        )
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def dispatch(*_args: Any, **_kwargs: Any) -> tuple[int, bytes]:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return 200, b'{"chunk":{"content":[],"state":"success"}}'
+
+        with patch.object(
+            self.workspace._gateway,
+            "exec_request",
+            side_effect=dispatch,
+        ) as relay:
+            running = asyncio.create_task(tool())
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                paused = await self.host.patch(
+                    "/workspace/mcp/files",
+                    params=self.scope,
+                    json={"enabled": False},
+                )
+                self.assertEqual(paused.status_code, 204)
+                with self.assertRaisesRegex(RuntimeError, "registration"):
+                    await old_tool()
+                with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                    await tool()
+                self.assertEqual(relay.await_count, 1)
+            finally:
+                release.set()
+                result = await running
+            self.assertEqual(result.state, "success")
+            await self.workspace.set_mcp_enabled("files", True, **self.scope)
+            with self.assertRaisesRegex(RuntimeError, "registration"):
+                await old_tool()
+            self.assertEqual(
+                ((await tool()).state, relay.await_count),
+                ("success", 2),
+            )
+
     async def test_remove_queued_registration(self) -> None:
         """A cleared registration cannot start a delayed gateway POST."""
         self.workspace.max_live_stateful_mcps = 1
