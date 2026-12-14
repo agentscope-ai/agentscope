@@ -3,7 +3,6 @@
 import asyncio
 import inspect
 import json
-import re
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Callable, Any, AsyncGenerator, Generator
@@ -27,6 +26,7 @@ from ._utils import (
     _remove_title_field,
 )
 from .._logging import logger
+from ..mcp._utils import build_mcp_tool_name
 from ..message import (
     Base64Source,
     TextBlock,
@@ -269,6 +269,7 @@ class MCPTool(ToolBase):
         middlewares: list[ToolMiddlewareBase] | None = None,
         stream_progress: bool = False,
         trust_annotations: bool = True,
+        check_enabled: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the MCPTool.
 
@@ -297,10 +298,13 @@ class MCPTool(ToolBase):
                 Whether to trust the tool annotations reported by the MCP
                 server. If `False`, the ``readOnlyHint`` annotation is
                 ignored and the tool is never treated as read-only.
+            check_enabled:
+                Check the owning server before starting a new call.
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
         self.stream_progress = stream_progress
+        self._check_enabled = check_enabled
 
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
         # mcp_name is validated in MCPClient.model_post_init;
@@ -308,9 +312,8 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = re.sub(r"[^a-zA-Z0-9_-]", "x", tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
-        if sanitized_tool != tool.name:
+        self.name = build_mcp_tool_name(mcp_name, tool.name)
+        if not self.name.endswith(f"__{tool.name}"):
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,
@@ -427,6 +430,8 @@ class MCPTool(ToolBase):
         kwargs: dict[str, Any],
     ) -> AsyncGenerator[ToolChunk, None]:
         """Run one MCP call and expose request-scoped progress updates."""
+        if self._check_enabled is not None:
+            self._check_enabled()
         # Progress is a snapshot; retain the newest 1024 pending updates.
         progress_queue: asyncio.Queue[ToolChunk] = asyncio.Queue(maxsize=1024)
         accepting_progress = True

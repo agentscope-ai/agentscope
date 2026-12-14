@@ -547,6 +547,53 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = PermissionContext(mode=PermissionMode.DEFAULT)
         self.engine = PermissionEngine(self.context)
 
+    async def test_file_tools_keep_variable_names_literal(self) -> None:
+        """Permission checks follow the same literal links as file I/O."""
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            outside = os.path.join(root, "outside")
+            sensitive = os.path.join(outside, ".ssh")
+            os.makedirs(workspace)
+            os.makedirs(sensitive)
+            cases = (
+                ("$AS_OUTSIDE", outside, PermissionBehavior.PASSTHROUGH),
+                ("$AS_SENSITIVE", sensitive, PermissionBehavior.ASK),
+            )
+            for name, target, _ in cases:
+                try:
+                    os.symlink(
+                        target,
+                        os.path.join(workspace, name),
+                        target_is_directory=True,
+                    )
+                except OSError as exc:
+                    self.skipTest(f"symlink unavailable: {exc}")
+            context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
+            with (
+                patch("os.getcwd", return_value=workspace),
+                patch.dict(
+                    os.environ,
+                    {"AS_OUTSIDE": "ordinary", "AS_SENSITIVE": "ordinary"},
+                ),
+            ):
+                for tool in (Write(), Edit()):
+                    for name, _, expected in cases:
+                        with self.subTest(tool=tool.name, path=name):
+                            decision = await tool.check_permissions(
+                                {
+                                    "file_path": os.path.join(
+                                        workspace,
+                                        name,
+                                        "config",
+                                    ),
+                                },
+                                context,
+                            )
+                            self.assertEqual(
+                                (decision.behavior, decision.bypass_immune),
+                                (expected, expected == PermissionBehavior.ASK),
+                            )
+
     async def test_dangerous_file_blocks_write(self) -> None:
         """Test that Write operations on dangerous files require
         confirmation."""
@@ -1078,6 +1125,220 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             "Dangerous removal operation" in decision.message
             or "dangerous pattern" in decision.message,
         )
+
+    async def test_quoted_dangerous_command_not_bypassed_by_allow_rule(
+        self,
+    ) -> None:
+        """Allow rule for ``chmod:*`` does not authorize ``chmod '777'``.
+
+        Quoting is removed by the shell, so the quoted spelling runs the
+        same command as the unquoted one and must stay bypass-immune.
+        """
+        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="chmod:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+
+        decision = await engine.check_permission(
+            Bash(),
+            {"command": "chmod '777' /tmp/x"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("chmod 777", decision.message)
+
+    async def test_literal_operands_respect_allow_rules(self) -> None:
+        """Only the delegated executable and its options can flag a command."""
+        engine = PermissionEngine(PermissionContext())
+        for prefix in ("cp", "env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{prefix}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        for command in (
+            "cp 'chmod' '777'",
+            "env --help",
+            "env --version",
+            "env -v true",
+            "env --debug true",
+            "sudo --version",
+            "sudo -V",
+            "sudo -E true",
+            "sudo --preserve-env true",
+            "sudo --preserve-env=LANG,TERM true",
+            "env -- cp 'chmod' '777'",
+            "env -i -- MODE=test cp 'chmod' '777'",
+            "env -u MODE cp 'chmod' '777'",
+            "env --unset=MODE cp 'chmod' '777'",
+            "env -u dd make",
+            "sudo -n cp 'chmod' '777'",
+            "env -iuMODE sudo -nu root -- cp 'chmod' '777'",
+            "env -- sudo -- cp 'chmod' '777'",
+            "sudo 'rmdir' example",
+            "sudo -- rmdir example",
+            "sudo rm-helper example",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ALLOW, False),
+                )
+
+    async def test_wrapper_safety_decisions(self) -> None:
+        """Distinguish a known dangerous command from an opaque wrapper."""
+        engine = PermissionEngine(PermissionContext())
+        for wrapper in ("env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{wrapper}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        dangerous = "Command contains dangerous pattern: chmod 777"
+        for command, reason in (
+            ("env -v chmod '777' file", dangerous),
+            ("env --debug chmod '777' file", dangerous),
+            ("sudo -E chmod '777' file", dangerous),
+            ("sudo --preserve-env chmod '777' file", dangerous),
+            ("sudo --preserve-env=LANG,TERM chmod '777' file", dangerous),
+            ("env -u MODE chmod '777' file", dangerous),
+            ("sudo -n chmod '777' file", dangerous),
+            (
+                "env --unknown cp 'chmod' '777'",
+                "Cannot determine the command invoked by env",
+            ),
+            ("sudo -u", "Cannot determine the command invoked by sudo"),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        decision.bypass_immune,
+                        decision.message,
+                    ),
+                    (
+                        PermissionBehavior.ASK,
+                        True,
+                        f"Permission required: {reason}",
+                    ),
+                )
+
+    async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
+        self,
+    ) -> None:
+        """A second ``sed`` subcommand cannot evade ``check_sed_constraints``
+        to gain auto-allow in edit/unattended modes or via allow rules."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            safe_file = os.path.join(tmpdir, "safe.txt")
+            cmd = (
+                f"sed 's/a/b/' {safe_file} "
+                f"&& sed '1e touch /tmp/pwned' {safe_file}"
+            )
+            bash = Bash(cwd=tmpdir)
+            working_dirs = {
+                tmpdir: AdditionalWorkingDirectory(
+                    path=tmpdir,
+                    source="test",
+                ),
+            }
+
+            accept_engine = PermissionEngine(
+                PermissionContext(
+                    mode=PermissionMode.ACCEPT_EDITS,
+                    working_directories=working_dirs,
+                ),
+            )
+            accept_decision = await accept_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(accept_decision.behavior, PermissionBehavior.ASK)
+            self.assertIn("not in allowlist", accept_decision.message)
+
+            dont_ask_engine = PermissionEngine(
+                PermissionContext(
+                    mode=PermissionMode.DONT_ASK,
+                    working_directories=working_dirs,
+                ),
+            )
+            dont_ask_decision = await dont_ask_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(
+                dont_ask_decision.behavior,
+                PermissionBehavior.DENY,
+            )
+
+            default_engine = PermissionEngine(
+                PermissionContext(mode=PermissionMode.DEFAULT),
+            )
+            default_engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content="sed:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+            default_decision = await default_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(
+                default_decision.behavior,
+                PermissionBehavior.ASK,
+            )
+            self.assertIn("not in allowlist", default_decision.message)
+
+    async def test_literal_sed_operands_in_edit_modes(self) -> None:
+        """Literal operands in workspace commands remain auto-allowed."""
+        with tempfile.TemporaryDirectory() as cwd:
+            working_dirs = {
+                cwd: AdditionalWorkingDirectory(path=cwd, source="test"),
+            }
+            bash = Bash(cwd=cwd)
+            for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+                engine = PermissionEngine(
+                    PermissionContext(
+                        mode=mode,
+                        working_directories=working_dirs,
+                    ),
+                )
+                for command in (
+                    "sed -n 1p notes.txt && touch sed",
+                    "sed s/foo~/bar/ notes.txt",
+                    "sed s/x/[/ notes.txt",
+                ):
+                    with self.subTest(mode=mode, command=command):
+                        decision = await engine.check_permission(
+                            bash,
+                            {"command": command},
+                        )
+                        self.assertEqual(
+                            decision.behavior,
+                            PermissionBehavior.ALLOW,
+                        )
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 """Unit tests for the :class:`RAGMiddleware` class."""
 import asyncio
 from contextlib import AsyncExitStack, aclosing
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -22,11 +23,17 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.middleware import RAGMiddleware
-from agentscope.middleware._rag import _format_results, _search_across
+from agentscope.middleware._rag import (
+    _format_results,
+    _search_across,
+    _wrap_hint,
+)
 from agentscope.model import StructuredResponse
 from agentscope.rag import (
+    ApproxTokenChunker,
     Chunk,
     KnowledgeBase,
+    PPTParser,
     QdrantStore,
     VectorRecord,
     VectorSearchResult,
@@ -1175,6 +1182,34 @@ class CitationFormattingTest(IsolatedAsyncioTestCase):
             "[2] (source: lab.pdf, page: 2)\nExperiment step 2",
         )
 
+    async def test_powerpoint_hits_include_slide_numbers(self) -> None:
+        """Keep the slide location attached to parsed PowerPoint chunks."""
+        from pptx import Presentation
+
+        presentation = Presentation()
+        for title in ("Introduction", "Results"):
+            slide = presentation.slides.add_slide(
+                presentation.slide_layouts[5],
+            )
+            slide.shapes.title.text = title
+        buffer = BytesIO()
+        presentation.save(buffer)
+        parser = PPTParser(slide_prefix=None, slide_suffix=None)
+        sections = await parser.parse(buffer.getvalue(), "lab.pptx")
+        chunks = await ApproxTokenChunker().chunk(sections)
+        hits = [
+            VectorSearchResult(score=1.0, document_id="lab", chunk=chunk)
+            for chunk in chunks
+        ]
+
+        blocks = _format_results(hits)
+
+        self.assertEqual(
+            blocks[0].text,
+            "[1] (source: lab.pptx, slide: 1)\nIntroduction\n\n"
+            "[2] (source: lab.pptx, slide: 2)\nResults",
+        )
+
 
 class SearchAcrossRerankTest(IsolatedAsyncioTestCase):
     """Rerank behaviour of the shared ``_search_across`` helper."""
@@ -1524,19 +1559,54 @@ class RAGHintTemplateValidationTest(IsolatedAsyncioTestCase):
 
     def test_unknown_placeholder_is_rejected(self) -> None:
         """A second, unknown placeholder must fail validation up front."""
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(
+            ValueError,
+            "unknown placeholder: 'doc_id'",
+        ):
             RAGMiddleware.Parameters(
                 hint_template="A {context} B {doc_id}",
             )
 
-    def test_valid_template_is_still_accepted(self) -> None:
-        """The documented single-placeholder form keeps validating."""
+    def test_valid_template_renders_retrieved_text(self) -> None:
+        """Insert the retrieved text at the context placeholder."""
         params = RAGMiddleware.Parameters(
-            hint_template="Sources:\n{context}",
+            hint_template="Sources: {context}",
         )
-        self.assertIn("{context}", params.hint_template)
+        blocks = _format_results(
+            [_make_result("Paris is in France.", "doc-1", 1.0)],
+        )
+        self.assertEqual(
+            _wrap_hint(params.hint_template, blocks),
+            "Sources: [1] (source: doc-1.txt)\nParis is in France.",
+        )
+
+    def test_escaped_placeholder_is_rejected(self) -> None:
+        """An escaped context field is literal text."""
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            RAGMiddleware.Parameters(hint_template="Sources: {{context}}")
+
+    def test_multimodal_hint_renders_escaped_braces(self) -> None:
+        """Render escaped braces around the retrieved data blocks."""
+        data_block = DataBlock(
+            source=Base64Source(data="aGk=", media_type="image/png"),
+        )
+        blocks = _format_results([_make_result(data_block, "doc-1", 1.0)])
+        for template, prefix in (
+            ("Sources: {{{context}}}", "Sources: {"),
+            ("{{context}}. Sources: {{{context}}}", "{context}. Sources: {"),
+        ):
+            with self.subTest(template=template):
+                params = RAGMiddleware.Parameters(hint_template=template)
+                hint = _wrap_hint(params.hint_template, blocks)
+                self.assertEqual(
+                    [
+                        block.text if isinstance(block, TextBlock) else block
+                        for block in hint
+                    ],
+                    [f"{prefix}[1] (source: doc-1.txt)\n", data_block, "}"],
+                )
 
     def test_missing_placeholder_is_still_rejected(self) -> None:
-        """The pre-existing count check must keep working."""
+        """A template without a context field fails validation."""
         with self.assertRaises(ValueError):
             RAGMiddleware.Parameters(hint_template="no placeholder here")

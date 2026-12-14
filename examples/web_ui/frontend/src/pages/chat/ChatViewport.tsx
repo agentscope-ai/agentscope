@@ -251,7 +251,7 @@ export function ChatViewport({
 	// Persisted so leaving and returning to /chat keeps the same panels.
 	const [panelLayout, setPanelLayout] = useState<PanelKey[][]>(loadPanelLayout);
 	const viewportRef = useRef<HTMLElement>(null);
-	const [panelsInSheet, setPanelsInSheet] = useState(false);
+	const [panelsInSheet, setPanelsInSheet] = useState<boolean | null>(null);
 	// Dismissing the narrow-screen overlay must preserve the desktop layout.
 	const [sheetOpen, setSheetOpen] = useState(true);
 	const [selectedSheetPanel, setSelectedSheetPanel] = useState<PanelKey | null>(null);
@@ -391,18 +391,30 @@ export function ChatViewport({
 		sendRealtimeUserConfirm: realtimeVoice.userConfirm,
 		sendRealtimeExternalExecutionResult: realtimeVoice.externalExecutionResult,
 	});
+	const isPanelOpen = useCallback(
+		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
+		[panelLayout],
+	);
+	const mcpVisible =
+		panelsInSheet !== null &&
+		(panelsInSheet ? sheetOpen && activeSheetPanel === 'mcp' : isPanelOpen('mcp'));
 	const {
 		mcps,
 		loading: mcpsLoading,
+		refreshing: mcpsRefreshing,
+		mcpError,
+		refetch: refetchMcps,
 		addMcps,
 		addMcpsFromLibrary,
 		removeMcp,
+		setMcpEnabled,
+		setMcpToolEnabled,
 		skills,
 		skillsLoading,
 		uploadSkill,
 		addSkillsFromLibrary,
 		removeSkill,
-	} = useWorkspace(agentId, sessionId);
+	} = useWorkspace(agentId, sessionId, mcpVisible);
 	const { knowledgeBases, loading: knowledgeBasesLoading } = useKnowledgeBases();
 	const { schema: kbMiddlewareSchema } = useKnowledgeBaseMiddlewareSchema();
 
@@ -420,10 +432,6 @@ export function ChatViewport({
 		setPanelLayout((layout) => closePanelInLayout(layout, key));
 	}, []);
 
-	const isPanelOpen = useCallback(
-		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
-		[panelLayout],
-	);
 	const backgroundOpen = isPanelOpen('background');
 	const {
 		data: backgroundData,
@@ -576,9 +584,14 @@ export function ChatViewport({
 					<McpPanel
 						mcps={mcps}
 						loading={mcpsLoading}
+						refreshing={mcpsRefreshing}
+						error={mcpError}
+						onRetry={refetchMcps}
 						onAdd={addMcps}
 						onAddFromLibrary={addMcpsFromLibrary}
 						onRemove={removeMcp}
+						onSetEnabled={setMcpEnabled}
+						onSetToolEnabled={setMcpToolEnabled}
 					/>
 				),
 			},
@@ -664,9 +677,14 @@ export function ChatViewport({
 			tasksContext,
 			mcps,
 			mcpsLoading,
+			mcpsRefreshing,
+			mcpError,
+			refetchMcps,
 			addMcps,
 			addMcpsFromLibrary,
 			removeMcp,
+			setMcpEnabled,
+			setMcpToolEnabled,
 			skills,
 			skillsLoading,
 			uploadSkill,

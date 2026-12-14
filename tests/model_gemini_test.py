@@ -479,6 +479,7 @@ class TestGemini4Argon(IsolatedAsyncioTestCase):
                     "gemini-4-argon",
                     "gemini-4-carbon",
                     "gemini-4-hydrogen",
+                    "gemini-4-neon",
                 )
             },
         )
@@ -998,7 +999,7 @@ class TestGemini4Hydrogen(TestGemini4Argon):
 
     async def test_qualified_model_with_sdk_thinking_config(self) -> None:
         """Accept xhigh for qualified IDs and normalize SDK aliases."""
-        self.model.model = "models/gemini-4-hydrogen"
+        self.model.model = f"models/{self.model_name}"
         api = AsyncMock(return_value=_mock_completion([]))
         self.model.client.aio.models.generate_content = api
         await self.model(
@@ -1009,12 +1010,19 @@ class TestGemini4Hydrogen(TestGemini4Argon):
             api.await_args_list,
             [
                 call(
-                    model="models/gemini-4-hydrogen",
+                    model=f"models/{self.model_name}",
                     contents=[],
                     config={"thinking_config": {"thinking_level": "XHIGH"}},
                 ),
             ],
         )
+
+
+class TestGemini4Neon(TestGemini4Hydrogen):
+    """Verify Neon's model card and request parameters."""
+
+    model_name = "gemini-4-neon"
+    model_label = "Gemini 4 Neon"
 
 
 # ---------------------------------------------------------------------------

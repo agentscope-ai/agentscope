@@ -6,6 +6,8 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from jsonschema import ValidationError
+
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig
@@ -413,6 +415,9 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [{**basic_dict, **_} for _ in expected_events],
         )
 
+        with self.assertRaisesRegex(ValueError, "received no event"):
+            await self.agent.reply(UserMsg(name="user", content="Status?"))
+
         # Assert context after first call
         msg_base = self._get_msg_base()
         expected_context = [
@@ -570,6 +575,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         """
         # Register external sequential tool
         ext_tool = MockExternalSequentialTool()
+        ext_tool.metadata_schema = {"additionalProperties": False}
         self.agent.toolkit = Toolkit(
             tools=[ext_tool],
         )
@@ -732,6 +738,18 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                     state=ToolResultState.SUCCESS,
                 ),
             ],
+        )
+
+        invalid = external_result_event.model_copy(deep=True)
+        invalid.execution_results[0].metadata["unexpected"] = True
+        rejected = []
+        with self.assertRaises(ValidationError):
+            async for event in self.agent.reply_stream(invalid):
+                rejected.append(event.type)
+        self.assertEqual(rejected, ["REPLY_END"])
+        self.assertEqual(
+            [msg.model_dump() for msg in self.agent.state.context],
+            context_dicts,
         )
 
         # Second call: resume with external execution result
