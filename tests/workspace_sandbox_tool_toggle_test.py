@@ -12,6 +12,7 @@ from mcp.types import Tool
 
 from agentscope.app._router import _workspace as routes
 from agentscope.mcp import HttpMCPConfig, MCPClient
+from agentscope.tool import ToolChunk
 from agentscope.workspace import DockerWorkspace
 from agentscope.workspace._gateway_client import GatewayClient
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
@@ -655,6 +656,76 @@ class SandboxToolToggleTest(IsolatedAsyncioTestCase):
                 ((await tool()).state, relay.await_count),
                 ("success", 2),
             )
+
+    async def test_delayed_path_call_spares_replacement(self) -> None:
+        """A locally registered handle stays bound to its original server."""
+        await self._check_delayed_call("read", listed=False)
+
+    async def test_delayed_json_call_spares_replacement(self) -> None:
+        """A listed legacy registration fences a tool named in the body."""
+        await self._check_delayed_call("folder/read", listed=True)
+
+    async def _check_delayed_call(self, name: str, listed: bool) -> None:
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+        spec = self.workspace.default_mcps[0].model_dump(mode="json")
+        self.enterContext(
+            patch.object(
+                MCPClient,
+                "_discover_tools",
+                AsyncMock(return_value=[Tool(name=name, inputSchema={})]),
+            ),
+        )
+        if listed:
+            # Older callers can register without supplying an ID.
+            await relay("POST", "/mcps", params=self.scope, body=spec)
+            (client,) = await gateway.list_mcps(**self.scope)
+        else:
+            (client,) = await self.workspace.list_mcps(**self.scope)
+        old_tool = await client.get_tool(name)
+        spec["mcp_config"]["url"] = "https://replacement.invalid"
+
+        async def replace_then_deliver(
+            method: str,
+            path: str,
+            **kwargs: Any,
+        ) -> tuple[int, bytes]:
+            # Replace the MCP after the host check, before gateway lookup.
+            await relay("DELETE", "/mcps/files", params=self.scope)
+            status, _ = await relay(
+                "POST",
+                "/mcps",
+                params=self.scope,
+                body=spec,
+            )
+            self.assertEqual(status, 200)
+            return await relay(method, path, **kwargs)
+
+        dispatch = AsyncMock(
+            return_value=ToolChunk(content=[], state="success"),
+        )
+        resolve = self.enterContext(
+            patch.object(
+                MCPClient,
+                "get_tool",
+                autospec=True,
+                return_value=dispatch,
+            ),
+        )
+        with patch.object(gateway, "exec_request", replace_then_deliver):
+            stale = await old_tool(value="old")
+        self.assertEqual(stale.state, "error")
+        self.assertIn("HTTP 409", stale.content[0].text)
+        resolve.assert_not_awaited()
+        (current,) = await gateway.list_mcps(**self.scope)
+        fresh = await current.get_tool(name)
+        self.assertEqual((await fresh(value="new")).state, "success")
+        dispatch.assert_awaited_once_with(value="new")
+        server, tool = resolve.await_args.args
+        self.assertEqual(
+            (server.mcp_config.url, tool),
+            ("https://replacement.invalid", name),
+        )
 
     async def test_remove_queued_registration(self) -> None:
         """A cleared registration cannot start a delayed gateway POST."""

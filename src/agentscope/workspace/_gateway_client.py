@@ -103,6 +103,7 @@ class GatewayMCPTool(ToolBase):
         session_id: str = "",
         trust_annotations: bool = True,
         check_enabled: Callable[[], None] | None = None,
+        registration_id: str | None = None,
     ) -> None:
         """Build a gateway-backed MCP tool.
 
@@ -132,9 +133,12 @@ class GatewayMCPTool(ToolBase):
                 read-only.
             check_enabled:
                 Check the owning server before sending a new call.
+            registration_id:
+                Identity of the gateway registration that supplied this tool.
         """
         self.mcp_name = mcp_name
         self._check_enabled = check_enabled
+        self._registration_id = registration_id
         self._agent_id = agent_id
         self._session_id = session_id
         self.name = _gateway_tool_name(mcp_name, tool.name)
@@ -206,13 +210,13 @@ class GatewayMCPTool(ToolBase):
             path += "/" + name
         else:
             payload["tool"] = name
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         status, body = await self._gateway.exec_request(
             "POST",
             path,
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
+            params=params,
             body=payload,
         )
         if status >= 400:
@@ -283,6 +287,7 @@ class GatewayMCPClient(MCPClient):
         agent_id: str = "",
         session_id: str = "",
         connected: bool = False,
+        registration_id: str | None = None,
     ) -> None:
         """Wire this client to a gateway facade.
 
@@ -306,11 +311,13 @@ class GatewayMCPClient(MCPClient):
                 When ``True``, mark this client as already connected
                 (used by :meth:`GatewayClient.list_mcps` for entries
                 the gateway is already serving).
+            registration_id:
+                Registration identity returned by the gateway listing.
         """
         self._gateway = gateway
         self._agent_id = agent_id
         self._session_id = session_id
-        self._registration_id = None
+        self._registration_id = registration_id
         self._pending_registration = None
         self._registration_generation += 1
         self._is_connected = connected
@@ -695,6 +702,7 @@ class GatewayMCPClient(MCPClient):
             session_id=self._session_id,
             trust_annotations=self.trust_annotations,
             check_enabled=check_registration,
+            registration_id=self._registration_id,
         )
 
 
@@ -881,6 +889,7 @@ class GatewayClient:
             agent_id=agent_id,
             session_id=session_id,
             connected=connected,
+            registration_id=spec.get("registration_id") if connected else None,
         )
         return client
 

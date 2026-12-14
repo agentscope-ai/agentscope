@@ -34,6 +34,7 @@ gateway does not need).
 
 import argparse
 import asyncio
+import itertools
 import re
 import secrets
 from typing import Any
@@ -91,15 +92,30 @@ def _build_app(
 ) -> FastAPI:
     """Build the FastAPI app with all routes wired against ``state``."""
     app = FastAPI(title="agentscope-workspace-mcp-gateway")
+    # Give registrations from older hosts identities in one gateway namespace.
+    gateway_owner = secrets.token_hex(16)
+    gateway_sequence = itertools.count(1)
 
-    def _lookup(agent_id: str, session_id: str, name: str) -> MCPClient:
-        """Resolve one registered client or raise 404."""
+    def _lookup(
+        agent_id: str,
+        session_id: str,
+        name: str,
+        registration_id: str | None = None,
+    ) -> MCPClient:
+        """Resolve the client and check its identity before dispatch."""
         client = state.clients.get((agent_id, session_id), {}).get(name)
         if client is None:
             raise HTTPException(
                 404,
                 f"{name!r} not found for agent={agent_id!r} "
                 f"session={session_id!r}",
+            )
+        if registration_id is not None and registration_id != (
+            state.registration_ids.get((agent_id, session_id, name))
+        ):
+            raise HTTPException(
+                409,
+                "MCP registration changed. Refresh tools.",
             )
         return client
 
@@ -145,7 +161,12 @@ def _build_app(
         session_id: str = "",
     ) -> list[dict[str, Any]]:
         return [
-            c.model_dump(mode="json")
+            {
+                **c.model_dump(mode="json"),
+                "registration_id": state.registration_ids[
+                    (agent_id, session_id, c.name)
+                ],
+            }
             for c in state.clients.get((agent_id, session_id), {}).values()
         ]
 
@@ -181,8 +202,10 @@ def _build_app(
             try:
                 client = await _build_client(body, runtime_headers)
                 state.clients.setdefault(scope, {})[name] = client
-                if registration_id:
-                    state.registration_ids[key] = registration_id
+                state.registration_ids[key] = (
+                    registration_id
+                    or f"{gateway_owner}-0:{next(gateway_sequence)}"
+                )
             except HTTPException:
                 raise
             except ValueError as e:
@@ -299,8 +322,9 @@ def _build_app(
         arguments: dict[str, Any] = Body(default_factory=dict),
         agent_id: str = "",
         session_id: str = "",
+        registration_id: str | None = None,
     ) -> dict[str, Any]:
-        client = _lookup(agent_id, session_id, name)
+        client = _lookup(agent_id, session_id, name, registration_id)
         return await _dispatch(client, tool, arguments)
 
     @app.post("/mcps/{name}/tools/{tool}")
@@ -310,9 +334,10 @@ def _build_app(
         request: Request,
         agent_id: str = "",
         session_id: str = "",
+        registration_id: str | None = None,
     ) -> dict[str, Any]:
-        client = _lookup(agent_id, session_id, name)
         body = await request.json()
+        client = _lookup(agent_id, session_id, name, registration_id)
         return await _dispatch(client, tool, body.get("arguments") or {})
 
     async def _dispatch(
