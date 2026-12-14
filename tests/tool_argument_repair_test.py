@@ -145,20 +145,27 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                         {"id": expected_id, "text": [value]},
                     )
 
-    def test_missing_closers_preserve_complete_values(self) -> None:
-        """Keep the last complete string while applying the tool schema."""
+    def test_json_prefixes_preserve_complete_values(self) -> None:
+        """Keep completed fields at every cut through the next member."""
         schema = {
             "type": "object",
             "properties": {"id": {"type": "integer"}},
         }
-        for raw, content in (
-            (r'{"id":"7","content":"line\n"', "line\n"),
-            (r'{"id":"7","content":["line\n"  ', ["line\n"]),
-        ):
-            with self.subTest(raw=raw):
+        prefix = r'{"id":"7","content":"line\n"'
+        tail = ', "items": [true, null]}'
+        expected: dict[str, Any] = {"id": 7, "content": "line\n"}
+        for end in range(len(tail) + 1):
+            suffix = tail[:end]
+            if suffix.endswith("["):
+                expected["items"] = []
+            elif suffix.endswith("true"):
+                expected["items"] = [True]
+            elif suffix.endswith("null"):
+                expected["items"] = [True, None]
+            with self.subTest(suffix=suffix):
                 self.assertDictEqual(
-                    _json_loads_with_repair(raw, schema),
-                    {"id": 7, "content": content},
+                    _json_loads_with_repair(prefix + suffix, schema),
+                    expected,
                 )
 
     def test_keep_unrepairable_arguments(self) -> None:
@@ -295,7 +302,7 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
 
     def test_reject_invalid_arguments(self) -> None:
         """Test the arguments that cannot be loaded into a valid dict."""
-        for json_str in ['"hello"', "[1, 2]"]:
+        for json_str in ['"hello"', "[1, 2]", '{"a": 1}{"b": 2}']:
             with self.subTest(json_str=json_str):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
