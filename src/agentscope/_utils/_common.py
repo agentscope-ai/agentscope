@@ -180,8 +180,10 @@ def _json_loads_with_repair(
             f"to a Python dictionary, a JSONDecodeError was raised with "
             f"message: {str(e)}."
         )
-        if e.msg == "Unterminated string starting at":
-            # Preserve text already received inside an unfinished JSON string.
+        if e.msg == "Unterminated string starting at" or (
+            e.msg == "Expecting ',' delimiter" and e.pos == len(json_str)
+        ):
+            # Keep received values when the stream ends inside a container.
             try:
                 partial = from_json(
                     json_str,

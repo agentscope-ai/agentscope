@@ -145,6 +145,22 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                         {"id": expected_id, "text": [value]},
                     )
 
+    def test_missing_closers_preserve_complete_values(self) -> None:
+        """Keep the last complete string while applying the tool schema."""
+        schema = {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+        }
+        for raw, content in (
+            (r'{"id":"7","content":"line\n"', "line\n"),
+            (r'{"id":"7","content":["line\n"  ', ["line\n"]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertDictEqual(
+                    _json_loads_with_repair(raw, schema),
+                    {"id": 7, "content": content},
+                )
+
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""
         self.assertDictEqual(

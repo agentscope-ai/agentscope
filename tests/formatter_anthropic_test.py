@@ -1442,6 +1442,24 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
         # Repaired to a dict rather than crashing.
         self.assertIsInstance(tool_use["input"], dict)
 
+    async def test_tool_call_missing_closing_brace(self) -> None:
+        """Keep a completed string's trailing newline in tool history."""
+        msg = AssistantMsg(
+            name="assistant",
+            content=[
+                ToolCallBlock(
+                    id="call_1",
+                    name="record",
+                    input=r'{"content":"line\n"',
+                ),
+            ],
+        )
+        formatted = await AnthropicChatFormatter().format([msg])
+        self.assertDictEqual(
+            formatted[0]["content"][0]["input"],
+            {"content": "line\n"},
+        )
+
     async def test_empty_text_block_is_dropped(self) -> None:
         """Empty ``TextBlock`` must be skipped, not forwarded.
 
