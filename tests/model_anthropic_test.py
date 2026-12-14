@@ -1993,3 +1993,56 @@ class TestAnthropicFormatTools(unittest.TestCase):
         fmt_tools, fmt_choice = self.model._format_tools(_FT_TOOLS, None)
         self.assertEqual(fmt_tools, _FT_TOOLS_ANTHROPIC)
         self.assertIsNone(fmt_choice)
+
+
+class TestAnthropicGatewayAuthToken(unittest.TestCase):
+    """``auth_token`` handling for Anthropic-compatible gateways."""
+
+    def _make_client_mock(self, **kwargs: Any) -> MagicMock:
+        """Construct a model with ``anthropic.AsyncAnthropic`` patched out.
+
+        Returns the patched constructor so tests can inspect the keyword
+        arguments the client actually received.
+        """
+        defaults: dict[str, Any] = {
+            "credential": AnthropicCredential(api_key="test-key"),
+            "model": "claude-opus-4-5",
+            "context_size": 200_000,
+        }
+        defaults.update(kwargs)
+        with patch("anthropic.AsyncAnthropic") as mock_ctor:
+            AnthropicChatModel(**defaults)
+        return mock_ctor
+
+    def test_auth_token_sent_when_base_url_set(self) -> None:
+        """A custom base_url points at a gateway that may need Bearer auth."""
+        mock_ctor = self._make_client_mock(
+            credential=AnthropicCredential(
+                api_key="test-key",
+                base_url="https://open.bigmodel.cn/api/anthropic",
+            ),
+        )
+        kwargs = mock_ctor.call_args.kwargs
+        self.assertEqual(kwargs["api_key"], "test-key")
+        self.assertEqual(kwargs["auth_token"], "test-key")
+        self.assertEqual(
+            kwargs["base_url"],
+            "https://open.bigmodel.cn/api/anthropic",
+        )
+
+    def test_no_auth_token_without_base_url(self) -> None:
+        """The official endpoint keeps authenticating via x-api-key only."""
+        mock_ctor = self._make_client_mock()
+        self.assertNotIn("auth_token", mock_ctor.call_args.kwargs)
+
+    def test_explicit_auth_token_wins(self) -> None:
+        """A caller-provided ``auth_token`` is never overwritten."""
+        mock_ctor = self._make_client_mock(
+            credential=AnthropicCredential(
+                api_key="test-key",
+                base_url="https://gateway.example.com/anthropic",
+            ),
+            client_kwargs={"auth_token": "explicit-token"},
+        )
+        kwargs = mock_ctor.call_args.kwargs
+        self.assertEqual(kwargs["auth_token"], "explicit-token")
