@@ -97,19 +97,14 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
         for raw in (
             '{"enabled": tru, "count": 3}',
             '{"a": {"b": nul}}',
+            '{"ratio": NaN, "text": "hello, ',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(raw)
 
     def test_reject_stream_stable_substitutions_of_numbers(self) -> None:
-        """``NaN``/``Infinity`` are coerced to strings, then absorb syntax.
-
-        These are not valid JSON, so ``json.loads`` fails and the stream
-        repair runs. It does not leave a float behind for the
-        ``allow_nan=False`` check further down to catch — it produces the
-        string ``"NaN, "`` — so only the stable comparison rejects them.
-        """
+        """Reject non-finite tokens that absorb separators during repair."""
         for raw in (
             '{"a": NaN, "b": [1,',
             '{"a": Infinity, "b": [1,',
@@ -130,13 +125,25 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             _json_loads_with_repair('{"a": 1, "b": [1, 2'),
             {"a": 1, "b": [1, 2]},
         )
-        # A trailing ``NaN`` with nothing after it completes identically in
-        # both modes, so it stays accepted — the comparison only rejects a
-        # value that the two modes disagree about.
         self.assertDictEqual(
             _json_loads_with_repair('{"a": NaN'),
             {"a": "NaN"},
         )
+
+    def test_truncated_strings_preserve_their_contents(self) -> None:
+        """Keep punctuation and whitespace inside the last quoted value."""
+        schema = {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+        }
+        for value in ("hello,", "hello ", 'say "hello", ', "line\n"):
+            raw = '{"id": "7", "text": [' + json.dumps(value)[:-1]
+            for hint, expected_id in ((None, "7"), (schema, 7)):
+                with self.subTest(value=value, schema=hint):
+                    self.assertDictEqual(
+                        _json_loads_with_repair(raw, hint),
+                        {"id": expected_id, "text": [value]},
+                    )
 
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""

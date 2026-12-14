@@ -12,6 +12,8 @@ from datetime import datetime
 from typing import Any, Callable, Final
 from urllib.parse import unquote
 
+from pydantic_core import from_json
+
 from .._logging import logger
 from ..exception import ToolJSONDecodeError
 
@@ -147,6 +149,7 @@ def _json_loads_with_repair(
         return {}
 
     parsed = None
+    repair_input = json_str
     error_message = "Error: Failed to parse your tool arguments."
     try:
         # Loads directly. A valid dict still goes through the repair below
@@ -177,6 +180,21 @@ def _json_loads_with_repair(
             f"to a Python dictionary, a JSONDecodeError was raised with "
             f"message: {str(e)}."
         )
+        if e.msg == "Unterminated string starting at":
+            # Preserve text already received inside an unfinished JSON string.
+            try:
+                partial = from_json(
+                    json_str,
+                    allow_partial="trailing-strings",
+                    allow_inf_nan=False,
+                )
+                if isinstance(partial, dict):
+                    repair_input = json.dumps(partial, allow_nan=False)
+                    if schema is None:
+                        return partial
+                    parsed = partial
+            except ValueError:
+                pass
 
     try:
         # Try to repair with json_repair
@@ -184,7 +202,7 @@ def _json_loads_with_repair(
 
         try:
             res = repair_json(
-                json_str,
+                repair_input,
                 stream_stable=True,
                 schema=schema,
                 return_objects=True,
@@ -197,40 +215,13 @@ def _json_loads_with_repair(
 
         if isinstance(res, dict):
             if parsed is None:
-                # ``stream_stable`` can substitute a scalar rather than drop
-                # it (``tru`` -> ``"tru, "``, ``NaN`` -> ``"NaN, "``). A
-                # stable repair of the same text is the reference: if the two
-                # disagree, the stream repair changed a value and must not
-                # reach the tool.
-                #
-                # The comparison runs only when ``parsed is None`` because
-                # that is the only path where the stream repair's output has
-                # no independent reference. When ``json.loads`` succeeded the
-                # ``_has_dropped_keys`` guard below already compares against
-                # that parse. Comparing unconditionally would also work, but
-                # it would spend a second repair on every well-formed call
-                # that supplies a schema, which is the common case.
-                #
-                # This guard is what actually catches a streamed ``NaN``: by
-                # the time the repair finishes, the value is the *string*
-                # ``"NaN, "``, not a float, so the ``allow_nan=False`` check
-                # below cannot see it.
-                try:
-                    stable = repair_json(
-                        json_str,
-                        stream_stable=False,
-                        schema=schema,
-                        return_objects=True,
-                    )
-                except ValueError:
-                    # A reference parse we cannot compute is not evidence that
-                    # the stream repair was faithful. Leaving ``stable = res``
-                    # here would let any substitution through exactly when the
-                    # confidence is lowest, so treat it as a failure instead
-                    # and let the caller report the original decode error.
-                    raise ValueError(
-                        "stream-stable repair produced no stable reference",
-                    ) from None
+                # Stream repair can absorb separators into bare scalar values.
+                stable = repair_json(
+                    json_str,
+                    stream_stable=False,
+                    schema=schema,
+                    return_objects=True,
+                )
                 if stable != res:
                     raise ValueError(
                         "stream-stable repair changed the parsed values",
