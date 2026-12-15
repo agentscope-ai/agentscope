@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """The agent config classes."""
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field, field_validator
 
 from ..model import ChatModelBase
@@ -260,6 +262,36 @@ class InjectionConfig(BaseModel):
     )
     """The format to inject and parse the time information, which must carry
     the date part to round-trip a full timestamp."""
+
+    @field_validator("time_format")
+    @classmethod
+    def _check_time_format(cls, value: str) -> str:
+        """Ensure the format round-trips the date part of a timestamp.
+
+        ``datetime.strptime`` fills missing date fields with 1900-01-01, so a
+        time-only format (e.g. ``%H:%M:%S``) makes every parsed timestamp look
+        decades stale and re-triggers the runtime-state injection on each
+        iteration. Reject such formats, as well as formats that fail to
+        format/parse at all, at config-validation time.
+        """
+        # A fixed probe whose date fields are all non-default, so that any
+        # dropped date component (year/month/day) can be detected.
+        probe = datetime(2026, 11, 28, 12, 34, 56)
+        try:
+            parsed = datetime.strptime(probe.strftime(value), value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"The time format {value!r} is not a valid "
+                f"strftime/strptime format: {exc}",
+            ) from exc
+        if parsed.date() != probe.date():
+            raise ValueError(
+                f"The time format {value!r} must carry the date part to "
+                "round-trip a full timestamp; otherwise the parsed time "
+                "falls back to 1900-01-01 and is re-injected on every "
+                "iteration.",
+            )
+        return value
 
     time_interval: float = Field(
         title="Time Interval",
