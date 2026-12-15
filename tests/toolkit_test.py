@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access,unused-argument
 """Toolkit test case."""
+import asyncio
 import base64
 import json
 import operator
@@ -13,6 +14,7 @@ from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import mcp.types
 from pydantic import BaseModel, Field
 from utils import AnyString, MockModel
@@ -2398,6 +2400,149 @@ The tool instructions are a collection of suggestions, rules and notifications a
         self.assertListEqual(
             names,
             ["tool_2", "tool_1", "eta", "zeta", "beta", "delta"],
+        )
+
+    async def test_active_mcp_clients_discover_concurrently(self) -> None:
+        """Later clients can finish first without changing registration."""
+        all_started = asyncio.Event()
+        started = []
+
+        async def _list_tools(client: MCPClient) -> list[ToolBase]:
+            """Keep earlier clients waiting until the last one starts."""
+            started.append(client.name)
+            if len(started) == 3:
+                all_started.set()
+            await all_started.wait()
+            if client.name == "broken":
+                raise RuntimeError("Server unavailable")
+            return [NamedMCPTool(client.name), NamedMCPTool("shared")]
+
+        first, broken, last, inactive = [
+            MCPClient(
+                name=name,
+                is_stateful=False,
+                mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+            )
+            for name in ("first", "broken", "last", "inactive")
+        ]
+        toolkit = Toolkit(
+            mcps=[first, broken],
+            tool_groups=[
+                ToolGroup("active", "Active", tools=[Tool1()], mcps=[last]),
+                ToolGroup("off", "Inactive", mcps=[inactive]),
+            ],
+        )
+        with patch.object(MCPClient, "list_tools", _list_tools):
+            async with asyncio.timeout(2):
+                tools = await toolkit._get_available_tools(["active"])
+
+        self.assertCountEqual(started, ["first", "broken", "last"])
+        self.assertEqual(
+            [(name, entry.group) for name, entry in tools.items()],
+            [
+                ("reset_tools", "basic"),
+                ("first", "basic"),
+                ("shared", "active"),
+                ("tool_1", "active"),
+                ("last", "active"),
+            ],
+        )
+
+    async def test_mcp_discovery_drains_cancelled_tasks(self) -> None:
+        """Both child and caller cancellation must finish sibling cleanup."""
+        for cancel_caller in (False, True):
+            with self.subTest(cancel_caller=cancel_caller):
+                async with asyncio.timeout(2):
+                    await self._check_mcp_cancellation(cancel_caller)
+
+    async def _check_mcp_cancellation(self, cancel_caller: bool) -> None:
+        """Cancel discovery while another client is waiting for a reply."""
+        started = asyncio.Event()
+        closing = asyncio.Event()
+        cleaned = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def _list_tools(client: MCPClient) -> list[ToolBase]:
+            """Simulate a client with asynchronous connection cleanup."""
+            if client.name == "first":
+                await started.wait()
+                if not cancel_caller:
+                    raise asyncio.CancelledError("client")
+                await blocked.wait()
+            else:
+                started.set()
+                try:
+                    await blocked.wait()
+                finally:
+                    closing.set()
+                    await asyncio.sleep(0)
+                    cleaned.set()
+            return []
+
+        toolkit = Toolkit(
+            mcps=[
+                MCPClient(
+                    name=name,
+                    is_stateful=False,
+                    mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+                )
+                for name in ("first", "sibling")
+            ],
+        )
+        with patch.object(MCPClient, "list_tools", _list_tools):
+            discovery = asyncio.create_task(toolkit.get_tool_schemas())
+            try:
+                await started.wait()
+                if cancel_caller:
+                    discovery.cancel("caller")
+                    await closing.wait()
+                    discovery.cancel("during cleanup")
+                with self.assertRaises(asyncio.CancelledError) as ctx:
+                    await discovery
+                self.assertEqual(
+                    ctx.exception.args,
+                    ("caller" if cancel_caller else "client",),
+                )
+                self.assertTrue(cleaned.is_set())
+            finally:
+                blocked.set()
+
+    async def test_anyio_timeout_drains_mcp_discovery(self) -> None:
+        """Repeated cancellation must not interrupt transport cleanup."""
+        clients = [
+            MCPClient(
+                name=name,
+                is_stateful=False,
+                mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+            )
+            for name in ("first", "second")
+        ]
+        toolkit = Toolkit(mcps=clients)
+        started = []
+        closed = []
+
+        async def _fetch_tools(client: MCPClient) -> list[mcp.types.Tool]:
+            """Expire the caller's deadline once both fetches are running."""
+            started.append(client.name)
+            if len(started) == len(clients):
+                scope.deadline = anyio.current_time()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.sleep(0.01)
+                    closed.append(client.name)
+            return []
+
+        with patch.object(MCPClient, "_fetch_tools", _fetch_tools):
+            with anyio.move_on_after(2) as scope:
+                await toolkit.get_tool_schemas()
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertCountEqual(closed, ["first", "second"])
+        self.assertEqual(
+            [(c._discovery_task, c._discovery_waiters) for c in clients],
+            [(None, 0), (None, 0)],
         )
 
     async def test_check_tool_available_distinguishes_inactive_group(
