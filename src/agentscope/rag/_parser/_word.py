@@ -637,13 +637,13 @@ class WordParser(ParserBase):
 
             elif isinstance(element, CT_Tbl):
                 table_data = _extract_table_data(Table(element, doc))
-                if not table_data:
-                    continue
-                rendered = (
-                    _table_to_markdown(table_data)
+                render_table = (
+                    _table_to_markdown
                     if self.table_format == "markdown"
-                    else _table_to_json(table_data)
+                    else _table_to_json
                 )
+                # Wrapped rows may contain pictures even without text rows.
+                rendered = render_table(table_data) if table_data else ""
 
                 if rendered:
                     if self.separate_table:

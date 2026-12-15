@@ -799,8 +799,10 @@ def _make_docx_with_alternate_picture(
 def _expected_word_picture_sections(
     text: str,
     images: list[tuple[str, str]],
+    *,
+    after: str = "After",
 ) -> list[dict]:
-    """Return the expected output: *text*, the images, then "After".
+    """Return the expected output: *text*, the images, then *after*.
 
     Each image is a ``(base64 data, media type)`` pair.
     """
@@ -825,7 +827,7 @@ def _expected_word_picture_sections(
             }
             for data, media_type in images
         ),
-        *_expected_word_sections("After"),
+        *_expected_word_sections(after),
     ]
 
 
@@ -3527,56 +3529,53 @@ class WordParserTest(IsolatedAsyncioTestCase):
         self.assertIn("see screenshot", joined)
         self.assertIn("After table", joined)
 
+    async def test_custom_xml_row_keeps_only_visible_pictures(self) -> None:
+        """Picture extraction is independent of the table's text rows."""
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        doc = Document(io.BytesIO(_make_docx_with_image_in_table_cell()))
+        row = doc.tables[0].rows[0]
+        row.cells[0].paragraphs[0].clear()
+        wrapper = OxmlElement("w:customXml")
+        wrapper.set(qn("w:element"), "record")
+        element = row._tr  # pylint: disable=protected-access
+        element.addprevious(wrapper)
+        wrapper.append(element)
+        visible = _document_bytes(doc)
+        _mark_row_deleted(row, 1)
+        deleted = _document_bytes(doc)
+
+        for fmt in ("markdown", "json"):
+            with self.subTest(table_format=fmt):
+                parser = WordParser(table_format=fmt)
+                sections = await parser.parse(visible, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_picture_sections(
+                        "Before table",
+                        [(_PNG_PIXEL_B64, "image/png")],
+                        after="After table",
+                    ),
+                )
+                sections = await parser.parse(deleted, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections("Before table\nAfter table"),
+                )
+
     async def test_image_in_table_text_box_emitted_once(self) -> None:
         """An image in a nested text-box paragraph is emitted once."""
         docx_bytes = _make_docx_with_image_in_table_text_box()
-        sections = await WordParser(include_image=True).parse(
-            docx_bytes,
-            "text-box.docx",
-        )
-
+        sections = await WordParser().parse(docx_bytes, "demo.docx")
         self.assertEqual(
             [section.model_dump() for section in sections],
-            [
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "Before table\n|  |\n| --- |\n",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "text-box.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "data",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                        "source": {
-                            "type": "base64",
-                            "data": _PNG_PIXEL_B64,
-                            "media_type": "image/png",
-                        },
-                        "name": "text-box.docx",
-                    },
-                    "source": "text-box.docx",
-                    "metadata": {"media_type": "image/png"},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "After table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "text-box.docx",
-                    "metadata": {},
-                },
-            ],
+            _expected_word_picture_sections(
+                "Before table\n|  |\n| --- |\n",
+                [(_PNG_PIXEL_B64, "image/png")],
+                after="After table",
+            ),
         )
 
     async def test_image_inside_table_cell_excluded_when_disabled(
