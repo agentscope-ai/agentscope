@@ -14,6 +14,7 @@ from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import mcp.types
 from pydantic import BaseModel, Field
 from utils import AnyString, MockModel
@@ -2376,6 +2377,7 @@ The tool instructions are a collection of suggestions, rules and notifications a
     async def _check_mcp_cancellation(self, cancel_caller: bool) -> None:
         """Cancel discovery while another client is waiting for a reply."""
         started = asyncio.Event()
+        closing = asyncio.Event()
         cleaned = asyncio.Event()
         blocked = asyncio.Event()
 
@@ -2391,6 +2393,7 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 try:
                     await blocked.wait()
                 finally:
+                    closing.set()
                     await asyncio.sleep(0)
                     cleaned.set()
             return []
@@ -2411,6 +2414,8 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 await started.wait()
                 if cancel_caller:
                     discovery.cancel("caller")
+                    await closing.wait()
+                    discovery.cancel("during cleanup")
                 with self.assertRaises(asyncio.CancelledError) as ctx:
                     await discovery
                 self.assertEqual(
@@ -2420,6 +2425,44 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 self.assertTrue(cleaned.is_set())
             finally:
                 blocked.set()
+
+    async def test_anyio_timeout_drains_mcp_discovery(self) -> None:
+        """Repeated cancellation must not interrupt transport cleanup."""
+        clients = [
+            MCPClient(
+                name=name,
+                is_stateful=False,
+                mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+            )
+            for name in ("first", "second")
+        ]
+        toolkit = Toolkit(mcps=clients)
+        started = []
+        closed = []
+
+        async def _fetch_tools(client: MCPClient) -> list[mcp.types.Tool]:
+            """Expire the caller's deadline once both fetches are running."""
+            started.append(client.name)
+            if len(started) == len(clients):
+                scope.deadline = anyio.current_time()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.sleep(0.01)
+                    closed.append(client.name)
+            return []
+
+        with patch.object(MCPClient, "_fetch_tools", _fetch_tools):
+            with anyio.move_on_after(2) as scope:
+                await toolkit.get_tool_schemas()
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertCountEqual(closed, ["first", "second"])
+        self.assertEqual(
+            [(c._discovery_task, c._discovery_waiters) for c in clients],
+            [(None, 0), (None, 0)],
+        )
 
     async def test_check_tool_available_distinguishes_inactive_group(
         self,

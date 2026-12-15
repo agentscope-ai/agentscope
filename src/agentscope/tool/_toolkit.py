@@ -10,6 +10,7 @@ from typing import (
     Sequence,
 )
 
+import anyio
 import mcp
 from jinja2 import Template
 from pydantic import (
@@ -542,16 +543,25 @@ class Toolkit:
             for group in active_groups
             for client in group.mcps
         ]
+        # Gather preserves client order for provider-side prompt caching.
+        batch = asyncio.gather(*tasks)
         try:
-            # Gather preserves client order for provider-side prompt caching.
-            listings = await asyncio.gather(*tasks)
+            # Keep repeated caller cancellation from reaching the clients.
+            listings = await asyncio.shield(batch)
         except asyncio.CancelledError:
-            # Gather cancels siblings only when the caller cancels it.
-            # Avoid interrupting cleanup that is already in progress.
             for task in tasks:
                 if not task.done() and not task.cancelling():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Retrieve the batch exception and wait for every sibling,
+            # even if the caller's AnyIO scope has already expired.
+            with anyio.CancelScope(shield=True):
+                cleanup = asyncio.gather(batch, *tasks, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # A direct Task.cancel() bypasses AnyIO shields.
+                        continue
             raise
         for group_name, tools in listings:
             tools_by_group[group_name].extend(tools)
