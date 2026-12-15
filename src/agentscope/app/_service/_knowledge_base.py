@@ -173,10 +173,12 @@ class KnowledgeBaseService:
             )
         try:
             parameters = chunker_cls.Parameters(**chunker_config.parameters)
-            chunker_config = ChunkerConfig(
-                type=chunker_config.type,
-                parameters=parameters.model_dump(mode="json"),
-            )
+            # Custom serializers may emit keys their validators reject.
+            if chunker_cls in (ApproxTokenChunker, RecursiveTokenChunker):
+                chunker_config = ChunkerConfig(
+                    type=chunker_config.type,
+                    parameters=parameters.model_dump(mode="json"),
+                )
         except (TypeError, ValueError, ValidationError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

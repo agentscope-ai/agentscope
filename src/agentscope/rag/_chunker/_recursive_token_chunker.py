@@ -166,29 +166,32 @@ class RecursiveTokenChunker(ChunkerBase):
         if self._fits_budget(text):
             return [text]
 
-        splits = self._split_recursively(text, 0)
+        splits = self._split_recursively(text, 0, len(text), 0)
         return self._merge_splits(splits)
 
     def _split_recursively(
         self,
         text: str,
+        start: int,
+        stop: int,
         level: int,
     ) -> Iterator[str]:
-        """Yield pieces in order, retaining separators on the left."""
+        """Recurse over ranges so each level shares the same source text."""
         if level == len(self.separators) or not self.separators[level]:
-            yield text
+            yield text[start:stop]
             return
 
         separator = self.separators[level]
-        start = 0
-        while start < len(text):
-            match = text.find(separator, start)
-            end = len(text) if match < 0 else match + len(separator)
-            piece = text[start:end]
-            if self._fits_budget(piece):
-                yield piece
+        budget = self._budget_bytes
+        while start < stop:
+            match = text.find(separator, start, stop)
+            end = stop if match < 0 else match + len(separator)
+            # Each character needs at least one byte. Only slice a range
+            # for the exact UTF-8 check when it could fit the budget.
+            if end - start <= budget and self._fits_budget(text[start:end]):
+                yield text[start:end]
             else:
-                yield from self._split_recursively(piece, level + 1)
+                yield from self._split_recursively(text, start, end, level + 1)
             start = end
 
     def _merge_splits(self, splits: Iterable[str]) -> list[str]:

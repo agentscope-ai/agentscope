@@ -25,9 +25,11 @@ from unittest.mock import patch
 
 import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from pydantic import Field
 
 from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
+from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.rag.knowledge_base_manager import (
     KnowledgeBaseManagerBase,
@@ -48,7 +50,11 @@ from agentscope.app.storage import (
     RedisStorage,
 )
 from agentscope.app.workspace_manager._base import WorkspaceManagerBase
-from agentscope.rag import RecursiveTokenChunker, VectorStoreBase
+from agentscope.rag import (
+    ApproxTokenChunker,
+    RecursiveTokenChunker,
+    VectorStoreBase,
+)
 from agentscope.rag._vdb._vector_store import (
     DocumentSummary,
     VectorRecord,
@@ -537,6 +543,59 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             payload["chunkers"][1]["parameter_schema"],
             RecursiveTokenChunker.Parameters.model_json_schema(),
         )
+
+    async def test_custom_chunker_input_aliases_round_trip(self) -> None:
+        """Restore custom input keys even when serialization changes them."""
+
+        class CustomChunker(ApproxTokenChunker):
+            """Use different input and output names for chunk parameters."""
+
+            chunker_type = "custom"
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Accept optional, required and validation-only aliases."""
+
+                chunk_size: int = Field(512, alias="size")
+                overlap: int = Field(50, validation_alias="shared")
+                label: str = Field(alias="name")
+
+        state = self._app.state
+        state.knowledge_chunkers = [CustomChunker]
+        params = {"size": 128, "shared": 4, "name": "test"}
+        with TestClient(self._app) as client:
+            record = client.portal.call(
+                state.knowledge_base_service.create_knowledge_base,
+                "user-1",
+                "custom",
+                "",
+                EmbeddingModelConfig(
+                    type="openai_credential",
+                    credential_id="cred-1",
+                    model="text-embedding-3-small",
+                    dimensions=1,
+                ),
+                ChunkerConfig(type="custom", parameters=params),
+            )
+            saved = client.portal.call(
+                state.storage.get_knowledge_base,
+                "user-1",
+                record.id,
+            )
+            self.assertEqual(saved.data.chunker_config.parameters, params)
+            worker = IndexWorker(
+                storage=state.storage,
+                blob_store=state.blob_store,
+                knowledge_base_manager=state.knowledge_base_manager,
+                parsers=state.knowledge_parsers,
+                chunkers=state.knowledge_chunkers,
+                node_id="test",
+            )
+            restored = worker._resolve_chunker_from_record(saved)
+            self.assertIsInstance(restored, CustomChunker)
+            self.assertEqual(
+                restored.parameters,
+                CustomChunker.Parameters(**params),
+            )
 
     async def test_recursive_chunker_round_trip(self) -> None:
         """Pin defaults, reload the configuration and index an upload."""

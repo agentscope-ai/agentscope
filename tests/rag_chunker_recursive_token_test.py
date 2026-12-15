@@ -264,8 +264,14 @@ class RecursiveTokenChunkerTest(IsolatedAsyncioTestCase):
         """Avoid per-character offsets and lists of all short splits."""
         if tracemalloc.is_tracing():
             self.skipTest("Requires an independent tracing session.")
-        chunker = _make_chunker(512, 0)
-        for text in ("x" * 200_000, "a " * 100_000):
+        separators = [f"<{i:02}>" for i in range(64)]
+        # Each level consumes one prefix and recurses on the long tail.
+        for text, hierarchy in (
+            ("x" * 200_000, None),
+            ("a " * 100_000, None),
+            ("".join(separators) + "x" * 200_000, separators),
+        ):
+            chunker = _make_chunker(512, 0, hierarchy)
             section = Section(content=TextBlock(text=text), source="big.txt")
             tracemalloc.start()
             try:
