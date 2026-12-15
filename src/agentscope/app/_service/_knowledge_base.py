@@ -172,7 +172,11 @@ class KnowledgeBaseService:
                 ),
             )
         try:
-            chunker_cls.Parameters(**chunker_config.parameters)
+            parameters = chunker_cls.Parameters(**chunker_config.parameters)
+            chunker_config = ChunkerConfig(
+                type=chunker_config.type,
+                parameters=parameters.model_dump(mode="json"),
+            )
         except (TypeError, ValueError, ValidationError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

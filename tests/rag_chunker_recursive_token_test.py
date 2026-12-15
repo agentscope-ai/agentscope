@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the RecursiveTokenChunker class."""
+import tracemalloc
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from pydantic import ValidationError
@@ -241,6 +242,53 @@ class RecursiveTokenChunkerTest(IsolatedAsyncioTestCase):
                         len(chunk.content.text.encode("utf-8")),
                         8,
                     )
+
+    async def test_multibyte_window_boundaries(self) -> None:
+        """Keep strict byte budgets and round the overlap down."""
+        chunker = _make_chunker(2, 1, [""])
+        section = Section(
+            content=TextBlock(text="甲乙丙丁戊"),
+            source="zh.txt",
+        )
+        chunks = await chunker.chunk([section])
+        pieces = ["甲乙", "乙丙", "丙丁", "丁戊"]
+        self.assertEqual(
+            _dump_chunks(chunks),
+            [
+                _text_chunk(piece, "zh.txt", index, 4)
+                for index, piece in enumerate(pieces)
+            ],
+        )
+
+    async def test_large_sections_use_bounded_memory(self) -> None:
+        """Avoid per-character offsets and lists of all short splits."""
+        if tracemalloc.is_tracing():
+            self.skipTest("Requires an independent tracing session.")
+        chunker = _make_chunker(512, 0)
+        for text in ("x" * 200_000, "a " * 100_000):
+            section = Section(content=TextBlock(text=text), source="big.txt")
+            tracemalloc.start()
+            try:
+                chunks = await chunker.chunk([section])
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual("".join(c.content.text for c in chunks), text)
+            self.assertLess(peak, 12 * len(text))
+
+    async def test_separator_limits(self) -> None:
+        """The optional character fallback must come last."""
+        for separators in (["", "|"], ["", ""], ["x"] * 65):
+            with self.subTest(separators=separators):
+                with self.assertRaises(ValidationError):
+                    _make_chunker(2, 0, separators)
+        section = Section(content=TextBlock(text="abc|defghijk"), source="x")
+        for separators in (["|"], ["|", ""], ["|"] * 63 + [""]):
+            chunks = await _make_chunker(2, 0, separators).chunk([section])
+            self.assertEqual(
+                [c.content.text for c in chunks],
+                ["abc|", "defghijk"],
+            )
 
     async def test_blank_sections_are_dropped(self) -> None:
         """Blank sections must never reach embedding or affect indices."""

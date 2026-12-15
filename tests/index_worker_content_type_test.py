@@ -355,7 +355,51 @@ class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
 
 
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
-    """Documents with no searchable chunks must report an error."""
+    """Check indexed content and user-facing failures."""
+
+    async def test_legacy_kb_uses_approximate_windows(self) -> None:
+        """A record without a chunker keeps the old fixed windows."""
+        worker, manager = _worker(_Storage("text/plain"), [TextParser()])
+        text = "abc " + "x" * 2048
+        worker.blob_content = text.encode("utf-8")
+        await worker.run_pipeline()
+        self.assertEqual(
+            [c.content.text for c in manager.knowledge.inserted_chunks],
+            [text[:2048], text[1848:]],
+        )
+
+    async def test_long_embedding_error_preserves_first_line(self) -> None:
+        """Keep the complete provider message without the traceback."""
+        storage = _Storage("text/plain", filename="sample.txt")
+        update = AsyncMock(wraps=storage.update_knowledge_document_status)
+        storage.update_knowledge_document_status = update
+        worker, manager = _worker(storage, [TextParser()])
+        worker.blob_content = b"example"
+        message = (
+            "DashScope multimodal embedding API error: "
+            + "x" * 240
+            + " text total input length is too long"
+        )
+        with (
+            patch.multiple(
+                storage,
+                acquire_knowledge_document_lease=AsyncMock(return_value=True),
+                release_knowledge_document_lease=AsyncMock(),
+                create=True,
+            ),
+            patch.object(
+                manager.knowledge,
+                "insert_document",
+                side_effect=RuntimeError(f"{message}\nprivate traceback"),
+            ),
+        ):
+            await worker.process("user-1", "kb-1", "doc-1")
+
+        self.assertEqual(storage.statuses[-1], "error")
+        self.assertEqual(
+            update.await_args.kwargs,
+            {"error": f"RuntimeError: {message}"},
+        )
 
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""

@@ -91,11 +91,18 @@ export function CreateKnowledgeBaseDialog({
 		if (selectedChunker.type !== 'recursive_token' || !schema.properties?.separators) {
 			return schema;
 		}
+		const { separators } = schema.properties;
 		return {
 			...schema,
 			properties: {
 				...schema.properties,
-				separators: { ...schema.properties.separators, minItems: 0 },
+				// Reserve the last slot for the automatic fallback.
+				separators: {
+					...separators,
+					minItems: 0,
+					maxItems:
+						separators.maxItems === undefined ? undefined : separators.maxItems - 1,
+				},
 			},
 		};
 	}, [selectedChunker]);

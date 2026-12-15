@@ -770,4 +770,4 @@ def _sanitise_error(exc: BaseException) -> str:
     cls = exc.__class__.__name__
     if not first_line:
         return cls
-    return f"{cls}: {first_line[:240]}"
+    return f"{cls}: {first_line}"

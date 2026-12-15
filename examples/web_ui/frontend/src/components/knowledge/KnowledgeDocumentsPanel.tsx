@@ -26,6 +26,7 @@ import { cn } from '@/lib/utils';
 
 interface KnowledgeDocumentsPanelProps {
 	knowledgeBaseId: string;
+	onDocumentsChange: () => Promise<void>;
 }
 
 /**
@@ -247,12 +248,17 @@ function RowView({ row, onCancel, onDismiss, onDelete, onOpen }: RowViewProps) {
 					/>
 				</div>
 			)}
-			{phase === 'error' && error && <p className="text-destructive text-xs">{error}</p>}
+			{phase === 'error' && error && (
+				<p className="text-destructive text-xs wrap-anywhere">{error}</p>
+			)}
 		</div>
 	);
 }
 
-export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsPanelProps) {
+export function KnowledgeDocumentsPanel({
+	knowledgeBaseId,
+	onDocumentsChange,
+}: KnowledgeDocumentsPanelProps) {
 	const { t } = useTranslation();
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const [dragOver, setDragOver] = useState(false);
@@ -260,7 +266,7 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 	const [detailTarget, setDetailTarget] = useState<KnowledgeDocumentView | null>(null);
 
 	const { enqueue, cancel, dismiss, tasksForKb, clearFinishedForKb } = useUploadContext();
-	const { documents, loading, refetch } = useKnowledgeDocuments(knowledgeBaseId);
+	const { documents, loading, refetch, setDocuments } = useKnowledgeDocuments(knowledgeBaseId);
 	const tasks = tasksForKb(knowledgeBaseId);
 	const { statuses } = useDocumentStatusPolling({
 		knowledgeBaseId,
@@ -301,7 +307,8 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 		if (terminalIdsKey === lastRefetchedKey.current) return;
 		lastRefetchedKey.current = terminalIdsKey;
 		void refetch();
-	}, [terminalIdsKey, refetch]);
+		void onDocumentsChange();
+	}, [terminalIdsKey, refetch, onDocumentsChange]);
 
 	// Merge tasks + documents into a single ordered row list, uploads
 	// first — they're the rows the user just acted on.
@@ -389,15 +396,19 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 
 	const onDragLeave = useCallback(() => setDragOver(false), []);
 
-	const handleDelete = useCallback(async () => {
+	const handleDelete = async () => {
 		if (!deleteTarget) return;
 		try {
 			await knowledgeBaseApi.deleteDocument(knowledgeBaseId, deleteTarget.id);
-			await refetch();
+			// Otherwise the deleted row reappears as a local upload.
+			const task = tasks.find((item) => item.documentId === deleteTarget.id);
+			if (task) dismiss(task.taskId);
+			setDocuments((prev) => prev.filter((doc) => doc.id !== deleteTarget.id));
+			await Promise.all([refetch(), onDocumentsChange()]);
 		} catch {
 			toast.error(t('knowledge.document.deleteError'));
 		}
-	}, [deleteTarget, knowledgeBaseId, refetch, t]);
+	};
 
 	const hasFinishedLocalTasks = tasks.some((t) => !isInFlight(t.phase));
 
@@ -405,7 +416,7 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 
 	return (
 		<div className="flex flex-col gap-y-4">
-			<div className="flex items-center justify-between">
+			<div className="flex flex-wrap items-center justify-between gap-2">
 				<h3 className="flex items-center gap-x-2 text-[13.5px] font-medium text-foreground">
 					{t('knowledge.document.title')}
 					<span className="font-mono text-[11px] text-text-data">{totalCount}</span>

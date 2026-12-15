@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """A token-aware chunker that preserves natural text boundaries."""
-from bisect import bisect_left, bisect_right
-from itertools import accumulate
+from collections.abc import Iterable, Iterator
 
 from pydantic import ConfigDict, Field, model_validator
 
+from ._approx_token_chunker import ApproxTokenChunker
 from ._base import ChunkerBase
 from .._document import Chunk, Section
 from ...message import DataBlock, TextBlock
@@ -69,16 +69,17 @@ class RecursiveTokenChunker(ChunkerBase):
         separators: list[str] = Field(
             default_factory=lambda: list(_DEFAULT_SEPARATORS),
             min_length=1,
+            max_length=64,
             title="Separators",
             description=(
-                "Separator hierarchy used from coarse to fine. An empty "
-                "string enables the final character-level fallback."
+                "Separators from coarse to fine. Character fallback is "
+                "automatic. An empty string is allowed only at the end."
             ),
             json_schema_extra={"default": list(_DEFAULT_SEPARATORS)},
         )
 
         @model_validator(mode="after")
-        def _overlap_less_than_chunk_size(
+        def _validate_parameters(
             self,
         ) -> "RecursiveTokenChunker.Parameters":
             if self.overlap >= self.chunk_size:
@@ -87,6 +88,8 @@ class RecursiveTokenChunker(ChunkerBase):
                     f"overlap={self.overlap}, "
                     f"chunk_size={self.chunk_size}.",
                 )
+            if "" in self.separators[:-1]:
+                raise ValueError("An empty separator must be last.")
             return self
 
     def __init__(
@@ -158,75 +161,69 @@ class RecursiveTokenChunker(ChunkerBase):
 
     def _split_text(self, text: str) -> list[str]:
         """Split text with natural boundaries and a byte-based budget."""
+        if not text or text.isspace():
+            return []
         if self._fits_budget(text):
             return [text]
 
-        splits = self._split_recursively(text, self.separators)
+        splits = self._split_recursively(text, 0)
         return self._merge_splits(splits)
 
     def _split_recursively(
         self,
         text: str,
-        separators: list[str],
-    ) -> list[str]:
-        """Recursively reduce oversized text with finer separators."""
-        if self._fits_budget(text) or not separators:
-            return [text]
+        level: int,
+    ) -> Iterator[str]:
+        """Yield pieces in order, retaining separators on the left."""
+        if level == len(self.separators) or not self.separators[level]:
+            yield text
+            return
 
-        separator = separators[0]
-        remaining = separators[1:]
-        if separator == "":
-            return [text]
-
-        results: list[str] = []
-        for split in self._split_by_separator(text, separator):
-            if self._fits_budget(split):
-                results.append(split)
+        separator = self.separators[level]
+        start = 0
+        while start < len(text):
+            match = text.find(separator, start)
+            end = len(text) if match < 0 else match + len(separator)
+            piece = text[start:end]
+            if self._fits_budget(piece):
+                yield piece
             else:
-                results.extend(
-                    self._split_recursively(split, remaining),
-                )
-        return results
+                yield from self._split_recursively(piece, level + 1)
+            start = end
 
-    @staticmethod
-    def _split_by_separator(text: str, separator: str) -> list[str]:
-        """Split text while retaining each separator in the left piece."""
-        pieces = text.split(separator)
-        return [
-            f"{piece}{separator}" if index < len(pieces) - 1 else piece
-            for index, piece in enumerate(pieces)
-            if piece or index < len(pieces) - 1
-        ]
-
-    def _merge_splits(self, splits: list[str]) -> list[str]:
+    def _merge_splits(self, splits: Iterable[str]) -> list[str]:
         """Merge short splits and apply overlap at chunk boundaries."""
         chunks: list[str] = []
         current = ""
+        current_bytes = 0
+        budget = self._budget_bytes
 
         for split in splits:
-            if not split:
-                continue
-            if not self._fits_budget(split):
+            size = self._byte_size(split)
+            if size > budget:
                 if current:
                     chunks.append(current)
                 overlap = self._suffix_by_bytes(
                     current,
                     self.overlap * 4,
                 )
-                forced = self._force_split(f"{overlap}{split}")
+                # pylint: disable-next=protected-access
+                forced = ApproxTokenChunker._split_utf8_windows(
+                    f"{overlap}{split}".encode("utf-8"),
+                    budget,
+                    self.overlap * 4,
+                    round_overlap_up=False,
+                )
                 chunks.extend(forced[:-1])
                 current = forced[-1]
+            elif current_bytes + size <= budget:
+                current += split
+                current_bytes += size
                 continue
-
-            if self._fits_budget(f"{current}{split}"):
-                current = f"{current}{split}"
-                continue
-
-            if current:
+            else:
                 chunks.append(current)
                 current = self._with_overlap(current, split)
-            else:
-                current = split
+            current_bytes = self._byte_size(current)
 
         if current:
             chunks.append(current)
@@ -243,32 +240,6 @@ class RecursiveTokenChunker(ChunkerBase):
 
         overlap_bytes = min(self.overlap * 4, available)
         return f"{self._suffix_by_bytes(previous, overlap_bytes)}{next_split}"
-
-    def _force_split(self, text: str) -> list[str]:
-        """Split oversized text into UTF-8-safe overlapping windows."""
-        byte_offsets = [0, *accumulate(len(c.encode("utf-8")) for c in text)]
-        overlap_bytes = self.overlap * 4
-        pieces: list[str] = []
-        start = 0
-
-        while start < len(text):
-            end = (
-                bisect_right(
-                    byte_offsets,
-                    byte_offsets[start] + self._budget_bytes,
-                )
-                - 1
-            )
-            end = max(end, start + 1)
-            pieces.append(text[start:end])
-            if end >= len(text):
-                break
-
-            target = byte_offsets[end] - overlap_bytes
-            next_start = bisect_left(byte_offsets, target)
-            start = max(next_start, start + 1)
-
-        return pieces
 
     def _fits_budget(self, text: str) -> bool:
         """Return whether text fits the approximate token budget."""
