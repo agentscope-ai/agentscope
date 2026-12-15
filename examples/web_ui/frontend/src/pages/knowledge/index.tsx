@@ -191,7 +191,7 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, remove, refetch } = useKnowledgeBases();
+	const { knowledgeBases, loading, error, remove, refetch } = useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
@@ -206,12 +206,12 @@ export const KnowledgePage = () => {
 	// Default to the first knowledge base when none is selected (or the
 	// selected one no longer exists), mirroring the URL so refresh keeps it.
 	useEffect(() => {
-		if (knowledgeBases.length === 0) return;
+		if (loading || error || knowledgeBases.length === 0) return;
 		if (knowledgeBases.some((kb) => kb.id === selectedKbId)) return;
 		const first = knowledgeBases[0].id;
 		setSelectedKbId(first);
 		navigate(`/knowledge/${first}`, { replace: true });
-	}, [knowledgeBases, selectedKbId, navigate]);
+	}, [knowledgeBases, selectedKbId, navigate, loading, error]);
 
 	const handleCreated = async (knowledgeBaseId: string) => {
 		await refetch();

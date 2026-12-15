@@ -140,7 +140,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         credential: CredentialBase,
         model: str,
         dimensions: int | None,
-        parameters: "EmbeddingModelBase.Parameters | None" = None,
+        parameters: "DashScopeEmbeddingModel.Parameters | None" = None,
         embedding_cache: EmbeddingCacheBase | None = None,
         context_size: int = 8192,
         max_retries: int = 3,
