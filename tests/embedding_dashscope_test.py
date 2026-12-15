@@ -397,6 +397,36 @@ class DashScopeTextCallTest(IsolatedAsyncioTestCase):
 class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
     """Test multimodal batching, SDK requests, and embedding caches."""
 
+    @patch("dashscope.MultiModalEmbedding.call", side_effect=_multimodal_resp)
+    async def test_mixed_case_image_batches(self, sdk: Any) -> None:
+        """Normalize image types without changing parameters or the block."""
+        model = _multimodal_model(1, name="qwen3-vl-embedding")
+        image = _img()
+        image.source.media_type = "Image/PNG;name=Logo.PNG"
+
+        await model([image] * 6)
+
+        payload = {"image": "data:image/png;name=Logo.PNG;base64,aWltYWdl"}
+        self.assertCountEqual(
+            [c.kwargs["input"] for c in sdk.call_args_list],
+            [[payload] * 5, [payload]],
+        )
+        self.assertEqual(image.source.media_type, "Image/PNG;name=Logo.PNG")
+
+    @patch("dashscope.MultiModalEmbedding.call", side_effect=_multimodal_resp)
+    async def test_mixed_case_video_batches(self, sdk: Any) -> None:
+        """Count mixed-case video types toward the one-video limit."""
+        model = _multimodal_model(1, name="qwen3-vl-embedding")
+        video = _vid()
+        video.source.media_type = "Video/MP4"
+
+        await model([video, video])
+
+        self.assertEqual(
+            [c.kwargs["input"] for c in sdk.call_args_list],
+            [[{"video": "https://x.com/v.mp4"}]] * 2,
+        )
+
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_qwen25_fusion_keeps_one_vector_per_input(
         self,
