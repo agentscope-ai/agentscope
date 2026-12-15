@@ -11,9 +11,11 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PydanticSchemaGenerationError,
     TypeAdapter,
     create_model,
 )
+from typing_extensions import TypeAliasType
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -310,7 +312,16 @@ def _build_tool_inputs(
                 annotation,
                 Field(discriminator=field.discriminator),
             ]
-        adapter = None if annotation is Any else TypeAdapter(annotation)
+        try:
+            adapter = None if annotation is Any else TypeAdapter(annotation)
+        except PydanticSchemaGenerationError as exc:
+            if exc.code != "schema-for-unknown-type":
+                raise
+            # An outer alias accepts config even for a dataclass or TypedDict.
+            adapter = TypeAdapter(
+                TypeAliasType("ToolArgument", annotation),
+                config=model.model_config,
+            )
         arguments[key] = (name, adapter)
     return schema, arguments, hidden
 

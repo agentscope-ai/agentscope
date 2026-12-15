@@ -2,10 +2,11 @@
 # pylint: disable=unused-argument
 """Test cases for the tool-level onion middleware mechanism."""
 import asyncio
+import builtins
 import sys
 from dataclasses import dataclass
 from datetime import date
-from typing import Annotated, Any, AsyncGenerator
+from typing import Annotated, Any, AsyncGenerator, Iterable
 from unittest.async_case import IsolatedAsyncioTestCase
 from uuid import UUID
 
@@ -13,8 +14,11 @@ from mcp import Client, StdioServerParameters, stdio_client
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    ValidationError,
+    WithJsonSchema,
 )
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
@@ -170,8 +174,8 @@ class _Inject(ToolMiddlewareBase):
             yield chunk
 
 
-class ToolInputTest(IsolatedAsyncioTestCase):
-    """Check binding and validation across the middleware boundary."""
+class _ToolInputTestCase(IsolatedAsyncioTestCase):
+    """Compare the full tool stream and final response."""
 
     async def _assert_tool_call(
         self,
@@ -186,6 +190,149 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             await tool_results(tool, **arguments),
             expected_tool_results("1", expected, error=error),
         )
+
+
+class ToolValidationTest(_ToolInputTestCase):
+    """Exercise custom and lazy validators through toolkit dispatch."""
+
+    async def test_iterable_is_checked_before_call(self) -> None:
+        """Validate every JSON item before the tool can have side effects."""
+        received = []
+
+        def consume(values: Iterable[int]) -> list[int]:
+            received.append("called")
+            return list(values)
+
+        tool = FunctionTool(
+            consume,
+            middlewares=[_Inject(values=[1, "middleware-private"])],
+        )
+        await self._assert_tool_call(
+            tool,
+            {"values": [1]},
+            "Invalid argument 'values' [type=int_parsing]",
+            error=True,
+        )
+        self.assertEqual(received, [])
+        await self._assert_tool_call(
+            FunctionTool(consume),
+            {"values": [1, "2"]},
+            "[1, 2]",
+        )
+        self.assertEqual(received, ["called"])
+
+    async def test_validator_created_iterator_stays_lazy(self) -> None:
+        """A validator can produce an unbounded stream from a finite input."""
+
+        def numbers(items: list[int]) -> Iterable[int]:
+            yield from items
+            self.fail("The tool only requested the first item")
+
+        def first(
+            values: Annotated[Iterable[int], BeforeValidator(numbers)],
+        ) -> int:
+            return next(iter(values))
+
+        await self._assert_tool_call(
+            FunctionTool(first),
+            {"values": [2]},
+            "2",
+        )
+
+    async def test_nested_iterable_error_is_private(self) -> None:
+        """Late item errors stay private even after the first chunk."""
+
+        class Batch(BaseModel):
+            """A model with a lazy collection."""
+
+            items: Iterable[int]
+
+        def consume(batch: Batch) -> list[int]:
+            return list(batch.items)
+
+        def grouped(batch: Batch) -> list[int]:
+            try:
+                return consume(batch)
+            except ValidationError as exc:
+                raise builtins.ExceptionGroup("items", [exc]) from exc
+
+        async def stream(batch: Batch) -> AsyncGenerator[str, None]:
+            yield "ready"
+            yield str(list(batch.items))
+
+        inject = _Inject(batch={"items": ["middleware-private"]})
+        inputs = {"batch": {"items": [1]}}
+        message = "Invalid iterable argument"
+        for func in (consume, grouped):
+            with self.subTest(func=func):
+                await self._assert_tool_call(
+                    FunctionTool(func, middlewares=[inject]),
+                    inputs,
+                    message,
+                    error=True,
+                )
+        expected = expected_tool_results("1", message, error=True)
+        expected[-1]["content"] = _expected_chunk(f"ready{message}")["content"]
+        self.assertEqual(
+            await tool_results(
+                FunctionTool(stream, middlewares=[inject]),
+                **inputs,
+            ),
+            [_expected_chunk("ready"), *expected],
+        )
+
+    async def test_custom_type_with_json_schema(self) -> None:
+        """The adapter supports the same custom types as the schema."""
+
+        class Token:
+            """A Python token constructed from a JSON string."""
+
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+        token_type = Annotated[
+            Token,
+            BeforeValidator(Token),
+            WithJsonSchema({"type": "string"}),
+        ]
+
+        @dataclass
+        class Request:
+            """A dataclass with a custom field."""
+
+            token: token_type
+
+        class Options(BaseModel):
+            """A model with its own configuration."""
+
+            model_config = ConfigDict(str_to_upper=True)
+            label: str
+
+        def custom(x: token_type) -> str:
+            return x.value
+
+        def nested(request: Request, options: Options) -> str:
+            return f"{options.label} {request.token.value}"
+
+        tool = FunctionTool(custom)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            },
+        )
+        await self._assert_tool_call(tool, {"x": "test"}, "test")
+        await self._assert_tool_call(
+            FunctionTool(nested),
+            {"request": {"token": "test"}, "options": {"label": "key"}},
+            "KEY test",
+        )
+
+
+class ToolInputTest(_ToolInputTestCase):
+    """Check binding and validation across the middleware boundary."""
 
     async def test_alias_ownership(self) -> None:
         """Explicit aliases own their keys even across parameter names."""

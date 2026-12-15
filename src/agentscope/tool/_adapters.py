@@ -253,6 +253,10 @@ class FunctionTool(ToolBase):
                             value = adapter.validate_python(value)
                         else:
                             value = adapter.validate_json(payload)
+                            # Only direct JSON iterables are known to end.
+                            # A custom validator can return an infinite one.
+                            if adapter.core_schema["type"] == "generator":
+                                value = iter(list(value))
                     except Exception as exc:
                         raise _model_argument_error(key, exc) from None
                 converted[name] = value
