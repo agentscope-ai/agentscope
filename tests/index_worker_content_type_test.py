@@ -18,7 +18,10 @@ from rag_parser_test import (
 )
 from utils import AnyString
 
-from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app._service._index_worker import (
+    IndexWorker,
+    _sanitise_error,
+)
 from agentscope.rag import (
     Chunk,
     ExcelParser,
@@ -356,6 +359,10 @@ class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
 
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
     """Documents with no searchable chunks must report an error."""
+
+    def test_error_without_message_uses_class_once(self) -> None:
+        """Empty exception messages should not duplicate the class name."""
+        self.assertEqual(_sanitise_error(TimeoutError()), "TimeoutError")
 
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""

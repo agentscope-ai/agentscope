@@ -763,8 +763,7 @@ def _sanitise_error(exc: BaseException) -> str:
     kept — stack traces and filesystem paths stay inside the worker
     log and out of the user-visible record.
     """
-    raw = str(exc) or exc.__class__.__name__
-    first_line = raw.splitlines()[0].strip()
+    first_line = (str(exc).splitlines() or [""])[0].strip()
     cls = exc.__class__.__name__
     if not first_line:
         return cls
