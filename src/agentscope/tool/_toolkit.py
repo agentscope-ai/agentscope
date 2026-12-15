@@ -479,8 +479,9 @@ class Toolkit:
         included. When at least one tool group is registered, the built-in
         meta tool is also included.
 
-        .. note:: Each MCP client's tools are sorted by name. Tool group,
-         Python tool and MCP client order is preserved.
+        .. note:: MCP clients are queried concurrently. Each client's tools
+         are sorted by name. Tool group, Python tool and MCP client order
+         is preserved.
 
         Args:
             groups (`list[str]`):
@@ -511,53 +512,54 @@ class Toolkit:
                 self.builtin_meta_tool.tool.name
             ] = self.builtin_meta_tool
 
-        # The tools in the activated groups and the "basic" group are included
+        async def _list_mcp_tools(
+            group_name: str,
+            client: MCPClient,
+        ) -> tuple[str, list[ToolBase]]:
+            """Isolate discovery failures to the affected client."""
+            try:
+                tools = await client.list_tools()
+                return group_name, sorted(tools, key=lambda tool: tool.name)
+            except Exception as e:
+                logger.warning(
+                    "Skipping MCP '%s' in group '%s': listing its "
+                    "tools failed with %s",
+                    client.name,
+                    group_name,
+                    _describe_exception(e),
+                )
+                return group_name, []
+
         groups_filter = ["basic"] + (groups or [])
-        for group in self.tool_groups:
-            if group.name not in groups_filter:
-                continue
+        active_groups = [
+            group for group in self.tool_groups if group.name in groups_filter
+        ]
+        tools_by_group = {
+            group.name: list(group.tools) for group in active_groups
+        }
+        # Gather preserves client order for provider-side prompt caching.
+        listings = await asyncio.gather(
+            *(
+                _list_mcp_tools(group.name, client)
+                for group in active_groups
+                for client in group.mcps
+            ),
+        )
+        for group_name, tools in listings:
+            tools_by_group[group_name].extend(tools)
 
-            cache_tools = []
-            # Python tools
-            for tool in group.tools:
-                cache_tools.append(tool)
-
-            # MCP tools
-            for client in group.mcps:
-                try:
-                    # Stabilize tool order for provider-side prompt caching.
-                    cache_tools.extend(
-                        sorted(
-                            await client.list_tools(),
-                            key=lambda tool: tool.name,
-                        ),
-                    )
-                except Exception as e:
-                    # One unreachable MCP must not take the reply down
-                    # with it: an expired token or a server that is
-                    # simply down would otherwise end the conversation
-                    # rather than just withdraw that server's tools.
-                    logger.warning(
-                        "Skipping MCP '%s' in group '%s': listing its "
-                        "tools failed with %s",
-                        client.name,
-                        group.name,
-                        _describe_exception(e),
-                    )
-
-            # Append cached tools into the available tools and solve the name
-            # conflict
-            for tool in cache_tools:
+        for group_name, tools in tools_by_group.items():
+            for tool in tools:
                 if tool.name in available_tools:
                     logger.warning(
                         "Duplicate tool name '%s' found in group '%s', "
                         "overwriting it.",
                         tool.name,
-                        group.name,
+                        group_name,
                     )
                 available_tools[tool.name] = RegisteredTool(
                     tool=tool,
-                    group=group.name,
+                    group=group_name,
                 )
 
         return available_tools

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access,unused-argument
 """Toolkit test case."""
+import asyncio
 import base64
 import json
 import operator
@@ -2317,6 +2318,52 @@ The tool instructions are a collection of suggestions, rules and notifications a
         self.assertListEqual(
             names,
             ["tool_2", "tool_1", "eta", "zeta", "beta", "delta"],
+        )
+
+    async def test_active_mcp_clients_discover_concurrently(self) -> None:
+        """Later clients can finish first without changing registration."""
+        all_started = asyncio.Event()
+        started = []
+
+        async def _list_tools(client: MCPClient) -> list[ToolBase]:
+            """Keep earlier clients waiting until the last one starts."""
+            started.append(client.name)
+            if len(started) == 3:
+                all_started.set()
+            await all_started.wait()
+            if client.name == "broken":
+                raise RuntimeError("Server unavailable")
+            return [NamedMCPTool(client.name), NamedMCPTool("shared")]
+
+        first, broken, last, inactive = [
+            MCPClient(
+                name=name,
+                is_stateful=False,
+                mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+            )
+            for name in ("first", "broken", "last", "inactive")
+        ]
+        toolkit = Toolkit(
+            mcps=[first, broken],
+            tool_groups=[
+                ToolGroup("active", "Active", tools=[Tool1()], mcps=[last]),
+                ToolGroup("off", "Inactive", mcps=[inactive]),
+            ],
+        )
+        with patch.object(MCPClient, "list_tools", _list_tools):
+            async with asyncio.timeout(2):
+                tools = await toolkit._get_available_tools(["active"])
+
+        self.assertCountEqual(started, ["first", "broken", "last"])
+        self.assertEqual(
+            [(name, entry.group) for name, entry in tools.items()],
+            [
+                ("reset_tools", "basic"),
+                ("first", "basic"),
+                ("shared", "active"),
+                ("tool_1", "active"),
+                ("last", "active"),
+            ],
         )
 
     async def test_check_tool_available_distinguishes_inactive_group(
