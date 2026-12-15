@@ -7,6 +7,7 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+import anyio
 import mcp.types
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
@@ -360,6 +361,26 @@ class MCPClientConcurrentDiscoveryTest(IsolatedAsyncioTestCase):
         self.release.set()
         self.assertEqual(await self.client.list_raw_tools(), self.catalog)
         self.assertEqual(len(self.connections), 2)
+
+    async def test_anyio_cancellation_finishes_discovery_cleanup(self) -> None:
+        """Cancelling the last waiter must let the SDK finish closing."""
+        self.close_gate = asyncio.Event()
+        scope = anyio.CancelScope()
+
+        async def discover() -> None:
+            """Run discovery inside the caller's cancellation scope."""
+            with scope:
+                await self.client.list_raw_tools()
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(discover())
+            await self.started.wait()
+            scope.cancel()
+            await self.closing.wait()
+            self.close_gate.set()
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertEqual(self.closed, self.connections)
 
     async def test_failed_discovery_reaches_all_callers_and_can_retry(
         self,

@@ -753,7 +753,10 @@ class MCPClient(BaseModel):
                     if not task.done():
                         # No callers remain to use the temporary connection.
                         task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
+                        # Repeated AnyIO cancellation would otherwise reach
+                        # the SDK's cleanup through gather().
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.gather(task, return_exceptions=True)
                     elif not task.cancelled():
                         task.exception()
 
