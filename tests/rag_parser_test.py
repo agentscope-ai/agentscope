@@ -383,6 +383,16 @@ def _document_bytes(document: Any) -> bytes:
     return buffer.getvalue()
 
 
+def _mark_row_deleted(row: Any, index: int) -> None:
+    """Mark a Word table row as deleted with change tracking."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    row._tr.get_or_add_trPr().append(  # pylint: disable=protected-access
+        parse_xml(f'<w:del {nsdecls("w")} w:id="{index}" w:author="Test"/>'),
+    )
+
+
 def _make_docx_with_table() -> bytes:
     """Build a DOCX with a paragraph, a 2x2 table, and a trailing
     paragraph."""
@@ -3395,99 +3405,96 @@ class WordParserTest(IsolatedAsyncioTestCase):
 
     async def test_tracked_deleted_table_row_is_dropped(self) -> None:
         """A row deleted with tracking is omitted, as Word renders it."""
-        # pylint: disable=protected-access
-        from docx import Document as DocxDocument
-        from docx.oxml import parse_xml
-        from docx.oxml.ns import nsdecls
+        from docx import Document
 
-        doc = DocxDocument()
+        doc = Document()
         table = doc.add_table(rows=3, cols=2)
-        for row, values in zip(
-            table.rows,
-            [("Item", "Status"), ("Retired", "Old"), ("Pilot", "Active")],
-        ):
-            for cell, value in zip(row.cells, values):
-                cell.text = value
-        table.rows[1]._tr.get_or_add_trPr().append(
-            parse_xml(f'<w:del {nsdecls("w")} w:id="1" w:author="Test"/>'),
-        )
-        buffer = io.BytesIO()
-        doc.save(buffer)
-
-        for table_format in ("markdown", "json"):
-            with self.subTest(table_format=table_format):
+        values = [("Item", "Status"), ("Retired", "Old"), ("Pilot", "Active")]
+        for row, pair in zip(table.rows, values):
+            row.cells[0].text, row.cells[1].text = pair
+        _mark_row_deleted(table.rows[1], 1)
+        content = _document_bytes(doc)
+        expected = {
+            "markdown": "| Item | Status |\n| --- | --- |\n"
+            "| Pilot | Active |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Item", "Status"], ["Pilot", "Active"]]',
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
                 sections = await WordParser(
                     include_image=False,
                     separate_table=True,
-                    table_format=table_format,
-                ).parse(buffer.getvalue(), "tracked.docx")
+                    table_format=fmt,
+                ).parse(content, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(text),
+                )
 
-                self.assertEqual(len(sections), 1)
-                text = sections[0].content.text
-                self.assertNotIn("Retired", text)
-                self.assertNotIn("Old", text)
-                if table_format == "markdown":
+    async def test_all_rows_deleted_keeps_text_together(self) -> None:
+        """A fully deleted table emits no section or separator."""
+        from docx import Document
+
+        doc = Document(io.BytesIO(_make_docx_with_table()))
+        for index, row in enumerate(doc.tables[0].rows):
+            _mark_row_deleted(row, index)
+        content = _document_bytes(doc)
+        for fmt in ("markdown", "json"):
+            for separate in (False, True):
+                parser = WordParser(table_format=fmt, separate_table=separate)
+                with self.subTest(table_format=fmt, separate_table=separate):
+                    sections = await parser.parse(content, "demo.docx")
                     self.assertEqual(
-                        text,
-                        "| Item | Status |\n"
-                        "| --- | --- |\n"
-                        "| Pilot | Active |\n",
-                    )
-                else:
-                    self.assertEqual(
-                        json.loads(text.split("\n", 1)[1]),
-                        [["Item", "Status"], ["Pilot", "Active"]],
+                        [section.model_dump() for section in sections],
+                        _expected_word_sections("Before table\nAfter table"),
                     )
 
     async def test_deleted_rows_hide_nested_text_and_pictures(self) -> None:
-        """Only visible rows contribute text and pictures at either level."""
+        """Read visible rows directly in a cell and inside its text box."""
+        # pylint: disable=protected-access
         from docx import Document
         from docx.oxml import parse_xml
-        from docx.oxml.ns import nsdecls
 
         doc = Document()
         deleted, header, visible = doc.add_table(rows=3, cols=1).rows
         header.cells[0].text = "Item"
         cell = visible.cells[0]
         cell.text = "Pilot"
-        removed, kept = cell.add_table(rows=2, cols=1).rows
-        kept.cells[0].text = "Active"
-        kept.cells[0].paragraphs[0].add_run().add_picture(
-            io.BytesIO(_PNG_PIXEL),
-        )
-        for index, row in enumerate((deleted, removed), start=1):
-            row.cells[0].text = "Retired"
-            row.cells[0].paragraphs[0].add_run().add_picture(
-                io.BytesIO(_GIF_PIXEL),
-            )
-            # python-docx has no public API for tracked row deletions.
-            # pylint: disable-next=protected-access
-            row._tr.get_or_add_trPr().append(
-                parse_xml(
-                    f'<w:del {nsdecls("w")} w:id="{index}" w:author="Test"/>',
-                ),
-            )
+        nested = cell.add_table(rows=2, cols=1)
+        active = nested.cell(1, 0).paragraphs[0]
+        active.text = "Active"
+        active.add_run().add_picture(io.BytesIO(_PNG_PIXEL))
+        for index, row in enumerate((deleted, nested.rows[0]), start=1):
+            retired = row.cells[0].paragraphs[0]
+            retired.text = "Retired"
+            retired.add_run().add_picture(io.BytesIO(_GIF_PIXEL))
+            _mark_row_deleted(row, index)
         doc.add_paragraph("After")
-        content = _document_bytes(doc)
+        direct = _document_bytes(doc)
 
+        run = parse_xml(
+            f"<w:r {_DOCX_TEXT_BOX_NS}><w:pict><v:shape><v:textbox>"
+            "<w:txbxContent/></v:textbox></v:shape></w:pict></w:r>",
+        )
+        run.xpath(".//w:txbxContent")[0].append(nested._tbl)
+        cell.paragraphs[0]._p.append(run)
+        boxed = _document_bytes(doc)
         expected = {
             "markdown": "| Item |\n| --- |\n| Pilot<br>Active |\n",
             "json": "<system-info>A table loaded as a JSON array:"
             '</system-info>\n[["Item"], ["Pilot\\nActive"]]',
         }
-        for table_format, text in expected.items():
-            with self.subTest(table_format=table_format):
-                sections = await WordParser(table_format=table_format).parse(
-                    content,
-                    "demo.docx",
-                )
-                self.assertEqual(
-                    [section.model_dump() for section in sections],
-                    _expected_word_picture_sections(
-                        text,
-                        [(_PNG_PIXEL_B64, "image/png")],
-                    ),
-                )
+        for fmt, text in expected.items():
+            parser = WordParser(table_format=fmt)
+            pictures = [(_PNG_PIXEL_B64, "image/png")]
+            for name, content in (("cell", direct), ("text box", boxed)):
+                with self.subTest(table_format=fmt, location=name):
+                    sections = await parser.parse(content, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        _expected_word_picture_sections(text, pictures),
+                    )
 
     async def test_image_emits_data_block(self) -> None:
         """Embedded images become DataBlock sections."""

@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_ROW_TAG = _W_NS + "tr"
+_ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
 # Text boxes are read by their outer paragraph. A row deletion lives in
 # the row properties, so its paragraphs have no enclosing w:del element.
 _TABLE_PARAGRAPHS = (
@@ -44,6 +47,11 @@ _MC_ALTERNATE_CONTENT = (
     "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
     "AlternateContent"
 )
+
+
+def _is_deleted_row(element: Any) -> bool:
+    """Skip a tracked-deleted row before walking its cells."""
+    return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
 
 
 def _extract_text_from_paragraph(
@@ -92,6 +100,8 @@ def _extract_text_from_paragraph(
         """Visit text and inline separators in one readable branch."""
         if element.tag in removed_tags:
             # Deleted and moved-away runs do not belong to the current text.
+            return
+        if _is_deleted_row(element):
             return
         if element.tag in (text_tag, no_break_hyphen_tag) or (
             element.tag in separator_tags
@@ -250,12 +260,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
     for tr in _body_elements(table._element):
-        if tr.tag != qn("w:tr"):
-            continue
-        # ``<w:del>`` under ``<w:trPr>`` marks the whole row as a tracked
-        # deletion: Word hides it in the document view, and its cell
-        # contents survive in the XML only as a record of what was removed.
-        if tr.find(f"{qn('w:trPr')}/{deleted_tag}") is not None:
+        if tr.tag != _ROW_TAG or _is_deleted_row(tr):
             continue
         row_data: list[str] = []
         grid_before = tr.find(f"{qn('w:trPr')}/{qn('w:gridBefore')}")
@@ -381,7 +386,7 @@ def _extract_image_blocks(
         in_pict: bool = False,
     ) -> Iterator[Any]:
         """Visit the pictures of one readable branch, each once."""
-        if element.tag in removed_tags:
+        if element.tag in removed_tags or _is_deleted_row(element):
             return
         if element.tag == blip_tag:
             if in_drawing and element.get(qn("r:embed")):
@@ -632,6 +637,8 @@ class WordParser(ParserBase):
 
             elif isinstance(element, CT_Tbl):
                 table_data = _extract_table_data(Table(element, doc))
+                if not table_data:
+                    continue
                 rendered = (
                     _table_to_markdown(table_data)
                     if self.table_format == "markdown"
