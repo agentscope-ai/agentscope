@@ -112,13 +112,10 @@ class SOPEngine:
                 continue
             if record.phase is SOPPhase.FAILED:
                 return
-            if (
-                not interrupting
-                and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
-                and record.attempts_exhausted(step.max_attempts)
+            # A parked reply may still need an interrupt to close it.
+            if not interrupting and record.attempts_exhausted(
+                step.max_attempts,
             ):
-                # Budget already spent before this call (e.g. a verdict filed
-                # out-of-band); fail without dispatching another attempt.
                 record.phase = SOPPhase.FAILED
                 return
 

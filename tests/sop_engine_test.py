@@ -724,7 +724,7 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
 
     async def test_pre_exhausted_step_fails_without_dispatching(self) -> None:
         """An exhausted step fails at entry without dispatching."""
-        for phase in (SOPPhase.PENDING, SOPPhase.RUNNING):
+        for phase in (SOPPhase.PENDING, SOPPhase.RUNNING, SOPPhase.AWAITING):
             with self.subTest(phase=phase):
                 executor = _Scripted("ex", [])
                 verifier = _Scripted("ve", [])
@@ -765,3 +765,28 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 self.assertEqual(engine.state, expected)
                 self.assertListEqual(executor.asked, [])
                 self.assertListEqual(verifier.asked, [])
+
+    async def test_interrupt_closes_an_exhausted_parked_reply(self) -> None:
+        """Allow cleanup, then fail the next advance without a new turn."""
+        executor = _Scripted("ex", [[]])
+        engine = SOPEngine(
+            SOP(
+                name="demo",
+                steps=[SOPStep("A", "do a", executor, max_attempts=1)],
+            ),
+        )
+        step = engine.state.steps[0]
+        step.phase = SOPPhase.AWAITING
+        step.verifications = [VerificationResult(passed=False)]
+        expected = engine.state.model_copy(deep=True)
+        interrupt = UserInterruptEvent(reply_id="reply-1")
+
+        await self._drive(engine, interrupt)
+        expected.steps[0].phase = SOPPhase.PENDING
+        self.assertEqual(engine.state, expected)
+        self.assertListEqual(executor.asked, [interrupt])
+
+        self.assertListEqual(await self._drive(engine), [])
+        expected.steps[0].phase = SOPPhase.FAILED
+        self.assertEqual(engine.state, expected)
+        self.assertListEqual(executor.asked, [interrupt])

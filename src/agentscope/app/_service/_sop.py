@@ -126,12 +126,8 @@ class SessionSOPStep(SOPStepBase):
             self.record(state, True)
             return
         elif isinstance(verifier, HumanVerifier):
-            # An exhausted checkpoint cannot accept a human verdict.
-            state.phase = (
-                SOPPhase.FAILED
-                if state.attempts_exhausted(self.max_attempts)
-                else SOPPhase.AWAITING
-            )
+            # The person's verdict is filed via ``record_verdict``.
+            state.phase = SOPPhase.AWAITING
             return
         else:
             ref, opening = verifier.agent, self._question(state, verifier)

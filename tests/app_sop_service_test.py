@@ -1185,40 +1185,56 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                     [False, True],
                 )
 
-    async def test_human_verdict_rejects_an_exhausted_checkpoint(self) -> None:
-        """Reject the verdict and settle the exhausted run on advance."""
-        sop = _sop(
-            "user-1",
-            HumanVerifier(question="Watertight?"),
-            ("modeller", "modeller"),
+    async def test_exhausted_awaiting_checkpoints_fail_on_advance(
+        self,
+    ) -> None:
+        """No parked step can resume work or approve it past the budget."""
+        human = HumanVerifier(question="Watertight?")
+        reviewer = AgentVerifier(
+            agent=SOPAgentRef(agent_id="a-2", session_key="reviewer"),
         )
-        sop.data.steps[0].max_attempts = 1
-        await self.storage.upsert_sop("user-1", sop)
-        service = SOPService(
-            self.storage,
-            _Workspaces(),
-            self.bus,
-            None,
-            self.sessions,
-        )
-        run = await service.create_run("user-1", sop.id)
-        step = run.state.steps[0]
-        step.phase = SOPPhase.AWAITING
-        step.submission = [TextBlock(text="a hull")]
-        step.verifications = [
-            VerificationResult(passed=False, message="leaks", verifier="ve"),
-        ]
-        await self.storage.update_sop_run("user-1", run.id, run.state)
+        for case, verifier, submitted in (
+            ("human", human, True),
+            ("reviewer", reviewer, True),
+            ("automatic", None, True),
+            ("executor", reviewer, False),
+        ):
+            with self.subTest(case=case):
+                chat = _ScriptedChat(self.storage, self.bus, [None])
+                service = SOPService(
+                    self.storage,
+                    _Workspaces(),
+                    self.bus,
+                    chat,
+                    self.sessions,
+                )
+                sop = _sop("user-1", verifier, ("modeller", "reviewer"))
+                sop.data.steps[0].max_attempts = 1
+                await self.storage.upsert_sop("user-1", sop)
+                run = await service.create_run("user-1", sop.id)
+                step = run.state.steps[0]
+                step.phase = SOPPhase.AWAITING
+                if submitted:
+                    step.submission = [TextBlock(text="a hull")]
+                step.verifications = [
+                    VerificationResult(
+                        passed=False,
+                        message="leaks",
+                        verifier="ve",
+                    ),
+                ]
+                await self.storage.update_sop_run("user-1", run.id, run.state)
 
-        with self.assertRaises(ValueError):
-            await service.record_verdict("user-1", run.id, 0, True)
-        stored = await self.storage.get_sop_run("user-1", run.id)
-        self.assertEqual(stored.state, run.state)
+                if isinstance(verifier, HumanVerifier):
+                    with self.assertRaises(ValueError):
+                        await service.record_verdict("user-1", run.id, 0, True)
+                    stored = await self.storage.get_sop_run("user-1", run.id)
+                    self.assertEqual(stored.state, run.state)
 
-        expected = run.state.model_copy(deep=True)
-        expected.steps[0].phase = SOPPhase.FAILED
-        advanced = await service.run("user-1", run.id)
-        self.assertEqual(advanced, expected)
-        stored = await self.storage.get_sop_run("user-1", run.id)
-        self.assertEqual(stored.state, expected)
-        self.assertEqual(await service.run("user-1", run.id), expected)
+                expected = run.state.model_copy(deep=True)
+                expected.steps[0].phase = SOPPhase.FAILED
+                self.assertEqual(await service.run("user-1", run.id), expected)
+                stored = await self.storage.get_sop_run("user-1", run.id)
+                self.assertEqual(stored.state, expected)
+                self.assertEqual(await service.run("user-1", run.id), expected)
+                self.assertListEqual(chat.asked, [])
