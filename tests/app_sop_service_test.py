@@ -27,6 +27,7 @@ from agentscope.app.storage import (
     SOPAgentRef,
     SOPData,
     SOPRecord,
+    SOPRunRecord,
     SOPStepDataV1,
 )
 from agentscope.agent import ContextConfig, ReActConfig
@@ -34,9 +35,10 @@ from agentscope.message import (
     AssistantMsg,
     ToolCallBlock,
     ToolCallState,
+    ToolResultState,
     UserMsg,
 )
-from agentscope.sop import SOPPhase
+from agentscope.sop import SOPPhase, VerificationResult
 
 
 class _Workspaces:
@@ -988,10 +990,18 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
             False,
             "panel 1 leaks",
         )
-        self.assertEqual(first_verdict.state.phase, SOPPhase.PENDING)
+        expected = run.state.model_dump(mode="json")
+        expected["steps"][0]["verifications"] = [
+            {
+                "passed": False,
+                "message": "panel 1 leaks",
+                "verifier": "user-1",
+                "created_at": AnyString(),
+            },
+        ]
         self.assertEqual(
-            len(first_verdict.state.steps[0].verifications),
-            1,
+            first_verdict.state.model_dump(mode="json"),
+            expected,
         )
 
         await self._drive(
@@ -1009,27 +1019,33 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
             False,
             "still leaks",
         )
-        self.assertEqual(final_verdict.state.phase, SOPPhase.FAILED)
-        self.assertEqual(
-            final_verdict.state.steps[0].phase,
-            SOPPhase.FAILED,
+        expected = first_verdict.state.model_dump(mode="json")
+        expected["phase"] = "failed"
+        expected["steps"][0]["phase"] = "failed"
+        expected["steps"][0]["verifications"].append(
+            {
+                "passed": False,
+                "message": "still leaks",
+                "verifier": "user-1",
+                "created_at": AnyString(),
+            },
         )
         self.assertEqual(
-            len(final_verdict.state.steps[0].verifications),
-            2,
+            final_verdict.state.model_dump(mode="json"),
+            expected,
         )
 
         follow_up = _ScriptedChat(self.storage, self.bus, [])
         await self._drive(follow_up, run.id)
         self.assertListEqual(follow_up.asked, [])
         stored = await self.storage.get_sop_run("user-1", run.id)
-        self.assertEqual(stored.state.phase, SOPPhase.FAILED)
-        self.assertEqual(len(stored.state.steps[0].verifications), 2)
+        self.assertEqual(stored.state, final_verdict.state)
 
-    async def test_resumed_parked_reviewer_refusal_at_max_attempts_fails(
+    async def _park_reviewer(
         self,
-    ) -> None:
-        """Refusing a parked agent review on the last try fails immediately."""
+        max_attempts: int,
+    ) -> tuple[SOPRunRecord, SubmitVerdict]:
+        """Park the reviewer after a handover and bind its verdict tool."""
         sop = _sop(
             "user-1",
             AgentVerifier(
@@ -1037,7 +1053,7 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
             ),
             ("modeller", "reviewer"),
         )
-        sop.data.steps[0].max_attempts = 1
+        sop.data.steps[0].max_attempts = max_attempts
         await self.storage.upsert_sop("user-1", sop)
         service = SOPService(
             self.storage,
@@ -1059,21 +1075,98 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
         parked = await self.storage.get_sop_run("user-1", run.id)
         self.assertEqual(parked.state.phase, SOPPhase.AWAITING)
 
-        result = await SubmitVerdict(
+        return run, SubmitVerdict(
             storage=self.storage,
             user_id="user-1",
             sop_run_id=run.id,
             step_index=0,
             verifier="ve",
-        )(passed=False, message="panel 3 leaks")
-        self.assertEqual(result.content[0].text, "Refused; no attempts left.")
+        )
+
+    async def test_resumed_parked_reviewer_refusal_at_max_attempts_fails(
+        self,
+    ) -> None:
+        """Refusing a parked agent review on the last try fails immediately."""
+        run, submit = await self._park_reviewer(max_attempts=1)
+        result = await submit(passed=False, message="panel 3 leaks")
+        self.assertEqual(
+            result.model_dump(mode="json"),
+            {
+                "id": AnyString(),
+                "state": "success",
+                "is_last": True,
+                "metadata": {},
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Refused; no attempts left.",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+            },
+        )
 
         stored = await self.storage.get_sop_run("user-1", run.id)
-        self.assertEqual(stored.state.phase, SOPPhase.FAILED)
-        self.assertEqual(len(stored.state.steps[0].verifications), 1)
+        expected = run.state.model_dump(mode="json")
+        expected["phase"] = "failed"
+        expected["steps"][0]["phase"] = "failed"
+        expected["steps"][0]["verifications"] = [
+            {
+                "passed": False,
+                "message": "panel 3 leaks",
+                "verifier": "ve",
+                "created_at": AnyString(),
+            },
+        ]
+        self.assertEqual(stored.state.model_dump(mode="json"), expected)
 
         follow_up = _ScriptedChat(self.storage, self.bus, [])
         await self._drive(follow_up, run.id)
         self.assertListEqual(follow_up.asked, [])
         stored_after = await self.storage.get_sop_run("user-1", run.id)
-        self.assertEqual(stored_after.state.phase, SOPPhase.FAILED)
+        self.assertEqual(stored_after.state, stored.state)
+
+    async def test_repeated_verdict_preserves_the_terminal_step(self) -> None:
+        """A reviewer cannot change or charge an already settled step."""
+        for phase, budget in ((SOPPhase.FAILED, 1), (SOPPhase.COMPLETED, 2)):
+            run, submit = await self._park_reviewer(max_attempts=budget)
+            await submit(passed=phase is SOPPhase.COMPLETED)
+            settled = await self.storage.get_sop_run("user-1", run.id)
+            self.assertEqual(settled.state.phase, phase)
+            for passed in (True, False):
+                with self.subTest(phase=phase, passed=passed):
+                    result = await submit(passed=passed)
+                    self.assertEqual(result.state, ToolResultState.ERROR)
+                    after = await self.storage.get_sop_run("user-1", run.id)
+                    self.assertEqual(after.state, settled.state)
+
+    async def test_human_verdict_rejects_an_exhausted_checkpoint(self) -> None:
+        """An exhausted run cannot accept another verdict while parked."""
+        sop = _sop(
+            "user-1",
+            HumanVerifier(question="Watertight?"),
+            ("modeller", "modeller"),
+        )
+        sop.data.steps[0].max_attempts = 1
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+        step = run.state.steps[0]
+        step.phase = SOPPhase.AWAITING
+        step.verifications = [
+            VerificationResult(passed=False, message="leaks", verifier="ve"),
+        ]
+        await self.storage.update_sop_run("user-1", run.id, run.state)
+
+        with self.assertRaises(ValueError):
+            await service.record_verdict("user-1", run.id, 0, True)
+        stored = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored.state, run.state)

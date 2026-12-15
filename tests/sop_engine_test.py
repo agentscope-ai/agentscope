@@ -754,15 +754,14 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                         ),
                     ],
                 )
+                expected = state.model_copy(deep=True)
+                expected.steps[0].phase = SOPPhase.FAILED
                 engine = SOPEngine(sop, state)
 
                 events = await self._drive(engine)
 
                 self.assertListEqual(events, [])
                 self.assertEqual(engine.phase, SOPPhase.FAILED)
-                self.assertEqual(
-                    engine.state.steps[0].phase,
-                    SOPPhase.FAILED,
-                )
+                self.assertEqual(engine.state, expected)
                 self.assertListEqual(executor.asked, [])
                 self.assertListEqual(verifier.asked, [])

@@ -115,7 +115,7 @@ class SOPEngine:
             if (
                 not interrupting
                 and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
-                and len(record.verifications) >= step.max_attempts
+                and record.attempts_exhausted(step.max_attempts)
             ):
                 # Budget already spent before this call (e.g. a verdict filed
                 # out-of-band); fail without dispatching another attempt.
@@ -142,7 +142,7 @@ class SOPEngine:
                 if (
                     not interrupting
                     and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
-                    and len(record.verifications) >= step.max_attempts
+                    and record.attempts_exhausted(step.max_attempts)
                 ):
                     # Settle the attempt before consumers can checkpoint it.
                     record.phase = SOPPhase.FAILED
