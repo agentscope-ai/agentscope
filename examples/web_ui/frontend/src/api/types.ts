@@ -36,6 +36,12 @@ export interface RealtimeModelConfig {
 	parameters: Record<string, unknown>;
 }
 
+export interface PipelineVoiceConfig {
+	chat_model_config?: ChatModelConfig | null;
+	asr_model_config: ASRModelConfig | null;
+	tts_model_config: TTSModelConfig | null;
+}
+
 export interface ContextConfig {
 	trigger_ratio?: number;
 	reserve_ratio?: number;
@@ -168,6 +174,7 @@ export interface SessionConfig {
 	tts_model_config: TTSModelConfig | null;
 	/** ASR model configuration. null means speech input is not enabled. */
 	asr_model_config: ASRModelConfig | null;
+	pipeline_voice_config?: PipelineVoiceConfig | null;
 	/** Realtime voice model configuration. null disables voice mode. */
 	realtime_model_config: RealtimeModelConfig | null;
 	/** Knowledge bases attached to this session + KB middleware parameters. */
@@ -209,6 +216,7 @@ export interface CreateSessionRequest {
 	tts_model_config?: TTSModelConfig | null;
 	/** Optional ASR model. Omit (or pass null) for no speech input. */
 	asr_model_config?: ASRModelConfig | null;
+	pipeline_voice_config?: PipelineVoiceConfig | null;
 	/** Optional realtime voice model. Omit (or pass null) for none. */
 	realtime_model_config?: RealtimeModelConfig | null;
 	/** Optional knowledge base attachment. Omit (or null) for none. */
@@ -242,6 +250,7 @@ export interface UpdateSessionRequest {
 	tts_model_config?: TTSModelConfig | null;
 	/** New ASR model, or null to disable speech input. */
 	asr_model_config?: ASRModelConfig | null;
+	pipeline_voice_config?: Partial<PipelineVoiceConfig> | null;
 	/** New realtime voice model, or null to disable voice mode. */
 	realtime_model_config?: RealtimeModelConfig | null;
 	/**
@@ -529,10 +538,22 @@ import type {
 } from '@agentscope-ai/agentscope/event';
 import type { Msg } from '@agentscope-ai/agentscope/message';
 
+export interface ClientExternalToolDefinition {
+	name: string;
+	description: string;
+	read_only: boolean;
+	input_schema: Record<string, unknown>;
+}
+
 export interface ChatRequest {
+	mode?: 'chat' | 'pipeline_voice';
+	client_request_id?: string;
+	submission_id?: string;
 	agent_id: string;
 	session_id: string;
 	input: Msg | Msg[] | UserConfirmResultEvent | ExternalExecutionResultEvent | null;
+	client_external_tools?: ClientExternalToolDefinition[];
+	client_builtin_tools?: Array<'AskUser'>;
 }
 
 // ─── MCP ──────────────────────────────────────────────────────────────────────
@@ -559,15 +580,23 @@ export interface MCPClient {
 	/** Opt in to tool progress streaming; omitted means false. */
 	stream_progress?: boolean;
 	mcp_config: StdioMCPConfig | HttpMCPConfig;
+	enable_tools?: string[] | null;
+	disable_tools?: string[] | null;
 }
 
 export interface ToolInfo {
 	name: string;
+	raw_name: string;
 	description?: string | null;
+	input_schema?: Record<string, unknown>;
+	enabled: boolean;
 }
 
 export interface MCPClientStatus extends MCPClient {
-	is_healthy: boolean;
+	enabled: boolean;
+	is_healthy: boolean | null;
+	tool_catalog_read_only?: boolean;
+	tool_catalog_available: boolean;
 	tools: ToolInfo[];
 	/**
 	 * Why listing this MCP's tools failed. `null` when healthy — a red dot
@@ -861,6 +890,7 @@ export interface ModelCard {
 	label: string;
 	status: 'active' | 'deprecated' | 'sunset';
 	deprecated_at: string | null;
+	release_date: string | null;
 	input_types: string[];
 	output_types: string[];
 	context_size: number;
@@ -1387,6 +1417,7 @@ export interface TTSModelCard {
 	label: string;
 	status: 'active' | 'deprecated' | 'sunset';
 	deprecated_at: string | null;
+	release_date: string | null;
 	input_types: string[];
 	output_types: string[];
 	realtime: boolean;

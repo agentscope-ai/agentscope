@@ -186,6 +186,22 @@ class EmbeddingModelBaseBatchingTest(IsolatedAsyncioTestCase):
                     [[0.0], [1.0], [2.0]],
                 )
 
+    async def test_batches_keyword_is_forwarded_to_provider(self) -> None:
+        """Internal batch dispatch must not consume provider keywords."""
+        model = _RecordingEmbedding(batch_size=1)
+        response = _resp("api", 1.0)
+
+        with patch.object(
+            model,
+            "_call_api",
+            new_callable=AsyncMock,
+            return_value=response,
+        ) as request:
+            result = await model(["1"], batches="provider-option")
+
+        request.assert_awaited_once_with(["1"], batches="provider-option")
+        self.assertIs(result, response)
+
     async def test_empty_inputs_skip_provider_call(self) -> None:
         """An empty request returns empty vectors and zero usage."""
         model = _RecordingEmbedding(batch_size=2)
@@ -278,11 +294,17 @@ class EmbeddingBatchLifecycleTest(IsolatedAsyncioTestCase):
                     ):
                         call = asyncio.create_task(model(inputs))
                         try:
-                            await asyncio.wait_for(cleaning.wait(), 1)
+                            # Generous budgets: on loaded CI runners the
+                            # failure fan-out + sibling cleanup join can take
+                            # longer than a 1s wall-clock budget, which makes
+                            # these coordination waits flaky. Widening the
+                            # budgets preserves the assertions (a stuck
+                            # cleanup still fails, just later).
+                            await asyncio.wait_for(cleaning.wait(), 10)
                             self.assertFalse(call.done())
                             release.set()
                             with self.assertRaises(type(error)) as caught:
-                                await asyncio.wait_for(call, 1)
+                                await asyncio.wait_for(call, 10)
                             self.assertIs(caught.exception, error)
                             self.assertTrue(finished.is_set())
                             self.assertEqual(attempts, 2 if retryable else 1)

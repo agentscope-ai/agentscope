@@ -19,6 +19,7 @@ from dataclasses import asdict
 from urllib.parse import urlparse
 
 import aiofiles
+from mcp.types import CallToolResult, Tool
 from utils import AnyString, MockModel
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.model import ChatResponse, StructuredResponse
@@ -38,6 +39,7 @@ from agentscope.tool import (
 )
 from agentscope.permission import PermissionDecision, PermissionBehavior
 from agentscope.workspace import LocalWorkspace, WorkspaceBase
+from agentscope.workspace._base import MCPPersistenceError
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import (
     Msg,
@@ -867,7 +869,7 @@ This skill is seeded through a tilde path.
                 env["HOMEDRIVE"] = drive
                 env["HOMEPATH"] = tail
 
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 workspace = LocalWorkspace(
                     workdir=self.temp_dir.name,
                     skill_paths=[os.path.join("~", "tilde_skill")],
@@ -914,7 +916,7 @@ This skill is added through a tilde path.
 
             workspace = LocalWorkspace(workdir=self.temp_dir.name)
             await workspace.initialize()
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 await workspace.add_skill(os.path.join("~", "tilde_skill"))
 
         skill_target = os.path.join(
@@ -1861,6 +1863,7 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
 
 
 class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
+    # pylint: disable=too-many-public-methods
     """Per-``(agent_id, session_id)`` MCP scoping in LocalWorkspace.
 
     Covers:
@@ -1932,6 +1935,619 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
 
         # A scope that only read defaults leaves no trace on disk.
         self.assertFalse(os.path.exists(self.mcp_file))
+
+    async def test_declaration_snapshot_copies_each_spec_once(self) -> None:
+        """Snapshots isolate nested settings and preserve empty sessions."""
+        seed = self._make_mcp("seed")
+        seed.disable_tools = ["hidden"]
+        ws = await self._workspace(default_mcps=[seed])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                if stored:
+                    ws._mcp_specs[("agent", "session")] = [seed]
+                with patch.object(
+                    MCPClient,
+                    "model_validate",
+                    wraps=MCPClient.model_validate,
+                ) as validate:
+                    (snapshot,) = ws.list_mcp_specs(**scope)
+                self.assertEqual(snapshot.model_dump(), seed.model_dump())
+                validate.assert_called_once()
+                snapshot.disable_tools.append("other")
+                self.assertEqual(seed.disable_tools, ["hidden"])
+        ws._mcp_specs[("agent", "session")] = []
+        self.assertEqual(ws.list_mcp_specs(**scope), [])
+
+    async def test_tool_state_update_is_scoped_and_persistent(self) -> None:
+        """A tool toggle materializes only its session declaration."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        current = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+
+        await ws.set_mcp_tool_enabled(
+            "seed",
+            "hidden-tool",
+            False,
+            agent_id="agent-A",
+            session_id="sess-1",
+        )
+
+        updated = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+        untouched = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-2")
+        )[0]
+        self.assertIs(updated, current)
+        self.assertEqual(
+            {
+                "updated": updated.model_dump(mode="json"),
+                "untouched": untouched.model_dump(mode="json"),
+                "persisted": self._read_mcp_file(),
+            },
+            {
+                "updated": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enabled": True,
+                    "enable_tools": None,
+                    "disable_tools": ["hidden-tool"],
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "untouched": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enabled": True,
+                    "enable_tools": None,
+                    "disable_tools": None,
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "persisted": {
+                    "version": 2,
+                    "mcps": {
+                        "agent-A": {
+                            "sess-1": [
+                                {
+                                    "name": "seed",
+                                    "is_stateful": False,
+                                    "mcp_config": {
+                                        "type": "http_mcp",
+                                        "url": ("http://127.0.0.1:1/seed"),
+                                        "headers": None,
+                                        "timeout": 30.0,
+                                    },
+                                    "enabled": True,
+                                    "enable_tools": None,
+                                    "disable_tools": ["hidden-tool"],
+                                    "execution_timeout": None,
+                                    "stream_progress": False,
+                                    "trust_annotations": True,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        )
+
+        await ws.close()
+        ws2 = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        restored = (
+            await ws2.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+        self.assertEqual(
+            restored.model_dump(mode="json"),
+            {
+                "name": "seed",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "http://127.0.0.1:1/seed",
+                    "headers": None,
+                    "timeout": 30.0,
+                },
+                "enabled": True,
+                "enable_tools": None,
+                "disable_tools": ["hidden-tool"],
+                "execution_timeout": None,
+                "stream_progress": False,
+                "trust_annotations": True,
+            },
+        )
+
+    async def test_server_toggle_restores_selection_after_restart(
+        self,
+    ) -> None:
+        """A paused server keeps its filters and skips cold connections."""
+        seed = self._make_mcp("files")
+        seed.disable_tools = ["write"]
+        other = self._make_mcp("search")
+        scope = {"agent_id": "agent", "session_id": "chat"}
+        ws = await self._workspace(default_mcps=[seed, other])
+        await ws.set_mcp_enabled("files", False, **scope)
+        restored = await self._workspace(default_mcps=[seed, other])
+        with patch.object(
+            restored,
+            "_connect_mcp",
+            wraps=restored._connect_mcp,
+        ) as connect:
+            visible = await restored.list_mcps(**scope)
+            self.assertEqual([c.name for c in visible], ["search"])
+            self.assertEqual(connect.await_count, 1)
+        specs = restored.list_mcp_specs(**scope)
+        self.assertEqual(
+            [(s.name, s.enabled, s.disable_tools) for s in specs],
+            [("files", False, ["write"]), ("search", True, None)],
+        )
+        for agent, session in (("other", "chat"), ("agent", "other")):
+            clients = await restored.list_mcps(
+                agent_id=agent,
+                session_id=session,
+            )
+            self.assertEqual([c.name for c in clients], ["files", "search"])
+        await restored.set_mcp_enabled("files", True, **scope)
+        files, search = await restored.list_mcps(**scope)
+        self.assertEqual(
+            (files.enabled, files.disable_tools, search.name),
+            (True, ["write"], "search"),
+        )
+
+    async def test_management_lookups_recheck_concurrent_changes(self) -> None:
+        """Queued lookups cannot connect removed or newly paused servers."""
+        ws = await self._workspace(
+            default_mcps=[self._make_mcp(n) for n in ("a", "b", "c")],
+        )
+        scope = {"agent_id": "agent", "session_id": "session"}
+        async with ws._mcp_lock:
+            remove = asyncio.create_task(ws.remove_mcp("a", **scope))
+            pause = asyncio.create_task(
+                ws.set_mcp_enabled("b", False, **scope),
+            )
+            lookup = asyncio.create_task(
+                ws.list_mcp_status_clients(**scope, fallback_timeout=3),
+            )
+            await asyncio.sleep(0)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            _, _, rows = await asyncio.gather(remove, pause, lookup)
+        self.assertEqual(
+            [
+                (client.name, client.enabled, str(error) if error else None)
+                for client, error in rows
+            ],
+            [
+                ("b", False, None),
+                ("c", True, None),
+            ],
+        )
+        self.assertEqual(
+            [call.args[0].name for call in start.await_args_list],
+            ["c"],
+        )
+
+    async def test_listing_stops_after_workspace_close(self) -> None:
+        """Closing a workspace retires the entire in-flight list."""
+        await self._check_listing_teardown(purge=False)
+
+    async def test_listing_stops_after_session_purge(self) -> None:
+        """A purged list cannot start connections in a new session."""
+        await self._check_listing_teardown(purge=True)
+
+    async def test_purge_invalidates_only_old_management_lookups(self) -> None:
+        """Delayed management queries cannot attach to a recreated session."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        scope = {"agent_id": "agent", "session_id": "reset"}
+        async with ws._mcp_lock:
+            old = asyncio.create_task(
+                ws.list_mcp_status_clients(**scope, fallback_timeout=2),
+            )
+            other = asyncio.create_task(
+                ws.list_mcps(agent_id="agent", session_id="other"),
+            )
+            await asyncio.sleep(0)
+            purge = asyncio.create_task(ws.purge_session(**scope))
+            await asyncio.sleep(0)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            self.assertEqual(await old, [])
+            await purge
+            fresh = await ws.list_mcp_status_clients(
+                **scope,
+                fallback_timeout=2,
+            )
+            self.assertEqual(
+                (
+                    [c.name for c in await other],
+                    [(c.name, e) for c, e in fresh],
+                ),
+                (["files"], [("files", None)]),
+            )
+            self.assertEqual(
+                [call.args[2] for call in start.await_args_list],
+                ["other", "reset"],
+            )
+
+    async def _check_listing_teardown(self, *, purge: bool) -> None:
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp(n) for n in ("ready", "slow", "last")
+            ],
+        )
+        scope = {"agent_id": "agent", "session_id": "session"}
+        entered, release = asyncio.Event(), asyncio.Event()
+        names = []
+
+        async def connect(spec: MCPClient, *_args: str) -> MCPClient:
+            names.append(spec.name)
+            if spec.name == "slow":
+                entered.set()
+                await asyncio.wait_for(release.wait(), 2)
+            return spec.copy_for_session()
+
+        with patch.object(ws, "_connect_mcp", side_effect=connect):
+            listing = asyncio.create_task(ws.list_mcps(**scope))
+            await asyncio.wait_for(entered.wait(), 2)
+            cleanup = asyncio.create_task(
+                ws.purge_session(**scope) if purge else ws.close(),
+            )
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(cleanup, 2)
+            self.assertEqual(
+                (await asyncio.wait_for(listing, 2), names, ws._mcp_instances),
+                ([], ["ready", "slow"], {}),
+            )
+        if purge:
+            self.assertEqual(
+                [client.name for client in await ws.list_mcps(**scope)],
+                ["ready", "slow", "last"],
+            )
+
+    async def test_same_client_added_to_two_sessions(self) -> None:
+        """Pausing one registration leaves the other live handle enabled."""
+        ws = await self._workspace()
+        seed = self._make_mcp("files")
+        await seed.set_runtime_headers({"X-Tenant": "first"})
+        first = await ws.add_mcp(seed, session_id="first")
+        second = await ws.add_mcp(seed, session_id="second")
+        self.assertEqual(second._runtime_headers, {"X-Tenant": "first"})
+        self.assertIsNot(first._runtime_headers, second._runtime_headers)
+        await second.set_runtime_headers({"X-Tenant": "second"})
+        self.assertEqual(
+            (first._runtime_headers, second._runtime_headers),
+            ({"X-Tenant": "first"}, {"X-Tenant": "second"}),
+        )
+        await ws.set_mcp_enabled("files", False, session_id="first")
+        self.assertEqual((first.enabled, second.enabled), (False, True))
+        self.assertEqual(await ws.list_mcps(session_id="second"), [second])
+        self.assertNotIn(
+            "X-Tenant",
+            Path(self.mcp_file).read_text(encoding="utf-8"),
+        )
+
+    async def test_pause_commits_during_handshake(self) -> None:
+        """Pause both the connecting client and its queued peer."""
+        ws = await self._workspace(
+            default_mcps=[self._make_mcp(n) for n in ("files", "search")],
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        scope = {"agent_id": "agent", "session_id": "session"}
+
+        async def connect(spec: MCPClient, *_args: str) -> MCPClient:
+            entered.set()
+            await release.wait()
+            return spec.copy_for_session()
+
+        with patch.object(ws, "_connect_mcp", side_effect=connect) as start:
+            listing = asyncio.create_task(ws.list_mcps(**scope))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        ws.set_mcp_enabled("files", False, **scope),
+                        ws.set_mcp_enabled("search", False, **scope),
+                    ),
+                    1,
+                )
+                disk = self._read_mcp_file()["mcps"]["agent"]["session"]
+                self.assertEqual(
+                    [(m["name"], m["enabled"]) for m in disk],
+                    [("files", False), ("search", False)],
+                )
+                self.assertFalse(listing.done())
+            finally:
+                release.set()
+                visible = await listing
+            self.assertEqual(visible, [])
+            start.assert_awaited_once()
+            with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                await ws.get_mcp_client("files", **scope)
+            await ws.set_mcp_enabled("files", True, **scope)
+            self.assertEqual(
+                [m.name for m in await ws.list_mcps(**scope)],
+                ["files"],
+            )
+            start.assert_awaited_once()
+
+    async def test_pause_write_overlaps_completed_handshake(self) -> None:
+        """A pause updates a handle published while persistence is busy."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        writing, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_write(path: str, data: bytes) -> None:
+            writing.set()
+            await release.wait()
+            await write(path, data)
+
+        with patch.object(backend, "write_file_atomic", delayed_write):
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                live = await asyncio.wait_for(ws.get_mcp_client("files"), 1)
+                self.assertTrue(live.enabled)
+            finally:
+                release.set()
+                await pause
+        self.assertFalse(live.enabled)
+        self.assertEqual(await ws.list_mcps(), [])
+
+    async def test_registration_keeps_concurrent_pause_on_cancel(self) -> None:
+        """A completed registration and a concurrent pause both reach disk."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        client = self._make_mcp("extra")
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        writing, release = asyncio.Event(), asyncio.Event()
+        registering = asyncio.Event()
+        append = ws._append_mcp_spec
+
+        async def delayed_write(path: str, data: bytes) -> None:
+            writing.set()
+            await release.wait()
+            await write(path, data)
+
+        async def append_spec(scope: tuple[str, str], spec: MCPClient) -> None:
+            registering.set()
+            await append(scope, spec)
+
+        with (
+            patch.object(backend, "write_file_atomic", delayed_write),
+            patch.object(ws, "_append_mcp_spec", append_spec),
+        ):
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                add = asyncio.create_task(ws.add_mcp(client))
+                await asyncio.wait_for(registering.wait(), 2)
+                add.cancel()
+            finally:
+                release.set()
+                await pause
+            with self.assertRaises(asyncio.CancelledError):
+                await add
+        self.assertEqual(await ws.list_mcps(), [client])
+        self.assertEqual(
+            [
+                (m["name"], m["enabled"])
+                for m in self._read_mcp_file()["mcps"][""][""]
+            ],
+            [("files", False), ("extra", True)],
+        )
+
+    async def test_pause_allows_dispatched_call_to_finish(self) -> None:
+        """A running call finishes, but retained tools reject new calls."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        (client,) = await ws.list_mcps()
+        toolkit = Toolkit(mcps=[client])
+        client._cached_tools = [Tool(name="read", inputSchema={})]
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def call(*_args: Any, **_kwargs: Any) -> CallToolResult:
+            started.set()
+            await finish.wait()
+            return CallToolResult(content=[])
+
+        transport = AsyncMock()
+        transport.__aenter__.return_value.call_tool.side_effect = call
+        with patch.object(
+            MCPClient,
+            "_get_client_gen",
+            return_value=transport,
+        ):
+            tool = await client.get_tool("read")
+            running = asyncio.create_task(tool())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await ws.set_mcp_enabled("seed", False)
+                with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                    await tool()
+                self.assertEqual(await client.list_tools(), [])
+                self.assertEqual(await toolkit.get_tool_schemas(), [])
+                self.assertIsNone(await toolkit.get_tool(tool.name))
+            finally:
+                finish.set()
+                result = await running
+        self.assertEqual(
+            (result.is_last, result.content, transport.__aenter__.await_count),
+            (True, [], 1),
+        )
+
+    async def test_toggle_reuses_other_session_declarations(self) -> None:
+        """Only the target declaration in an existing session is replaced."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("first")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        await ws.add_mcp(self._make_mcp("second"), **scope)
+        before = ws._declared_specs(**scope)
+        await ws.set_mcp_tool_enabled("second", "read", False, **scope)
+        after = ws._declared_specs(**scope)
+        self.assertIs(after[0], before[0])
+        self.assertIsNot(after[1], before[1])
+        self.assertEqual(
+            [(spec.name, spec.disable_tools) for spec in after],
+            [("first", None), ("second", ["read"])],
+        )
+
+    async def test_cancel_after_replace_commits_tool_state(self) -> None:
+        """A cancelled writer finishes its commit before releasing the lock."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        (live,) = await ws.list_mcps(**scope)
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        replaced = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+
+        async def write_then_clean(path: str, data: bytes) -> None:
+            await write(path, data)
+            replaced.set()
+            await finish_cleanup.wait()
+
+        with patch.object(backend, "write_file_atomic", write_then_clean):
+            update = asyncio.create_task(
+                ws.set_mcp_tool_enabled("seed", "read", False, **scope),
+            )
+            try:
+                await asyncio.wait_for(replaced.wait(), timeout=5)
+                update.cancel()
+                await asyncio.sleep(0)
+                update.cancel()
+                reader = asyncio.create_task(ws.list_mcps(**scope))
+                await asyncio.sleep(0)
+                self.assertFalse(reader.done())
+            finally:
+                finish_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await update
+
+        (visible,) = await reader
+        self.assertIs(visible, live)
+        (declared,) = ws._declared_specs(**scope)
+        (disk,) = self._read_mcp_file()["mcps"]["agent"]["session"]
+        expected = self._make_mcp("seed").model_dump(mode="json")
+        expected["disable_tools"] = ["read"]
+        self.assertEqual(
+            (
+                live.model_dump(mode="json"),
+                declared.model_dump(mode="json"),
+                disk,
+            ),
+            (expected, expected, expected),
+        )
+
+    async def test_add_remove_warn_on_persistence_failure(self) -> None:
+        """Add and remove log a warning when persistence fails."""
+        ws = await self._workspace()
+        with patch.object(
+            ws.get_backend(),
+            "write_file",
+            side_effect=OSError("write failed"),
+        ), self.assertLogs("as", level="WARNING") as logs:
+            await ws.add_mcp(self._make_mcp("seed"))
+            await ws.remove_mcp("seed")
+
+        warning = f"Failed to save MCP file at {self.mcp_file}: write failed"
+        self.assertEqual(
+            logs.output,
+            [f"WARNING:as:{warning}", f"WARNING:as:{warning}"],
+        )
+
+    async def test_tool_state_persistence_failure_does_not_commit(
+        self,
+    ) -> None:
+        """A strict write failure leaves declarations and live state old."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        live = (await ws.list_mcps(agent_id="agent-A", session_id="sess-1"))[0]
+        backend = ws.get_backend()
+
+        persistence = AsyncMock(side_effect=OSError("replace failed"))
+        with patch.object(
+            backend,
+            "write_file_atomic",
+            persistence,
+        ):
+            with self.assertRaises(MCPPersistenceError):
+                await ws.set_mcp_tool_enabled(
+                    "seed",
+                    "hidden-tool",
+                    False,
+                    agent_id="agent-A",
+                    session_id="sess-1",
+                )
+
+        self.assertEqual(
+            {
+                "live": live.model_dump(mode="json"),
+                "specs": ws._mcp_specs,
+                "file_exists": os.path.exists(self.mcp_file),
+                "write_path": persistence.await_args.args[0],
+                "candidate": json.loads(persistence.await_args.args[1]),
+            },
+            {
+                "live": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enabled": True,
+                    "enable_tools": None,
+                    "disable_tools": None,
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "specs": {},
+                "file_exists": False,
+                "write_path": self.mcp_file,
+                "candidate": {
+                    "version": 2,
+                    "mcps": {
+                        "agent-A": {
+                            "sess-1": [
+                                {
+                                    "name": "seed",
+                                    "is_stateful": False,
+                                    "mcp_config": {
+                                        "type": "http_mcp",
+                                        "url": ("http://127.0.0.1:1/seed"),
+                                        "headers": None,
+                                        "timeout": 30.0,
+                                    },
+                                    "enabled": True,
+                                    "enable_tools": None,
+                                    "disable_tools": ["hidden-tool"],
+                                    "execution_timeout": None,
+                                    "stream_progress": False,
+                                    "trust_annotations": True,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        )
 
     async def test_add_and_remove_are_scoped(self) -> None:
         """``add_mcp`` / ``remove_mcp`` touch only the calling scope."""
@@ -2221,6 +2837,169 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             effective,
             {"cap=0": 0, "cap=1": 1, "cap=None": 40},
         )
+
+    async def test_timed_out_lookup_leaves_live_session_alone(self) -> None:
+        """An expired waiter cannot evict the connection it waited for."""
+        ws = await self._workspace(
+            default_mcps=[
+                MCPClient(
+                    name="files",
+                    is_stateful=True,
+                    mcp_config={"type": "stdio_mcp", "command": "unused"},
+                ),
+            ],
+            max_live_stateful_mcps=1,
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def connect(client: MCPClient) -> None:
+            events.append("connect")
+            entered.set()
+            await release.wait()
+            client._is_connected = True
+
+        async def close(client: MCPClient, **_kwargs: bool) -> None:
+            events.append("close")
+            client._is_connected = False
+
+        with (
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "close", close),
+        ):
+            first = asyncio.create_task(
+                ws.get_mcp_client("files", session_id="a"),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                with self.assertRaises(TimeoutError):
+                    await ws.get_mcp_client(
+                        "files",
+                        session_id="b",
+                        fallback_timeout=0.02,
+                    )
+            finally:
+                release.set()
+                client = await asyncio.wait_for(first, 2)
+            await asyncio.sleep(0)
+            self.assertEqual(
+                (events, client.is_connected, ws._mcp_instances),
+                (["connect"], True, {("", "a"): {"files": client}}),
+            )
+            await ws.close()
+
+    async def test_stateful_capacity_before_opening_transport(self) -> None:
+        """Count both handshakes and connected transports at their peak."""
+        # Each subtest drains its tasks before the next iteration.
+        # pylint: disable=cell-var-from-loop
+        for cap, explicit, same_session in (
+            (1, False, False),
+            (2, False, False),
+            (1, True, False),
+            (1, False, True),
+        ):
+            with self.subTest(cap=cap, add=explicit, same=same_session):
+                first = self._make_stateful_mcp("first")
+                second = self._make_stateful_mcp("second")
+                defaults = [first, self._make_mcp("stateless")]
+                if not explicit:
+                    defaults.append(second)
+                ws = await self._workspace(
+                    default_mcps=defaults,
+                    max_live_stateful_mcps=cap,
+                )
+                entered, release = asyncio.Event(), asyncio.Event()
+                active: set[str] = set()
+                peaks = []
+
+                async def connect(client: MCPClient) -> None:
+                    active.add(client.name)
+                    peaks.append(len(active))
+                    if client.name == "first":
+                        entered.set()
+                        await release.wait()
+                    client._is_connected = True
+
+                async def close(client: MCPClient, **_kwargs: bool) -> None:
+                    active.remove(client.name)
+                    client._is_connected = False
+
+                with (
+                    patch.object(MCPClient, "connect", connect),
+                    patch.object(MCPClient, "close", close),
+                ):
+                    one = asyncio.create_task(
+                        ws.get_mcp_client("first", session_id="one"),
+                    )
+                    await asyncio.wait_for(entered.wait(), 2)
+                    scope = {"session_id": "one" if same_session else "two"}
+                    two = asyncio.create_task(
+                        ws.add_mcp(second, **scope)
+                        if explicit
+                        else ws.get_mcp_client("second", **scope),
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(active, {"first"})
+                    release.set()
+                    await asyncio.wait_for(asyncio.gather(one, two), 2)
+                    self.assertEqual(
+                        (peaks, active),
+                        ([1, 2], {"first", "second"})
+                        if cap == 2 or same_session
+                        else ([1, 1], {"second"}),
+                    )
+                    await ws.close()
+
+    async def test_waiting_session_recovers_after_aborted_handshake(
+        self,
+    ) -> None:
+        """Failure or cancellation releases the slot for a queued session."""
+        # pylint: disable=cell-var-from-loop
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                ws = await self._workspace(
+                    default_mcps=[
+                        self._make_stateful_mcp("blocked"),
+                        self._make_stateful_mcp("healthy"),
+                        self._make_mcp("stateless"),
+                    ],
+                    max_live_stateful_mcps=1,
+                )
+                entered, release = asyncio.Event(), asyncio.Event()
+                calls = []
+
+                async def connect(client: MCPClient) -> None:
+                    calls.append(client.name)
+                    if client.name == "blocked":
+                        entered.set()
+                        await release.wait()
+                        raise RuntimeError("Handshake failed")
+
+                with patch.object(MCPClient, "connect", connect):
+                    first = asyncio.create_task(
+                        ws.get_mcp_client("blocked", session_id="first"),
+                    )
+                    await asyncio.wait_for(entered.wait(), 2)
+                    second = asyncio.create_task(
+                        ws.get_mcp_client("healthy", session_id="second"),
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(calls, ["blocked"])
+                    if cancel:
+                        first.cancel()
+                    release.set()
+                    error, client = await asyncio.wait_for(
+                        asyncio.gather(first, second, return_exceptions=True),
+                        2,
+                    )
+                    self.assertIsInstance(
+                        error,
+                        asyncio.CancelledError if cancel else RuntimeError,
+                    )
+                    self.assertEqual(
+                        (calls, client.name),
+                        (["blocked", "healthy"], "healthy"),
+                    )
 
 
 class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):

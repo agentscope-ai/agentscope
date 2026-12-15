@@ -459,6 +459,7 @@ class RealtimeAgent:
         """Surface a crashed downlink instead of a silently dead session."""
         if task.cancelled() or task.exception() is None:
             return
+        self._downlink = None
         self._connected = False
         self._connected_event.clear()
         logger.error(
@@ -792,14 +793,41 @@ class RealtimeAgent:
             await self.model.push_audio(pcm)
 
     async def _on_control(self, frame: ControlFrame) -> None:
-        """Translate one upstream control frame into :meth:`send`."""
+        """Translate one upstream control frame into :meth:`send`.
+
+        The transport is an untrusted input boundary, so a malformed
+        remote frame is dropped with a warning rather than allowed to
+        fail the uplink and end the voice session with it.
+        """
         match frame.type:
             case ControlFrameType.TEXT:
-                await self.send(frame.data.get("text", ""))
+                text = frame.data.get("text")
+                if not isinstance(text, str) or not text:
+                    logger.warning(
+                        "RealtimeAgent: ignored a text frame with no text.",
+                    )
+                    return
+                await self.send(text)
             case ControlFrameType.USER_CONFIRM:
-                await self.send(UserConfirmResultEvent(**frame.data))
+                try:
+                    event = UserConfirmResultEvent(**frame.data)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "RealtimeAgent: ignored a malformed confirmation "
+                        "frame.",
+                    )
+                    return
+                await self.send(event)
             case ControlFrameType.EXTERNAL_EXECUTION_RESULT:
-                await self.send(ExternalExecutionResultEvent(**frame.data))
+                try:
+                    event = ExternalExecutionResultEvent(**frame.data)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "RealtimeAgent: ignored a malformed external "
+                        "result frame.",
+                    )
+                    return
+                await self.send(event)
             case ControlFrameType.INTERRUPT:
                 await self.send(UserInterruptEvent(reply_id=self._reply_id))
             case _:
@@ -958,22 +986,32 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case me.ResponseDoneEvent():
+            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent() as done,
+            ):
                 async with self._barge_lock:
                     reply = self._reply
-                    if reply is None or reply.item_id != event.item_id:
+                    if reply is None or reply.item_id != done.item_id:
                         return
-                    self._metrics.input_tokens = event.input_tokens
-                    self._metrics.output_tokens = event.output_tokens
+                    self._metrics.input_tokens = done.input_tokens
+                    self._metrics.output_tokens = done.output_tokens
                     message = self._find_reply_message(self._reply_id)
                     if message is not None:
                         message.append_usage(
                             Usage(
-                                input_tokens=event.input_tokens,
-                                output_tokens=event.output_tokens,
+                                input_tokens=done.input_tokens,
+                                output_tokens=done.output_tokens,
                             ),
                         )
-                    if self._pending_tools and self.toolkit is not None:
+                    if isinstance(event, me.ModelErrorEvent):
+                        logger.error(
+                            "RealtimeAgent: response %s failed (%s): %s",
+                            done.item_id,
+                            event.code,
+                            event.message,
+                        )
+                        self._finish_reply(ReplyFinishedReason.ERROR)
+                    elif self._pending_tools and self.toolkit is not None:
                         # The reply goes on: tools run, then the next
                         # response answers with their results.
                         reply_id = reply.reply_id
@@ -2415,7 +2453,9 @@ class RealtimeAgent:
             async with lock:
                 for call in calls:
                     async with self._barge_lock:
-                        interrupted = self._reply_id != reply_id
+                        interrupted = (
+                            self._closing or self._reply_id != reply_id
+                        )
                     if interrupted:
                         await self._report_tool(
                             reply_id,
@@ -2427,12 +2467,16 @@ class RealtimeAgent:
                     await self._run_tool(reply_id, call)
             # Unless the user cut the reply short while the tools ran.
             async with self._barge_lock:
-                if request_response and self._reply_id == reply_id:
+                if (
+                    request_response
+                    and not self._closing
+                    and self._reply_id == reply_id
+                ):
                     await self.model.request_response()
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool execution failed")
             async with self._barge_lock:
-                if self._reply_id == reply_id:
+                if not self._closing and self._reply_id == reply_id:
                     self._finish_reply(ReplyFinishedReason.ERROR)
         finally:
             if not request_response:
@@ -2479,12 +2523,16 @@ class RealtimeAgent:
             return
 
         decision = await self._engine.check_permission(tool, tool_input)
-        if self._reply_id != reply_id:
+        if self._closing or self._reply_id != reply_id:
             await self._report_tool(
                 reply_id,
                 call,
                 "Reply interrupted before tool execution.",
-                state=ToolResultState.DENIED,
+                state=(
+                    ToolResultState.INTERRUPTED
+                    if self._closing
+                    else ToolResultState.DENIED
+                ),
             )
             return
         if decision.behavior in (
@@ -2492,6 +2540,14 @@ class RealtimeAgent:
             PermissionBehavior.PASSTHROUGH,
         ):
             confirmed = await self._ask_user(reply_id, call, decision)
+            if self._closing:
+                await self._report_tool(
+                    reply_id,
+                    call,
+                    "Reply interrupted before tool execution.",
+                    state=ToolResultState.INTERRUPTED,
+                )
+                return
             if not confirmed:
                 await self._report_tool(
                     reply_id,
@@ -2588,7 +2644,7 @@ class RealtimeAgent:
             self._confirmations.pop(call.id, None)
             self._confirmation_replies.pop(call.id, None)
 
-        if self._reply_id != reply_id:
+        if self._closing or self._reply_id != reply_id:
             return False
         for rule in result.rules or []:
             self._engine.add_rule(rule)
@@ -2640,11 +2696,12 @@ class RealtimeAgent:
                 state=state,
             ),
         )
-        # The result starts more model work. An IDLE received before this
-        # send cannot complete the reply, and a completion received during
-        # the send must not be overwritten after it returns.
+        # An IDLE preceding this result cannot acknowledge it, even if close
+        # skips the send. Preserve any completion received during the send.
         if work := self._background_tools.get(reply_id):
             work.model_done = False
+        if self._closing:
+            return
         if self._reply_id == reply_id:
             await self.model.push_tool_result(block)
         else:

@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ...credential import OllamaCredential
 from ...formatter import FormatterBase, OllamaChatFormatter
@@ -67,6 +67,8 @@ class OllamaChatModel(ChatModelBase):
         context_size: int = 32768,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Ollama chat model.
 
@@ -80,6 +82,8 @@ class OllamaChatModel(ChatModelBase):
             `None`):
                 The Ollama API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -105,6 +109,7 @@ class OllamaChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
         )
@@ -257,14 +262,20 @@ class OllamaChatModel(ChatModelBase):
         text_id: str = _generate_id()
         thinking_id: str = _generate_id()
 
+        finished = False
         try:
             async for chunk in response:
+                if finished:
+                    continue
+                finished = getattr(chunk, "done", False) is True
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
                     id=response_id,
                 )
 
+                if getattr(chunk, "done_reason", None) == "length":
+                    delta_res.finished_reason = FinishedReason.LENGTH
                 msg = chunk.message
 
                 # Thinking
@@ -311,6 +322,9 @@ class OllamaChatModel(ChatModelBase):
                 result = aclose()
                 if inspect.isawaitable(result):
                     await result
+
+        if not finished:
+            raise EOFError("Ollama stream ended without done=true.")
 
     async def _parse_completion_response(
         self,
@@ -362,6 +376,11 @@ class OllamaChatModel(ChatModelBase):
 
         return ChatResponse(
             id=getattr(response, "id", None) or _generate_id(),
+            finished_reason=(
+                FinishedReason.LENGTH
+                if getattr(response, "done_reason", None) == "length"
+                else FinishedReason.COMPLETED
+            ),
             content=content_blocks,
             is_last=True,
             usage=usage,

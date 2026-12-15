@@ -85,6 +85,7 @@ def _make_stream_chunk(
     response_id: str = "volcengine-1",
     usage: dict | None = None,
     has_choices: bool = True,
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
@@ -107,6 +108,8 @@ def _make_stream_chunk(
         delta.reasoning_content = delta_reasoning
         delta.tool_calls = tool_calls
         choice = MagicMock()
+        choice.finish_reason = finish_reason
+        choice.index = 0
         choice.delta = delta
         chunk.choices = [choice]
     else:
@@ -314,7 +317,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
         chunks = [
             _make_stream_chunk(delta_text="Hello"),
             _make_stream_chunk(delta_text=" world"),
-            _make_stream_chunk(delta_text="!"),
+            _make_stream_chunk(delta_text="!", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 3},
@@ -375,7 +378,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
             _make_stream_chunk(delta_reasoning="Think"),
             _make_stream_chunk(delta_reasoning="ing..."),
             _make_stream_chunk(delta_text="Answer"),
-            _make_stream_chunk(delta_text=" here."),
+            _make_stream_chunk(delta_text=" here.", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 8},
@@ -464,6 +467,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     _make_tool_call_delta(0, None, None, 'ty":"BJ"}'),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -532,6 +536,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
                         '{"q":"weather"}',
                     ),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -607,7 +612,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
     ) -> None:
         """Usage information is captured and present in final response."""
         chunks = [
-            _make_stream_chunk(delta_text="Hi"),
+            _make_stream_chunk(delta_text="Hi", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={
