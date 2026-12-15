@@ -33,6 +33,7 @@ from agentscope.app.storage import (
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.message import (
     AssistantMsg,
+    TextBlock,
     ToolCallBlock,
     ToolCallState,
     ToolResultState,
@@ -1142,6 +1143,48 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                     after = await self.storage.get_sop_run("user-1", run.id)
                     self.assertEqual(after.state, settled.state)
 
+    async def test_refusal_requires_a_new_handover_before_review(self) -> None:
+        """A second verdict must wait for the executor to submit new work."""
+        for passed in (True, False):
+            with self.subTest(passed=passed):
+                run, submit = await self._park_reviewer(max_attempts=2)
+                await submit(passed=False, message="leaks")
+                pending = await self.storage.get_sop_run("user-1", run.id)
+                expected = run.state.model_dump(mode="json")
+                expected["steps"][0]["verifications"] = [
+                    {
+                        "passed": False,
+                        "message": "leaks",
+                        "verifier": "ve",
+                        "created_at": AnyString(),
+                    },
+                ]
+                self.assertEqual(
+                    pending.state.model_dump(mode="json"),
+                    expected,
+                )
+
+                result = await submit(passed=passed)
+                after = await self.storage.get_sop_run("user-1", run.id)
+                self.assertEqual(result.state, ToolResultState.ERROR)
+                self.assertEqual(after.state, pending.state)
+
+                chat = _ScriptedChat(
+                    self.storage,
+                    self.bus,
+                    [
+                        (SubmitHandover, {"handover": "sealed hull"}),
+                        (SubmitVerdict, {"passed": True}),
+                    ],
+                )
+                await self._drive(chat, run.id)
+                final = await self.storage.get_sop_run("user-1", run.id)
+                self.assertEqual(final.state.phase, SOPPhase.COMPLETED)
+                self.assertEqual(
+                    [v.passed for v in final.state.steps[0].verifications],
+                    [False, True],
+                )
+
     async def test_human_verdict_rejects_an_exhausted_checkpoint(self) -> None:
         """An exhausted run cannot accept another verdict while parked."""
         sop = _sop(
@@ -1161,6 +1204,7 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
         run = await service.create_run("user-1", sop.id)
         step = run.state.steps[0]
         step.phase = SOPPhase.AWAITING
+        step.submission = [TextBlock(text="a hull")]
         step.verifications = [
             VerificationResult(passed=False, message="leaks", verifier="ve"),
         ]

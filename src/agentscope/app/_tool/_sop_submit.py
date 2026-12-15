@@ -241,7 +241,11 @@ something the step was never asked to do.
 
         def _apply(step: SOPStepRunState, max_attempts: int) -> ToolChunk:
             terminal = step.phase in (SOPPhase.FAILED, SOPPhase.COMPLETED)
-            if terminal or step.attempts_exhausted(max_attempts):
+            if (
+                terminal
+                or step.submission is None
+                or step.attempts_exhausted(max_attempts)
+            ):
                 return ToolChunk(
                     content=[TextBlock(text="No further verdicts allowed.")],
                     state=ToolResultState.ERROR,
