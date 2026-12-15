@@ -2366,6 +2366,61 @@ The tool instructions are a collection of suggestions, rules and notifications a
             ],
         )
 
+    async def test_mcp_discovery_drains_cancelled_tasks(self) -> None:
+        """Both child and caller cancellation must finish sibling cleanup."""
+        for cancel_caller in (False, True):
+            with self.subTest(cancel_caller=cancel_caller):
+                async with asyncio.timeout(2):
+                    await self._check_mcp_cancellation(cancel_caller)
+
+    async def _check_mcp_cancellation(self, cancel_caller: bool) -> None:
+        """Cancel discovery while another client is waiting for a reply."""
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def _list_tools(client: MCPClient) -> list[ToolBase]:
+            """Simulate a client with asynchronous connection cleanup."""
+            if client.name == "first":
+                await started.wait()
+                if not cancel_caller:
+                    raise asyncio.CancelledError("client")
+                await blocked.wait()
+            else:
+                started.set()
+                try:
+                    await blocked.wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned.set()
+            return []
+
+        toolkit = Toolkit(
+            mcps=[
+                MCPClient(
+                    name=name,
+                    is_stateful=False,
+                    mcp_config=HttpMCPConfig(url="http://localhost/mcp"),
+                )
+                for name in ("first", "sibling")
+            ],
+        )
+        with patch.object(MCPClient, "list_tools", _list_tools):
+            discovery = asyncio.create_task(toolkit.get_tool_schemas())
+            try:
+                await started.wait()
+                if cancel_caller:
+                    discovery.cancel("caller")
+                with self.assertRaises(asyncio.CancelledError) as ctx:
+                    await discovery
+                self.assertEqual(
+                    ctx.exception.args,
+                    ("caller" if cancel_caller else "client",),
+                )
+                self.assertTrue(cleaned.is_set())
+            finally:
+                blocked.set()
+
     async def test_check_tool_available_distinguishes_inactive_group(
         self,
     ) -> None:

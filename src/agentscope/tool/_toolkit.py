@@ -537,14 +537,22 @@ class Toolkit:
         tools_by_group = {
             group.name: list(group.tools) for group in active_groups
         }
-        # Gather preserves client order for provider-side prompt caching.
-        listings = await asyncio.gather(
-            *(
-                _list_mcp_tools(group.name, client)
-                for group in active_groups
-                for client in group.mcps
-            ),
-        )
+        tasks = [
+            asyncio.create_task(_list_mcp_tools(group.name, client))
+            for group in active_groups
+            for client in group.mcps
+        ]
+        try:
+            # Gather preserves client order for provider-side prompt caching.
+            listings = await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            # Gather cancels siblings only when the caller cancels it.
+            # Avoid interrupting cleanup that is already in progress.
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         for group_name, tools in listings:
             tools_by_group[group_name].extend(tools)
 
