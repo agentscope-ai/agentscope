@@ -213,6 +213,25 @@ class ToolInputTest(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             FunctionTool(conflict)
 
+    async def test_aliased_parameter_by_python_name(self) -> None:
+        """Both spellings must convert values and enforce constraints."""
+
+        def lookup(
+            tenant: Annotated[int, Field(alias="account", gt=0)] = 1,
+        ) -> str:
+            return str(tenant + 1)
+
+        tool = FunctionTool(lookup)
+        for key in ("account", "tenant"):
+            with self.subTest(key=key):
+                await self._assert_tool_call(
+                    tool,
+                    {key: -5},
+                    "Invalid argument 'account' [type=greater_than]",
+                    error=True,
+                )
+                await self._assert_tool_call(tool, {key: "2"}, "3")
+
     async def test_python_mutations_are_visible(self) -> None:
         """Keep mutable Python inputs shared with their caller."""
         cache: dict[str, int] = {}
@@ -365,13 +384,18 @@ class ToolInputTest(IsolatedAsyncioTestCase):
         def check(data: dict[str, int]) -> str:
             self.fail("Invalid data reached the function")
 
-        inject = _Inject(data={"middleware-only-test-value": "invalid"})
-        await self._assert_tool_call(
-            FunctionTool(check, middlewares=[inject]),
-            {"data": {}},
-            "Invalid argument 'data' [type=int_parsing]",
-            error=True,
-        )
+        for value, code in (
+            ("invalid", "int_parsing"),
+            (object(), "int_type"),
+        ):
+            with self.subTest(code=code):
+                inject = _Inject(data={"middleware-only-test-value": value})
+                await self._assert_tool_call(
+                    FunctionTool(check, middlewares=[inject]),
+                    {"data": {}},
+                    f"Invalid argument 'data' [type={code}]",
+                    error=True,
+                )
 
     async def test_custom_error_is_private(self) -> None:
         """Custom error codes, messages and context can contain secrets."""
@@ -510,23 +534,6 @@ class ToolInputTest(IsolatedAsyncioTestCase):
         opaque = object()
         received = []
 
-        class Inject(ToolMiddlewareBase):
-            """Add typed and opaque objects alongside the JSON argument."""
-
-            async def on_tool_call(
-                self,
-                tool: ToolBase,
-                input_kwargs: dict,
-                next_handler: Any,
-            ) -> AsyncGenerator[ToolChunk, None]:
-                """Pass context objects through without serialization."""
-                async for chunk in next_handler(
-                    **input_kwargs,
-                    ctx=ctx,
-                    extra=opaque,
-                ):
-                    yield chunk
-
         def book(
             trip: Trip,
             ctx: Context | None = None,
@@ -535,13 +542,17 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             received.append((trip.start, ctx, extra))
             return str(trip.start)
 
-        await self._assert_tool_call(
-            FunctionTool(book, middlewares=[Inject()]),
-            {"trip": {"start": "2026-12-15"}},
-            "2026-12-15",
-        )
-        self.assertEqual(received, [(date(2026, 12, 15), ctx, opaque)])
-        self.assertIs(received[0][1], ctx)
+        tool = FunctionTool(book, middlewares=[_Inject(ctx=ctx, extra=opaque)])
+        trip = {"start": "2026-12-15"}
+        for inputs in (
+            {"trip": trip},
+            {"trip": trip, "ctx": {"user": "Bob"}},
+        ):
+            with self.subTest(inputs=inputs):
+                received.clear()
+                await self._assert_tool_call(tool, inputs, "2026-12-15")
+                self.assertEqual(received, [(date(2026, 12, 15), ctx, opaque)])
+                self.assertIs(received[0][1], ctx)
 
     async def test_subclass_dispatch(self) -> None:
         """Call overrides see typed inputs, legacy entries keep raw ones."""

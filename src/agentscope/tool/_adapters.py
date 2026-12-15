@@ -211,10 +211,12 @@ class FunctionTool(ToolBase):
         if type(self).__call__ is not ToolBase.__call__:
             return await super()._call_from_json(kwargs)
 
+        # A public alias takes precedence over another parameter's name.
         supplied = {
-            key: binding
-            for key, binding in self._arguments.items()
+            key: (name, adapter)
+            for key, (name, adapter) in self._arguments.items()
             if key in kwargs
+            or (name in kwargs and name not in self._arguments)
         }
 
         def invoke(**inputs: Any) -> Any:
@@ -244,7 +246,13 @@ class FunctionTool(ToolBase):
                 value = inputs.pop(source)
                 if adapter is not None:
                     try:
-                        value = adapter.validate_json(json.dumps(value))
+                        try:
+                            payload = json.dumps(value)
+                        except TypeError:
+                            # Middleware can replace JSON with a Python object.
+                            value = adapter.validate_python(value)
+                        else:
+                            value = adapter.validate_json(payload)
                     except Exception as exc:
                         raise _model_argument_error(key, exc) from None
                 converted[name] = value
