@@ -15,6 +15,9 @@ from ._vdb import DocumentSummary, VectorSearchResult
 from ..message import DataBlock, TextBlock
 
 
+_MAX_RETRIEVAL_PAGE_SIZE = 100
+
+
 class RAGFlowConfig(BaseModel):
     """Connection details and retrieval defaults for one RAGFlow dataset."""
 
@@ -142,6 +145,9 @@ class RAGFlowKnowledgeBase(KnowledgeBaseBase):
         accepts text.  Results from all queries are deduplicated by RAGFlow's
         stable chunk id, keeping the highest score.
 
+        Each text query retrieves at most 100 chunks, the RAGFlow page-size
+        limit. Only the first page is requested so rerankers remain supported.
+
         ``score_threshold`` overrides the configured similarity threshold
         for this search.  ``None`` uses the configured default.
 
@@ -163,8 +169,9 @@ class RAGFlowKnowledgeBase(KnowledgeBaseBase):
             if score_threshold is None
             else score_threshold
         )
+        page_size = min(top_k, _MAX_RETRIEVAL_PAGE_SIZE)
         retrieval_tasks = [
-            asyncio.create_task(self._retrieve(text, top_k, threshold))
+            asyncio.create_task(self._retrieve(text, page_size, threshold))
             for text in query_texts
         ]
         try:
