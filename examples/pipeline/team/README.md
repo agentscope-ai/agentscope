@@ -19,4 +19,6 @@ export DASHSCOPE_API_KEY=sk-...
 python team_pipeline.py
 ```
 
-`TeamConsole` streams Planner's progress while Reviewer works in parallel. Once both finish, the console shows both `TeamAssign` results and streams the leader's answer. To watch Reviewer instead, comment out `"Planner"` and uncomment `"Reviewer"` in `visible_names`. Streaming both members would mix their text in the terminal.
+`TeamConsole` streams Planner's progress while Reviewer works in parallel. The leader receives both `TeamAssign` results and streams its final answer. The console hides the results so Planner's reply appears only once.
+
+To watch Reviewer instead, comment out `"Planner"` and uncomment `"Reviewer"` in `visible_names`. Streaming both members would mix their text in the terminal.

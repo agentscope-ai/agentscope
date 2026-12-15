@@ -13,6 +13,7 @@ from agentscope.event import (
     AgentEvent,
     ExternalExecutionResultEvent,
     ReplyStartEvent,
+    ToolResultStartEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
@@ -44,13 +45,26 @@ class TeamConsole:
             # "Reviewer",
         )
         visible_ids: set[str] = set()
+        hidden_results: set[tuple[str, str]] = set()
         async for event in self.team.reply_stream(inputs):
             if (
                 isinstance(event, ReplyStartEvent)
                 and event.name in visible_names
             ):
                 visible_ids.add(event.reply_id)
-            if getattr(event, "reply_id", None) in visible_ids:
+            reply_id = getattr(event, "reply_id", None)
+            if reply_id not in visible_ids:
+                continue
+
+            # TeamAssign results repeat member replies. Only the start
+            # event names the tool, so match the rest by reply and call ID.
+            if (
+                isinstance(event, ToolResultStartEvent)
+                and event.tool_call_name == "TeamAssign"
+            ):
+                hidden_results.add((event.reply_id, event.tool_call_id))
+            call_id = getattr(event, "tool_call_id", None)
+            if (reply_id, call_id) not in hidden_results:
                 yield event
 
 
@@ -125,10 +139,7 @@ async def main() -> None:
         ],
         reset_members=True,
     )
-    await launch_console(
-        agent=TeamConsole(pipeline),
-        max_tool_result_lines=None,
-    )
+    await launch_console(agent=TeamConsole(pipeline))
 
 
 if __name__ == "__main__":
