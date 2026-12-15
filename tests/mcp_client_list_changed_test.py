@@ -251,10 +251,14 @@ class MCPClientPaginationTest(IsolatedAsyncioTestCase):
                 with self.subTest(stateful=stateful, error=error):
                     client = await self._client(stateful)
                     client._cached_tools = self.tools
+                    expected = [
+                        tool.model_copy(deep=True) for tool in self.tools
+                    ]
                     self.list_tools.side_effect = pages
                     with self.assertRaisesRegex(RuntimeError, error):
                         await client.list_raw_tools()
                     self.assertIs(client._cached_tools, self.tools)
+                    self.assertEqual(client._cached_tools, expected)
                     self.list_tools.side_effect = [
                         mcp.types.ListToolsResult(tools=[]),
                     ]
