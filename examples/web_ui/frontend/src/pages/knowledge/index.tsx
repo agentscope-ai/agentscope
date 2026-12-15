@@ -47,9 +47,10 @@ import { useKnowledgeBases } from '@/hooks/useKnowledgeBases.ts';
 interface DetailPanelProps {
 	knowledgeBase?: KnowledgeBaseView;
 	onTest?: () => void;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
-function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
+function DetailPanel({ knowledgeBase, onTest, onDocumentsChange }: DetailPanelProps) {
 	const { t } = useTranslation();
 
 	if (!knowledgeBase) {
@@ -101,6 +102,7 @@ function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
 					<KnowledgeDocumentsPanel
 						key={knowledgeBase.id}
 						knowledgeBaseId={knowledgeBase.id}
+						onDocumentsChange={onDocumentsChange}
 					/>
 				</div>
 			</div>
@@ -191,7 +193,8 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, remove, refetch } = useKnowledgeBases();
+	const { knowledgeBases, loading, error, remove, refetch, refreshKnowledgeBase } =
+		useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
@@ -206,12 +209,12 @@ export const KnowledgePage = () => {
 	// Default to the first knowledge base when none is selected (or the
 	// selected one no longer exists), mirroring the URL so refresh keeps it.
 	useEffect(() => {
-		if (knowledgeBases.length === 0) return;
+		if (loading || error || knowledgeBases.length === 0) return;
 		if (knowledgeBases.some((kb) => kb.id === selectedKbId)) return;
 		const first = knowledgeBases[0].id;
 		setSelectedKbId(first);
 		navigate(`/knowledge/${first}`, { replace: true });
-	}, [knowledgeBases, selectedKbId, navigate]);
+	}, [knowledgeBases, selectedKbId, navigate, loading, error]);
 
 	const handleCreated = async (knowledgeBaseId: string) => {
 		await refetch();
@@ -231,16 +234,19 @@ export const KnowledgePage = () => {
 	};
 
 	return (
-		<div className="flex size-full p-2 gap-2">
-			<Sidebar collapsible="none" className="rounded-[22px]">
-				<SidebarHeader className={'flex flex-col p-[20px_18px_14px] gap-y-1'}>
+		<div className="flex size-full flex-col gap-2 p-2 md:flex-row">
+			<Sidebar
+				collapsible="none"
+				className="rounded-[22px] max-md:h-auto max-md:max-h-[30%] max-md:w-full"
+			>
+				<SidebarHeader className="flex flex-col gap-y-1 p-[20px_18px_14px] max-md:hidden">
 					<div className="text-xl font-medium tracking-[-0.02em] text-foreground">
 						{t('common.knowledge')}
 					</div>
 					<div className="text-text-tertiary text-xs">{t('knowledge.subtitle')}</div>
 				</SidebarHeader>
 				<SidebarContent>
-					<SidebarGroup className="mt-6 px-2 py-0">
+					<SidebarGroup className="px-2 py-0 md:mt-6">
 						<SidebarGroupLabel className="justify-between">
 							{t('knowledge.list.label')}
 							<Button
@@ -342,7 +348,11 @@ export const KnowledgePage = () => {
 				<SidebarFooter />
 			</Sidebar>
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
-				<DetailPanel knowledgeBase={selectedKb} onTest={() => setTestOpen(true)} />
+				<DetailPanel
+					knowledgeBase={selectedKb}
+					onTest={() => setTestOpen(true)}
+					onDocumentsChange={refreshKnowledgeBase}
+				/>
 			</main>
 			<CreateKnowledgeBaseDialog
 				open={createDialogOpen}
