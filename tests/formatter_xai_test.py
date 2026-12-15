@@ -659,6 +659,82 @@ class TestXAIFormatter(  # pylint: disable=too-many-public-methods
             ],
         )
 
+    async def test_tool_media_follows_results_split_across_messages(
+        self,
+    ) -> None:
+        """Media waits until a tool response batch spanning messages ends."""
+        picture = DataBlock(
+            id="image_1",
+            source=URLSource(
+                url="https://example.com/shot.png",
+                media_type="image/png",
+            ),
+        )
+        msgs = [
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolCallBlock(id="call_shot", name="shot", input="{}"),
+                    ToolCallBlock(id="call_title", name="title", input="{}"),
+                ],
+            ),
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolResultBlock(
+                        id="call_shot",
+                        name="shot",
+                        output=[TextBlock(text="Screenshot taken."), picture],
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            ),
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolResultBlock(
+                        id="call_title",
+                        name="title",
+                        output=[TextBlock(text="Example Domain")],
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            ),
+        ]
+        media = user(
+            "<system-reminder>The multimodal data and their "
+            "identifiers are listed as follows:",
+            "- image_1 (image file): ",
+            image("https://example.com/shot.png"),
+            "</system-reminder>",
+        )
+        expected_results = [
+            tool_result(
+                "Screenshot taken.\n"
+                "<system-reminder>A(n) image file is returned and "
+                "will be presented to you with the identifier "
+                "[image_1].</system-reminder>",
+                tool_call_id="call_shot",
+            ),
+            tool_result("Example Domain", tool_call_id="call_title"),
+            media,
+        ]
+
+        for formatter_cls in (XAIChatFormatter, XAIMultiAgentFormatter):
+            with self.subTest(formatter=formatter_cls.__name__):
+                res = await formatter_cls().format(msgs)
+                self.assertEqual(
+                    [call.id for call in res[0].tool_calls],
+                    ["call_shot", "call_title"],
+                )
+                self.assertListEqual(res[1:], expected_results)
+
+        # A following user turn comes after the media, not before it.
+        res = await XAIChatFormatter().format(
+            [*msgs, UserMsg(name="user", content="Thanks.")],
+        )
+        self.assertListEqual(res[1:], [*expected_results, user("Thanks.")])
+
     async def test_chat_formatter_media_skipped_before_tool_result(
         self,
     ) -> None:
