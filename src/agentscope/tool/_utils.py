@@ -1,12 +1,23 @@
 # -*- coding: utf-8 -*-
 """The tool module utils."""
 import inspect
+import json
 import typing
 from functools import partial
 from typing import Any, Dict, Callable
 
 from docstring_parser import parse
-from pydantic import BaseModel, Field, create_model, ConfigDict
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    create_model,
+)
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -262,13 +273,57 @@ def _extract_input_schema(
     return _remove_title_field(model.model_json_schema())
 
 
+class _Argument:
+    """Bind one supplied argument using the schema field's metadata."""
+
+    def __init__(self, name: str, field: FieldInfo) -> None:
+        alias = field.validation_alias
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        self.paths = [
+            choice if isinstance(choice, AliasPath) else AliasPath(choice)
+            for choice in choices
+            if choice is not None
+        ]
+        if name not in choices:
+            self.paths.append(AliasPath(name))
+
+        annotation = field.rebuild_annotation()
+        if field.discriminator is not None:
+            annotation = typing.Annotated[
+                annotation,
+                Field(discriminator=field.discriminator),
+            ]
+        self.adapter = None if annotation is Any else TypeAdapter(annotation)
+
+    def find(self, kwargs: dict[str, Any]) -> tuple[str, Any] | None:
+        """Return the first matching key and value in alias order."""
+        for path in self.paths:
+            value = path.search_dict_for_path(kwargs)
+            if value is not PydanticUndefined:
+                return path.path[0], value
+        return None
+
+    def convert(self, value: Any, from_json: bool) -> Any:
+        """Keep Python-only inputs local to this parameter."""
+        if self.adapter is None:
+            return value
+        if from_json:
+            try:
+                payload = json.dumps(value)
+            except (TypeError, ValueError):
+                # A middleware can supply an existing Python object.
+                return self.adapter.validate_python(value)
+            return self.adapter.validate_json(payload)
+        return self.adapter.validate_python(value)
+
+
 def _build_input_model(
     tool_func: Callable,
     include_var_positional: bool = False,
     include_var_keyword: bool = False,
     skip_state_injected: bool = False,
-) -> tuple[type[BaseModel], dict[str, str]]:
-    """Build the schema model and map its fields to Python parameters."""
+) -> tuple[type[BaseModel], dict[str, _Argument]]:
+    """Build the schema and reusable converters for its parameters."""
     docstring = parse(_get_callable_docstring(tool_func))
     params_docstring = {_.arg_name: _.description for _ in docstring.params}
 
@@ -358,4 +413,8 @@ def _build_input_model(
         __config__=ConfigDict(arbitrary_types_allowed=True),
         **fields,
     )
-    return base_model, parameter_names
+    arguments = {
+        name: _Argument(name, base_model.model_fields[field])
+        for field, name in parameter_names.items()
+    }
+    return base_model, arguments

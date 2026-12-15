@@ -5,6 +5,7 @@ import base64
 import json
 import operator
 import pickle
+import threading
 from collections import Counter
 from enum import Enum
 from functools import partial
@@ -23,7 +24,14 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import mcp.types
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+)
+from pydantic.json_schema import PydanticJsonSchemaWarning
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent
@@ -1755,6 +1763,65 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
 
 class FunctionToolInputTest(IsolatedAsyncioTestCase):
     """Test inferred and explicit input schemas for function tools."""
+
+    async def test_alias_choices_bind_to_parameter(self) -> None:
+        """The advertised alias and alternate keys bind to the same field."""
+
+        def required(
+            n: Annotated[
+                int,
+                Field(validation_alias=AliasChoices("number", "n")),
+            ],
+        ) -> int:
+            return n
+
+        result = await FunctionTool(required).call(number=2)
+        self.assertEqual([block.text for block in result.content], ["2"])
+
+        def lookup(
+            n: Annotated[
+                int,
+                Field(validation_alias=AliasChoices("number", "n", "old")),
+            ] = 5,
+            /,
+            **kwargs: Any,
+        ) -> list:
+            return [n, kwargs]
+
+        tool = FunctionTool(lookup)
+        self.assertEqual(list(tool.input_schema["properties"]), ["number"])
+        for key in ("number", "n", "old"):
+            with self.subTest(key=key):
+                call = ToolCallBlock(
+                    id="1",
+                    name=tool.name,
+                    input=json.dumps({key: 2, "extra": "kept"}),
+                )
+                chunks = [
+                    chunk
+                    async for chunk in Toolkit(tools=[tool]).call_tool(
+                        call,
+                        AgentState(),
+                    )
+                ]
+                self.assertEqual(
+                    json.loads(chunks[-1].content[0].text),
+                    [2, {"extra": "kept"}],
+                )
+
+    async def test_omitted_default_is_not_copied(self) -> None:
+        """Only Python should supply an omitted mutable default."""
+        default = {"lock": threading.Lock()}
+
+        # pylint: disable-next=dangerous-default-value
+        def lookup(key: str, cache: Any = default) -> str:
+            self.assertIs(cache, default)
+            return key
+
+        with self.assertWarns(PydanticJsonSchemaWarning):
+            tool = FunctionTool(lookup)
+        result = await tool.call(key="ok")
+        self.assertEqual([block.text for block in result.content], ["ok"])
 
     async def test_python_union_preserves_string(self) -> None:
         """A string matching another union member is still a Python str."""

@@ -4,6 +4,8 @@
 import inspect
 import os
 from abc import abstractmethod, ABC
+from contextlib import aclosing
+from contextvars import ContextVar
 from pathlib import Path
 from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
 
@@ -24,6 +26,51 @@ from ._utils import _remove_title_field
 
 if TYPE_CHECKING:
     from ..message import ToolResultBlock
+
+
+_json_input_tool: ContextVar["ToolBase | None"] = ContextVar(
+    "json_input_tool",
+    default=None,
+)
+
+
+async def _with_json_input(tool: "ToolBase", call: Any) -> Any:
+    """Scope JSON input to one dispatch, including subclass forwarding."""
+    token = _json_input_tool.set(tool)
+    try:
+        result = await call if inspect.isawaitable(call) else call
+        if isinstance(result, AsyncGenerator) and _take_json_input(tool):
+            return _json_input_stream(tool, result)
+        return result
+    finally:
+        _json_input_tool.reset(token)
+
+
+async def _json_input_stream(
+    tool: "ToolBase",
+    stream: AsyncGenerator[ToolChunk, None],
+) -> AsyncGenerator[ToolChunk, None]:
+    """A generator may defer dispatch. Never leak its context across yield."""
+    owner: ToolBase | None = tool
+    async with aclosing(stream):
+        while True:
+            token = _json_input_tool.set(owner)
+            try:
+                chunk = await anext(stream)
+                owner = _json_input_tool.get()
+            except StopAsyncIteration:
+                return
+            finally:
+                _json_input_tool.reset(token)
+            yield chunk
+
+
+def _take_json_input(tool: "ToolBase") -> bool:
+    """Consume the marker before running user code or nested tool calls."""
+    if _json_input_tool.get() is not tool:
+        return False
+    _json_input_tool.set(None)
+    return True
 
 
 def _windows_name(
@@ -231,22 +278,18 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
-        return await self._call_with_middlewares(self.call, kwargs)
-
-    async def _call_with_middlewares(
-        self,
-        handler: Callable,
-        kwargs: dict[str, Any],
-    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-        """Run the selected handler after all middleware input rewrites."""
         # ``getattr`` with a default so the no-middleware path keeps working
         # even if a subclass overrides ``__init__`` without calling
         # ``super().__init__()``.
         middlewares = getattr(self, "_middlewares", [])
         if not middlewares:
-            if inspect.isasyncgenfunction(handler):
-                return handler(**kwargs)
-            return await handler(**kwargs)
+            if inspect.isasyncgenfunction(self.call):
+                return self.call(**kwargs)
+            return await self.call(**kwargs)
+
+        # The middleware generator runs after __call__ returns. Capture the
+        # origin here and restore it only when dispatching the inner call.
+        from_json = _take_json_input(self)
 
         # Keep the private cursor separate from tool arguments named "index".
         async def execute_chain(
@@ -262,16 +305,16 @@ class ToolBase(ABC):
                 # ``ToolChunk`` / an async generator (e.g. ``FunctionTool``).
                 # Normalize both into a single stream so middlewares never have
                 # to distinguish them.
-                if inspect.isasyncgenfunction(handler):
-                    async for chunk in handler(**chain_kwargs):
+                result = self.call(**chain_kwargs)
+                if from_json:
+                    result = await _with_json_input(self, result)
+                elif inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, AsyncGenerator):
+                    async for chunk in result:
                         yield chunk
                 else:
-                    result = await handler(**chain_kwargs)
-                    if isinstance(result, AsyncGenerator):
-                        async for chunk in result:
-                            yield chunk
-                    else:
-                        yield result
+                    yield result
             else:
                 mw = middlewares[index]
                 input_kwargs = dict(chain_kwargs)

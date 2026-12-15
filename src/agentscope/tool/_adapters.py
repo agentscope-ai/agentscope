@@ -12,7 +12,7 @@ import mcp
 from pydantic import AnyUrl, BaseModel, ValidationError
 
 from ._types import Function
-from ._base import ToolBase, ToolMiddlewareBase
+from ._base import ToolBase, ToolMiddlewareBase, _take_json_input
 from ..permission import (
     PermissionBehavior,
     PermissionDecision,
@@ -172,6 +172,36 @@ class FunctionTool(ToolBase):
             "by the user.",
         )
 
+    def _validate_arguments(
+        self,
+        kwargs: dict[str, Any],
+        from_json: bool,
+    ) -> None:
+        """Convert only supplied parameters, leaving Python defaults alone."""
+        # Custom schemas and legacy pickles have no inferred input model.
+        if not hasattr(self, "_input_model"):
+            return
+        if self._input_model is None:
+            self._input_model = _build_input_model(
+                self._func,
+                skip_state_injected=self.is_state_injected,
+            )
+        _, arguments = self._input_model
+
+        # Resolve all aliases before renaming keys. Multiple paths may
+        # refer to fields in the same input object.
+        converted = {}
+        consumed = set()
+        for name, argument in arguments.items():
+            match = argument.find(kwargs)
+            if match is not None:
+                key, value = match
+                consumed.add(key)
+                converted[name] = argument.convert(value, from_json)
+        for key in consumed:
+            del kwargs[key]
+        kwargs.update(converted)
+
     async def call(
         self,
         **kwargs: Any,
@@ -186,67 +216,6 @@ class FunctionTool(ToolBase):
             `ValidationError`:
                 If an argument cannot be converted into its annotated type.
         """
-        return await self._invoke(kwargs, from_json=False)
-
-    async def _call_from_json(
-        self,
-        kwargs: dict[str, Any],
-    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-        """Run repaired JSON inputs through the usual middleware chain."""
-
-        async def invoke(
-            **inputs: Any,
-        ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-            return await self._invoke(inputs, from_json=True)
-
-        return await self._call_with_middlewares(invoke, kwargs)
-
-    def _validate_arguments(
-        self,
-        kwargs: dict[str, Any],
-        from_json: bool,
-    ) -> None:
-        """Convert supplied fields while preserving defaults and extra keys."""
-        # Custom schemas and legacy pickles have no inferred input model.
-        if not hasattr(self, "_input_model"):
-            return
-        if self._input_model is None:
-            self._input_model = _build_input_model(
-                self._func,
-                skip_state_injected=self.is_state_injected,
-            )
-        model, parameter_names = self._input_model
-
-        # Never serialize injected state or unrelated **kwargs.
-        inputs = {}
-        for field, name in parameter_names.items():
-            alias = model.model_fields[field].validation_alias
-            key = alias if isinstance(alias, str) else name
-            if key in kwargs:
-                inputs[key] = kwargs.pop(key)
-            elif name in kwargs:
-                inputs[key] = kwargs.pop(name)
-
-        if from_json:
-            try:
-                payload = json.dumps(inputs)
-            except TypeError:
-                # Middleware may have supplied Python objects.
-                validated = model.model_validate(inputs)
-            else:
-                validated = model.model_validate_json(payload)
-        else:
-            validated = model.model_validate(inputs)
-        for field in validated.model_fields_set:
-            kwargs[parameter_names[field]] = getattr(validated, field)
-
-    async def _invoke(
-        self,
-        kwargs: dict[str, Any],
-        *,
-        from_json: bool,
-    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-        """Bind converted parameters and normalize the function result."""
         # In a legacy pickle the callable may be restored after its tool.
         if not (
             hasattr(self, "_positional_only_params")
@@ -254,7 +223,13 @@ class FunctionTool(ToolBase):
         ):
             self._cache_call_parameters()
 
-        self._validate_arguments(kwargs, from_json)
+        self._validate_arguments(kwargs, _take_json_input(self))
+        # Inferred schemas may advertise an alias for a positional slot.
+        parameters = (
+            self._input_model[1]
+            if hasattr(self, "_input_model")
+            else self.input_schema.get("properties", {})
+        )
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.
@@ -268,7 +243,7 @@ class FunctionTool(ToolBase):
             if param.name in kwargs and (
                 not self._accepts_extra_keywords
                 or param.default is inspect.Parameter.empty
-                or param.name in self.input_schema.get("properties", {})
+                or param.name in parameters
                 or is_injected_state
             ):
                 args.extend(skipped_defaults)

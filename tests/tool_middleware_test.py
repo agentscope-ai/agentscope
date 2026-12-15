@@ -4,12 +4,13 @@
 import asyncio
 import json
 import sys
+from datetime import date
 from typing import Annotated, Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from uuid import UUID
 
 from mcp import Client, StdioServerParameters, stdio_client
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from utils import AnyString
 
 from agentscope.tool import (
@@ -191,6 +192,136 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
             results[-1].content,
         )
         self.assertEqual([b.text for b in results[-1].content], [expected])
+
+    async def test_mixed_python_and_json_arguments(self) -> None:
+        """Injected Python values must not change strict JSON validation."""
+
+        class Trip(BaseModel):
+            """A strict date represented as a string in JSON."""
+
+            model_config = ConfigDict(strict=True)
+            start: date
+
+        class Context(BaseModel):
+            """A Python object supplied by middleware."""
+
+            user: str
+
+        ctx = Context(user="Alice")
+        opaque = object()
+        received = []
+
+        class Inject(ToolMiddlewareBase):
+            """Add typed and opaque objects alongside the JSON argument."""
+
+            async def on_tool_call(
+                self,
+                tool: ToolBase,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                """Pass context objects through without serialization."""
+                async for chunk in next_handler(
+                    **input_kwargs,
+                    ctx=ctx,
+                    extra=opaque,
+                ):
+                    yield chunk
+
+        def book(
+            trip: Trip,
+            ctx: Context | None = None,
+            extra: Any = None,
+        ) -> str:
+            received.append((trip.start, ctx, extra))
+            return str(trip.start)
+
+        await self._assert_tool_call(
+            FunctionTool(book, middlewares=[Inject()]),
+            {"trip": {"start": "2026-12-15"}},
+            "2026-12-15",
+        )
+        self.assertEqual(received, [(date(2026, 12, 15), ctx, opaque)])
+        self.assertIs(received[0][1], ctx)
+
+    async def test_forwarding_subclasses_keep_json_mode(self) -> None:
+        """Calling super through either override preserves the input mode."""
+
+        class ForwardCall(FunctionTool):
+            """Delegate the inner call."""
+
+            async def call(self, **kwargs: Any) -> Any:
+                return await super().call(**kwargs)
+
+        class ForwardEntry(FunctionTool):
+            """Delegate the outer call."""
+
+            async def __call__(self, **kwargs: Any) -> Any:
+                return await super().__call__(**kwargs)
+
+        class StreamCall(FunctionTool):
+            """Defer the inner call until the first iteration."""
+
+            async def call(
+                self,
+                **kwargs: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                yield await super().call(**kwargs)
+
+        class StreamEntry(FunctionTool):
+            """Defer the outer call until the first iteration."""
+
+            async def __call__(
+                self,
+                **kwargs: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                yield await super().__call__(**kwargs)
+
+        def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
+            return key.hex
+
+        key = UUID(int=1)
+        for cls in (ForwardCall, ForwardEntry, StreamCall, StreamEntry):
+            with self.subTest(cls=cls):
+                await self._assert_tool_call(
+                    cls(lookup),
+                    {"key": str(key)},
+                    key.hex,
+                )
+
+    async def test_nested_and_concurrent_python_calls(self) -> None:
+        """A JSON call must not leak its mode into another invocation."""
+        key = UUID(int=1)
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def lookup(
+            key: Annotated[UUID, Field(strict=True)],
+            nested: bool = False,
+        ) -> str:
+            if nested:
+                entered.set()
+                await resume.wait()
+                with self.assertRaises(ValidationError):
+                    await tool.call(key=str(key))
+            return key.hex
+
+        tool = FunctionTool(lookup)
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(
+                self._assert_tool_call(
+                    tool,
+                    {"key": str(key), "nested": True},
+                    key.hex,
+                ),
+            )
+            await entered.wait()
+            try:
+                with self.assertRaises(ValidationError):
+                    await tool(key=str(key))
+            finally:
+                resume.set()
+                await task
 
     async def test_strict_json_after_middleware_rewrite(self) -> None:
         """Validate the rewritten JSON while keeping state out of the model."""
