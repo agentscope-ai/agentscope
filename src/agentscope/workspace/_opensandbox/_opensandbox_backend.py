@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from ...tool import BackendBase, ExecResult
+from .._lease import SandboxLeaseLost
 
 if TYPE_CHECKING:
     from opensandbox.sandbox import Sandbox
@@ -46,7 +48,13 @@ class OpenSandboxBackend(BackendBase):
             sandbox.
     """
 
-    def __init__(self, sandbox: "Sandbox", workdir: str) -> None:
+    def __init__(
+        self,
+        sandbox: "Sandbox",
+        workdir: str,
+        *,
+        prepare_for_reuse: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         """Initialize the OpenSandbox backend.
 
         Args:
@@ -56,9 +64,23 @@ class OpenSandboxBackend(BackendBase):
             workdir (`str`):
                 Default working directory for ``exec_shell`` calls inside
                 the sandbox.
+            prepare_for_reuse (`Callable | None`, optional):
+                Optional lease check before each sandbox operation.
         """
         self._sandbox = sandbox
         self._workdir = workdir
+        self._prepare_for_reuse = prepare_for_reuse
+
+    async def _ensure_lease(self) -> None:
+        """Raise SandboxLeaseLost if the lease check confirms expiry."""
+        if self._prepare_for_reuse is None:
+            return
+        if await self._prepare_for_reuse():
+            return
+        raise SandboxLeaseLost(
+            "OpenSandbox sandbox is gone "
+            "(lease renewal returned not found)",
+        )
 
     # ---- exec ---------------------------------------------------------
 
@@ -92,7 +114,12 @@ class OpenSandboxBackend(BackendBase):
                 command exit is returned as a normal result; transport
                 errors, and an exit code the provider leaves unset, yield
                 an ``exit_code`` of ``-1``.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If the attached lease hook reports the sandbox is gone.
         """
+        await self._ensure_lease()
         command_line = " ".join(shlex.quote(arg) for arg in command)
         opts = self._make_run_opts(cwd=cwd or self._workdir, timeout=timeout)
         try:
@@ -127,7 +154,10 @@ class OpenSandboxBackend(BackendBase):
         Raises:
             `FileNotFoundError`:
                 If the path does not exist inside the sandbox.
+            `SandboxLeaseLost`:
+                If the attached lease hook reports the sandbox is gone.
         """
+        await self._ensure_lease()
         try:
             data = await self._sandbox.files.read_bytes(path)
         except FileNotFoundError:
@@ -154,16 +184,31 @@ class OpenSandboxBackend(BackendBase):
                 Destination path inside the sandbox.
             data (`bytes`):
                 The raw bytes to write.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If the attached lease hook reports the sandbox is gone.
         """
+        await self._ensure_lease()
         parent = posixpath.dirname(path)
         if parent:
             await self.exec_shell(["mkdir", "-p", parent])
 
-        entry = self._make_write_entry(path, data)
+        # OpenSandbox interprets the decimal digits of mode as octal.
+        entry = self._make_write_entry(path, data, mode=644)
         await self._sandbox.files.write_files([entry])
 
+    async def overwrite_file(self, path: str, data: bytes) -> None:
+        """Preserve the existing file's mode when uploading a draft."""
+        files = self._sandbox.files
+        info = (await files.get_file_info([path])).get(path)
+        if info is None:
+            raise FileNotFoundError(path)
+        entry = self._make_write_entry(path, data, mode=info.mode)
+        await files.write_files([entry])
+
     @staticmethod
-    def _make_write_entry(path: str, data: bytes) -> Any:
+    def _make_write_entry(path: str, data: bytes, mode: int) -> Any:
         """Build a binary-safe OpenSandbox write entry.
 
         The implementation prefers the real
@@ -176,6 +221,8 @@ class OpenSandboxBackend(BackendBase):
                 Destination path inside the sandbox.
             data (`bytes`):
                 Raw bytes to write.
+            mode (`int`):
+                File permissions in the SDK's representation.
 
         Returns:
             `Any`:
@@ -183,10 +230,9 @@ class OpenSandboxBackend(BackendBase):
         """
         try:
             from opensandbox.models.filesystem import WriteEntry
-
-            return WriteEntry(path=path, data=data, mode=0o644)
-        except Exception:  # noqa: BLE001
-            return _WriteEntry(path=path, data=data, mode=0o644)
+        except ImportError:
+            return _WriteEntry(path=path, data=data, mode=mode)
+        return WriteEntry(path=path, data=data, mode=mode)
 
     @staticmethod
     def _make_run_opts(cwd: str, timeout: float | None) -> Any:

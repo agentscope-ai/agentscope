@@ -16,6 +16,8 @@ Text payloads may be passed either as bare ``str`` or as
 from __future__ import annotations
 
 import asyncio
+import copy
+import re
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Any
@@ -59,8 +61,11 @@ _MODEL_LIMITS: dict[str, _MultimodalLimits] = {
         max_videos=1,
     ),
     "qwen2.5-vl-embedding": _MultimodalLimits(
-        max_elements=20,
-        max_images=5,
+        # The API always fuses all contents into one vector.  The
+        # EmbeddingModelBase contract needs one vector per input item,
+        # so each request may contain only one item.
+        max_elements=1,
+        max_images=1,
         max_videos=1,
     ),
     "tongyi-embedding-vision-plus": _MultimodalLimits(
@@ -86,6 +91,30 @@ _DEFAULT_LIMITS = _MultimodalLimits(
     max_images=1,
     max_videos=1,
 )
+
+
+def _embedding_error(api: str, response: Any) -> RuntimeError:
+    """Keep provider diagnostics in the traceback, outside the UI message."""
+    status = response.status_code
+    detail = str(status) if isinstance(status, int) else "unknown status"
+    code = getattr(response, "code", None)
+    if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,64}", code, re.ASCII):
+        detail = f"{detail}, {code}"
+
+    message = f"DashScope {api} embedding API error ({detail})"
+    reason = getattr(response, "message", None)
+    if isinstance(reason, str) and "text total input length" in reason.lower():
+        message += (
+            ": The total text input length is outside the model's allowed "
+            "range. Check the chunk size and batch size."
+        )
+    elif code == "InvalidParameter":
+        message += ": Check the embedding input and model parameters."
+    else:
+        message += "."
+    error = RuntimeError(message)
+    error.add_note(str(response))
+    return error
 
 
 class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
@@ -135,8 +164,8 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`DashScopeEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional parameters.  Currently
-                empty for DashScope.
+                Provider-specific non-dimensional text parameters, such as
+                ``text_type``. Per-call keyword arguments take precedence.
             embedding_cache (`EmbeddingCacheBase | None`, defaults to \
             ``None``):
                 Optional embedding cache.
@@ -227,11 +256,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 self._limits.max_videos,
             )
 
-        results: list[EmbeddingResponse] = await asyncio.gather(
-            *(self._call_with_retry(batch, **kwargs) for batch in batches),
-        )
-
-        return self._merge_responses(results)
+        return await self._call_batches(batches, **kwargs)
 
     def _split_multimodal_batches(
         self,
@@ -350,13 +375,21 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         api_kwargs: dict[str, Any] = {
             "input": texts,
             "model": self.model,
+            "api_key": self.api_key,
             "dimension": self.dimensions,
+            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
+        }
+
+        # Exclude api_key from cache identifier to avoid persisting secrets
+        # and to keep cache valid across key rotations.
+        cache_identifier = {
+            k: v for k, v in api_kwargs.items() if k != "api_key"
         }
 
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
             )
             if cached:
                 return EmbeddingResponse(
@@ -370,22 +403,23 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         start_time = datetime.now()
         response = await asyncio.to_thread(
             dashscope.embeddings.TextEmbedding.call,
-            api_key=self.api_key,
             **api_kwargs,
         )
         time = (datetime.now() - start_time).total_seconds()
 
         if response.status_code != 200:
-            raise RuntimeError(
-                f"DashScope text embedding API error: {response}",
-            )
+            raise _embedding_error("text", response)
 
         embeddings = [
-            entry["embedding"] for entry in response.output["embeddings"]
+            entry["embedding"]
+            for _, entry in sorted(
+                enumerate(response.output["embeddings"]),
+                key=lambda item: item[1].get("text_index", item[0]),
+            )
         ]
         if self.embedding_cache:
             await self.embedding_cache.store(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
                 embeddings=embeddings,
             )
         return EmbeddingResponse(
@@ -435,11 +469,10 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             **kwargs,
         }
 
-        # Exclude api_key from cache identifier to avoid persisting secrets
-        # and to keep cache valid across key rotations.
-        cache_identifier = {
-            k: v for k, v in api_kwargs.items() if k != "api_key"
-        }
+        # Exclude api_key and isolate the cache identifier from SDK mutations.
+        cache_identifier = copy.deepcopy(
+            {k: v for k, v in api_kwargs.items() if k != "api_key"},
+        )
 
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
@@ -462,11 +495,15 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         time = (datetime.now() - start_time).total_seconds()
 
         if res.status_code != 200:
-            raise RuntimeError(
-                f"DashScope multimodal embedding API error: {res}",
-            )
+            raise _embedding_error("multimodal", res)
 
-        embeddings = [entry["embedding"] for entry in res.output["embeddings"]]
+        embeddings = [
+            entry["embedding"]
+            for _, entry in sorted(
+                enumerate(res.output["embeddings"]),
+                key=lambda item: item[1].get("index", item[0]),
+            )
+        ]
         if self.embedding_cache:
             await self.embedding_cache.store(
                 identifier=cache_identifier,

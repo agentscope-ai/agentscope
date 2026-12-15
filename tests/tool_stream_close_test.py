@@ -293,3 +293,30 @@ class ToolStreamCloseTest(IsolatedAsyncioTestCase):
             await second.aclose()
             for source in sources:
                 await source.aclose()
+
+    async def test_json_input_stream_closes_after_argument_conversion(
+        self,
+    ) -> None:
+        """Wait for cleanup when the toolkit passes JSON tool arguments."""
+        closed: list[str] = []
+
+        async def produce(index: int) -> AsyncGenerator[str, None]:
+            try:
+                yield str(index + 1)
+                yield "second"
+            finally:
+                await asyncio.sleep(0)
+                closed.append("tool")
+
+        tool = FunctionTool(
+            produce,
+            middlewares=[_Forward("middleware", closed)],
+        )
+        # pylint: disable-next=protected-access
+        stream = await tool._call_from_json({"index": "3"})
+        try:
+            self.assertEqual((await anext(stream)).content[0].text, "4")
+            await stream.aclose()
+            self.assertEqual(closed, ["tool", "middleware"])
+        finally:
+            await stream.aclose()

@@ -16,11 +16,16 @@ nodes in a distributed deployment regardless of each node's local
 timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 
+import sqlalchemy as sa
+
 from .._base import StorageBase
+from .._model._message_window import MessageWindow
 from .._model._session import _origin_kwargs
+from .._model._session_list import SessionListItem
 from .._model import (
     AgentRecord,
     ChannelRecord,
@@ -37,9 +42,11 @@ from .._model import (
     SOPRecord,
     SOPRunRecord,
     TeamRecord,
+    VoiceProfileRecord,
 )
 from .._utils import _dump_with_secrets
 from ._mappers import _from_record, _to_record
+from ._session_list import read_session_list_batch, read_sqlite_session_page
 from ._tables import (
     _Base,
     AgentRow,
@@ -55,6 +62,7 @@ from ._tables import (
     SOPRow,
     SOPRunRow,
     TeamRow,
+    VoiceProfileRow,
 )
 from ....credential import CredentialBase
 from ....message import Msg
@@ -236,7 +244,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
         alembic_dir = Path(__file__).resolve().parent / "_alembic"
         cfg = Config(str(alembic_dir / "alembic.ini"))
         cfg.set_main_option("script_location", str(alembic_dir))
-        cfg.set_main_option("sqlalchemy.url", self._url)
+        # ConfigParser requires literal percent signs to be escaped.
+        cfg.set_main_option("sqlalchemy.url", self._url.replace("%", "%%"))
 
         await asyncio.to_thread(command.upgrade, cfg, "head")
 
@@ -1167,7 +1176,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
             stmt = stmt.where(SOPRunRow.sop_id == sop_id)
         if phase is not None:
             stmt = stmt.where(SOPRunRow.phase == phase.value)
-        stmt = stmt.order_by(SOPRunRow.created_at.desc())
+        stmt = stmt.order_by(
+            SOPRunRow.created_at.desc(),
+            SOPRunRow.id.desc(),
+        )
 
         async with self._session() as sess:
             rows = (await sess.execute(stmt)).scalars().all()
@@ -1318,13 +1330,94 @@ class AsyncSQLAlchemyStorage(StorageBase):
                             SessionRow.user_id == user_id,
                             SessionRow.agent_id == agent_id,
                         )
-                        .order_by(SessionRow.created_at.desc()),
+                        .order_by(
+                            SessionRow.created_at.desc(),
+                            SessionRow.id.desc(),
+                        ),
                     )
                 )
                 .scalars()
                 .all()
             )
         return [_to_record(r, SessionRecord) for r in rows]
+
+    async def list_sessions_page(
+        self,
+        user_id: str,
+        agent_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[SessionListItem], int]:
+        """Read a page of trimmed records in creation order.
+
+        Keep ``list_sessions`` unchanged for full-record consumers. JSON
+        projections also support old rows without a data backfill.
+        """
+        if offset < 0 or (limit is not None and limit < 1):
+            raise ValueError("offset must be >= 0 and limit must be >= 1")
+        async with self._session() as sess:
+            dialect = sess.bind.dialect.name
+            if dialect not in ("sqlite", "postgresql", "mysql"):
+                return await super().list_sessions_page(
+                    user_id,
+                    agent_id,
+                    limit=limit,
+                    offset=offset,
+                )
+            filters = (
+                SessionRow.user_id == user_id,
+                SessionRow.agent_id == agent_id,
+            )
+            paginated = limit is not None or offset > 0
+            if paginated and dialect == "sqlite":
+                return await read_sqlite_session_page(
+                    sess,
+                    *filters,
+                    limit=limit,
+                    offset=offset,
+                )
+            # PostgreSQL batch reads need a savepoint even for a full list.
+            if dialect == "postgresql" or paginated:
+                await sess.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"},
+                )
+            total = None
+            if paginated:
+                total = await sess.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SessionRow)
+                    .where(*filters),
+                )
+                if offset >= total:
+                    return [], total
+            ids = list(
+                await sess.scalars(
+                    sa.select(SessionRow.id)
+                    .where(*filters)
+                    .order_by(
+                        SessionRow.created_at.desc(),
+                        SessionRow.id.desc(),
+                    )
+                    .limit(limit)
+                    .offset(offset),
+                ),
+            )
+            items = []
+            # MySQL can sort the original JSON even when SELECT removes
+            # heavy fields. Sort only IDs, then read without ORDER BY.
+            # Bound IN parameters for legacy unpaginated requests too.
+            for start in range(0, len(ids), 200):
+                batch = ids[start : start + 200]
+                by_id = await read_session_list_batch(
+                    sess,
+                    dialect,
+                    *filters,
+                    SessionRow.id.in_(batch),
+                )
+                # A concurrent delete can occur between the reads.
+                items.extend(by_id[key] for key in batch if key in by_id)
+        return items, len(items) if total is None else total
 
     async def get_session(
         self,
@@ -1379,7 +1472,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                             SessionRow.user_id == user_id,
                             SessionRow.source_schedule_id == schedule_id,
                         )
-                        .order_by(SessionRow.created_at.desc()),
+                        .order_by(
+                            SessionRow.created_at.desc(),
+                            SessionRow.id.desc(),
+                        ),
                     )
                 )
                 .scalars()
@@ -1419,7 +1515,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                                 == channel_id,
                             ),
                         )
-                        .order_by(SessionRow.created_at.desc()),
+                        .order_by(
+                            SessionRow.created_at.desc(),
+                            SessionRow.id.desc(),
+                        ),
                     )
                 )
                 .scalars()
@@ -1777,14 +1876,12 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 stacklevel=2,
             )
 
-        from sqlalchemy import and_, or_, select
-
         async with self._session() as sess:
-            cond = MessageRow.session_id == session_id
+            boundary = None
             if before is not None:
                 cursor = (
                     await sess.execute(
-                        select(
+                        sa.select(
                             MessageRow.created_at,
                             MessageRow.msg_id,
                         ).where(
@@ -1795,44 +1892,188 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 ).one_or_none()
                 if cursor is None:
                     return [], False
-                c_created, c_msg = cursor
-                # Strictly older than the cursor in the
-                # ``(created_at, msg_id)`` total order (spelled out
-                # rather than a row-value comparison so every dialect
-                # can plan it).
-                cond = and_(
-                    cond,
-                    or_(
-                        MessageRow.created_at < c_created,
-                        and_(
-                            MessageRow.created_at == c_created,
-                            MessageRow.msg_id < c_msg,
-                        ),
-                    ),
-                )
-
-            # Fetch newest-first with one extra row to detect whether
-            # older messages remain, then flip back to chronological.
-            rows = list(
-                (
-                    await sess.execute(
-                        select(MessageRow)
-                        .where(cond)
-                        .order_by(
-                            MessageRow.created_at.desc(),
-                            MessageRow.msg_id.desc(),
-                        )
-                        .limit(limit + 1),
-                    )
-                )
-                .scalars()
-                .all(),
+                boundary = (cursor.created_at, cursor.msg_id)
+            rows, more = await self._read_message_page(
+                sess,
+                session_id,
+                limit,
+                boundary,
             )
+        return [Msg.model_validate(row.payload) for row in rows], more
 
-        has_more = len(rows) > limit
-        page = rows[:limit]
-        page.reverse()
-        return [Msg.model_validate(r.payload) for r in page], has_more
+    @staticmethod
+    async def _read_message_page(
+        sess: "AsyncSession",
+        session_id: str,
+        limit: int,
+        boundary: tuple[datetime, str] | None,
+    ) -> tuple[list[MessageRow], bool]:
+        """Read one chronological page strictly before the stored boundary."""
+        query = sa.select(MessageRow).where(
+            MessageRow.session_id == session_id,
+        )
+        if boundary is not None:
+            created_at, msg_id = boundary
+            query = query.where(
+                sa.or_(
+                    MessageRow.created_at < created_at,
+                    sa.and_(
+                        MessageRow.created_at == created_at,
+                        MessageRow.msg_id < msg_id,
+                    ),
+                ),
+            )
+        query = query.order_by(
+            MessageRow.created_at.desc(),
+            MessageRow.msg_id.desc(),
+        ).limit(limit + 1)
+        rows = (await sess.scalars(query)).all()
+        return list(reversed(rows[:limit])), len(rows) > limit
+
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Continue from the saved sort key even if its row is deleted."""
+        boundary = None
+        while True:
+            async with self._session() as sess:
+                rows, more = await self._read_message_page(
+                    sess,
+                    session_id,
+                    page_size,
+                    boundary,
+                )
+            yield [Msg.model_validate(row.payload) for row in rows]
+            if not more or not rows:
+                return
+            boundary = (rows[0].created_at, rows[0].msg_id)
+
+    async def iter_search_text_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        pattern: str,
+    ) -> AsyncIterator[Iterable[tuple[str, str]]]:
+        """Project top-level SQLite text blocks and return the newest hit."""
+        if self._engine.dialect.name != "sqlite":
+            async for page in super().iter_search_text_pages(
+                user_id,
+                session_id,
+                pattern,
+            ):
+                yield page
+            return
+
+        # group_concat uses the current block's separator, matching
+        # Msg.get_text_content for both independent and continued blocks.
+        query = sa.text(
+            """
+            SELECT msg_id, (
+                SELECT group_concat(body, separator)
+                FROM (
+                    SELECT json_extract(value, '$.text') AS body,
+                           CASE WHEN json_extract(value, '$.continues_text')
+                                THEN '' ELSE char(10) END AS separator
+                    FROM json_each(messages.payload, '$.content')
+                    WHERE json_extract(value, '$.type') = 'text'
+                    ORDER BY key
+                )
+            ) AS visible_text
+            FROM messages
+            JOIN sessions ON sessions.id = messages.session_id
+            WHERE messages.session_id = :session_id
+              AND sessions.user_id = :user_id
+              AND json_extract(messages.payload, '$.role')
+                  IN ('user', 'assistant')
+              AND visible_text REGEXP :pattern
+            ORDER BY messages.created_at DESC, msg_id DESC
+            LIMIT 1
+            """,
+        )
+        async with self._session() as sess:
+            row = (
+                await sess.execute(
+                    query,
+                    {
+                        "user_id": user_id,
+                        "session_id": session_id,
+                        "pattern": pattern,
+                    },
+                )
+            ).one_or_none()
+        if row is not None:
+            yield [(row.msg_id, row.visible_text)]
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Read the anchor and bounded neighbors in one scoped snapshot."""
+        columns = MessageRow.created_at, MessageRow.msg_id, MessageRow.payload
+        pivot = (
+            sa.select(*columns)
+            .join(SessionRow, SessionRow.id == MessageRow.session_id)
+            .where(
+                SessionRow.user_id == user_id,
+                SessionRow.agent_id == agent_id,
+                MessageRow.session_id == session_id,
+                MessageRow.msg_id == anchor,
+            )
+            .cte("anchor")
+        )
+        order = sa.tuple_(MessageRow.created_at, MessageRow.msg_id)
+        boundary = sa.tuple_(pivot.c.created_at, pivot.c.msg_id)
+        neighbors = (
+            sa.select(*columns)
+            .select_from(MessageRow)
+            .join(pivot, sa.true())
+            .where(MessageRow.session_id == session_id)
+        )
+        left = (
+            neighbors.where(order < boundary)
+            .order_by(MessageRow.created_at.desc(), MessageRow.msg_id.desc())
+            .limit(older + 1)
+            .subquery()
+        )
+        right = (
+            neighbors.where(order > boundary)
+            .order_by(MessageRow.created_at, MessageRow.msg_id)
+            .limit(newer + 1)
+            .subquery()
+        )
+        rows = sa.union_all(
+            sa.select(left),
+            sa.select(pivot),
+            sa.select(right),
+        ).subquery()
+        query = sa.select(rows.c.payload).order_by(
+            rows.c.created_at,
+            rows.c.msg_id,
+        )
+        async with self._session() as sess:
+            page = [
+                Msg.model_validate(raw)
+                for raw in (await sess.scalars(query)).all()
+            ]
+        center = next(
+            (i for i, msg in enumerate(page) if msg.id == anchor),
+            None,
+        )
+        if center is None:
+            return None
+        return MessageWindow.from_page(page, center, older, newer)
 
     # ------------------------------------------------------------------
     # Teams
@@ -2076,6 +2317,59 @@ class AsyncSQLAlchemyStorage(StorageBase):
             row.updated_at = new_row.updated_at
             await sess.commit()
 
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> bool:
+        """Reset an unchanged, unleased error row with a conditional write."""
+        from sqlalchemy import update
+
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return False
+            if (
+                row.status != "error"
+                or row.processing_node is not None
+                or row.lease_expires_at is not None
+            ):
+                return False
+            previous_updated_at = row.updated_at
+            record = _to_record(row, KnowledgeDocumentRecord)
+            record.status = "pending"
+            record.data.error = None
+            record.data.chunk_count = 0
+            record.updated_at = _utcnow()
+            record.retry_started_at = record.updated_at
+            new_row = _from_record(KnowledgeDocumentRow, record)
+            result = await sess.execute(
+                update(KnowledgeDocumentRow)
+                .where(
+                    KnowledgeDocumentRow.id == document_id,
+                    KnowledgeDocumentRow.user_id == user_id,
+                    KnowledgeDocumentRow.knowledge_base_id
+                    == knowledge_base_id,
+                    KnowledgeDocumentRow.status == "error",
+                    KnowledgeDocumentRow.processing_node.is_(None),
+                    KnowledgeDocumentRow.lease_expires_at.is_(None),
+                    KnowledgeDocumentRow.updated_at == previous_updated_at,
+                )
+                .values(
+                    status="pending",
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                )
+                .execution_options(synchronize_session=False),
+            )
+            await sess.commit()
+            return result.rowcount > 0
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
@@ -2090,6 +2384,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
         now = _to_naive_utc(now) if now is not None else _utcnow()
         deadline = now + lease_ttl
+        retry_start = KnowledgeDocumentRow.payload[
+            "retry_started_at"
+        ].as_string()
 
         async with self._session() as sess:
             result = await sess.execute(
@@ -2099,6 +2396,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
+                    or_(
+                        retry_start.is_(None),
+                        KnowledgeDocumentRow.status.notin_(("ready", "error")),
+                    ),
                     or_(
                         KnowledgeDocumentRow.processing_node.is_(None),
                         KnowledgeDocumentRow.lease_expires_at.is_(None),
@@ -2220,4 +2521,122 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 .scalars()
                 .all()
             )
-        return [_to_record(r, KnowledgeDocumentRecord) for r in rows]
+        # Keep the indexed creation-time prefilter for uploads. A retry
+        # starts later and gets its own grace period.
+        records = (_to_record(r, KnowledgeDocumentRecord) for r in rows)
+        return [
+            record
+            for record in records
+            if record.retry_started_at is None
+            or record.retry_started_at < threshold
+        ]
+
+    # ---- Voice Profile ----
+
+    async def upsert_voice_profile(
+        self,
+        user_id: str,
+        record: VoiceProfileRecord,
+    ) -> str:
+        """Insert a voice profile or update it under an ownership predicate.
+
+        Primary-key collisions never transfer ownership. Concurrent writes
+        from the same owner may update the payload; a different owner gets
+        ``PermissionError``. Updates preserve the stored creation time.
+        """
+        record.user_id = user_id
+        record.created_at = _to_naive_utc(record.created_at)
+        record.updated_at = _utcnow()
+        row = _from_record(VoiceProfileRow, record)
+        async with self._session() as sess:
+            try:
+                await sess.execute(
+                    sa.insert(VoiceProfileRow).values(
+                        id=record.id,
+                        user_id=user_id,
+                        created_at=record.created_at,
+                        updated_at=record.updated_at,
+                        payload=row.payload,
+                    ),
+                )
+            except sa.exc.IntegrityError as exc:
+                await sess.rollback()
+                # Ownership is enforced by the write itself, not a precheck.
+                owned = (
+                    VoiceProfileRow.id == record.id,
+                    VoiceProfileRow.user_id == user_id,
+                )
+                result = await sess.execute(
+                    sa.update(VoiceProfileRow)
+                    .where(*owned)
+                    .values(payload=row.payload, updated_at=record.updated_at),
+                )
+                if result.rowcount == 0:
+                    owner = await sess.scalar(
+                        sa.select(VoiceProfileRow.user_id).where(
+                            VoiceProfileRow.id == record.id,
+                        ),
+                    )
+                    if owner is not None and owner != user_id:
+                        raise PermissionError(
+                            "Cannot overwrite another user's voice profile.",
+                        ) from exc
+                    raise
+                record.created_at = (
+                    await sess.execute(
+                        sa.select(VoiceProfileRow.created_at).where(*owned),
+                    )
+                ).scalar_one()
+            await sess.commit()
+        return record.id
+
+    async def get_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> VoiceProfileRecord | None:
+        """Fetch one voice profile; owner-scoped."""
+        async with self._session() as sess:
+            row = await sess.get(VoiceProfileRow, profile_id)
+        if row is None or row.user_id != user_id:
+            return None
+        return _to_record(row, VoiceProfileRecord)
+
+    async def list_voice_profiles(
+        self,
+        user_id: str,
+    ) -> list[VoiceProfileRecord]:
+        """Return all voice profiles for *user_id*."""
+        from sqlalchemy import select
+
+        async with self._session() as sess:
+            rows = (
+                (
+                    await sess.execute(
+                        select(VoiceProfileRow).where(
+                            VoiceProfileRow.user_id == user_id,
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return [_to_record(r, VoiceProfileRecord) for r in rows]
+
+    async def delete_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> bool:
+        """Delete a voice profile; owner-scoped."""
+        from sqlalchemy import delete
+
+        async with self._session() as sess:
+            result = await sess.execute(
+                delete(VoiceProfileRow).where(
+                    VoiceProfileRow.id == profile_id,
+                    VoiceProfileRow.user_id == user_id,
+                ),
+            )
+            await sess.commit()
+        return result.rowcount > 0
