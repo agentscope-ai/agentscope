@@ -383,19 +383,67 @@ class DashScopeTextCallTest(IsolatedAsyncioTestCase):
     @patch("dashscope.embeddings.TextEmbedding.call")
     async def test_text_api_error_raises(self, mock_api: Any) -> None:
         """Non-200 status code raises RuntimeError after retries."""
-        mock_api.return_value = _text_resp([], status_code=400)
+        mock_api.return_value = SimpleNamespace(
+            status_code=400,
+            code="InvalidParameter",
+            message="Invalid input: private document text",
+            request_id="private-id",
+        )
         model = DashScopeEmbeddingModel(
             credential=_cred(),
             model="text-embedding-v4",
             dimensions=1024,
             retry_delay=0.0,
         )
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(RuntimeError) as caught:
             await model(["hello"])
+        self.assertEqual(
+            str(caught.exception),
+            "DashScope text embedding API error (400, InvalidParameter): "
+            "Check the embedding input and model parameters.",
+        )
+        self.assertEqual(
+            caught.exception.__notes__,
+            [str(mock_api.return_value)],
+        )
 
 
 class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
     """Test multimodal batching, SDK requests, and embedding caches."""
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_multimodal_error_summary(self, sdk: Any) -> None:
+        """Keep the length diagnostic without exposing the raw response."""
+        model = _multimodal_model(2, "qwen3-vl-embedding")
+        sdk.return_value = SimpleNamespace(
+            status_code=400,
+            request_id="x" * 4096,
+            code="InvalidParameter",
+            message=(
+                "<400> InternalError.Algo.InvalidParameter: Value error, "
+                "text total input length is too long: private input"
+            ),
+        )
+        with self.assertRaises(RuntimeError) as caught:
+            await model(["hello"])
+        self.assertEqual(
+            str(caught.exception),
+            "DashScope multimodal embedding API error (400, "
+            "InvalidParameter): The total text input length is outside "
+            "the model's allowed range. Check the chunk size and batch size.",
+        )
+
+        sdk.return_value = SimpleNamespace(
+            status_code=500,
+            code="internal\nprivate",
+            message="private",
+        )
+        with self.assertRaises(RuntimeError) as caught:
+            await model(["hello"])
+        self.assertEqual(
+            str(caught.exception),
+            "DashScope multimodal embedding API error (500).",
+        )
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_qwen25_fusion_keeps_one_vector_per_input(
