@@ -18,7 +18,7 @@ from pydantic import (
 )
 
 from ._builtin import ResetTools, SkillViewer
-from ._base import ToolBase, _with_json_input
+from ._base import ToolBase
 from ._response import ToolResponse, ToolChunk
 from ..skill import SkillLoaderBase, Skill
 from ._types import RegisteredTool
@@ -300,9 +300,6 @@ class Toolkit:
                 tool_call.input,
                 tool_func.input_schema,
             )
-            # Record only model inputs, before injecting trusted state.
-            # pylint: disable-next=protected-access
-            json_paths = tool_func._json_input_paths(kwargs)
 
             # State injection
             if (
@@ -312,11 +309,8 @@ class Toolkit:
             ):
                 kwargs["_agent_state"] = state
 
-            res = await _with_json_input(
-                tool_func,
-                tool_func(**kwargs),
-                json_paths,
-            )
+            # pylint: disable-next=protected-access
+            res = await tool_func._call_from_json(kwargs)
 
             if isinstance(res, ToolChunk):
                 yield res

@@ -10,17 +10,16 @@ from typing import Callable, Any, AsyncGenerator, Generator, get_args
 import anyio
 import mcp
 from pydantic import AnyUrl, BaseModel, ValidationError
-from pydantic_core import ErrorType, PydanticCustomError
+from pydantic_core import ErrorType
 
 from ._types import Function
-from ._base import ToolBase, ToolMiddlewareBase, _JsonPaths, _take_json_input
+from ._base import ToolBase, ToolMiddlewareBase
 from ..permission import (
     PermissionBehavior,
     PermissionDecision,
 )
 from ._response import ToolChunk
 from ._utils import (
-    _Argument,
     _build_input_model,
     _extract_func_description,
     _get_callable_docstring,
@@ -63,10 +62,11 @@ class FunctionTool(ToolBase):
     function's signature and docstring, and normalizes the return value to
     ToolChunk or AsyncGenerator[ToolChunk, None].
 
-    With an inferred schema, toolkit calls reserve parameters marked with
-    ``SkipJsonSchema`` for Python code. Supplying more than one input path
-    for a parameter is an error. Middleware can rewrite public JSON values
-    or supply additional arguments, which are validated as Python values.
+    For inferred schemas, toolkit calls convert model arguments after
+    middleware and reserve ``SkipJsonSchema`` parameters for Python code.
+    Direct Python calls and custom schemas keep the supplied values.
+    Override ``call`` to receive converted inputs. An overridden ``__call__``
+    retains control of dispatch and receives the original arguments.
     """
 
     is_external_tool: bool = False
@@ -133,13 +133,11 @@ class FunctionTool(ToolBase):
                 input_schema.model_json_schema(),
             )
         if not input_schema:
-            self._input_model = _build_input_model(
+            model, self._arguments = _build_input_model(
                 func,
                 skip_state_injected=is_state_injected,
             )
-            input_schema = _remove_title_field(
-                self._input_model[0].model_json_schema(),
-            )
+            input_schema = _remove_title_field(model.model_json_schema())
         self.input_schema = input_schema
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
@@ -151,12 +149,12 @@ class FunctionTool(ToolBase):
         self._cache_call_parameters()
 
     def __getstate__(self) -> Any:
-        """Rebuild the dynamic model after restoring the callable."""
+        """Rebuild argument adapters lazily after restoring the callable."""
         state = super().__getstate__()
         # Subclasses with slots also have a separate slot-state dictionary.
         attrs = state[0] if isinstance(state, tuple) else state
-        if attrs and "_input_model" in attrs:
-            attrs = {**attrs, "_input_model": None}
+        if attrs and "_arguments" in attrs:
+            attrs = {**attrs, "_arguments": None}
             return (attrs, state[1]) if isinstance(state, tuple) else attrs
         return state
 
@@ -196,73 +194,48 @@ class FunctionTool(ToolBase):
             "by the user.",
         )
 
-    def _inferred_arguments(self) -> dict[str, _Argument]:
-        """Restore the converters lazily after unpickling."""
-        # Custom schemas and legacy pickles have no inferred input model.
-        if not hasattr(self, "_input_model"):
-            return {}
-        if self._input_model is None:
-            self._input_model = _build_input_model(
+    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
+        """Bind model arguments before middleware and convert them after."""
+        # Explicit schemas and legacy pickles have no inferred arguments.
+        if not hasattr(self, "_arguments"):
+            return await super()._call_from_json(kwargs)
+        if self._arguments is None:
+            _, self._arguments = _build_input_model(
                 self._func,
                 skip_state_injected=self.is_state_injected,
             )
-        return self._input_model[1]
-
-    def _json_input_paths(self, kwargs: dict[str, Any]) -> _JsonPaths:
-        """Reserve hidden parameters for Python callers and middleware."""
-        paths = {}
-        for name, argument in self._inferred_arguments().items():
-            match = argument.find(kwargs)
-            if match is not None:
+        arguments = self._arguments
+        supplied = set()
+        for name, argument in arguments.items():
+            if argument.find(kwargs) is not None:
                 if argument.hidden:
                     raise ValueError("Cannot supply a hidden tool argument")
-                paths[name] = match[0]
-        return paths
+                supplied.add(name)
 
-    def _validate_arguments(
-        self,
-        kwargs: dict[str, Any],
-        json_paths: _JsonPaths | None,
-    ) -> None:
-        """Convert only supplied parameters, leaving Python defaults alone."""
-        # Resolve all aliases before renaming keys. Multiple paths may
-        # refer to fields in the same input object.
-        converted = {}
-        consumed = set()
-        for name, argument in self._inferred_arguments().items():
-            match = argument.find(kwargs)
-            if match is not None:
+        # Respect legacy entry points, including async generators.
+        if type(self).__call__ is not ToolBase.__call__:
+            return await super()._call_from_json(kwargs)
+
+        def invoke(**inputs: Any) -> Any:
+            # Resolve every path before removing shared alias parents.
+            converted = {}
+            consumed = set()
+            for name, argument in arguments.items():
+                match = argument.find(inputs)
+                if match is None:
+                    continue
                 path, value = match
                 consumed.add(path.path[0])
-                from_json = (
-                    json_paths is not None and json_paths.get(name) == path
-                )
                 try:
-                    converted[name] = argument.convert(value, from_json)
+                    converted[name] = argument.convert(value, name in supplied)
                 except Exception as exc:
-                    if json_paths is not None:
-                        key = path.path[0] if from_json else name
-                        raise _model_argument_error(key, exc) from None
-                    if not isinstance(exc, ValidationError):
-                        raise
-                    errors = exc.errors(include_url=False)
-                    for error in errors:
-                        error["loc"] = (*path.path, *error["loc"])
-                        # Only built-in errors can be rebuilt from a code.
-                        if error["type"] not in get_args(ErrorType):
-                            error["type"] = PydanticCustomError(
-                                error["type"],
-                                error["msg"],
-                                error.get("ctx"),
-                            )
-                    raise ValidationError.from_exception_data(
-                        exc.title,
-                        errors,
-                        hide_input=True,
-                    ) from exc
-        for key in consumed:
-            del kwargs[key]
-        kwargs.update(converted)
+                    key = path.path[0] if name in supplied else name
+                    raise _model_argument_error(key, exc) from None
+            for key in consumed:
+                del inputs[key]
+            return self.call(**inputs, **converted)
+
+        return await self._invoke(invoke, kwargs)
 
     async def call(
         self,
@@ -273,13 +246,6 @@ class FunctionTool(ToolBase):
         Returns:
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
-
-        Raises:
-            `ValidationError`:
-                If a direct Python call fails argument validation.
-            `ValueError`:
-                If multiple paths bind the same argument or a toolkit
-                call fails validation.
         """
         # In a legacy pickle the callable may be restored after its tool.
         if not (
@@ -288,12 +254,9 @@ class FunctionTool(ToolBase):
         ):
             self._cache_call_parameters()
 
-        self._validate_arguments(kwargs, _take_json_input(self))
-        # Inferred schemas may advertise an alias for a positional slot.
-        parameters = (
-            self._input_model[1]
-            if hasattr(self, "_input_model")
-            else self.input_schema.get("properties", {})
+        # An inferred schema may advertise an alias for a positional slot.
+        parameters = getattr(self, "_arguments", None) or (
+            self.input_schema.get("properties", {})
         )
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later

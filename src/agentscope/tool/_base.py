@@ -4,14 +4,12 @@
 import inspect
 import os
 from abc import abstractmethod, ABC
-from contextlib import aclosing
-from contextvars import ContextVar
 from pathlib import Path
 from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
 
 import jsonschema
 
-from pydantic import AliasPath, BaseModel
+from pydantic import BaseModel
 
 from ..message import ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
@@ -26,60 +24,6 @@ from ._utils import _remove_title_field
 
 if TYPE_CHECKING:
     from ..message import ToolResultBlock
-
-
-_JsonPaths = dict[str, AliasPath]
-_json_input: ContextVar[tuple["ToolBase", _JsonPaths] | None] = ContextVar(
-    "json_input",
-    default=None,
-)
-
-
-async def _with_json_input(
-    tool: "ToolBase",
-    call: Any,
-    paths: _JsonPaths,
-) -> Any:
-    """Scope JSON input to one dispatch, including subclass forwarding."""
-    token = _json_input.set((tool, paths))
-    try:
-        result = await call if inspect.isawaitable(call) else call
-        if isinstance(result, AsyncGenerator):
-            pending = _take_json_input(tool)
-            if pending is not None:
-                return _json_input_stream(tool, result, pending)
-        return result
-    finally:
-        _json_input.reset(token)
-
-
-async def _json_input_stream(
-    tool: "ToolBase",
-    stream: AsyncGenerator[ToolChunk, None],
-    paths: _JsonPaths,
-) -> AsyncGenerator[ToolChunk, None]:
-    """A generator may defer dispatch. Never leak its context across yield."""
-    pending: tuple[ToolBase, _JsonPaths] | None = (tool, paths)
-    async with aclosing(stream):
-        while True:
-            token = _json_input.set(pending)
-            try:
-                chunk = await anext(stream)
-                pending = _json_input.get()
-            except StopAsyncIteration:
-                return
-            finally:
-                _json_input.reset(token)
-            yield chunk
-
-
-def _take_json_input(tool: "ToolBase") -> _JsonPaths | None:
-    """Consume the marker before running user code or nested tool calls."""
-    pending = _json_input.get()
-    if pending is None or pending[0] is not tool:
-        return None
-    _json_input.set(None)
-    return pending[1]
 
 
 def _windows_name(
@@ -228,9 +172,10 @@ class ToolBase(ABC):
             middlewares if middlewares is not None else []
         )
 
-    def _json_input_paths(self, kwargs: dict[str, Any]) -> _JsonPaths:
-        """Record model-supplied argument paths before middleware runs."""
-        return {}
+    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
+        """Dispatch toolkit inputs through the existing tool entry point."""
+        result = self(**kwargs)
+        return await result if inspect.isawaitable(result) else result
 
     async def call(
         self,
@@ -291,18 +236,19 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
-        # ``getattr`` with a default so the no-middleware path keeps working
-        # even if a subclass overrides ``__init__`` without calling
-        # ``super().__init__()``.
+        return await self._invoke(self.call, kwargs)
+
+    async def _invoke(
+        self,
+        handler: Callable,
+        kwargs: dict[str, Any],
+    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+        """Run the middleware chain with a per-call terminal handler."""
+        # Subclasses may omit super().__init__().
         middlewares = getattr(self, "_middlewares", [])
         if not middlewares:
-            if inspect.isasyncgenfunction(self.call):
-                return self.call(**kwargs)
-            return await self.call(**kwargs)
-
-        # The middleware generator runs after __call__ returns. Capture the
-        # origin here and restore it only when dispatching the inner call.
-        json_paths = _take_json_input(self)
+            result = handler(**kwargs)
+            return await result if inspect.isawaitable(result) else result
 
         # Keep the private cursor separate from tool arguments named "index".
         async def execute_chain(
@@ -312,16 +258,8 @@ class ToolBase(ABC):
         ) -> AsyncGenerator[ToolChunk, None]:
             """Execute the tool middleware chain."""
             if index >= len(middlewares):
-                # Innermost layer: run the tool's own ``call``. ``call`` is
-                # always async but comes in two shapes — an async generator
-                # function (e.g. ``Bash``) or a coroutine returning a single
-                # ``ToolChunk`` / an async generator (e.g. ``FunctionTool``).
-                # Normalize both into a single stream so middlewares never have
-                # to distinguish them.
-                result = self.call(**chain_kwargs)
-                if json_paths is not None:
-                    result = await _with_json_input(self, result, json_paths)
-                elif inspect.isawaitable(result):
+                result = handler(**chain_kwargs)
+                if inspect.isawaitable(result):
                     result = await result
                 if isinstance(result, AsyncGenerator):
                     async for chunk in result:

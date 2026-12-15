@@ -4,6 +4,7 @@
 import asyncio
 import json
 import sys
+from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -17,11 +18,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    ValidationError,
 )
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
-from utils import AnyString, expected_tool_results
+from utils import expected_tool_results
 from utils import expected_tool_chunk as _expected_chunk
 
 from agentscope.tool import (
@@ -201,6 +201,157 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             expected_tool_results(call.id, expected, error=error),
         )
 
+    async def test_alias_ownership(self) -> None:
+        """Explicit aliases own their keys even across parameter names."""
+
+        def lookup(
+            old: Annotated[int, Field(alias="current")],
+            current: Annotated[int, Field(alias="next")] = 99,
+        ) -> list:
+            return [old, current]
+
+        tool = FunctionTool(lookup)
+        await self._assert_tool_call(tool, {"current": 1}, "[1, 99]")
+        await self._assert_tool_call(
+            tool,
+            {"current": 1, "next": 2},
+            "[1, 2]",
+        )
+
+        def conflict(
+            a: Annotated[int, Field(alias="value")],
+            b: Annotated[int, Field(alias="value")],
+        ) -> int:
+            return a + b
+
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            FunctionTool(conflict)
+
+    async def test_shared_alias_parent(self) -> None:
+        """Different paths can share a parent without consuming it early."""
+
+        def lookup(
+            pair: Annotated[int, Field(validation_alias=AliasPath("pair", 0))],
+            b: Annotated[int, Field(validation_alias=AliasPath("pair", 1))],
+        ) -> list:
+            return [pair, b]
+
+        tool = FunctionTool(lookup)
+        await self._assert_tool_call(tool, {"pair": 1, "b": 2}, "[1, 2]")
+        await self._assert_tool_call(
+            tool,
+            {"pair": [1, 2]},
+            "[1, 2]",
+        )
+
+    async def test_python_mutations_are_visible(self) -> None:
+        """Keep mutable Python inputs shared with their caller."""
+        cache: dict[str, int] = {}
+
+        def save(query: str, cache: SkipJsonSchema[dict[str, int]]) -> str:
+            cache[query] = 1
+            return query
+
+        tool = FunctionTool(save, middlewares=[_Inject(cache=cache)])
+        await self._assert_tool_call(tool, {"query": "ok"}, "ok")
+        self.assertEqual(cache, {"ok": 1})
+
+        def change(values: list[int]) -> str:
+            values.append(3)
+            return "done"
+
+        values = [1, 2]
+        direct = FunctionTool(change)
+        for entry in (direct.call, direct):
+            result = await entry(values=values)
+            self.assertEqual(result.model_dump(), _expected_chunk("done"))
+        self.assertEqual(values, [1, 2, 3, 3])
+
+    async def test_alias_rewrite_and_retry(self) -> None:
+        """Convert once after a rename, before the first call attempt."""
+        attempts = []
+
+        class Rename(ToolMiddlewareBase):
+            """Normalize a public alias to its Python parameter name."""
+
+            async def on_tool_call(
+                self,
+                tool: ToolBase,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                """Forward the original string under the new name."""
+                input_kwargs["key"] = input_kwargs.pop("id")
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+
+        class Retry(FunctionTool):
+            """Retry the wrapped function after a single timeout."""
+
+            async def call(self, **kwargs: Any) -> Any:
+                try:
+                    return await super().call(**kwargs)
+                except TimeoutError:
+                    return await super().call(**kwargs)
+
+        def lookup(
+            key: Annotated[UUID, Field(alias="id", strict=True)],
+        ) -> str:
+            attempts.append(key)
+            if len(attempts) == 1:
+                raise TimeoutError
+            return key.hex
+
+        key = UUID(int=1)
+        for middlewares in ([], [Rename()]):
+            with self.subTest(middlewares=middlewares):
+                attempts.clear()
+                await self._assert_tool_call(
+                    Retry(lookup, middlewares=middlewares),
+                    {"id": str(key)},
+                    key.hex,
+                )
+                self.assertEqual(attempts, [key, key])
+                self.assertIs(attempts[0], attempts[1])
+
+    async def test_hidden_dataclass_with_custom_client(self) -> None:
+        """An injected dataclass may contain a Python-only client."""
+
+        class CustomClient:
+            """A client with no Pydantic schema."""
+
+        @dataclass
+        class Context:
+            """A Python context holding the original client."""
+
+            client: CustomClient
+
+        context = Context(CustomClient())
+
+        def search(
+            query: str,
+            ctx: SkipJsonSchema[Context] = None,
+        ) -> str:
+            self.assertIs(ctx, context)
+            return query
+
+        tool = FunctionTool(search, middlewares=[_Inject(ctx=context)])
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+        await self._assert_tool_call(tool, {"query": "ok"}, "ok")
+        await self._assert_tool_call(
+            FunctionTool(search, middlewares=[_Inject(ctx={"client": "bad"})]),
+            {"query": "ok"},
+            "Invalid argument 'ctx' [type=is_instance_of]",
+            error=True,
+        )
+
     async def test_hidden_custom_context(self) -> None:
         """Middleware can inject a checked type omitted from the schema."""
 
@@ -226,20 +377,11 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             },
         )
         await self._assert_tool_call(tool, {"query": "ok"}, "ok")
-        invalid = object()
-        with self.assertRaises(ValidationError) as caught:
-            await tool.call(query="ok", ctx=invalid)
-        self.assertEqual(
-            caught.exception.errors(include_url=False),
-            [
-                {
-                    "loc": ("ctx",),
-                    "type": "is_instance_of",
-                    "msg": AnyString(),
-                    "input": invalid,
-                    "ctx": {"class": Context.__qualname__},
-                },
-            ],
+        await self._assert_tool_call(
+            FunctionTool(search, middlewares=[_Inject(ctx=object())]),
+            {"query": "ok"},
+            "Invalid argument 'ctx' [type=is_instance_of]",
+            error=True,
         )
 
     async def test_injected_credentials_are_hidden_on_error(self) -> None:
@@ -457,8 +599,8 @@ class ToolInputTest(IsolatedAsyncioTestCase):
         self.assertEqual(received, [(date(2026, 12, 15), ctx, opaque)])
         self.assertIs(received[0][1], ctx)
 
-    async def test_forwarding_subclasses_keep_json_mode(self) -> None:
-        """Calling super through either override preserves the input mode."""
+    async def test_subclass_dispatch(self) -> None:
+        """Call overrides see typed inputs, legacy entries keep raw ones."""
 
         class ForwardCall(FunctionTool):
             """Delegate the inner call."""
@@ -491,15 +633,19 @@ class ToolInputTest(IsolatedAsyncioTestCase):
                 yield await super().__call__(**kwargs)
 
         def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
-            return key.hex
+            return type(key).__name__
 
-        key = UUID(int=1)
-        for cls in (ForwardCall, ForwardEntry, StreamCall, StreamEntry):
+        for cls, expected in (
+            (ForwardCall, "UUID"),
+            (StreamCall, "UUID"),
+            (ForwardEntry, "str"),
+            (StreamEntry, "str"),
+        ):
             with self.subTest(cls=cls):
                 await self._assert_tool_call(
                     cls(lookup),
-                    {"key": str(key)},
-                    key.hex,
+                    {"key": str(UUID(int=1))},
+                    expected,
                 )
 
     async def test_nested_and_concurrent_python_calls(self) -> None:
@@ -515,9 +661,10 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             if nested:
                 entered.set()
                 await resume.wait()
-                with self.assertRaises(ValidationError):
-                    await tool.call(key=str(key))
-            return key.hex
+                result = await tool.call(key=str(key))
+                self.assertEqual(result.model_dump(), _expected_chunk("str"))
+                return key.hex
+            return type(key).__name__
 
         tool = FunctionTool(lookup)
         async with asyncio.timeout(5):
@@ -530,8 +677,8 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             )
             await entered.wait()
             try:
-                with self.assertRaises(ValidationError):
-                    await tool(key=str(key))
+                result = await tool(key=str(key))
+                self.assertEqual(result.model_dump(), _expected_chunk("str"))
             finally:
                 resume.set()
                 await task

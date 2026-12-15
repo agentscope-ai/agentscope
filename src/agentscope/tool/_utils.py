@@ -285,11 +285,11 @@ class _Argument:
             isinstance(item, SkipJsonSchema) for item in field.metadata
         )
         alias = field.validation_alias
+        if alias is None:
+            alias = name
         choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
         self.paths: list[AliasPath] = []
-        for choice in [*choices, name]:
-            if choice is None:
-                continue
+        for choice in choices:
             path = (
                 choice if isinstance(choice, AliasPath) else AliasPath(choice)
             )
@@ -323,6 +323,12 @@ class _Argument:
             value = path.search_dict_for_path(kwargs)
             if value is not PydanticUndefined:
                 if match is not None:
+                    # A nested alias can live under its own fallback key.
+                    previous, _ = match
+                    if path.path == [self.name] and (
+                        previous.path[0] == self.name
+                    ):
+                        continue
                     raise ValueError(
                         f"Multiple values for argument '{self.name}'",
                     )
@@ -330,27 +336,34 @@ class _Argument:
         return match
 
     def convert(self, value: Any, from_json: bool) -> Any:
-        """Keep an injected Python value intact even on a JSON rewrite."""
+        """Convert JSON input and check injected values without copying."""
         if self.adapter is None:
             return value
-        if from_json and _is_json_value(value, set()):
+        if not from_json:
+            # Middleware owns the original object, including mutable caches.
+            self.adapter.validate_python(value)
+            return value
+        if _is_json_value(value, set()):
             return self.adapter.validate_json(json.dumps(value))
         return self.adapter.validate_python(value)
 
 
-def _is_json_value(value: Any, seen: set[int]) -> bool:
-    """Exclude custom types and shared or cyclic containers in rewrites."""
+def _is_json_value(value: Any, parents: set[int]) -> bool:
+    """Allow shared JSON values, but keep cycles and Python types intact."""
     if type(value) not in (dict, list):
         return value is None or type(value) in (str, int, float, bool)
-    if id(value) in seen:
+    if id(value) in parents:
         return False
-    seen.add(id(value))
-    if type(value) is dict:
-        return all(
-            type(key) is str and _is_json_value(item, seen)
-            for key, item in value.items()
-        )
-    return all(_is_json_value(item, seen) for item in value)
+    parents.add(id(value))
+    try:
+        if type(value) is dict:
+            return all(
+                type(key) is str and _is_json_value(item, parents)
+                for key, item in value.items()
+            )
+        return all(_is_json_value(item, parents) for item in value)
+    finally:
+        parents.remove(id(value))
 
 
 def _build_input_model(
@@ -453,4 +466,17 @@ def _build_input_model(
         name: _Argument(name, base_model.model_fields[field])
         for field, name in parameter_names.items()
     }
+    # Claim explicit aliases before adding Python names as fallbacks.
+    claimed: set[tuple[str | int, ...]] = set()
+    for argument in arguments.values():
+        for path in argument.paths:
+            key = tuple(path.path)
+            if key in claimed or (
+                skip_state_injected and key[0] == "_agent_state"
+            ):
+                raise ValueError(f"Ambiguous tool argument path {key!r}")
+            claimed.add(key)
+    for name, argument in arguments.items():
+        if (name,) not in claimed:
+            argument.paths.append(AliasPath(name))
     return base_model, arguments
