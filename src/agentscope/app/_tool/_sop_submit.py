@@ -249,9 +249,6 @@ something the step was never asked to do.
                 return ToolChunk(
                     content=[TextBlock(text="No further verdicts allowed.")],
                     state=ToolResultState.ERROR,
-                    metadata={
-                        "sop_verdict_already_filed": bool(step.verifications),
-                    },
                 )
 
             step.verifications.append(

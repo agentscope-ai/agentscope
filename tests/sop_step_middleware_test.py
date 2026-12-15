@@ -205,8 +205,8 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertIn("without submitting", ends[0].error.message)
         self.assertListEqual(self.submit.calls, [])
 
-    async def test_a_later_tool_call_undoes_the_submission(self) -> None:
-        """Whatever the reply did last is what its turn amounts to."""
+    async def test_a_later_tool_call_undoes_the_handover(self) -> None:
+        """A handover must be the reply's last tool call."""
         items = await self._run(
             [
                 _call("SubmitHandover", handover="a hull"),
@@ -235,14 +235,18 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
             [ReplyFinishedReason.ERROR],
         )
 
-    async def test_repeated_verdict_keeps_the_first_decision(self) -> None:
-        """Only a verdict filed in this reply can satisfy the middleware."""
-        for passed, budget, phase in (
+    async def test_a_filed_verdict_survives_later_tool_calls(self) -> None:
+        """A verdict filed in this reply is final even after another tool."""
+        decisions = (
             (True, 2, SOPPhase.COMPLETED),
             (False, 1, SOPPhase.FAILED),
             (False, 2, SOPPhase.PENDING),
+        )
+        for (passed, budget, phase), later_tool in itertools.product(
+            decisions,
+            ("SubmitVerdict", "Note"),
         ):
-            with self.subTest(phase=phase):
+            with self.subTest(phase=phase, later_tool=later_tool):
                 step = SOPStepRunState(
                     phase=SOPPhase.RUNNING,
                     submission=[TextBlock(text="a hull")],
@@ -254,13 +258,19 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
                     SimpleNamespace(max_attempts=budget),
                 ]
                 submit = SubmitVerdict(storage, "user", "run", 0)
+                later = (
+                    _call("Note", handover="one more thing")
+                    if later_tool == "Note"
+                    else _call("SubmitVerdict", passed=True)
+                )
                 items = await self._run(
                     [
                         _call("SubmitVerdict", passed=passed),
-                        _call("SubmitVerdict", passed=True),
+                        later,
                         *[_text("done") for _ in range(4)],
                     ],
                     submit=submit,
+                    extra_tools=[_OtherTool()],
                 )
                 self.assertEqual(
                     {
