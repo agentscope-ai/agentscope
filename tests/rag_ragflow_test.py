@@ -229,14 +229,24 @@ class RAGFlowKnowledgeBaseTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await knowledge.aclose()
 
-    async def test_search_expands_the_rerank_window_for_large_pages(
+    async def test_search_respects_the_page_limit_and_rerank_window(
         self,
     ) -> None:
-        """A first page larger than the server default expands its window."""
+        """Keep large searches on the first page when using a reranker."""
 
         async def handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
             page_size = body["page_size"]
+            if page_size > 100:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 102,
+                        "message": "page_size must be between 1 and 100",
+                    },
+                )
+            self.assertEqual(body["rerank_id"], "reranker-1")
+            self.assertEqual(body["page"], 1)
             candidates = body.get("rerank_candidates_count", 64)
             if body["page"] * page_size > candidates:
                 return httpx.Response(
@@ -250,7 +260,7 @@ class RAGFlowKnowledgeBaseTest(unittest.IsolatedAsyncioTestCase):
                     "data": {
                         "chunks": [
                             {
-                                "id": f"chunk-{index}",
+                                "id": f"{body['question']}-{index}",
                                 "document_id": "doc-1",
                                 "document_keyword": "manual.txt",
                                 "content": f"Match {index}",
@@ -271,14 +281,23 @@ class RAGFlowKnowledgeBaseTest(unittest.IsolatedAsyncioTestCase):
                     api_key="secret",
                     base_url="https://ragflow.example",
                     dataset_id="dataset-1",
+                    rerank_id="reranker-1",
                 ),
             )
         self.addAsyncCleanup(knowledge.aclose)
 
-        for top_k in (64, 65):
+        for top_k, expected_count in (
+            (64, 64),
+            (65, 65),
+            (100, 100),
+            (101, 100),
+        ):
             with self.subTest(top_k=top_k):
                 results = await knowledge.search(["manual"], top_k=top_k)
-                self.assertEqual(len(results), top_k)
+                self.assertEqual(len(results), expected_count)
+
+        results = await knowledge.search(["manual", "handbook"], top_k=101)
+        self.assertEqual(len(results), 101)
 
     async def test_document_lifecycle_maps_status_and_paginates_chunks(
         self,
