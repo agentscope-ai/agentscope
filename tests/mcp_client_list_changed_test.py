@@ -206,6 +206,38 @@ class MCPClientPaginationTest(IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(len(_FakeClient.instances), 1)
 
+    async def test_invalidated_page_restarts_without_its_cursor(self) -> None:
+        """Discard stale tools and cursors before fetching the next page."""
+        for stateful in (False, True):
+            for change in ("headers", "notification"):
+                with self.subTest(stateful=stateful, change=change):
+                    await self._check_invalidation(stateful, change)
+
+    async def _check_invalidation(self, stateful: bool, change: str) -> None:
+        client = await self._client(stateful)
+
+        async def page(**kwargs: Any) -> mcp.types.ListToolsResult:
+            self.assertNotEqual(kwargs.get("cursor"), "a/2")
+            if self.list_tools.await_count == 1:
+                if change == "headers":
+                    await client.set_runtime_headers({"X-Tenant": "B"})
+                else:
+                    await client._handle_server_message(
+                        mcp.types.ToolListChangedNotification(
+                            method="notifications/tools/list_changed",
+                        ),
+                    )
+                return self.pages[0]
+            return self.pages[1] if "cursor" not in kwargs else self.pages[2]
+
+        self.list_tools.side_effect = page
+        self.assertEqual(await client.list_raw_tools(), self.tools[1:])
+        self.assertEqual(client._cached_tools, self.tools[1:])
+        self.assertEqual(
+            self.list_tools.await_args_list,
+            [self.calls[0], self.calls[0], self.calls[2]],
+        )
+
     async def test_failed_pagination_preserves_cache_and_allows_retry(
         self,
     ) -> None:

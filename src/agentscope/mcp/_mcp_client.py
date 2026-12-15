@@ -769,14 +769,22 @@ class MCPClient(BaseModel):
             if not self.is_stateful:
                 async with self._get_client_gen() as client:
                     generation = self._tool_list_generation
-                    tools = await self._list_all_tools(client)
+                    tools = await self._list_all_tools(
+                        client,
+                        generation,
+                        headers_generation,
+                    )
             else:
                 self._validate_connection()
                 generation = self._tool_list_generation
-                tools = await self._list_all_tools(self._client)
-            if (
-                generation == self._tool_list_generation
-                and headers_generation == self._runtime_headers_generation
+                tools = await self._list_all_tools(
+                    self._client,
+                    generation,
+                    headers_generation,
+                )
+            if tools is not None and self._discovery_is_current(
+                generation,
+                headers_generation,
             ):
                 self._cached_tools = tools
                 return tools
@@ -785,20 +793,31 @@ class MCPClient(BaseModel):
             "retry the lookup.",
         )
 
-    @staticmethod
-    async def _list_all_tools(client: SDKClient) -> list[mcp.types.Tool]:
-        """Fetch every tool page within one session.
+    def _discovery_is_current(
+        self,
+        generation: int,
+        headers_generation: int,
+    ) -> bool:
+        """Check that both the tool list and request headers are unchanged."""
+        return (
+            generation == self._tool_list_generation
+            and headers_generation == self._runtime_headers_generation
+        )
 
-        Args:
-            client: The initialized MCP client to use for every page.
-
-        Returns:
-            The complete tool list in server order.
-        """
+    async def _list_all_tools(
+        self,
+        client: SDKClient,
+        generation: int,
+        headers_generation: int,
+    ) -> list[mcp.types.Tool] | None:
+        """Fetch all pages in one session, or return None if invalidated."""
         res = await client.list_tools(cache_mode="refresh")
         tools = list(res.tools)
         seen: set[str] = set()
         while res.next_cursor is not None:
+            # A cursor belongs to the headers and catalog that produced it.
+            if not self._discovery_is_current(generation, headers_generation):
+                return None
             cursor = res.next_cursor
             if cursor in seen:
                 raise RuntimeError("MCP tools/list repeated a cursor.")
