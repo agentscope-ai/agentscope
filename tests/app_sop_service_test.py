@@ -1186,7 +1186,7 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                 )
 
     async def test_human_verdict_rejects_an_exhausted_checkpoint(self) -> None:
-        """An exhausted run cannot accept another verdict while parked."""
+        """Reject the verdict and settle the exhausted run on advance."""
         sop = _sop(
             "user-1",
             HumanVerifier(question="Watertight?"),
@@ -1214,3 +1214,11 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
             await service.record_verdict("user-1", run.id, 0, True)
         stored = await self.storage.get_sop_run("user-1", run.id)
         self.assertEqual(stored.state, run.state)
+
+        expected = run.state.model_copy(deep=True)
+        expected.steps[0].phase = SOPPhase.FAILED
+        advanced = await service.run("user-1", run.id)
+        self.assertEqual(advanced, expected)
+        stored = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored.state, expected)
+        self.assertEqual(await service.run("user-1", run.id), expected)

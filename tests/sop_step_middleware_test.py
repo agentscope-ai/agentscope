@@ -1,20 +1,22 @@
 # -*- coding: utf-8 -*-
 """Unittests for :class:`SOPStepSubmitMiddleware`.
 
-Driven against a real :class:`Agent` with a mock model and a stand-in
-submit tool, so the reasoning-acting loop is genuine while nothing
-touches the app service layer.
+Driven against a real :class:`Agent` with a mock model, a stand-in
+handover tool and the real verdict tool.
 """
 import itertools
 import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
 
 from utils import MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
+from agentscope.app._tool import SubmitVerdict
 from agentscope.app.middleware import SOPStepSubmitMiddleware
-from agentscope.event import ReplyEndEvent
+from agentscope.event import HintBlockEvent, ReplyEndEvent
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
 from agentscope.message import UserMsg
 from agentscope.model import ChatResponse
@@ -23,6 +25,7 @@ from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
 )
+from agentscope.sop import SOPPhase, SOPRunState, SOPStepRunState
 from agentscope.tool import ToolBase, ToolChunk, Toolkit
 from agentscope.types import ReplyFinishedReason
 
@@ -231,3 +234,64 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
             [_.finished_reason for _ in self._end_events(items)],
             [ReplyFinishedReason.ERROR],
         )
+
+    async def test_repeated_verdict_keeps_the_first_decision(self) -> None:
+        """Only a verdict filed in this reply can satisfy the middleware."""
+        for passed, budget, phase in (
+            (True, 2, SOPPhase.COMPLETED),
+            (False, 1, SOPPhase.FAILED),
+            (False, 2, SOPPhase.PENDING),
+        ):
+            with self.subTest(phase=phase):
+                step = SOPStepRunState(
+                    phase=SOPPhase.RUNNING,
+                    submission=[TextBlock(text="a hull")],
+                )
+                storage = AsyncMock()
+                record = storage.get_sop_run.return_value
+                record.state = SOPRunState(steps=[step])
+                record.definition.steps = [
+                    SimpleNamespace(max_attempts=budget),
+                ]
+                submit = SubmitVerdict(storage, "user", "run", 0)
+                items = await self._run(
+                    [
+                        _call("SubmitVerdict", passed=passed),
+                        _call("SubmitVerdict", passed=True),
+                        *[_text("done") for _ in range(4)],
+                    ],
+                    submit=submit,
+                )
+                self.assertEqual(
+                    {
+                        "calls": self.model.cnt,
+                        "hints": [
+                            e for e in items if isinstance(e, HintBlockEvent)
+                        ],
+                        "ends": [
+                            e.finished_reason for e in self._end_events(items)
+                        ],
+                        "phase": step.phase,
+                        "verdicts": [v.passed for v in step.verifications],
+                        "writes": storage.update_sop_run.await_count,
+                    },
+                    {
+                        "calls": 3,
+                        "hints": [],
+                        "ends": [ReplyFinishedReason.COMPLETED],
+                        "phase": phase,
+                        "verdicts": [passed],
+                        "writes": 1,
+                    },
+                )
+
+                # A verdict from a previous reply cannot satisfy this one.
+                items = await self._run(
+                    [_call("SubmitVerdict", passed=True), _text("done")],
+                    submit=submit,
+                    max_nudges=0,
+                )
+                self.assertEqual(
+                    [e.finished_reason for e in self._end_events(items)],
+                    [ReplyFinishedReason.ERROR],
+                )
