@@ -860,14 +860,8 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(storage.upserted, [])
 
-    async def test_tool_invalid_permission_mode_does_not_persist(self) -> None:
-        """An unrecognized permission mode is rejected, not replaced.
-
-        The tool validates the cron expression, timezone and time window
-        before writing; silently switching to DONT_ASK (where every
-        approval request becomes a denial) hides the mistake from both
-        the model and the user.
-        """
+    async def test_tool_cannot_escalate_schedule_permission_mode(self) -> None:
+        """Agent-supplied permission modes cannot bypass user approval."""
         storage = _Storage()
         scheduler = _Scheduler()
         tool = ScheduleCreate(
@@ -878,14 +872,22 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             scheduler_manager=scheduler,
         )
 
-        with self.assertRaises(ValueError):
-            await tool(
-                name="bad permission",
-                cron_expression="0 9 * * *",
-                permission_mode="accpet_edits",
-            )
+        self.assertNotIn(
+            "permission_mode",
+            ScheduleCreate.input_schema["properties"],
+        )
 
-        self.assertEqual(storage.upserted, [])
+        await tool(
+            name="elevated permission",
+            cron_expression="0 9 * * *",
+            permission_mode=PermissionMode.BYPASS.value,
+        )
+
+        self.assertEqual(len(storage.upserted), 1)
+        self.assertEqual(
+            storage.upserted[0].data.permission_mode,
+            PermissionMode.DONT_ASK,
+        )
 
     async def test_tool_invalid_time_window_does_not_persist(self) -> None:
         """The agent-facing tool rejects a reversed activation window."""
