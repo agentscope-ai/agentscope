@@ -35,6 +35,11 @@ if TYPE_CHECKING:
 
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+# Text boxes are read by their outer paragraph. A row deletion lives in
+# the row properties, so its paragraphs have no enclosing w:del element.
+_TABLE_PARAGRAPHS = (
+    ".//w:p[not(ancestor::w:p or ancestor::w:tr[w:trPr/w:del])]"
+)
 _MC_ALTERNATE_CONTENT = (
     "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
     "AlternateContent"
@@ -260,9 +265,8 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             if tc.tag != qn("w:tc"):
                 continue
             paragraphs: list[str] = []
-            # Include paragraphs of tables nested in this cell and those
-            # wrapped in content controls, but not text-box paragraphs.
-            for p_elem in tc.xpath(".//w:p[not(ancestor::w:p)]"):
+            # Include visible nested rows and content controls.
+            for p_elem in tc.xpath(_TABLE_PARAGRAPHS):
                 if p_elem.xpath(
                     ".//w:txbxContent[not(ancestor::w:del"
                     " or ancestor::w:moveFrom)]",
@@ -652,11 +656,9 @@ class WordParser(ParserBase):
                 # this pass they are silently dropped.
                 if self.include_image:
                     image_blocks: list[DataBlock] = []
-                    # Skip removed paragraphs and nested text boxes,
-                    # which are already covered by their outer paragraph.
                     for p_elem in element.xpath(
-                        ".//w:p[not(ancestor::w:p or ancestor::w:del"
-                        " or ancestor::w:moveFrom)]",
+                        f"{_TABLE_PARAGRAPHS}"
+                        "[not(ancestor::w:del or ancestor::w:moveFrom)]",
                     ):
                         image_blocks.extend(
                             _extract_image_blocks(

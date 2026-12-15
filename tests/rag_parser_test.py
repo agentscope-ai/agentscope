@@ -3439,6 +3439,56 @@ class WordParserTest(IsolatedAsyncioTestCase):
                         [["Item", "Status"], ["Pilot", "Active"]],
                     )
 
+    async def test_deleted_rows_hide_nested_text_and_pictures(self) -> None:
+        """Only visible rows contribute text and pictures at either level."""
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        doc = Document()
+        deleted, header, visible = doc.add_table(rows=3, cols=1).rows
+        header.cells[0].text = "Item"
+        cell = visible.cells[0]
+        cell.text = "Pilot"
+        removed, kept = cell.add_table(rows=2, cols=1).rows
+        kept.cells[0].text = "Active"
+        kept.cells[0].paragraphs[0].add_run().add_picture(
+            io.BytesIO(_PNG_PIXEL),
+        )
+        for index, row in enumerate((deleted, removed), start=1):
+            row.cells[0].text = "Retired"
+            row.cells[0].paragraphs[0].add_run().add_picture(
+                io.BytesIO(_GIF_PIXEL),
+            )
+            # python-docx has no public API for tracked row deletions.
+            # pylint: disable-next=protected-access
+            row._tr.get_or_add_trPr().append(
+                parse_xml(
+                    f'<w:del {nsdecls("w")} w:id="{index}" w:author="Test"/>',
+                ),
+            )
+        doc.add_paragraph("After")
+        content = _document_bytes(doc)
+
+        expected = {
+            "markdown": "| Item |\n| --- |\n| Pilot<br>Active |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Item"], ["Pilot\\nActive"]]',
+        }
+        for table_format, text in expected.items():
+            with self.subTest(table_format=table_format):
+                sections = await WordParser(table_format=table_format).parse(
+                    content,
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_picture_sections(
+                        text,
+                        [(_PNG_PIXEL_B64, "image/png")],
+                    ),
+                )
+
     async def test_image_emits_data_block(self) -> None:
         """Embedded images become DataBlock sections."""
         docx_bytes = _make_docx_with_image()
