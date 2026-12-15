@@ -13,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PydanticSchemaGenerationError,
     TypeAdapter,
     create_model,
 )
@@ -293,14 +294,25 @@ class _Argument:
                 annotation,
                 Field(discriminator=field.discriminator),
             ]
-        self.adapter = None if annotation is Any else TypeAdapter(annotation)
+        self.adapter = None
+        if annotation is not Any:
+            try:
+                self.adapter = TypeAdapter(annotation)
+            except PydanticSchemaGenerationError as exc:
+                # Types with their own config reject an explicit override.
+                if exc.code != "schema-for-unknown-type":
+                    raise
+                self.adapter = TypeAdapter(
+                    annotation,
+                    config=ConfigDict(arbitrary_types_allowed=True),
+                )
 
-    def find(self, kwargs: dict[str, Any]) -> tuple[str, Any] | None:
-        """Return the first matching key and value in alias order."""
+    def find(self, kwargs: dict[str, Any]) -> tuple[AliasPath, Any] | None:
+        """Return the first matching input path and value in alias order."""
         for path in self.paths:
             value = path.search_dict_for_path(kwargs)
             if value is not PydanticUndefined:
-                return path.path[0], value
+                return path, value
         return None
 
     def convert(self, value: Any, from_json: bool) -> Any:

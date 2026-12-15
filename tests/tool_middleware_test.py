@@ -11,6 +11,7 @@ from uuid import UUID
 
 from mcp import Client, StdioServerParameters, stdio_client
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic.json_schema import SkipJsonSchema
 from utils import AnyString
 
 from agentscope.tool import (
@@ -192,6 +193,52 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
             results[-1].content,
         )
         self.assertEqual([b.text for b in results[-1].content], [expected])
+
+    async def test_hidden_custom_context(self) -> None:
+        """Middleware can inject a checked type omitted from the schema."""
+
+        class Context:
+            """A Python-only search context."""
+
+        context = Context()
+
+        class Inject(ToolMiddlewareBase):
+            """Provide the original context object."""
+
+            async def on_tool_call(
+                self,
+                tool: ToolBase,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                """Forward the request with its context."""
+                async for chunk in next_handler(**input_kwargs, ctx=context):
+                    yield chunk
+
+        def search(
+            query: str,
+            ctx: SkipJsonSchema[Context] = None,
+        ) -> str:
+            self.assertIs(ctx, context)
+            return query
+
+        tool = FunctionTool(search, middlewares=[Inject()])
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+        await self._assert_tool_call(tool, {"query": "ok"}, "ok")
+        with self.assertRaises(ValidationError) as caught:
+            await tool.call(query="ok", ctx=object())
+        error = caught.exception.errors()[0]
+        self.assertEqual(
+            (error["loc"], error["type"]),
+            (("ctx",), "is_instance_of"),
+        )
 
     async def test_mixed_python_and_json_arguments(self) -> None:
         """Injected Python values must not change strict JSON validation."""

@@ -5,11 +5,12 @@ import inspect
 import json
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
-from typing import Callable, Any, AsyncGenerator, Generator
+from typing import Callable, Any, AsyncGenerator, Generator, get_args
 
 import anyio
 import mcp
 from pydantic import AnyUrl, BaseModel, ValidationError
+from pydantic_core import ErrorType, PydanticCustomError
 
 from ._types import Function
 from ._base import ToolBase, ToolMiddlewareBase, _take_json_input
@@ -195,9 +196,26 @@ class FunctionTool(ToolBase):
         for name, argument in arguments.items():
             match = argument.find(kwargs)
             if match is not None:
-                key, value = match
-                consumed.add(key)
-                converted[name] = argument.convert(value, from_json)
+                path, value = match
+                consumed.add(path.path[0])
+                try:
+                    converted[name] = argument.convert(value, from_json)
+                except ValidationError as exc:
+                    errors = exc.errors(include_url=False)
+                    for error in errors:
+                        error["loc"] = (*path.path, *error["loc"])
+                        # Only built-in errors can be rebuilt from a code.
+                        if error["type"] not in get_args(ErrorType):
+                            error["type"] = PydanticCustomError(
+                                error["type"],
+                                error["msg"],
+                                error.get("ctx"),
+                            )
+                    raise ValidationError.from_exception_data(
+                        exc.title,
+                        errors,
+                        input_type="json" if from_json else "python",
+                    ) from exc
         for key in consumed:
             del kwargs[key]
         kwargs.update(converted)

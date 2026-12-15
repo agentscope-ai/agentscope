@@ -25,6 +25,7 @@ from uuid import UUID
 
 import mcp.types
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     BaseModel,
     ConfigDict,
@@ -32,6 +33,7 @@ from pydantic import (
     ValidationError,
 )
 from pydantic.json_schema import PydanticJsonSchemaWarning
+from pydantic_core import PydanticCustomError
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent
@@ -1763,6 +1765,68 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
 
 class FunctionToolInputTest(IsolatedAsyncioTestCase):
     """Test inferred and explicit input schemas for function tools."""
+
+    async def test_validation_error_names_the_invalid_argument(self) -> None:
+        """The model can distinguish failures for identical annotations."""
+
+        def transfer(source: UUID, destination: UUID) -> str:
+            return "ok"
+
+        toolkit = Toolkit(tools=[FunctionTool(transfer)])
+        for name in ("source", "destination"):
+            with self.subTest(name=name):
+                args = {
+                    "source": str(UUID(int=1)),
+                    "destination": str(UUID(int=2)),
+                }
+                args[name] = "bad"
+                call = ToolCallBlock(
+                    id="1",
+                    name="transfer",
+                    input=json.dumps(args),
+                )
+                chunks = [
+                    chunk
+                    async for chunk in toolkit.call_tool(call, AgentState())
+                ]
+                self.assertEqual(chunks[-1].state, ToolResultState.ERROR)
+                self.assertIn(name, chunks[-1].content[0].text.splitlines())
+
+    async def test_nested_validation_error_locations(self) -> None:
+        """Preserve nested paths and custom error details under the alias."""
+
+        def check(value: int) -> int:
+            raise PydanticCustomError("blocked", "Blocked {n}", {"n": value})
+
+        class Item(BaseModel):
+            """An item with two independent validation errors."""
+
+            uid: UUID
+            count: Annotated[int, AfterValidator(check)]
+
+        def batch(rows: Annotated[list[Item], Field(alias="items")]) -> str:
+            return "ok"
+
+        with self.assertRaises(ValidationError) as caught:
+            await FunctionTool(batch).call(items=[{"uid": "bad", "count": 2}])
+        errors = caught.exception.errors(include_url=False)
+        self.assertEqual(
+            [(e["loc"], e["type"]) for e in errors],
+            [
+                (("items", 0, "uid"), "uuid_parsing"),
+                (("items", 0, "count"), "blocked"),
+            ],
+        )
+        self.assertEqual(
+            errors[1],
+            {
+                "type": "blocked",
+                "loc": ("items", 0, "count"),
+                "msg": "Blocked 2",
+                "input": 2,
+                "ctx": {"n": 2},
+            },
+        )
 
     async def test_alias_choices_bind_to_parameter(self) -> None:
         """The advertised alias and alternate keys bind to the same field."""
