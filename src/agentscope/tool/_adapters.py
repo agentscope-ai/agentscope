@@ -214,7 +214,7 @@ class FunctionTool(ToolBase):
         # A public alias takes precedence over another parameter's name.
         supplied = {
             key: (name, adapter)
-            for key, (name, adapter) in self._arguments.items()
+            for key, (name, adapter, _) in self._arguments.items()
             if key in kwargs
             or (name in kwargs and name not in self._arguments)
         }
@@ -260,6 +260,19 @@ class FunctionTool(ToolBase):
                     except Exception as exc:
                         raise _model_argument_error(key, exc) from None
                 converted[name] = value
+            # Apply defaults declared through ``Field``, which the schema
+            # advertises but the Python signature does not provide.
+            for key, (name, _, field) in self._arguments.items():
+                if (
+                    field is not None
+                    and key not in supplied
+                    and name not in inputs
+                    and name not in converted
+                ):
+                    converted[name] = field.get_default(
+                        call_default_factory=True,
+                        validated_data={},
+                    )
             return self.call(**inputs, **converted)
 
         return await _run_tool_middlewares(self, invoke, kwargs)

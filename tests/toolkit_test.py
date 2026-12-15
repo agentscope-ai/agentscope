@@ -1786,6 +1786,45 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
 class FunctionToolInputTest(IsolatedAsyncioTestCase):
     """Test inferred and explicit input schemas for function tools."""
 
+    async def test_field_defaults_apply_when_argument_is_omitted(
+        self,
+    ) -> None:
+        """Defaults declared through ``Field`` reach the function."""
+
+        def annotated(
+            count: Annotated[int, Field(default=3)],
+            tags: Annotated[list[str], Field(default_factory=list)],
+        ) -> str:
+            return repr((count, tags))
+
+        def assigned(count: int = Field(5, description="How many.")) -> str:
+            return repr(count)
+
+        self.assertEqual(
+            FunctionTool(assigned).input_schema,
+            {
+                "properties": {
+                    "count": {
+                        "default": 5,
+                        "description": "How many.",
+                        "type": "integer",
+                    },
+                },
+                "type": "object",
+            },
+        )
+        for tool, args, expected in (
+            (FunctionTool(annotated), {}, "(3, [])"),
+            (FunctionTool(annotated), {"count": "4"}, "(4, [])"),
+            (FunctionTool(assigned), {}, "5"),
+            (FunctionTool(assigned), {"count": "6"}, "6"),
+        ):
+            with self.subTest(tool=tool.name, args=args):
+                self.assertEqual(
+                    await tool_results(tool, **args),
+                    expected_tool_results("1", expected),
+                )
+
     async def test_validation_error_names_the_invalid_argument(self) -> None:
         """The model can distinguish failures for identical annotations."""
 

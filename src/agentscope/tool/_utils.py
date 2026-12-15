@@ -15,6 +15,7 @@ from pydantic import (
     TypeAdapter,
     create_model,
 )
+from pydantic.fields import FieldInfo
 from typing_extensions import TypeAliasType
 
 
@@ -274,8 +275,17 @@ def _extract_input_schema(
 def _build_tool_inputs(
     func: Callable,
     skip_state_injected: bool,
-) -> tuple[dict, dict[str, tuple[str, TypeAdapter | None]], set[str]]:
-    """Build converters only for keys advertised by the inferred schema."""
+) -> tuple[
+    dict,
+    dict[str, tuple[str, TypeAdapter | None, FieldInfo | None]],
+    set[str],
+]:
+    """Build converters only for keys advertised by the inferred schema.
+
+    Each argument also carries the field whose default the call has to
+    supply when the model omits it: a default declared through pydantic's
+    ``Field`` is advertised in the schema but is not a Python default.
+    """
     model, names = _build_input_model(
         func,
         skip_state_injected=skip_state_injected,
@@ -287,6 +297,7 @@ def _build_tool_inputs(
     if any(field.validation_alias is not None for field in fields.values()):
         visible = model.model_json_schema(by_alias=False)["properties"]
 
+    parameters = inspect.signature(func).parameters
     arguments = {}
     hidden = set()
     for internal, name in names.items():
@@ -322,7 +333,14 @@ def _build_tool_inputs(
                 TypeAliasType("ToolArgument", annotation),
                 config=model.model_config,
             )
-        arguments[key] = (name, adapter)
+        python_default = parameters[name].default
+        fallback = None
+        if not field.is_required() and (
+            python_default is inspect.Parameter.empty
+            or isinstance(python_default, FieldInfo)
+        ):
+            fallback = field
+        arguments[key] = (name, adapter, fallback)
     return schema, arguments, hidden
 
 
@@ -405,13 +423,19 @@ def _build_input_model(
             )
 
         else:
+            if annotation == inspect.Parameter.empty:
+                annotation = Any
+            default = param.default
+            if isinstance(default, FieldInfo):
+                # ``x: int = Field(5)`` declares the same metadata as
+                # ``x: Annotated[int, Field(5)]``, so treat it that way.
+                annotation = typing.Annotated[annotation, default]
+                default = param.empty
             fields[model_name] = (
-                Any if annotation == inspect.Parameter.empty else annotation,
+                annotation,
                 _build_param_field(
                     description=params_docstring.get(name, None),
-                    default=...
-                    if param.default is param.empty
-                    else param.default,
+                    default=... if default is param.empty else default,
                     alias=alias,
                 ),
             )
