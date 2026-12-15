@@ -46,7 +46,7 @@ import { useKnowledgeBases } from '@/hooks/useKnowledgeBases.ts';
 interface DetailPanelProps {
 	knowledgeBase?: KnowledgeBaseView;
 	onTest?: () => void;
-	onDocumentsChange: () => Promise<void>;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
 function DetailPanel({ knowledgeBase, onTest, onDocumentsChange }: DetailPanelProps) {
@@ -191,7 +191,8 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, loading, error, remove, refetch } = useKnowledgeBases();
+	const { knowledgeBases, loading, error, remove, refetch, refreshKnowledgeBase } =
+		useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
@@ -348,7 +349,7 @@ export const KnowledgePage = () => {
 				<DetailPanel
 					knowledgeBase={selectedKb}
 					onTest={() => setTestOpen(true)}
-					onDocumentsChange={refetch}
+					onDocumentsChange={refreshKnowledgeBase}
 				/>
 			</main>
 			<CreateKnowledgeBaseDialog

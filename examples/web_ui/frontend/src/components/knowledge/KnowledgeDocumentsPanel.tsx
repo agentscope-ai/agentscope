@@ -26,7 +26,7 @@ import { cn } from '@/lib/utils';
 
 interface KnowledgeDocumentsPanelProps {
 	knowledgeBaseId: string;
-	onDocumentsChange: () => Promise<void>;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
 /**
@@ -307,8 +307,8 @@ export function KnowledgeDocumentsPanel({
 		if (terminalIdsKey === lastRefetchedKey.current) return;
 		lastRefetchedKey.current = terminalIdsKey;
 		void refetch();
-		void onDocumentsChange();
-	}, [terminalIdsKey, refetch, onDocumentsChange]);
+		void onDocumentsChange(knowledgeBaseId);
+	}, [terminalIdsKey, refetch, onDocumentsChange, knowledgeBaseId]);
 
 	// Merge tasks + documents into a single ordered row list, uploads
 	// first — they're the rows the user just acted on.
@@ -404,7 +404,7 @@ export function KnowledgeDocumentsPanel({
 			const task = tasks.find((item) => item.documentId === deleteTarget.id);
 			if (task) dismiss(task.taskId);
 			setDocuments((prev) => prev.filter((doc) => doc.id !== deleteTarget.id));
-			await Promise.all([refetch(), onDocumentsChange()]);
+			await Promise.all([refetch(), onDocumentsChange(knowledgeBaseId)]);
 		} catch {
 			toast.error(t('knowledge.document.deleteError'));
 		}
