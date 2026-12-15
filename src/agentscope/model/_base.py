@@ -644,11 +644,24 @@ class ChatModelBase:
                         f"{', '.join(sorted(available_functions))}",
                     )
 
+        if (
+            mode == "required"
+            and tool_names is not None
+            and len(tool_names) == 0
+        ):
+            raise ValueError(
+                "Invalid tool_choice: mode is 'required' but "
+                "tool_choice.tools is an empty list, so no tool "
+                "can be called.",
+            )
+
         if mode not in _TOOL_CHOICE_LITERAL_MODES:
             # mode is a specific tool name — validate it exists
-            # Fall back to all available tools when tool_names is empty or None
+            # An explicitly given (possibly empty) whitelist is the
+            # validation scope; only an absent whitelist falls back
+            # to all available tools.
             validation_scope = (
-                tool_names if tool_names else available_functions
+                tool_names if tool_names is not None else available_functions
             )
             if mode not in validation_scope:
                 raise ValueError(
