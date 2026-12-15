@@ -3,12 +3,42 @@
 
 import asyncio
 import os
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 
 from agentscope.agent import Agent
 from agentscope.console import launch_console
 from agentscope.credential import DashScopeCredential
+from agentscope.event import (
+    AgentEvent,
+    ExternalExecutionResultEvent,
+    UserConfirmResultEvent,
+    UserInterruptEvent,
+)
+from agentscope.message import Msg
 from agentscope.model import DashScopeChatModel
 from agentscope.pipeline import TeamMember, TeamPipeline
+
+
+@dataclass
+class LeaderConsole:
+    """Show member replies only through the leader's TeamAssign results."""
+
+    team: TeamPipeline
+
+    async def reply_stream(
+        self,
+        inputs: Msg
+        | list[Msg]
+        | UserConfirmResultEvent
+        | UserInterruptEvent
+        | ExternalExecutionResultEvent,
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """Consume all participants' events and stream the leader's reply."""
+        leader = self.team.leader
+        async for event in self.team.reply_stream(inputs):
+            if getattr(event, "reply_id", None) == leader.state.reply_id:
+                yield event
 
 
 async def main() -> None:
@@ -82,7 +112,10 @@ async def main() -> None:
         ],
         reset_members=True,
     )
-    await launch_console(agent=pipeline)
+    await launch_console(
+        agent=LeaderConsole(pipeline),
+        max_tool_result_lines=None,
+    )
 
 
 if __name__ == "__main__":

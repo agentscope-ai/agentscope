@@ -19,4 +19,4 @@ export DASHSCOPE_API_KEY=sk-...
 python team_pipeline.py
 ```
 
-The pipeline is handed straight to `launch_console`, so the terminal shows the leader's and members' streams.
+`LeaderConsole` forwards only the leader's events to `launch_console`. Planner and Reviewer still run concurrently. Each completed assignment appears once as a separate `TeamAssign` result, followed by the leader's streamed answer.
