@@ -19,6 +19,7 @@ from pydantic import (
 )
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
+from typing_extensions import TypeAliasType
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -299,11 +300,12 @@ class _Argument:
             try:
                 self.adapter = TypeAdapter(annotation)
             except PydanticSchemaGenerationError as exc:
-                # Types with their own config reject an explicit override.
                 if exc.code != "schema-for-unknown-type":
                     raise
+                # Apply the fallback to an outer alias. Dataclasses and
+                # TypedDicts reject config passed directly to TypeAdapter.
                 self.adapter = TypeAdapter(
-                    annotation,
+                    TypeAliasType("ToolArgument", annotation),
                     config=ConfigDict(arbitrary_types_allowed=True),
                 )
 

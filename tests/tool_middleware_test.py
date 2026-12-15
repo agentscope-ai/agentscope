@@ -12,7 +12,8 @@ from uuid import UUID
 from mcp import Client, StdioServerParameters, stdio_client
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic.json_schema import SkipJsonSchema
-from utils import AnyString
+from utils import AnyString, expected_tool_results
+from utils import expected_tool_chunk as _expected_chunk
 
 from agentscope.tool import (
     FunctionTool,
@@ -22,32 +23,12 @@ from agentscope.tool import (
     ToolChunk,
     Toolkit,
 )
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
+from agentscope.message import TextBlock, ToolCallBlock
 from agentscope.state import AgentState
 from agentscope.permission import (
     PermissionDecision,
     PermissionBehavior,
 )
-
-
-def _expected_chunk(text: str) -> dict:
-    """Build the full expected ``ToolChunk.model_dump()`` dict for the given
-    text, with random ``id`` fields matched by :class:`AnyString`."""
-    return {
-        "content": [
-            {
-                "type": "text",
-                "text": text,
-                "id": AnyString(),
-                "created_at": AnyString(),
-                "finished_at": None,
-            },
-        ],
-        "state": ToolResultState.RUNNING,
-        "is_last": True,
-        "metadata": {},
-        "id": AnyString(),
-    }
 
 
 class _NonStreamingTool(ToolBase):
@@ -174,25 +155,20 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
         arguments: dict[str, Any],
         expected: str,
     ) -> None:
-        """Check the final Toolkit response for the given arguments."""
+        """Check the complete stream for the given arguments."""
         call = ToolCallBlock(
             id="lookup",
             name=tool.name,
             input=json.dumps(arguments),
         )
         results = [
-            result
+            result.model_dump()
             async for result in Toolkit(tools=[tool]).call_tool(
                 call,
                 AgentState(),
             )
         ]
-        self.assertEqual(
-            results[-1].state,
-            ToolResultState.SUCCESS,
-            results[-1].content,
-        )
-        self.assertEqual([b.text for b in results[-1].content], [expected])
+        self.assertEqual(results, expected_tool_results(call.id, expected))
 
     async def test_hidden_custom_context(self) -> None:
         """Middleware can inject a checked type omitted from the schema."""
@@ -232,13 +208,73 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
             },
         )
         await self._assert_tool_call(tool, {"query": "ok"}, "ok")
+        invalid = object()
         with self.assertRaises(ValidationError) as caught:
-            await tool.call(query="ok", ctx=object())
-        error = caught.exception.errors()[0]
+            await tool.call(query="ok", ctx=invalid)
         self.assertEqual(
-            (error["loc"], error["type"]),
-            (("ctx",), "is_instance_of"),
+            caught.exception.errors(include_url=False),
+            [
+                {
+                    "loc": ("ctx",),
+                    "type": "is_instance_of",
+                    "msg": AnyString(),
+                    "input": invalid,
+                    "ctx": {"class": Context.__qualname__},
+                },
+            ],
         )
+
+    async def test_injected_credentials_are_hidden_on_error(self) -> None:
+        """Both the error chunk and response must omit injected values."""
+
+        class Credentials(BaseModel):
+            """Credentials supplied outside the model's tool input."""
+
+            model_config = ConfigDict(hide_input_in_errors=True)
+            token: int
+
+        secret = "middleware-only-test-value"
+
+        class Inject(ToolMiddlewareBase):
+            """Simulate a misconfigured credential provider."""
+
+            async def on_tool_call(
+                self,
+                tool: ToolBase,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                """Supply an invalid token to trigger argument validation."""
+                async for chunk in next_handler(
+                    **input_kwargs,
+                    creds={"token": secret},
+                ):
+                    yield chunk
+
+        def search(
+            query: str,
+            creds: SkipJsonSchema[Credentials] = None,
+        ) -> str:
+            self.fail("Invalid credentials reached the function")
+
+        tool = FunctionTool(search, middlewares=[Inject()])
+        call = ToolCallBlock(id="1", name="search", input='{"query":"ok"}')
+        results = [
+            result.model_dump()
+            async for result in Toolkit(tools=[tool]).call_tool(
+                call,
+                AgentState(),
+            )
+        ]
+        self.assertEqual(
+            results,
+            expected_tool_results(call.id, AnyString(), error=True),
+        )
+        for result in results:
+            self.assertNotIn(secret, json.dumps(result))
+            text = result["content"][0]["text"]
+            self.assertIn("creds.token", text.splitlines())
+            self.assertIn("[type=int_parsing]", text)
 
     async def test_mixed_python_and_json_arguments(self) -> None:
         """Injected Python values must not change strict JSON validation."""

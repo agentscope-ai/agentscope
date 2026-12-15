@@ -7,6 +7,7 @@ import operator
 import pickle
 import threading
 from collections import Counter
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from textwrap import dedent
@@ -32,9 +33,14 @@ from pydantic import (
     Field,
     ValidationError,
 )
-from pydantic.json_schema import PydanticJsonSchemaWarning
+from pydantic.json_schema import PydanticJsonSchemaWarning, SkipJsonSchema
 from pydantic_core import PydanticCustomError
-from utils import AnyString, MockModel
+from utils import (
+    AnyString,
+    MockModel,
+    expected_tool_chunk,
+    expected_tool_results,
+)
 
 from agentscope.agent import Agent
 from agentscope.event import ToolResultStartEvent
@@ -1576,7 +1582,7 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
         key = UUID(int=1)
         restored = pickle.loads(pickle.dumps(FunctionTool(_uuid_hex)))
         result = await restored.call(_agent_state=str(key))
-        self.assertEqual([block.text for block in result.content], [key.hex])
+        self.assertEqual(result.model_dump(), expected_tool_chunk(key.hex))
 
     async def test_call_after_restoring_cyclic_partial(self) -> None:
         """A partial's bound arguments are restored after its tool."""
@@ -1766,6 +1772,53 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
 class FunctionToolInputTest(IsolatedAsyncioTestCase):
     """Test inferred and explicit input schemas for function tools."""
 
+    async def test_hidden_dataclass_with_custom_client(self) -> None:
+        """An injected dataclass may contain a Python-only client."""
+
+        class CustomClient:
+            """A client with no Pydantic schema."""
+
+        @dataclass
+        class Context:
+            """A Python context holding the original client."""
+
+            client: CustomClient
+
+        context = Context(CustomClient())
+
+        def search(
+            query: str,
+            ctx: SkipJsonSchema[Context] = None,
+        ) -> str:
+            self.assertIs(ctx, context)
+            return query
+
+        tool = FunctionTool(search)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+        result = await tool.call(query="ok", ctx=context)
+        self.assertEqual(result.model_dump(), expected_tool_chunk("ok"))
+        with self.assertRaises(ValidationError) as caught:
+            await tool.call(query="ok", ctx={"client": "bad"})
+        self.assertEqual(
+            caught.exception.errors(include_url=False),
+            [
+                {
+                    "loc": ("ctx", "client"),
+                    "type": "is_instance_of",
+                    "msg": AnyString(),
+                    "input": "bad",
+                    "ctx": {"class": CustomClient.__qualname__},
+                },
+            ],
+        )
+
     async def test_validation_error_names_the_invalid_argument(self) -> None:
         """The model can distinguish failures for identical annotations."""
 
@@ -1786,11 +1839,17 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                     input=json.dumps(args),
                 )
                 chunks = [
-                    chunk
+                    chunk.model_dump()
                     async for chunk in toolkit.call_tool(call, AgentState())
                 ]
-                self.assertEqual(chunks[-1].state, ToolResultState.ERROR)
-                self.assertIn(name, chunks[-1].content[0].text.splitlines())
+                self.assertEqual(
+                    chunks,
+                    expected_tool_results(call.id, AnyString(), error=True),
+                )
+                for chunk in chunks:
+                    text = chunk["content"][0]["text"]
+                    self.assertIn(name, text.splitlines())
+                    self.assertIn("[type=uuid_parsing]", text)
 
     async def test_nested_validation_error_locations(self) -> None:
         """Preserve nested paths and custom error details under the alias."""
@@ -1809,23 +1868,24 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
 
         with self.assertRaises(ValidationError) as caught:
             await FunctionTool(batch).call(items=[{"uid": "bad", "count": 2}])
-        errors = caught.exception.errors(include_url=False)
         self.assertEqual(
-            [(e["loc"], e["type"]) for e in errors],
+            caught.exception.errors(include_url=False),
             [
-                (("items", 0, "uid"), "uuid_parsing"),
-                (("items", 0, "count"), "blocked"),
+                {
+                    "type": "uuid_parsing",
+                    "loc": ("items", 0, "uid"),
+                    "msg": AnyString(),
+                    "input": "bad",
+                    "ctx": {"error": AnyString()},
+                },
+                {
+                    "type": "blocked",
+                    "loc": ("items", 0, "count"),
+                    "msg": "Blocked 2",
+                    "input": 2,
+                    "ctx": {"n": 2},
+                },
             ],
-        )
-        self.assertEqual(
-            errors[1],
-            {
-                "type": "blocked",
-                "loc": ("items", 0, "count"),
-                "msg": "Blocked 2",
-                "input": 2,
-                "ctx": {"n": 2},
-            },
         )
 
     async def test_alias_choices_bind_to_parameter(self) -> None:
@@ -1840,7 +1900,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             return n
 
         result = await FunctionTool(required).call(number=2)
-        self.assertEqual([block.text for block in result.content], ["2"])
+        self.assertEqual(result.model_dump(), expected_tool_chunk("2"))
 
         def lookup(
             n: Annotated[
@@ -1853,7 +1913,13 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             return [n, kwargs]
 
         tool = FunctionTool(lookup)
-        self.assertEqual(list(tool.input_schema["properties"]), ["number"])
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"number": {"default": 5, "type": "integer"}},
+            },
+        )
         for key in ("number", "n", "old"):
             with self.subTest(key=key):
                 call = ToolCallBlock(
@@ -1862,15 +1928,18 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                     input=json.dumps({key: 2, "extra": "kept"}),
                 )
                 chunks = [
-                    chunk
+                    chunk.model_dump()
                     async for chunk in Toolkit(tools=[tool]).call_tool(
                         call,
                         AgentState(),
                     )
                 ]
                 self.assertEqual(
-                    json.loads(chunks[-1].content[0].text),
-                    [2, {"extra": "kept"}],
+                    chunks,
+                    expected_tool_results(
+                        call.id,
+                        json.dumps([2, {"extra": "kept"}]),
+                    ),
                 )
 
     async def test_omitted_default_is_not_copied(self) -> None:
@@ -1885,7 +1954,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         with self.assertWarns(PydanticJsonSchemaWarning):
             tool = FunctionTool(lookup)
         result = await tool.call(key="ok")
-        self.assertEqual([block.text for block in result.content], ["ok"])
+        self.assertEqual(result.model_dump(), expected_tool_chunk("ok"))
 
     async def test_python_union_preserves_string(self) -> None:
         """A string matching another union member is still a Python str."""
@@ -1895,7 +1964,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
 
         key = "07CB6ECB1FBA4DCC96698F2EF3BF6CB7"
         result = await FunctionTool(lookup)(key=key)
-        self.assertEqual([block.text for block in result.content], [key])
+        self.assertEqual(result.model_dump(), expected_tool_chunk(key))
 
     async def test_python_strict_uuid_rejects_string(self) -> None:
         """Python calls require a UUID instance in strict mode."""
@@ -1903,8 +1972,21 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
             return str(key)
 
-        with self.assertRaises(ValidationError):
-            await FunctionTool(lookup).call(key=str(UUID(int=1)))
+        key = str(UUID(int=1))
+        with self.assertRaises(ValidationError) as caught:
+            await FunctionTool(lookup).call(key=key)
+        self.assertEqual(
+            caught.exception.errors(include_url=False),
+            [
+                {
+                    "type": "is_instance_of",
+                    "loc": ("key",),
+                    "msg": AnyString(),
+                    "input": key,
+                    "ctx": {"class": "UUID"},
+                },
+            ],
+        )
 
     async def test_cyclic_python_argument(self) -> None:
         """An opaque list element may point back to the list."""
@@ -1915,7 +1997,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         items = []
         items.append(items)
         result = await FunctionTool(count).call(items=items)
-        self.assertEqual([block.text for block in result.content], ["1"])
+        self.assertEqual(result.model_dump(), expected_tool_chunk("1"))
 
     async def test_arguments_are_converted_to_annotated_types(self) -> None:
         """The schema generated from the signature advertises the
@@ -1961,7 +2043,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             "note": {"fragile": True},
         }
         chunks = [
-            chunk
+            chunk.model_dump()
             async for chunk in toolkit.call_tool(
                 ToolCallBlock(
                     id="1",
@@ -1972,18 +2054,17 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             )
         ]
 
-        self.assertEqual(chunks[-1].content[0].text, "Kyoto")
+        self.assertEqual(chunks, expected_tool_results("1", "Kyoto"))
         self.assertEqual(
-            received["address"],
-            Address(city="Kyoto", zip_code="600"),
+            received,
+            {
+                "address": Address(city="Kyoto", zip_code="600"),
+                "unit": Unit.FAHRENHEIT,
+                "stops": [Address(city="Osaka", zip_code="530")],
+                "note": {"fragile": True},
+            },
         )
         self.assertIs(received["unit"], Unit.FAHRENHEIT)
-        self.assertEqual(
-            received["stops"],
-            [Address(city="Osaka", zip_code="530")],
-        )
-        # ``Any`` keeps the JSON value as it is
-        self.assertEqual(received["note"], {"fragile": True})
 
     async def test_strict_json_and_python_arguments(self) -> None:
         """Strict UUIDs accept JSON strings and preserve Python instances."""
@@ -2008,7 +2089,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         tool = FunctionTool(lookup)
         toolkit = Toolkit(tools=[tool])
         chunks = [
-            chunk
+            chunk.model_dump()
             async for chunk in toolkit.call_tool(
                 ToolCallBlock(
                     id="1",
@@ -2020,10 +2101,12 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                 AgentState(),
             )
         ]
-        self.assertEqual(chunks[-1].content[0].text, str(key))
+        self.assertEqual(chunks, expected_tool_results("1", str(key)))
         self.assertEqual(received, [(key, [entry])])
 
-        await tool.call(key=key, entries=[entry])
+        result = await tool.call(key=key, entries=[entry])
+        self.assertEqual(result.model_dump(), expected_tool_chunk(str(key)))
+        self.assertEqual(received, [(key, [entry]), (key, [entry])])
         self.assertIs(received[-1][1][0], entry)
 
     async def test_annotated_parameter_with_same_name_alias(self) -> None:
@@ -2034,13 +2117,13 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
 
         toolkit = Toolkit(tools=[FunctionTool(first)])
         chunks = [
-            chunk
+            chunk.model_dump()
             async for chunk in toolkit.call_tool(
                 ToolCallBlock(id="1", name="first", input='{"tags":["a"]}'),
                 AgentState(),
             )
         ]
-        self.assertEqual(chunks[-1].content[0].text, "a")
+        self.assertEqual(chunks, expected_tool_results("1", "a"))
 
     async def test_custom_schema_arguments_are_passed_as_given(self) -> None:
         """A custom schema may differ from the signature, so its arguments
@@ -2067,12 +2150,18 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        async for _ in toolkit.call_tool(
-            ToolCallBlock(id="1", name="count", input='{"items": [1, 2]}'),
-            AgentState(),
-        ):
-            pass
-
+        chunks = [
+            chunk.model_dump()
+            async for chunk in toolkit.call_tool(
+                ToolCallBlock(
+                    id="1",
+                    name="count",
+                    input='{"items": [1, 2]}',
+                ),
+                AgentState(),
+            )
+        ]
+        self.assertEqual(chunks, expected_tool_results("1", "2"))
         self.assertEqual(received, [[1, 2]])
 
     async def test_custom_input_schema(self) -> None:

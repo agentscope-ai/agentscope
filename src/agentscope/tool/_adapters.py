@@ -215,6 +215,7 @@ class FunctionTool(ToolBase):
                         exc.title,
                         errors,
                         input_type="json" if from_json else "python",
+                        hide_input=True,
                     ) from exc
         for key in consumed:
             del kwargs[key]

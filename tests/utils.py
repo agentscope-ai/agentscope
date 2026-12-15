@@ -39,6 +39,46 @@ class AnyValue:
         return "<AnyValue>"
 
 
+def expected_tool_chunk(text: str) -> dict:
+    """Return the full dump of a single text chunk."""
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            },
+        ],
+        "state": "running",
+        "is_last": True,
+        "metadata": {},
+        "id": AnyString(),
+    }
+
+
+def expected_tool_results(
+    call_id: str,
+    text: str,
+    *,
+    error: bool = False,
+) -> list[dict]:
+    """Expect one text chunk followed by the completed tool response."""
+    chunk = expected_tool_chunk(text)
+    if error:
+        chunk["state"] = "error"
+    return [
+        chunk,
+        {
+            "content": chunk["content"],
+            "state": "error" if error else "success",
+            "metadata": {},
+            "id": call_id,
+        },
+    ]
+
+
 class MockCredential(CredentialBase):
     """The mock credential class."""
 
