@@ -23,10 +23,10 @@ from agentscope.message import (
     AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultState,
     DataBlock,
     Base64Source,
     URLSource,
-    ToolResultState,
 )
 from agentscope.tool import (
     Toolkit,
@@ -1994,6 +1994,7 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 "state": "success",
             },
         )
+        self.assertEqual(state.tool_context.activated_groups, ["group_2"])
 
         # Activate both groups
         res = toolkit.call_tool(
@@ -2030,6 +2031,10 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 "state": "success",
             },
         )
+        self.assertEqual(
+            state.tool_context.activated_groups,
+            ["group_2", "group_1"],
+        )
 
         # deactivate all groups
         res = toolkit.call_tool(
@@ -2062,6 +2067,7 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 "state": "success",
             },
         )
+        self.assertEqual(state.tool_context.activated_groups, [])
 
     async def test_reset_tools_render_error_preserves_groups(self) -> None:
         """A failed reset leaves the previously active tools available."""
@@ -2077,8 +2083,13 @@ The tool instructions are a collection of suggestions, rules and notifications a
         )
         state = AgentState()
 
-        async def reset(call_id: str, tool_input: str) -> ToolResponse:
-            """Return the final response from the toolkit's tool stream."""
+        async def assert_reset(
+            call_id: str,
+            tool_input: str,
+            expected_state: ToolResultState,
+            expected_text: str,
+        ) -> None:
+            """Check the complete response for a reset request."""
             (response,) = [
                 chunk
                 async for chunk in toolkit.call_tool(
@@ -2091,16 +2102,39 @@ The tool instructions are a collection of suggestions, rules and notifications a
                 )
                 if isinstance(chunk, ToolResponse)
             ]
-            return response
+            self.assertEqual(
+                response.model_dump(),
+                {
+                    "id": call_id,
+                    "content": [
+                        {
+                            "type": "text",
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                            "id": AnyString(),
+                            "text": expected_text,
+                        },
+                    ],
+                    "metadata": {},
+                    "state": expected_state,
+                },
+            )
 
-        activated = await reset("enable-tasks", '{"tasks": true}')
-        self.assertEqual(activated.state, ToolResultState.SUCCESS)
+        await assert_reset(
+            "enable-tasks",
+            '{"tasks": true}',
+            ToolResultState.SUCCESS,
+            "tasks",
+        )
         self.assertEqual(state.tool_context.activated_groups, ["tasks"])
         active_schemas = await toolkit.get_tool_schemas(["tasks"])
 
-        failed = await reset("disable-tasks", "{}")
-
-        self.assertEqual(failed.state, ToolResultState.ERROR)
+        await assert_reset(
+            "disable-tasks",
+            "{}",
+            ToolResultState.ERROR,
+            "list object has no element 0",
+        )
         self.assertEqual(state.tool_context.activated_groups, ["tasks"])
         self.assertEqual(
             await toolkit.get_tool_schemas(
