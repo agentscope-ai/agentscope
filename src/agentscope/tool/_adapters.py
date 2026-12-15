@@ -3,7 +3,6 @@
 import asyncio
 import inspect
 import json
-import re
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Callable, Any, AsyncGenerator, Generator
@@ -20,14 +19,14 @@ from ..permission import (
 )
 from ._response import ToolChunk
 from ._utils import (
-    _build_argument_validators,
+    _build_input_model,
     _extract_func_description,
-    _extract_input_schema,
     _get_callable_docstring,
     _get_callable_name,
     _remove_title_field,
 )
 from .._logging import logger
+from ..mcp._utils import build_mcp_tool_name
 from ..message import (
     Base64Source,
     TextBlock,
@@ -35,18 +34,6 @@ from ..message import (
     ToolResultState,
     URLSource,
 )
-
-
-def _is_json_value(value: Any) -> bool:
-    """Only JSON-native values can round-trip without changing their type."""
-    if type(value) is list:
-        return all(_is_json_value(item) for item in value)
-    if type(value) is dict:
-        return all(
-            type(key) is str and _is_json_value(item)
-            for key, item in value.items()
-        )
-    return value is None or type(value) in (bool, int, float, str)
 
 
 class FunctionTool(ToolBase):
@@ -121,19 +108,15 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        # The schema generated from the signature advertises the annotated
-        # types, so the arguments are converted into them before the call.
-        # A custom schema may differ from the signature, so its arguments
-        # are passed as given.
-        self._argument_validators = (
-            {}
-            if input_schema
-            else _build_argument_validators(func, is_state_injected)
-        )
-        self.input_schema = input_schema or _extract_input_schema(
-            func,
-            skip_state_injected=is_state_injected,
-        )
+        if not input_schema:
+            self._input_model = _build_input_model(
+                func,
+                skip_state_injected=is_state_injected,
+            )
+            input_schema = _remove_title_field(
+                self._input_model[0].model_json_schema(),
+            )
+        self.input_schema = input_schema
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
@@ -144,12 +127,12 @@ class FunctionTool(ToolBase):
         self._cache_call_parameters()
 
     def __getstate__(self) -> Any:
-        """Rebuild dynamic validator classes after restoring the callable."""
+        """Rebuild the dynamic model after restoring the callable."""
         state = super().__getstate__()
         # Subclasses with slots also have a separate slot-state dictionary.
         attrs = state[0] if isinstance(state, tuple) else state
-        if attrs and attrs.get("_argument_validators"):
-            attrs = {**attrs, "_argument_validators": None}
+        if attrs and "_input_model" in attrs:
+            attrs = {**attrs, "_input_model": None}
             return (attrs, state[1]) if isinstance(state, tuple) else attrs
         return state
 
@@ -203,6 +186,67 @@ class FunctionTool(ToolBase):
             `ValidationError`:
                 If an argument cannot be converted into its annotated type.
         """
+        return await self._invoke(kwargs, from_json=False)
+
+    async def _call_from_json(
+        self,
+        kwargs: dict[str, Any],
+    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+        """Run repaired JSON inputs through the usual middleware chain."""
+
+        async def invoke(
+            **inputs: Any,
+        ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+            return await self._invoke(inputs, from_json=True)
+
+        return await self._call_with_middlewares(invoke, kwargs)
+
+    def _validate_arguments(
+        self,
+        kwargs: dict[str, Any],
+        from_json: bool,
+    ) -> None:
+        """Convert supplied fields while preserving defaults and extra keys."""
+        # Custom schemas and legacy pickles have no inferred input model.
+        if not hasattr(self, "_input_model"):
+            return
+        if self._input_model is None:
+            self._input_model = _build_input_model(
+                self._func,
+                skip_state_injected=self.is_state_injected,
+            )
+        model, parameter_names = self._input_model
+
+        # Never serialize injected state or unrelated **kwargs.
+        inputs = {}
+        for field, name in parameter_names.items():
+            alias = model.model_fields[field].validation_alias
+            key = alias if isinstance(alias, str) else name
+            if key in kwargs:
+                inputs[key] = kwargs.pop(key)
+            elif name in kwargs:
+                inputs[key] = kwargs.pop(name)
+
+        if from_json:
+            try:
+                payload = json.dumps(inputs)
+            except TypeError:
+                # Middleware may have supplied Python objects.
+                validated = model.model_validate(inputs)
+            else:
+                validated = model.model_validate_json(payload)
+        else:
+            validated = model.model_validate(inputs)
+        for field in validated.model_fields_set:
+            kwargs[parameter_names[field]] = getattr(validated, field)
+
+    async def _invoke(
+        self,
+        kwargs: dict[str, Any],
+        *,
+        from_json: bool,
+    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+        """Bind converted parameters and normalize the function result."""
         # In a legacy pickle the callable may be restored after its tool.
         if not (
             hasattr(self, "_positional_only_params")
@@ -210,25 +254,7 @@ class FunctionTool(ToolBase):
         ):
             self._cache_call_parameters()
 
-        # Older pickles predate conversion and may use a custom schema.
-        validators = getattr(self, "_argument_validators", {})
-        if validators is None:
-            validators = _build_argument_validators(
-                self._func,
-                self.is_state_injected,
-            )
-            self._argument_validators = validators
-        for name, validator in validators.items():
-            if name in kwargs:
-                value = kwargs[name]
-                data = {"value": value}
-                if _is_json_value(value):
-                    kwargs[name] = validator.model_validate_json(
-                        json.dumps(data),
-                    ).value
-                else:
-                    kwargs[name] = validator.model_validate(data).value
-
+        self._validate_arguments(kwargs, from_json)
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.
@@ -324,6 +350,7 @@ class MCPTool(ToolBase):
         middlewares: list[ToolMiddlewareBase] | None = None,
         stream_progress: bool = False,
         trust_annotations: bool = True,
+        check_enabled: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the MCPTool.
 
@@ -352,10 +379,13 @@ class MCPTool(ToolBase):
                 Whether to trust the tool annotations reported by the MCP
                 server. If `False`, the ``readOnlyHint`` annotation is
                 ignored and the tool is never treated as read-only.
+            check_enabled:
+                Check the owning server before starting a new call.
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
         self.stream_progress = stream_progress
+        self._check_enabled = check_enabled
 
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
         # mcp_name is validated in MCPClient.model_post_init;
@@ -363,9 +393,8 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = re.sub(r"[^a-zA-Z0-9_-]", "x", tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
-        if sanitized_tool != tool.name:
+        self.name = build_mcp_tool_name(mcp_name, tool.name)
+        if not self.name.endswith(f"__{tool.name}"):
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,
@@ -447,6 +476,7 @@ class MCPTool(ToolBase):
 
     async def call(
         self,
+        /,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
         """Return the final result, or stream when ``stream_progress=True``.
@@ -482,6 +512,8 @@ class MCPTool(ToolBase):
         kwargs: dict[str, Any],
     ) -> AsyncGenerator[ToolChunk, None]:
         """Run one MCP call and expose request-scoped progress updates."""
+        if self._check_enabled is not None:
+            self._check_enabled()
         # Progress is a snapshot; retain the newest 1024 pending updates.
         progress_queue: asyncio.Queue[ToolChunk] = asyncio.Queue(maxsize=1024)
         accepting_progress = True

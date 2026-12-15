@@ -4,10 +4,12 @@
 import asyncio
 import json
 import sys
-from typing import Any, AsyncGenerator
+from typing import Annotated, Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from uuid import UUID
 
 from mcp import Client, StdioServerParameters, stdio_client
+from pydantic import Field
 from utils import AnyString
 
 from agentscope.tool import (
@@ -164,17 +166,17 @@ def _make_recording_middleware(
 class ToolMiddlewareTest(IsolatedAsyncioTestCase):
     """Tests for the tool-level onion middleware mechanism."""
 
-    async def _assert_index_call(
+    async def _assert_tool_call(
         self,
         tool: ToolBase,
-        index: int | str,
+        arguments: dict[str, Any],
         expected: str,
     ) -> None:
-        """Check the final Toolkit response for an index argument."""
+        """Check the final Toolkit response for the given arguments."""
         call = ToolCallBlock(
             id="lookup",
             name=tool.name,
-            input=json.dumps({"index": index}),
+            input=json.dumps(arguments),
         )
         results = [
             result
@@ -183,8 +185,47 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
                 AgentState(),
             )
         ]
-        self.assertEqual(results[-1].state, ToolResultState.SUCCESS)
+        self.assertEqual(
+            results[-1].state,
+            ToolResultState.SUCCESS,
+            results[-1].content,
+        )
         self.assertEqual([b.text for b in results[-1].content], [expected])
+
+    async def test_strict_json_after_middleware_rewrite(self) -> None:
+        """Validate the rewritten JSON while keeping state out of the model."""
+        key = UUID(int=1)
+        received = []
+
+        class RewriteKey(ToolMiddlewareBase):
+            """Replace the incoming key with a valid UUID string."""
+
+            async def on_tool_call(
+                self,
+                tool: ToolBase,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                """Forward the rewritten arguments."""
+                received.append(input_kwargs["key"])
+                input_kwargs["key"] = str(key)
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+
+        def lookup(
+            key: Annotated[UUID, Field(strict=True)],
+            _agent_state: AgentState,
+        ) -> str:
+            received.append((key, isinstance(_agent_state, AgentState)))
+            return key.hex
+
+        tool = FunctionTool(
+            lookup,
+            middlewares=[RewriteKey()],
+            is_state_injected=True,
+        )
+        await self._assert_tool_call(tool, {"key": "pending"}, key.hex)
+        self.assertEqual(received, ["pending", (key, True)])
 
     async def test_function_index_through_middleware(self) -> None:
         """Both layers see the forwarded index, including an outer rewrite."""
@@ -224,7 +265,7 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
                         RecordIndex("inner"),
                     ],
                 )
-                await self._assert_index_call(tool, 1, str(expected))
+                await self._assert_tool_call(tool, {"index": 1}, str(expected))
                 self.assertEqual(
                     events,
                     [("outer", {"index": 1}), ("inner", {"index": expected})],
@@ -257,8 +298,59 @@ server.run(transport="stdio")
                     session=session,
                     middlewares=[_make_recording_middleware("mcp", order)],
                 )
-                await self._assert_index_call(tool, "catalog", "catalog")
+                await self._assert_tool_call(
+                    tool,
+                    {"index": "catalog"},
+                    "catalog",
+                )
         self.assertEqual(order, ["mcp-pre", "mcp-post"])
+
+    async def test_stdio_mcp_forwards_self_argument(self) -> None:
+        """A server-defined self parameter survives the tool adapter."""
+        server = """
+from mcp.server import MCPServer
+
+server = MCPServer("lookup")
+
+@server.tool()
+def lookup(self: str) -> str:
+    return self
+
+server.run(transport="stdio")
+"""
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-u", "-c", server],
+        )
+        async with asyncio.timeout(30):
+            async with Client(stdio_client(params), mode="auto") as session:
+                catalog = await session.list_tools()
+                self.assertEqual(
+                    catalog.tools[0].input_schema["required"],
+                    ["self"],
+                )
+                for wrapped in (False, True):
+                    with self.subTest(wrapped=wrapped):
+                        order: list[str] = []
+                        tool = MCPTool(
+                            mcp_name="lookup",
+                            tool=catalog.tools[0],
+                            session=session,
+                            middlewares=[
+                                _make_recording_middleware("mcp", order),
+                            ]
+                            if wrapped
+                            else None,
+                        )
+                        await self._assert_tool_call(
+                            tool,
+                            {"self": "catalog"},
+                            "catalog",
+                        )
+                        self.assertEqual(
+                            order,
+                            ["mcp-pre", "mcp-post"] if wrapped else [],
+                        )
 
     async def _drain(self, result: Any) -> list[dict]:
         """Collect all chunks from a middleware-wrapped ``__call__`` result,

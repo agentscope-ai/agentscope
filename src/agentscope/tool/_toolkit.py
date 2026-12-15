@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from ._builtin import ResetTools, SkillViewer
+from ._adapters import FunctionTool
 from ._base import ToolBase
 from ._response import ToolResponse, ToolChunk
 from ..skill import SkillLoaderBase, Skill
@@ -310,7 +311,15 @@ class Toolkit:
             ):
                 kwargs["_agent_state"] = state
 
-            if inspect.iscoroutinefunction(tool_func.__call__):
+            # Respect subclasses that implement their own dispatch.
+            if (
+                isinstance(tool_func, FunctionTool)
+                and type(tool_func).__call__ is ToolBase.__call__
+                and type(tool_func).call is FunctionTool.call
+            ):
+                # pylint: disable-next=protected-access
+                res = await tool_func._call_from_json(kwargs)
+            elif inspect.iscoroutinefunction(tool_func.__call__):
                 res = await tool_func(**kwargs)
             else:
                 # When `tool_func.original_func` is Async generator function or

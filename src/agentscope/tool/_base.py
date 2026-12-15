@@ -205,6 +205,7 @@ class ToolBase(ABC):
 
     async def __call__(
         self,
+        /,
         *args: Any,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
@@ -217,6 +218,8 @@ class ToolBase(ABC):
         parameters; any positional argument actually passed here is rejected
         (raising :exc:`TypeError`) so it fails loudly instead of being silently
         dropped.
+        The receiver is positional-only so a tool can accept ``self`` as an
+        input key.
 
         Middlewares are applied in an onion fashion: the first registered
         middleware is the outermost layer and runs its pre-logic before
@@ -228,14 +231,22 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
+        return await self._call_with_middlewares(self.call, kwargs)
+
+    async def _call_with_middlewares(
+        self,
+        handler: Callable,
+        kwargs: dict[str, Any],
+    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+        """Run the selected handler after all middleware input rewrites."""
         # ``getattr`` with a default so the no-middleware path keeps working
         # even if a subclass overrides ``__init__`` without calling
         # ``super().__init__()``.
         middlewares = getattr(self, "_middlewares", [])
         if not middlewares:
-            if inspect.isasyncgenfunction(self.call):
-                return self.call(**kwargs)
-            return await self.call(**kwargs)
+            if inspect.isasyncgenfunction(handler):
+                return handler(**kwargs)
+            return await handler(**kwargs)
 
         # Keep the private cursor separate from tool arguments named "index".
         async def execute_chain(
@@ -251,11 +262,11 @@ class ToolBase(ABC):
                 # ``ToolChunk`` / an async generator (e.g. ``FunctionTool``).
                 # Normalize both into a single stream so middlewares never have
                 # to distinguish them.
-                if inspect.isasyncgenfunction(self.call):
-                    async for chunk in self.call(**chain_kwargs):
+                if inspect.isasyncgenfunction(handler):
+                    async for chunk in handler(**chain_kwargs):
                         yield chunk
                 else:
-                    result = await self.call(**chain_kwargs)
+                    result = await handler(**chain_kwargs)
                     if isinstance(result, AsyncGenerator):
                         async for chunk in result:
                             yield chunk

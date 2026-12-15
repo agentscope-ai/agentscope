@@ -2252,6 +2252,21 @@ class ChatService:
                             requester_id=requester_id,
                             pending_bindings=pending_bindings,
                         )
+                        # Only live subscribers need this refresh hint.
+                        # Replaying it would restart searches on every visit.
+                        try:
+                            await self._message_bus.publish(
+                                MessageBusKeys.session_events(session_id),
+                                CustomEvent(
+                                    name="messages_saved",
+                                    value={},
+                                ).model_dump(mode="json"),
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Could not announce saved messages for %s.",
+                                session_id,
+                            )
                     finally:
                         try:
                             if active_reply_id is not None:

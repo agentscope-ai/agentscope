@@ -22,7 +22,13 @@ from mcp.client.streamable_http import (
 )
 from pydantic import Field, BaseModel, PrivateAttr
 
-from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
+from ._config import (
+    DEFAULT_HTTP_TIMEOUT,
+    HttpMCPConfig,
+    MCPToolSummary,
+    StdioMCPConfig,
+)
+from ._utils import build_mcp_tool_name
 from .._logging import logger
 
 if TYPE_CHECKING:
@@ -118,6 +124,9 @@ class MCPClient(BaseModel):
         description="The MCP server configuration.",
     )
 
+    enabled: bool = True
+    """Whether this server is available for discovery and new tool calls."""
+
     enable_tools: list[str] | None = None
     """The tools enabled in this MCP, which will be returned in the
     `list_tools` function. If `None`, all tools from the MCP server will be
@@ -167,6 +176,11 @@ class MCPClient(BaseModel):
     _http_client: httpx2.AsyncClient | None = PrivateAttr(default=None)
     _static_headers: httpx2.Headers | None = PrivateAttr(default=None)
     _runtime_headers: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @property
+    def registration_pending(self) -> bool:
+        """Whether an unacknowledged remote registration needs recovery."""
+        return False
 
     @property
     def is_connected(self) -> bool:
@@ -353,6 +367,13 @@ class MCPClient(BaseModel):
                 operation_error.add_note(str(timeout_error))
             raise timeout_error from operation_error
 
+    def copy_for_session(self) -> "MCPClient":
+        """Copy config and runtime headers into a disconnected client."""
+        client = MCPClient.model_validate(self.model_dump(mode="json"))
+        # pylint: disable-next=protected-access
+        client._runtime_headers = self._runtime_headers.copy()
+        return client
+
     async def set_runtime_headers(
         self,
         headers: dict[str, str],
@@ -442,6 +463,7 @@ class MCPClient(BaseModel):
             RuntimeError: If already connected, connecting, or closed during
                 the handshake.
         """
+        self._require_enabled()
         if not self.is_stateful:
             logger.debug(
                 "Stateless MCP '%s' does not require explicit connect.",
@@ -619,18 +641,96 @@ class MCPClient(BaseModel):
                 if notifications or runtime-header changes invalidate both
                 discovery attempts.
         """
-        available_tools = await self._discover_tools()
-        if self.enable_tools is not None:
-            available_tools = [
-                tool
-                for tool in available_tools
-                if tool.name in self.enable_tools
-            ]
-        if self.disable_tools is not None:
-            available_tools = [
-                _ for _ in available_tools if _.name not in self.disable_tools
-            ]
-        return available_tools
+        tools = await self.list_all_raw_tools()
+        return [tool for tool in tools if self.is_tool_enabled(tool.name)]
+
+    async def list_all_raw_tools(self) -> list[mcp.types.Tool]:
+        """List every tool without applying client-side filters.
+
+        Returns:
+            `list[mcp.types.Tool]`:
+                A shallow copy of the tools reported by the MCP server.
+
+        Raises:
+            RuntimeError: If not connected (for stateful connections).
+        """
+        if not self.enabled:
+            return []
+        return list(await self._discover_tools())
+
+    def _require_enabled(self) -> None:
+        """Reject a new operation on a paused MCP client."""
+        if not self.enabled:
+            raise RuntimeError(f"MCP {self.name!r} is disabled.")
+
+    def get_model_tool_name(self, name: str) -> str:
+        """Return the name advertised to the model for a raw tool."""
+        return build_mcp_tool_name(self.name, name)
+
+    def summarize_tools(
+        self,
+        tools: list[mcp.types.Tool],
+    ) -> list[MCPToolSummary]:
+        """Keep display names and descriptions without executable schemas."""
+        return [
+            MCPToolSummary(
+                name=self.get_model_tool_name(tool.name),
+                raw_name=tool.name,
+                description=tool.description or "",
+            )
+            for tool in tools
+        ]
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Read tools already discovered by the agent without doing I/O."""
+        if self._cached_tools is None:
+            return None
+        return self.summarize_tools(self._cached_tools)
+
+    def is_tool_enabled(self, name: str) -> bool:
+        """Return whether a raw MCP tool name passes current filters."""
+        return self.enabled and self.is_tool_selected(name)
+
+    def is_tool_selected(self, name: str) -> bool:
+        """Return the saved tool selection even when the server is paused."""
+        enable_tools = self.enable_tools
+        disable_tools = self.disable_tools
+        enabled = enable_tools is None or name in enable_tools
+        disabled = disable_tools is not None and name in disable_tools
+        return enabled and not disabled
+
+    def set_tool_enabled(self, name: str, enabled: bool) -> None:
+        """Update the effective state of one raw MCP tool name.
+
+        Args:
+            name (`str`):
+                The raw name reported by the MCP server.
+            enabled (`bool`):
+                Whether the tool should be available.
+        """
+        enable_tools = (
+            None if self.enable_tools is None else list(self.enable_tools)
+        )
+        disable_tools = (
+            [] if self.disable_tools is None else list(self.disable_tools)
+        )
+
+        if enable_tools is None:
+            if enabled:
+                disable_tools = [
+                    tool for tool in disable_tools if tool != name
+                ]
+            elif name not in disable_tools:
+                disable_tools.append(name)
+        else:
+            if enabled and name not in enable_tools:
+                enable_tools.append(name)
+            elif not enabled:
+                enable_tools = [tool for tool in enable_tools if tool != name]
+            disable_tools = [tool for tool in disable_tools if tool != name]
+
+        self.enable_tools = enable_tools
+        self.disable_tools = disable_tools or None
 
     async def _discover_tools(self) -> list[mcp.types.Tool]:
         """Share stateless discovery without sharing caller cancellation."""
@@ -724,9 +824,11 @@ class MCPClient(BaseModel):
         # Avoid circular import by importing here
         from ..tool import MCPTool
 
+        self._require_enabled()
         tools = self._cached_tools
         if tools is None:
             tools = await self._discover_tools()
+            self._require_enabled()
         target_tool = next(
             (tool for tool in tools if tool.name == name),
             None,
@@ -743,6 +845,7 @@ class MCPClient(BaseModel):
                 mcp_name=self.name,
                 tool=target_tool,
                 client_gen=self._get_client_gen,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
@@ -754,6 +857,7 @@ class MCPClient(BaseModel):
                 mcp_name=self.name,
                 tool=target_tool,
                 session=self._client,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,

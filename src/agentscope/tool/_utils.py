@@ -230,69 +230,6 @@ def _build_param_field(
     return Field(default=default, **kwargs)
 
 
-def _build_argument_validators(
-    tool_func: Callable,
-    skip_state_injected: bool,
-) -> dict[str, type[BaseModel]]:
-    """Build one validator model per annotated parameter of the tool
-    function, which converts the JSON value given by the model into the
-    annotated type, e.g. a dict into a pydantic model or a string into an
-    enum member.
-
-    Args:
-        tool_func (`Callable`):
-            The tool function whose input schema is extracted from its
-            signature.
-        skip_state_injected (`bool`):
-            Whether the toolkit supplies the ``_agent_state`` parameter.
-
-    Returns:
-        `dict[str, type[BaseModel]]`:
-            The parameter names and their single-field validator models.
-            Parameters without a resolvable annotation, annotated with
-            ``Any``, or variadic are not included.
-    """
-    try:
-        parameters = inspect.signature(tool_func).parameters
-    except (TypeError, ValueError):
-        return {}
-
-    type_hints = _resolve_type_hints(tool_func)
-
-    validators = {}
-    for name, param in parameters.items():
-        if skip_state_injected and name == "_agent_state":
-            continue
-        if name in ("self", "cls") or param.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        ):
-            continue
-
-        annotation = type_hints.get(name, param.annotation)
-        # An unresolved string annotation cannot be validated
-        if annotation in (inspect.Parameter.empty, Any) or isinstance(
-            annotation,
-            str,
-        ):
-            continue
-
-        try:
-            validators[name] = create_model(
-                "_ArgumentValidator",
-                __config__=ConfigDict(
-                    arbitrary_types_allowed=True,
-                    populate_by_name=True,
-                ),
-                value=(annotation, ...),
-            )
-        except Exception:  # pylint: disable=broad-exception-caught
-            # Keep the raw value for an annotation pydantic cannot handle
-            continue
-
-    return validators
-
-
 def _extract_input_schema(
     tool_func: Callable,
     include_var_positional: bool = False,
@@ -316,6 +253,22 @@ def _extract_input_schema(
         `dict`:
             The extracted input JSON schema.
     """
+    model, _ = _build_input_model(
+        tool_func,
+        include_var_positional,
+        include_var_keyword,
+        skip_state_injected,
+    )
+    return _remove_title_field(model.model_json_schema())
+
+
+def _build_input_model(
+    tool_func: Callable,
+    include_var_positional: bool = False,
+    include_var_keyword: bool = False,
+    skip_state_injected: bool = False,
+) -> tuple[type[BaseModel], dict[str, str]]:
+    """Build the schema model and map its fields to Python parameters."""
     docstring = parse(_get_callable_docstring(tool_func))
     params_docstring = {_.arg_name: _.description for _ in docstring.params}
 
@@ -328,6 +281,7 @@ def _extract_input_schema(
     signature = inspect.signature(tool_func)
     all_names = set(signature.parameters)
     fields = {}
+    parameter_names = {}
     for name, param in signature.parameters.items():
         # Skip `self`, `cls`, and the parameter reserved for state injection.
         if name in ["self", "cls"] or (
@@ -397,15 +351,11 @@ def _extract_input_schema(
                     alias=alias,
                 ),
             )
+        parameter_names[model_name] = name
 
     base_model = create_model(
         "_StructuredOutputDynamicClass",
         __config__=ConfigDict(arbitrary_types_allowed=True),
         **fields,
     )
-    params_json_schema = base_model.model_json_schema()
-
-    # Remove the title from the json schema
-    _remove_title_field(params_json_schema)
-
-    return params_json_schema
+    return base_model, parameter_names
