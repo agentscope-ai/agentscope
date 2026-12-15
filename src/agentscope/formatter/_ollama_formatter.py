@@ -129,20 +129,24 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # One tool response batch can span several messages, so promoted
+        # media waits until the next non-tool message (or the end).
+        pending_media: list[dict] = []
+
+        def append_non_tool_message(message: dict) -> None:
+            """Flush tool media before the next visible non-tool message."""
+            messages.extend(pending_media)
+            pending_media.clear()
+            messages.append(message)
+
         for msg in msgs:
             content_parts = []
             images = []
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
             # The message carrying this turn's tool calls, which later
             # parallel tool calls join.
             tool_call_msg: dict[str, Any] | None = None
 
             for block in msg.get_content_blocks():
-                if pending_media and not isinstance(block, ToolResultBlock):
-                    messages.extend(pending_media)
-                    pending_media = []
-
                 if isinstance(block, TextBlock):
                     content_parts.append(block)
 
@@ -154,12 +158,12 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         }
                         if images:
                             msg_flush["images"] = images
-                        messages.append(msg_flush)
+                        append_non_tool_message(msg_flush)
                         content_parts = []
                         images = []
 
                     if isinstance(block.hint, str):
-                        messages.append(
+                        append_non_tool_message(
                             {"role": "user", "content": block.hint},
                         )
                     else:
@@ -183,7 +187,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             }
                             if hint_images:
                                 hint_msg["images"] = hint_images
-                            messages.append(hint_msg)
+                            append_non_tool_message(hint_msg)
 
                 elif isinstance(block, DataBlock):
                     formatted_image = await self._format_ollama_data_block(
@@ -217,7 +221,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         )
                     else:
                         tool_call_msg = formatted_call
-                        messages.append(tool_call_msg)
+                        append_non_tool_message(tool_call_msg)
                     content_parts = []
                     images = []
 
@@ -229,7 +233,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         }
                         if images:
                             msg_flush["images"] = images
-                        messages.append(msg_flush)
+                        append_non_tool_message(msg_flush)
                         content_parts = []
                         images = []
 
@@ -285,8 +289,6 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         type(block),
                     )
 
-            messages.extend(pending_media)
-
             # Add the message if there's content or images
             if content_parts or images:
                 msg_ollama: dict[str, Any] = {
@@ -295,8 +297,9 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                 }
                 if images:
                     msg_ollama["images"] = images
-                messages.append(msg_ollama)
+                append_non_tool_message(msg_ollama)
 
+        messages.extend(pending_media)
         return messages
 
     def _format_tool_call_message(

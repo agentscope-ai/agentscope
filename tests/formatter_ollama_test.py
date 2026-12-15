@@ -7,7 +7,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
-from agentscope.formatter import OllamaChatFormatter, OllamaMultiAgentFormatter
+from agentscope.formatter import (
+    FormatterBase,
+    OllamaChatFormatter,
+    OllamaMultiAgentFormatter,
+)
 from agentscope.message import (
     Msg,
     UserMsg,
@@ -1211,3 +1215,74 @@ class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
                     res[0]["tool_calls"][0]["function"]["arguments"],
                     {},
                 )
+
+    async def test_tool_media_follows_split_results(self) -> None:
+        """Media follows all tool responses when results span messages."""
+        call = AssistantMsg(
+            name="agent",
+            content=[
+                ToolCallBlock(id="plot", name="plot", input="{}"),
+                ToolCallBlock(id="stats", name="stats", input="{}"),
+            ],
+        )
+        plot = AssistantMsg(
+            name="agent",
+            content=[
+                ToolResultBlock(
+                    id="plot",
+                    name="plot",
+                    output=[
+                        DataBlock(
+                            source=Base64Source(
+                                data="iVBORw0KGgo=",
+                                media_type="image/png",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        )
+        stats = AssistantMsg(
+            name="agent",
+            content=[
+                ToolResultBlock(id="stats", name="stats", output="3 points"),
+            ],
+        )
+        empty = AssistantMsg(name="agent", content=[])
+        reply = AssistantMsg(name="agent", content="The plot has 3 points.")
+
+        cases: list[tuple[type[FormatterBase], str, list[Msg]]] = []
+        for formatter_cls in (OllamaChatFormatter, OllamaMultiAgentFormatter):
+            cases.append((formatter_cls, "split", [call, plot, stats]))
+            cases.append(
+                (
+                    formatter_cls,
+                    "followed by a reply",
+                    [call, plot, stats, reply],
+                ),
+            )
+        # The multi-agent formatter renders an empty named message as a
+        # history entry, so only the chat formatter gets this case.
+        cases.append(
+            (
+                OllamaChatFormatter,
+                "empty message between",
+                [call, plot, empty, stats],
+            ),
+        )
+
+        for formatter_cls, case, msgs in cases:
+            with self.subTest(formatter=formatter_cls.__name__, case=case):
+                formatted = await formatter_cls(
+                    input_types=["text/plain", "image/png"],
+                ).format(msgs)
+
+                self.assertEqual(
+                    [msg["role"] for msg in formatted[:4]],
+                    ["assistant", "tool", "tool", "user"],
+                )
+                self.assertEqual(formatted[1]["tool_name"], "plot")
+                self.assertEqual(formatted[2]["tool_name"], "stats")
+                self.assertEqual(len(formatted[3]["images"]), 1)
+                # Only the reply, if any, follows the promoted media.
+                self.assertEqual(len(formatted), 5 if msgs[-1] is reply else 4)
