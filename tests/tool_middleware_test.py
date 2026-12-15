@@ -10,8 +10,17 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from uuid import UUID
 
 from mcp import Client, StdioServerParameters, stdio_client
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+)
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import PydanticCustomError
 from utils import AnyString, expected_tool_results
 from utils import expected_tool_chunk as _expected_chunk
 
@@ -146,14 +155,33 @@ def _make_recording_middleware(
     return _Middleware()
 
 
-class ToolMiddlewareTest(IsolatedAsyncioTestCase):
-    """Tests for the tool-level onion middleware mechanism."""
+class _Inject(ToolMiddlewareBase):
+    """Supply Python arguments after the model call has been decoded."""
+
+    def __init__(self, **values: Any) -> None:
+        self.values = values
+
+    async def on_tool_call(
+        self,
+        tool: ToolBase,
+        input_kwargs: dict,
+        next_handler: Any,
+    ) -> AsyncGenerator[ToolChunk, None]:
+        """Forward the request with additional arguments."""
+        async for chunk in next_handler(**input_kwargs, **self.values):
+            yield chunk
+
+
+class ToolInputTest(IsolatedAsyncioTestCase):
+    """Check binding and validation across the middleware boundary."""
 
     async def _assert_tool_call(
         self,
         tool: ToolBase,
         arguments: dict[str, Any],
         expected: str,
+        *,
+        error: bool = False,
     ) -> None:
         """Check the complete stream for the given arguments."""
         call = ToolCallBlock(
@@ -168,7 +196,10 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
                 AgentState(),
             )
         ]
-        self.assertEqual(results, expected_tool_results(call.id, expected))
+        self.assertEqual(
+            results,
+            expected_tool_results(call.id, expected, error=error),
+        )
 
     async def test_hidden_custom_context(self) -> None:
         """Middleware can inject a checked type omitted from the schema."""
@@ -178,19 +209,6 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
 
         context = Context()
 
-        class Inject(ToolMiddlewareBase):
-            """Provide the original context object."""
-
-            async def on_tool_call(
-                self,
-                tool: ToolBase,
-                input_kwargs: dict,
-                next_handler: Any,
-            ) -> AsyncGenerator[ToolChunk, None]:
-                """Forward the request with its context."""
-                async for chunk in next_handler(**input_kwargs, ctx=context):
-                    yield chunk
-
         def search(
             query: str,
             ctx: SkipJsonSchema[Context] = None,
@@ -198,7 +216,7 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
             self.assertIs(ctx, context)
             return query
 
-        tool = FunctionTool(search, middlewares=[Inject()])
+        tool = FunctionTool(search, middlewares=[_Inject(ctx=context)])
         self.assertEqual(
             tool.input_schema,
             {
@@ -235,46 +253,158 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
 
         secret = "middleware-only-test-value"
 
-        class Inject(ToolMiddlewareBase):
-            """Simulate a misconfigured credential provider."""
-
-            async def on_tool_call(
-                self,
-                tool: ToolBase,
-                input_kwargs: dict,
-                next_handler: Any,
-            ) -> AsyncGenerator[ToolChunk, None]:
-                """Supply an invalid token to trigger argument validation."""
-                async for chunk in next_handler(
-                    **input_kwargs,
-                    creds={"token": secret},
-                ):
-                    yield chunk
-
         def search(
             query: str,
             creds: SkipJsonSchema[Credentials] = None,
         ) -> str:
             self.fail("Invalid credentials reached the function")
 
-        tool = FunctionTool(search, middlewares=[Inject()])
-        call = ToolCallBlock(id="1", name="search", input='{"query":"ok"}')
-        results = [
-            result.model_dump()
-            async for result in Toolkit(tools=[tool]).call_tool(
-                call,
-                AgentState(),
-            )
-        ]
-        self.assertEqual(
-            results,
-            expected_tool_results(call.id, AnyString(), error=True),
+        def check(
+            query: str,
+            creds: SkipJsonSchema[dict[str, int]] = None,
+        ) -> str:
+            self.fail("Invalid dictionary reached the function")
+
+        for func, creds in (
+            (search, {"token": secret}),
+            (check, {secret: "invalid"}),
+        ):
+            with self.subTest(func=func):
+                await self._assert_tool_call(
+                    FunctionTool(func, middlewares=[_Inject(creds=creds)]),
+                    {"query": "ok"},
+                    "Invalid argument 'creds' [type=int_parsing]",
+                    error=True,
+                )
+
+    async def test_custom_error_is_private(self) -> None:
+        """Custom error codes, messages and context can contain secrets."""
+
+        def reject(value: str) -> str:
+            raise PydanticCustomError(value, "Bad {key}", {"key": value})
+
+        def search(
+            query: str,
+            key: Annotated[str, AfterValidator(reject)] = "",
+        ) -> str:
+            self.fail("Invalid key reached the function")
+
+        await self._assert_tool_call(
+            FunctionTool(search, middlewares=[_Inject(key="private-token")]),
+            {"query": "ok"},
+            "Invalid argument 'key' [type=validation_error]",
+            error=True,
         )
-        for result in results:
-            self.assertNotIn(secret, json.dumps(result))
-            text = result["content"][0]["text"]
-            self.assertIn("creds.token", text.splitlines())
-            self.assertIn("[type=int_parsing]", text)
+
+    async def test_hidden_argument_is_reserved(self) -> None:
+        """Only Python code can supply hidden parameters, even by alias."""
+        received = []
+
+        def lookup(
+            query: str,
+            tenant: Annotated[
+                SkipJsonSchema[str],
+                Field(alias="account"),
+            ] = "",
+        ) -> str:
+            received.append(tenant)
+            return query
+
+        tool = FunctionTool(lookup, middlewares=[_Inject(tenant="trusted")])
+        for key in ("tenant", "account"):
+            with self.subTest(key=key):
+                await self._assert_tool_call(
+                    tool,
+                    {"query": "ok", key: "untrusted"},
+                    "Cannot supply a hidden tool argument",
+                    error=True,
+                )
+        self.assertEqual(received, [])
+        await self._assert_tool_call(tool, {"query": "ok"}, "ok")
+        self.assertEqual(received, ["trusted"])
+
+    async def test_conflicting_argument_paths(self) -> None:
+        """Reject conflicts both before and after middleware injection."""
+        received = []
+
+        def lookup(
+            tenant: Annotated[
+                str,
+                Field(
+                    validation_alias=AliasChoices(
+                        "account",
+                        "legacy",
+                        AliasPath("meta", "tenant"),
+                    ),
+                ),
+            ],
+        ) -> str:
+            received.append(tenant)
+            return tenant
+
+        tool = FunctionTool(lookup)
+        injected = FunctionTool(lookup, middlewares=[_Inject(tenant="ok")])
+        aliases: list[dict[str, Any]] = [
+            {"account": "a"},
+            {"legacy": "b"},
+            {"meta": {"tenant": "c"}},
+        ]
+        for args in aliases:
+            with self.subTest(args=args):
+                for target, inputs in (
+                    (tool, {**args, "tenant": "ok"}),
+                    (injected, args),
+                ):
+                    await self._assert_tool_call(
+                        target,
+                        inputs,
+                        "Multiple values for argument 'tenant'",
+                        error=True,
+                    )
+        await self._assert_tool_call(
+            tool,
+            {"account": "a", "legacy": "b"},
+            "Multiple values for argument 'tenant'",
+            error=True,
+        )
+        self.assertEqual(received, [])
+        await self._assert_tool_call(tool, {"meta": {"tenant": "ok"}}, "ok")
+        self.assertEqual(received, ["ok"])
+
+    async def test_injected_string_requires_python_validation(self) -> None:
+        """New arguments stay in Python mode even with empty model input."""
+
+        def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
+            self.fail("An injected string is not a strict Python UUID")
+
+        await self._assert_tool_call(
+            FunctionTool(lookup, middlewares=[_Inject(key=str(UUID(int=1)))]),
+            {},
+            "Invalid argument 'key' [type=is_instance_of]",
+            error=True,
+        )
+
+    async def test_serializable_python_context(self) -> None:
+        """A dict subclass keeps its identity next to strict JSON input."""
+
+        class Context(dict):
+            """A JSON-serializable context with a Python identity."""
+
+        context = Context()
+
+        def search(
+            key: Annotated[UUID, Field(strict=True)],
+            ctx: SkipJsonSchema[Context] = None,
+        ) -> str:
+            self.assertIs(ctx, context)
+            return key.hex
+
+        key = UUID(int=1)
+        await self._assert_tool_call(
+            FunctionTool(search, middlewares=[_Inject(ctx=context)]),
+            {"key": str(key)},
+            key.hex,
+        )
 
     async def test_mixed_python_and_json_arguments(self) -> None:
         """Injected Python values must not change strict JSON validation."""
@@ -411,6 +541,11 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
         key = UUID(int=1)
         received = []
 
+        class Context(dict):
+            """An opaque Python object nested in a rewritten argument."""
+
+        context = Context()
+
         class RewriteKey(ToolMiddlewareBase):
             """Replace the incoming key with a valid UUID string."""
 
@@ -423,13 +558,20 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
                 """Forward the rewritten arguments."""
                 received.append(input_kwargs["key"])
                 input_kwargs["key"] = str(key)
+                input_kwargs["items"].append({"ctx": context})
+                input_kwargs["cycle"].append(input_kwargs["cycle"])
                 async for chunk in next_handler(**input_kwargs):
                     yield chunk
 
         def lookup(
             key: Annotated[UUID, Field(strict=True)],
+            items: list[dict[str, Any]],
+            cycle: list[Any],
             _agent_state: AgentState,
         ) -> str:
+            self.assertEqual(items, [{"ctx": context}])
+            self.assertIs(items[0]["ctx"], context)
+            self.assertIs(cycle[0][0], cycle[0])
             received.append((key, isinstance(_agent_state, AgentState)))
             return key.hex
 
@@ -438,7 +580,11 @@ class ToolMiddlewareTest(IsolatedAsyncioTestCase):
             middlewares=[RewriteKey()],
             is_state_injected=True,
         )
-        await self._assert_tool_call(tool, {"key": "pending"}, key.hex)
+        await self._assert_tool_call(
+            tool,
+            {"key": "pending", "items": [], "cycle": []},
+            key.hex,
+        )
         self.assertEqual(received, ["pending", (key, True)])
 
     async def test_function_index_through_middleware(self) -> None:
@@ -565,6 +711,10 @@ server.run(transport="stdio")
                             order,
                             ["mcp-pre", "mcp-post"] if wrapped else [],
                         )
+
+
+class ToolMiddlewareTest(IsolatedAsyncioTestCase):
+    """Tests for the tool-level onion middleware mechanism."""
 
     async def _drain(self, result: Any) -> list[dict]:
         """Collect all chunks from a middleware-wrapped ``__call__`` result,

@@ -1844,12 +1844,12 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(
                     chunks,
-                    expected_tool_results(call.id, AnyString(), error=True),
+                    expected_tool_results(
+                        call.id,
+                        f"Invalid argument '{name}' [type=uuid_parsing]",
+                        error=True,
+                    ),
                 )
-                for chunk in chunks:
-                    text = chunk["content"][0]["text"]
-                    self.assertIn(name, text.splitlines())
-                    self.assertIn("[type=uuid_parsing]", text)
 
     async def test_nested_validation_error_locations(self) -> None:
         """Preserve nested paths and custom error details under the alias."""

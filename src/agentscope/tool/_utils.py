@@ -18,6 +18,7 @@ from pydantic import (
     create_model,
 )
 from pydantic.fields import FieldInfo
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticUndefined
 from typing_extensions import TypeAliasType
 
@@ -279,15 +280,21 @@ class _Argument:
     """Bind one supplied argument using the schema field's metadata."""
 
     def __init__(self, name: str, field: FieldInfo) -> None:
+        self.name = name
+        self.hidden = any(
+            isinstance(item, SkipJsonSchema) for item in field.metadata
+        )
         alias = field.validation_alias
         choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
-        self.paths = [
-            choice if isinstance(choice, AliasPath) else AliasPath(choice)
-            for choice in choices
-            if choice is not None
-        ]
-        if name not in choices:
-            self.paths.append(AliasPath(name))
+        self.paths: list[AliasPath] = []
+        for choice in [*choices, name]:
+            if choice is None:
+                continue
+            path = (
+                choice if isinstance(choice, AliasPath) else AliasPath(choice)
+            )
+            if path not in self.paths:
+                self.paths.append(path)
 
         annotation = field.rebuild_annotation()
         if field.discriminator is not None:
@@ -310,25 +317,40 @@ class _Argument:
                 )
 
     def find(self, kwargs: dict[str, Any]) -> tuple[AliasPath, Any] | None:
-        """Return the first matching input path and value in alias order."""
+        """Reject distinct paths that would bind the same parameter."""
+        match: tuple[AliasPath, Any] | None = None
         for path in self.paths:
             value = path.search_dict_for_path(kwargs)
             if value is not PydanticUndefined:
-                return path, value
-        return None
+                if match is not None:
+                    raise ValueError(
+                        f"Multiple values for argument '{self.name}'",
+                    )
+                match = path, value
+        return match
 
     def convert(self, value: Any, from_json: bool) -> Any:
-        """Keep Python-only inputs local to this parameter."""
+        """Keep an injected Python value intact even on a JSON rewrite."""
         if self.adapter is None:
             return value
-        if from_json:
-            try:
-                payload = json.dumps(value)
-            except (TypeError, ValueError):
-                # A middleware can supply an existing Python object.
-                return self.adapter.validate_python(value)
-            return self.adapter.validate_json(payload)
+        if from_json and _is_json_value(value, set()):
+            return self.adapter.validate_json(json.dumps(value))
         return self.adapter.validate_python(value)
+
+
+def _is_json_value(value: Any, seen: set[int]) -> bool:
+    """Exclude custom types and shared or cyclic containers in rewrites."""
+    if type(value) not in (dict, list):
+        return value is None or type(value) in (str, int, float, bool)
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    if type(value) is dict:
+        return all(
+            type(key) is str and _is_json_value(item, seen)
+            for key, item in value.items()
+        )
+    return all(_is_json_value(item, seen) for item in value)
 
 
 def _build_input_model(

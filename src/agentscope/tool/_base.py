@@ -11,7 +11,7 @@ from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
 
 import jsonschema
 
-from pydantic import BaseModel
+from pydantic import AliasPath, BaseModel
 
 from ..message import ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
@@ -28,49 +28,58 @@ if TYPE_CHECKING:
     from ..message import ToolResultBlock
 
 
-_json_input_tool: ContextVar["ToolBase | None"] = ContextVar(
-    "json_input_tool",
+_JsonPaths = dict[str, AliasPath]
+_json_input: ContextVar[tuple["ToolBase", _JsonPaths] | None] = ContextVar(
+    "json_input",
     default=None,
 )
 
 
-async def _with_json_input(tool: "ToolBase", call: Any) -> Any:
+async def _with_json_input(
+    tool: "ToolBase",
+    call: Any,
+    paths: _JsonPaths,
+) -> Any:
     """Scope JSON input to one dispatch, including subclass forwarding."""
-    token = _json_input_tool.set(tool)
+    token = _json_input.set((tool, paths))
     try:
         result = await call if inspect.isawaitable(call) else call
-        if isinstance(result, AsyncGenerator) and _take_json_input(tool):
-            return _json_input_stream(tool, result)
+        if isinstance(result, AsyncGenerator):
+            pending = _take_json_input(tool)
+            if pending is not None:
+                return _json_input_stream(tool, result, pending)
         return result
     finally:
-        _json_input_tool.reset(token)
+        _json_input.reset(token)
 
 
 async def _json_input_stream(
     tool: "ToolBase",
     stream: AsyncGenerator[ToolChunk, None],
+    paths: _JsonPaths,
 ) -> AsyncGenerator[ToolChunk, None]:
     """A generator may defer dispatch. Never leak its context across yield."""
-    owner: ToolBase | None = tool
+    pending: tuple[ToolBase, _JsonPaths] | None = (tool, paths)
     async with aclosing(stream):
         while True:
-            token = _json_input_tool.set(owner)
+            token = _json_input.set(pending)
             try:
                 chunk = await anext(stream)
-                owner = _json_input_tool.get()
+                pending = _json_input.get()
             except StopAsyncIteration:
                 return
             finally:
-                _json_input_tool.reset(token)
+                _json_input.reset(token)
             yield chunk
 
 
-def _take_json_input(tool: "ToolBase") -> bool:
+def _take_json_input(tool: "ToolBase") -> _JsonPaths | None:
     """Consume the marker before running user code or nested tool calls."""
-    if _json_input_tool.get() is not tool:
-        return False
-    _json_input_tool.set(None)
-    return True
+    pending = _json_input.get()
+    if pending is None or pending[0] is not tool:
+        return None
+    _json_input.set(None)
+    return pending[1]
 
 
 def _windows_name(
@@ -219,6 +228,10 @@ class ToolBase(ABC):
             middlewares if middlewares is not None else []
         )
 
+    def _json_input_paths(self, kwargs: dict[str, Any]) -> _JsonPaths:
+        """Record model-supplied argument paths before middleware runs."""
+        return {}
+
     async def call(
         self,
         *args: Any,
@@ -289,7 +302,7 @@ class ToolBase(ABC):
 
         # The middleware generator runs after __call__ returns. Capture the
         # origin here and restore it only when dispatching the inner call.
-        from_json = _take_json_input(self)
+        json_paths = _take_json_input(self)
 
         # Keep the private cursor separate from tool arguments named "index".
         async def execute_chain(
@@ -306,8 +319,8 @@ class ToolBase(ABC):
                 # Normalize both into a single stream so middlewares never have
                 # to distinguish them.
                 result = self.call(**chain_kwargs)
-                if from_json:
-                    result = await _with_json_input(self, result)
+                if json_paths is not None:
+                    result = await _with_json_input(self, result, json_paths)
                 elif inspect.isawaitable(result):
                     result = await result
                 if isinstance(result, AsyncGenerator):

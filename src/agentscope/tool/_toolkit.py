@@ -300,6 +300,9 @@ class Toolkit:
                 tool_call.input,
                 tool_func.input_schema,
             )
+            # Record only model inputs, before injecting trusted state.
+            # pylint: disable-next=protected-access
+            json_paths = tool_func._json_input_paths(kwargs)
 
             # State injection
             if (
@@ -309,7 +312,11 @@ class Toolkit:
             ):
                 kwargs["_agent_state"] = state
 
-            res = await _with_json_input(tool_func, tool_func(**kwargs))
+            res = await _with_json_input(
+                tool_func,
+                tool_func(**kwargs),
+                json_paths,
+            )
 
             if isinstance(res, ToolChunk):
                 yield res

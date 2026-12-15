@@ -13,13 +13,14 @@ from pydantic import AnyUrl, BaseModel, ValidationError
 from pydantic_core import ErrorType, PydanticCustomError
 
 from ._types import Function
-from ._base import ToolBase, ToolMiddlewareBase, _take_json_input
+from ._base import ToolBase, ToolMiddlewareBase, _JsonPaths, _take_json_input
 from ..permission import (
     PermissionBehavior,
     PermissionDecision,
 )
 from ._response import ToolChunk
 from ._utils import (
+    _Argument,
     _build_input_model,
     _extract_func_description,
     _get_callable_docstring,
@@ -37,6 +38,23 @@ from ..message import (
 )
 
 
+def _model_argument_error(key: str | int, exc: Exception) -> ValueError:
+    """Expose only a declared key and a built-in validation code.
+
+    Locations, custom codes and messages can contain private inputs.
+    """
+    code = "validation_error"
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(
+            include_url=False,
+            include_input=False,
+            include_context=False,
+        )
+        if errors and errors[0]["type"] in get_args(ErrorType):
+            code = errors[0]["type"]
+    return ValueError(f"Invalid argument '{key}' [type={code}]")
+
+
 class FunctionTool(ToolBase):
     """Adapter to convert a Python function to ToolProtocol.
 
@@ -44,6 +62,11 @@ class FunctionTool(ToolBase):
     the ToolProtocol interface. It automatically extracts metadata from the
     function's signature and docstring, and normalizes the return value to
     ToolChunk or AsyncGenerator[ToolChunk, None].
+
+    With an inferred schema, toolkit calls reserve parameters marked with
+    ``SkipJsonSchema`` for Python code. Supplying more than one input path
+    for a parameter is an error. Middleware can rewrite public JSON values
+    or supply additional arguments, which are validated as Python values.
     """
 
     is_external_tool: bool = False
@@ -173,34 +196,55 @@ class FunctionTool(ToolBase):
             "by the user.",
         )
 
-    def _validate_arguments(
-        self,
-        kwargs: dict[str, Any],
-        from_json: bool,
-    ) -> None:
-        """Convert only supplied parameters, leaving Python defaults alone."""
+    def _inferred_arguments(self) -> dict[str, _Argument]:
+        """Restore the converters lazily after unpickling."""
         # Custom schemas and legacy pickles have no inferred input model.
         if not hasattr(self, "_input_model"):
-            return
+            return {}
         if self._input_model is None:
             self._input_model = _build_input_model(
                 self._func,
                 skip_state_injected=self.is_state_injected,
             )
-        _, arguments = self._input_model
+        return self._input_model[1]
 
+    def _json_input_paths(self, kwargs: dict[str, Any]) -> _JsonPaths:
+        """Reserve hidden parameters for Python callers and middleware."""
+        paths = {}
+        for name, argument in self._inferred_arguments().items():
+            match = argument.find(kwargs)
+            if match is not None:
+                if argument.hidden:
+                    raise ValueError("Cannot supply a hidden tool argument")
+                paths[name] = match[0]
+        return paths
+
+    def _validate_arguments(
+        self,
+        kwargs: dict[str, Any],
+        json_paths: _JsonPaths | None,
+    ) -> None:
+        """Convert only supplied parameters, leaving Python defaults alone."""
         # Resolve all aliases before renaming keys. Multiple paths may
         # refer to fields in the same input object.
         converted = {}
         consumed = set()
-        for name, argument in arguments.items():
+        for name, argument in self._inferred_arguments().items():
             match = argument.find(kwargs)
             if match is not None:
                 path, value = match
                 consumed.add(path.path[0])
+                from_json = (
+                    json_paths is not None and json_paths.get(name) == path
+                )
                 try:
                     converted[name] = argument.convert(value, from_json)
-                except ValidationError as exc:
+                except Exception as exc:
+                    if json_paths is not None:
+                        key = path.path[0] if from_json else name
+                        raise _model_argument_error(key, exc) from None
+                    if not isinstance(exc, ValidationError):
+                        raise
                     errors = exc.errors(include_url=False)
                     for error in errors:
                         error["loc"] = (*path.path, *error["loc"])
@@ -214,7 +258,6 @@ class FunctionTool(ToolBase):
                     raise ValidationError.from_exception_data(
                         exc.title,
                         errors,
-                        input_type="json" if from_json else "python",
                         hide_input=True,
                     ) from exc
         for key in consumed:
@@ -233,7 +276,10 @@ class FunctionTool(ToolBase):
 
         Raises:
             `ValidationError`:
-                If an argument cannot be converted into its annotated type.
+                If a direct Python call fails argument validation.
+            `ValueError`:
+                If multiple paths bind the same argument or a toolkit
+                call fails validation.
         """
         # In a legacy pickle the callable may be restored after its tool.
         if not (
