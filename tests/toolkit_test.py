@@ -27,6 +27,7 @@ import mcp.types
 from pydantic import (
     AfterValidator,
     AliasChoices,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
@@ -1833,64 +1834,56 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_pickled_positional_alias(self) -> None:
-        """Adapter initialization must never change Python binding rules."""
+    async def test_ambiguous_positional_alias(self) -> None:
+        """Neither base nor forwarding calls may silently use a default."""
+
+        class Forward(FunctionTool):
+            """Forward to the standard Python entry point."""
+
+            async def call(self, **kwargs: Any) -> Any:
+                return await super().call(**kwargs)
+
         tool = FunctionTool(_aliased_slot)
-        for current in (tool, pickle.loads(pickle.dumps(tool))):
-            for _ in range(2):
-                result = await current.call(n=2)
-                self.assertEqual(
-                    result.model_dump(),
-                    expected_tool_chunk(json.dumps([5, {"n": 2}])),
-                )
-                self.assertEqual(
-                    await tool_results(current, number=2),
-                    expected_tool_results("1", "[2, {}]"),
-                )
+        for current in (
+            tool,
+            pickle.loads(pickle.dumps(tool)),
+            Forward(_aliased_slot),
+        ):
+            self.assertEqual(
+                await tool_results(current, number=2),
+                expected_tool_results(
+                    "1",
+                    "Ambiguous positional argument 'number'",
+                    error=True,
+                ),
+            )
+            result = await current.call(n=2)
+            self.assertEqual(
+                result.model_dump(),
+                expected_tool_chunk(json.dumps([5, {"n": 2}])),
+            )
 
     async def test_alias_choices_bind_to_parameter(self) -> None:
-        """The advertised alias and alternate keys bind to the same field."""
+        """Use the key advertised by the generated JSON schema."""
 
         def required(
             n: Annotated[
                 int,
                 Field(validation_alias=AliasChoices("number", "n")),
             ],
-        ) -> int:
-            return n
-
-        self.assertEqual(
-            await tool_results(FunctionTool(required), number=2),
-            expected_tool_results("1", "2"),
-        )
-
-        def lookup(
-            n: Annotated[
+            m: Annotated[
                 int,
-                Field(validation_alias=AliasChoices("number", "n", "old")),
-            ] = 5,
-            /,
-            **kwargs: Any,
-        ) -> list:
-            return [n, kwargs]
+                Field(
+                    validation_alias=AliasChoices(AliasPath("count"), "m"),
+                ),
+            ],
+        ) -> list[int]:
+            return [n, m]
 
-        tool = FunctionTool(lookup)
         self.assertEqual(
-            tool.input_schema,
-            {
-                "type": "object",
-                "properties": {"number": {"default": 5, "type": "integer"}},
-            },
+            await tool_results(FunctionTool(required), number=2, count=3),
+            expected_tool_results("1", "[2, 3]"),
         )
-        for key in ("number", "n", "old"):
-            with self.subTest(key=key):
-                self.assertEqual(
-                    await tool_results(tool, **{key: 2, "extra": "kept"}),
-                    expected_tool_results(
-                        "1",
-                        json.dumps([2, {"extra": "kept"}]),
-                    ),
-                )
 
     async def test_omitted_default_is_not_copied(self) -> None:
         """Only Python should supply an omitted mutable default."""

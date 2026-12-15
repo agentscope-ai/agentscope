@@ -20,7 +20,7 @@ from ..permission import (
 )
 from ._response import ToolChunk
 from ._utils import (
-    _build_input_model,
+    _build_tool_inputs,
     _extract_func_description,
     _get_callable_docstring,
     _get_callable_name,
@@ -63,7 +63,8 @@ class FunctionTool(ToolBase):
     ToolChunk or AsyncGenerator[ToolChunk, None].
 
     For inferred schemas, toolkit calls convert model arguments after
-    middleware and reserve ``SkipJsonSchema`` parameters for Python code.
+    middleware and reserve schema-hidden parameters for Python code.
+    Middleware must supply ready-to-use values for additional arguments.
     Direct Python calls and custom schemas keep the supplied values.
     Override ``call`` to receive converted inputs. An overridden ``__call__``
     retains control of dispatch and receives the original arguments.
@@ -133,11 +134,10 @@ class FunctionTool(ToolBase):
                 input_schema.model_json_schema(),
             )
         if input_schema is None:
-            model, self._arguments = _build_input_model(
+            input_schema, self._arguments, self._hidden = _build_tool_inputs(
                 func,
-                skip_state_injected=is_state_injected,
+                is_state_injected,
             )
-            input_schema = _remove_title_field(model.model_json_schema())
         elif input_schema == {}:
             # Registered tools require an object schema even for open input.
             input_schema = {"type": "object", "properties": {}}
@@ -198,57 +198,56 @@ class FunctionTool(ToolBase):
         )
 
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
-        """Bind model arguments before middleware and convert them after."""
-        # Explicit schemas and legacy pickles have no inferred arguments.
-        if not hasattr(self, "_arguments"):
+        """Convert only declared model inputs after middleware runs."""
+        if not hasattr(self, "_arguments"):  # Custom schema or legacy pickle.
             return await super()._call_from_json(kwargs)
         if self._arguments is None:
-            _, self._arguments = _build_input_model(
+            _, self._arguments, self._hidden = _build_tool_inputs(
                 self._func,
-                skip_state_injected=self.is_state_injected,
+                self.is_state_injected,
             )
-        arguments = self._arguments
-        supplied = {}
-        for name, argument in arguments.items():
-            match = argument.find(kwargs)
-            if match is not None:
-                if argument.hidden:
-                    raise ValueError("Cannot supply a hidden tool argument")
-                supplied[name] = match
-
-        # Respect legacy entry points, including async generators.
+        if self._hidden.intersection(kwargs):
+            raise ValueError("Cannot supply a hidden tool argument")
         if type(self).__call__ is not ToolBase.__call__:
             return await super()._call_from_json(kwargs)
 
+        supplied = {
+            key: binding
+            for key, binding in self._arguments.items()
+            if key in kwargs
+        }
+
         def invoke(**inputs: Any) -> Any:
-            # Resolve every path before removing shared alias parents.
             converted = {}
-            consumed = set()
-            for name, argument in arguments.items():
-                original = supplied.get(name)
-                match = (
-                    argument.find(inputs) if self._middlewares else original
-                )
-                if match is None:
+            for key, (name, adapter) in supplied.items():
+                # A middleware may normalize a public alias to its name.
+                source = key
+                if name != key and name in inputs and name not in supplied:
+                    if key in inputs:
+                        raise ValueError(
+                            f"Multiple values for argument '{name}'",
+                        )
+                    source = name
+                if source not in inputs:
                     continue
-                path, value = match
-                consumed.add(path.path[0])
-                try:
-                    converted[name] = argument.convert(value, original)
-                except Exception as exc:
-                    key = original[0].path[0] if original else name
-                    raise _model_argument_error(key, exc) from None
-            for key in consumed:
-                del inputs[key]
-            # The public Python entry point treats an undeclared optional
-            # positional name as an extra keyword. JSON aliases bind slots.
-            if (
-                self._positional_only_params
-                and self._accepts_extra_keywords
-                and type(self).call is FunctionTool.call
-            ):
-                inputs.update(converted)
-                return self.__call_function(inputs, arguments)
+                if (
+                    name != key
+                    and self._accepts_extra_keywords
+                    and any(
+                        p.name == name
+                        and p.default is not inspect.Parameter.empty
+                        for p in self._positional_only_params
+                    )
+                ):
+                    raise ValueError(f"Ambiguous positional argument '{key}'")
+
+                value = inputs.pop(source)
+                if adapter is not None:
+                    try:
+                        value = adapter.validate_json(json.dumps(value))
+                    except Exception as exc:
+                        raise _model_argument_error(key, exc) from None
+                converted[name] = value
             return self.call(**inputs, **converted)
 
         return await _run_tool_middlewares(self, invoke, kwargs)
@@ -263,17 +262,6 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
-        return await self.__call_function(
-            kwargs,
-            self.input_schema.get("properties", {}),
-        )
-
-    async def __call_function(
-        self,
-        kwargs: dict[str, Any],
-        parameters: dict[str, Any],
-    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-        """Use only the names declared by the current call's input contract."""
         # In a legacy pickle the callable may be restored after its tool.
         if not (
             hasattr(self, "_positional_only_params")
@@ -294,7 +282,7 @@ class FunctionTool(ToolBase):
             if param.name in kwargs and (
                 not self._accepts_extra_keywords
                 or param.default is inspect.Parameter.empty
-                or param.name in parameters
+                or param.name in self.input_schema.get("properties", {})
                 or is_injected_state
             ):
                 args.extend(skipped_defaults)

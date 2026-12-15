@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """The tool module utils."""
 import inspect
-import json
 import typing
 from functools import partial
 from typing import Any, Dict, Callable
@@ -9,18 +8,12 @@ from typing import Any, Dict, Callable
 from docstring_parser import parse
 from pydantic import (
     AliasChoices,
-    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
-    PydanticSchemaGenerationError,
     TypeAdapter,
     create_model,
 )
-from pydantic.fields import FieldInfo
-from pydantic.json_schema import SkipJsonSchema
-from pydantic_core import PydanticUndefined
-from typing_extensions import TypeAliasType
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -276,25 +269,40 @@ def _extract_input_schema(
     return _remove_title_field(model.model_json_schema())
 
 
-class _Argument:
-    """Bind one supplied argument using the schema field's metadata."""
+def _build_tool_inputs(
+    func: Callable,
+    skip_state_injected: bool,
+) -> tuple[dict, dict[str, tuple[str, TypeAdapter | None]], set[str]]:
+    """Build converters only for keys advertised by the inferred schema."""
+    model, names = _build_input_model(
+        func,
+        skip_state_injected=skip_state_injected,
+    )
+    schema = _remove_title_field(model.model_json_schema())
+    fields = model.model_fields
+    # A named type alias can hide a field without populating its metadata.
+    visible = schema["properties"]
+    if any(field.validation_alias is not None for field in fields.values()):
+        visible = model.model_json_schema(by_alias=False)["properties"]
 
-    def __init__(self, name: str, field: FieldInfo) -> None:
-        self.name = name
-        self.hidden = any(
-            isinstance(item, SkipJsonSchema) for item in field.metadata
-        )
+    arguments = {}
+    hidden = set()
+    for internal, name in names.items():
+        field = fields[internal]
         alias = field.validation_alias
-        if alias is None:
-            alias = name
-        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
-        self.paths: list[AliasPath] = []
-        for choice in choices:
-            path = (
-                choice if isinstance(choice, AliasPath) else AliasPath(choice)
-            )
-            if path not in self.paths:
-                self.paths.append(path)
+        keys = [alias] if isinstance(alias, str) else []
+        if isinstance(alias, AliasChoices):
+            keys = [
+                path[0]
+                for path in alias.convert_to_aliases()
+                if len(path) == 1 and isinstance(path[0], str)
+            ]
+        if internal not in visible:
+            hidden.update([name, *keys])
+            continue
+        key = keys[0] if keys else name
+        if key in arguments or (skip_state_injected and key == "_agent_state"):
+            raise ValueError(f"Ambiguous tool argument '{key}'")
 
         annotation = field.rebuild_annotation()
         if field.discriminator is not None:
@@ -302,94 +310,9 @@ class _Argument:
                 annotation,
                 Field(discriminator=field.discriminator),
             ]
-        self.adapter = None
-        if annotation is not Any:
-            try:
-                self.adapter = TypeAdapter(annotation)
-            except PydanticSchemaGenerationError as exc:
-                if exc.code != "schema-for-unknown-type":
-                    raise
-                # Apply the fallback to an outer alias. Dataclasses and
-                # TypedDicts reject config passed directly to TypeAdapter.
-                self.adapter = TypeAdapter(
-                    TypeAliasType("ToolArgument", annotation),
-                    config=ConfigDict(arbitrary_types_allowed=True),
-                )
-
-    def find(self, kwargs: dict[str, Any]) -> tuple[AliasPath, Any] | None:
-        """Reject distinct paths that would bind the same parameter."""
-        match: tuple[AliasPath, Any] | None = None
-        for path in self.paths:
-            value = path.search_dict_for_path(kwargs)
-            if value is not PydanticUndefined:
-                if match is not None:
-                    # A nested alias can live under its own fallback key.
-                    previous, _ = match
-                    if path.path == [self.name] and (
-                        previous.path[0] == self.name
-                    ):
-                        continue
-                    raise ValueError(
-                        f"Multiple values for argument '{self.name}'",
-                    )
-                match = path, value
-        return match
-
-    def convert(
-        self,
-        value: Any,
-        original: tuple[AliasPath, Any] | None,
-    ) -> Any:
-        """Keep middleware containers only when validation made a copy."""
-        if self.adapter is None:
-            return value
-        if original is not None and _is_json_value(value, set()):
-            result = self.adapter.validate_json(json.dumps(value))
-        else:
-            result = self.adapter.validate_python(value)
-        if (
-            (original is None or original[1] is not value)
-            and type(value) in (dict, list)
-            and _unchanged(value, result)
-        ):
-            return value
-        return result
-
-
-def _unchanged(original: Any, result: Any) -> bool:
-    """Distinguish copies from coercions such as 1 to True."""
-    if original is result:
-        return True
-    if type(original) is not type(result):
-        return False
-    if type(original) is dict:
-        return len(original) == len(result) and all(
-            _unchanged(k, key) and _unchanged(v, value)
-            for (k, v), (key, value) in zip(original.items(), result.items())
-        )
-    if type(original) is list:
-        return len(original) == len(result) and all(
-            _unchanged(a, b) for a, b in zip(original, result)
-        )
-    return type(original) in (str, int, float, bool) and original == result
-
-
-def _is_json_value(value: Any, parents: set[int]) -> bool:
-    """Allow shared JSON values, but keep cycles and Python types intact."""
-    if type(value) not in (dict, list):
-        return value is None or type(value) in (str, int, float, bool)
-    if id(value) in parents:
-        return False
-    parents.add(id(value))
-    try:
-        if type(value) is dict:
-            return all(
-                type(key) is str and _is_json_value(item, parents)
-                for key, item in value.items()
-            )
-        return all(_is_json_value(item, parents) for item in value)
-    finally:
-        parents.remove(id(value))
+        adapter = None if annotation is Any else TypeAdapter(annotation)
+        arguments[key] = (name, adapter)
+    return schema, arguments, hidden
 
 
 def _build_input_model(
@@ -397,8 +320,8 @@ def _build_input_model(
     include_var_positional: bool = False,
     include_var_keyword: bool = False,
     skip_state_injected: bool = False,
-) -> tuple[type[BaseModel], dict[str, _Argument]]:
-    """Build the schema and reusable converters for its parameters."""
+) -> tuple[type[BaseModel], dict[str, str]]:
+    """Map internal schema fields back to the callable's parameter names."""
     docstring = parse(_get_callable_docstring(tool_func))
     params_docstring = {_.arg_name: _.description for _ in docstring.params}
 
@@ -488,21 +411,4 @@ def _build_input_model(
         __config__=ConfigDict(arbitrary_types_allowed=True),
         **fields,
     )
-    arguments = {
-        name: _Argument(name, base_model.model_fields[field])
-        for field, name in parameter_names.items()
-    }
-    # Claim explicit aliases before adding Python names as fallbacks.
-    claimed: set[tuple[str | int, ...]] = set()
-    for argument in arguments.values():
-        for path in argument.paths:
-            key = tuple(path.path)
-            if key in claimed or (
-                skip_state_injected and key[0] == "_agent_state"
-            ):
-                raise ValueError(f"Ambiguous tool argument path {key!r}")
-            claimed.add(key)
-    for name, argument in arguments.items():
-        if (name,) not in claimed:
-            argument.paths.append(AliasPath(name))
-    return base_model, arguments
+    return base_model, parameter_names
