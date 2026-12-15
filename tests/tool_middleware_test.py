@@ -2,7 +2,6 @@
 # pylint: disable=unused-argument
 """Test cases for the tool-level onion middleware mechanism."""
 import asyncio
-import json
 import sys
 from dataclasses import dataclass
 from datetime import date
@@ -21,7 +20,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
-from utils import expected_tool_results
+from utils import expected_tool_results, tool_results
 from utils import expected_tool_chunk as _expected_chunk
 
 from agentscope.tool import (
@@ -30,9 +29,8 @@ from agentscope.tool import (
     ToolBase,
     ToolMiddlewareBase,
     ToolChunk,
-    Toolkit,
 )
-from agentscope.message import TextBlock, ToolCallBlock
+from agentscope.message import TextBlock
 from agentscope.state import AgentState
 from agentscope.permission import (
     PermissionDecision,
@@ -168,7 +166,8 @@ class _Inject(ToolMiddlewareBase):
         next_handler: Any,
     ) -> AsyncGenerator[ToolChunk, None]:
         """Forward the request with additional arguments."""
-        async for chunk in next_handler(**input_kwargs, **self.values):
+        input_kwargs.update(self.values)
+        async for chunk in next_handler(**input_kwargs):
             yield chunk
 
 
@@ -184,21 +183,9 @@ class ToolInputTest(IsolatedAsyncioTestCase):
         error: bool = False,
     ) -> None:
         """Check the complete stream for the given arguments."""
-        call = ToolCallBlock(
-            id="lookup",
-            name=tool.name,
-            input=json.dumps(arguments),
-        )
-        results = [
-            result.model_dump()
-            async for result in Toolkit(tools=[tool]).call_tool(
-                call,
-                AgentState(),
-            )
-        ]
         self.assertEqual(
-            results,
-            expected_tool_results(call.id, expected, error=error),
+            await tool_results(tool, **arguments),
+            expected_tool_results("1", expected, error=error),
         )
 
     async def test_alias_ownership(self) -> None:
@@ -266,6 +253,45 @@ class ToolInputTest(IsolatedAsyncioTestCase):
             result = await entry(values=values)
             self.assertEqual(result.model_dump(), _expected_chunk("done"))
         self.assertEqual(values, [1, 2, 3, 3])
+
+    async def test_middleware_replacements(self) -> None:
+        """Added and replaced values keep identity or convert as needed."""
+
+        class Address(BaseModel):
+            """A structured argument supplied by middleware."""
+
+            city: str
+
+        def store(
+            address: Address = None,
+            cache: dict[str, int] = None,
+            items: SkipJsonSchema[list[int]] = None,
+            flags: list[bool] = None,
+        ) -> str:
+            self.assertIs(cache, shared)
+            self.assertEqual(items, [1, 2, 3])
+            self.assertIs(flags[0], True)
+            self.assertEqual(address, Address(city="Kyoto"))
+            cache[address.city] = sum(items)
+            return address.city
+
+        for supplied in (False, True):
+            with self.subTest(supplied=supplied):
+                shared = {"existing": 1000}
+                inject = _Inject(
+                    address={"city": "Kyoto"},
+                    cache=shared,
+                    items=iter([1, 2, 3]),
+                    flags=[1],
+                )
+                await self._assert_tool_call(
+                    FunctionTool(store, middlewares=[inject]),
+                    {"address": {"city": "Paris"}, "cache": {}, "flags": []}
+                    if supplied
+                    else {},
+                    "Kyoto",
+                )
+                self.assertEqual(shared, {"existing": 1000, "Kyoto": 6})
 
     async def test_alias_rewrite_and_retry(self) -> None:
         """Convert once after a rename, before the first call attempt."""
@@ -862,6 +888,27 @@ server.run(transport="stdio")
 
 class ToolMiddlewareTest(IsolatedAsyncioTestCase):
     """Tests for the tool-level onion middleware mechanism."""
+
+    async def test_existing_invoke_method(self) -> None:
+        """A tool may already use _invoke for its own implementation."""
+
+        class Echo(_NonStreamingTool):
+            """Delegate the call to a private helper."""
+
+            async def _invoke(self, text: str) -> str:
+                return text.upper()
+
+            async def call(self, **kwargs: Any) -> ToolChunk:
+                text = await self._invoke(kwargs["text"])
+                return ToolChunk(content=[TextBlock(text=text)])
+
+        tool = Echo()
+        result = await tool(text="ok")
+        self.assertEqual(result.model_dump(), _expected_chunk("OK"))
+        self.assertEqual(
+            await tool_results(tool, text="ok"),
+            expected_tool_results("1", "OK"),
+        )
 
     async def _drain(self, result: Any) -> list[dict]:
         """Collect all chunks from a middleware-wrapped ``__call__`` result,

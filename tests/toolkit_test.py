@@ -38,6 +38,7 @@ from utils import (
     MockModel,
     expected_tool_chunk,
     expected_tool_results,
+    tool_results,
 )
 
 from agentscope.agent import Agent
@@ -215,14 +216,13 @@ def _tool_names(schemas: list[dict]) -> list[str]:
     return [schema["function"]["name"] for schema in schemas]
 
 
-async def _tool_results(tool: ToolBase, **kwargs: Any) -> list[dict]:
-    """Collect both chunks and the final response from toolkit dispatch."""
-    call = ToolCallBlock(id="1", name=tool.name, input=json.dumps(kwargs))
-    toolkit = Toolkit(tools=[tool])
-    return [
-        item.model_dump()
-        async for item in toolkit.call_tool(call, AgentState())
-    ]
+def _aliased_slot(
+    n: Annotated[int, Field(alias="number")] = 5,
+    /,
+    **kwargs: Any,
+) -> list:
+    """Expose an optional positional slot and collect extra keywords."""
+    return [n, kwargs]
 
 
 def _uuid_hex(_agent_state: UUID) -> str:
@@ -1590,7 +1590,7 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
         key = UUID(int=1)
         restored = pickle.loads(pickle.dumps(FunctionTool(_uuid_hex)))
         self.assertEqual(
-            await _tool_results(restored, _agent_state=str(key)),
+            await tool_results(restored, _agent_state=str(key)),
             expected_tool_results("1", key.hex),
         )
 
@@ -1788,7 +1788,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         def transfer(source: UUID, destination: UUID) -> str:
             return "ok"
 
-        toolkit = Toolkit(tools=[FunctionTool(transfer)])
+        tool = FunctionTool(transfer)
         for name in ("source", "destination"):
             with self.subTest(name=name):
                 args = {
@@ -1796,19 +1796,10 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                     "destination": str(UUID(int=2)),
                 }
                 args[name] = "bad"
-                call = ToolCallBlock(
-                    id="1",
-                    name="transfer",
-                    input=json.dumps(args),
-                )
-                chunks = [
-                    chunk.model_dump()
-                    async for chunk in toolkit.call_tool(call, AgentState())
-                ]
                 self.assertEqual(
-                    chunks,
+                    await tool_results(tool, **args),
                     expected_tool_results(
-                        call.id,
+                        "1",
                         f"Invalid argument '{name}' [type=uuid_parsing]",
                         error=True,
                     ),
@@ -1829,7 +1820,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         def batch(rows: Annotated[list[Item], Field(alias="items")]) -> str:
             return "ok"
 
-        results = await _tool_results(
+        results = await tool_results(
             FunctionTool(batch),
             items=[{"uid": "bad", "count": 2}],
         )
@@ -1841,6 +1832,21 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
                 error=True,
             ),
         )
+
+    async def test_pickled_positional_alias(self) -> None:
+        """Adapter initialization must never change Python binding rules."""
+        tool = FunctionTool(_aliased_slot)
+        for current in (tool, pickle.loads(pickle.dumps(tool))):
+            for _ in range(2):
+                result = await current.call(n=2)
+                self.assertEqual(
+                    result.model_dump(),
+                    expected_tool_chunk(json.dumps([5, {"n": 2}])),
+                )
+                self.assertEqual(
+                    await tool_results(current, number=2),
+                    expected_tool_results("1", "[2, {}]"),
+                )
 
     async def test_alias_choices_bind_to_parameter(self) -> None:
         """The advertised alias and alternate keys bind to the same field."""
@@ -1854,7 +1860,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             return n
 
         self.assertEqual(
-            await _tool_results(FunctionTool(required), number=2),
+            await tool_results(FunctionTool(required), number=2),
             expected_tool_results("1", "2"),
         )
 
@@ -1878,22 +1884,10 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         )
         for key in ("number", "n", "old"):
             with self.subTest(key=key):
-                call = ToolCallBlock(
-                    id="1",
-                    name=tool.name,
-                    input=json.dumps({key: 2, "extra": "kept"}),
-                )
-                chunks = [
-                    chunk.model_dump()
-                    async for chunk in Toolkit(tools=[tool]).call_tool(
-                        call,
-                        AgentState(),
-                    )
-                ]
                 self.assertEqual(
-                    chunks,
+                    await tool_results(tool, **{key: 2, "extra": "kept"}),
                     expected_tool_results(
-                        call.id,
+                        "1",
                         json.dumps([2, {"extra": "kept"}]),
                     ),
                 )
@@ -1910,7 +1904,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         with self.assertWarns(PydanticJsonSchemaWarning):
             tool = FunctionTool(lookup)
         self.assertEqual(
-            await _tool_results(tool, key="ok"),
+            await tool_results(tool, key="ok"),
             expected_tool_results("1", "ok"),
         )
 
@@ -1936,7 +1930,7 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             result = await entry(key=key)
             self.assertEqual(result.model_dump(), expected_tool_chunk("str"))
         self.assertEqual(
-            await _tool_results(tool, key=key),
+            await tool_results(tool, key=key),
             expected_tool_results("1", "UUID"),
         )
 
@@ -1987,24 +1981,14 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             received.update(address=address, unit=unit, stops=stops, note=note)
             return address.city
 
-        toolkit = Toolkit(tools=[FunctionTool(ship)])
+        tool = FunctionTool(ship)
         tool_input = {
             "address": {"city": "Kyoto", "zip_code": "600"},
             "unit": "fahrenheit",
             "stops": [{"city": "Osaka", "zip_code": "530"}],
             "note": {"fragile": True},
         }
-        chunks = [
-            chunk.model_dump()
-            async for chunk in toolkit.call_tool(
-                ToolCallBlock(
-                    id="1",
-                    name="ship",
-                    input=json.dumps(tool_input),
-                ),
-                AgentState(),
-            )
-        ]
+        chunks = await tool_results(tool, **tool_input)
 
         self.assertEqual(chunks, expected_tool_results("1", "Kyoto"))
         self.assertEqual(
@@ -2039,20 +2023,11 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         key = UUID(int=1)
         entry = Entry(key=key)
         tool = FunctionTool(lookup)
-        toolkit = Toolkit(tools=[tool])
-        chunks = [
-            chunk.model_dump()
-            async for chunk in toolkit.call_tool(
-                ToolCallBlock(
-                    id="1",
-                    name="lookup",
-                    input=json.dumps(
-                        {"key": str(key), "entries": [{"key": str(key)}]},
-                    ),
-                ),
-                AgentState(),
-            )
-        ]
+        chunks = await tool_results(
+            tool,
+            key=str(key),
+            entries=[{"key": str(key)}],
+        )
         self.assertEqual(chunks, expected_tool_results("1", str(key)))
         self.assertEqual(received, [(key, [entry])])
 
@@ -2067,15 +2042,24 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
         def first(tags: Annotated[list[str], Field(alias="tags")]) -> str:
             return tags[0]
 
-        toolkit = Toolkit(tools=[FunctionTool(first)])
-        chunks = [
-            chunk.model_dump()
-            async for chunk in toolkit.call_tool(
-                ToolCallBlock(id="1", name="first", input='{"tags":["a"]}'),
-                AgentState(),
-            )
-        ]
+        chunks = await tool_results(FunctionTool(first), tags=["a"])
         self.assertEqual(chunks, expected_tool_results("1", "a"))
+
+    async def test_empty_schema_is_explicit(self) -> None:
+        """An explicit empty schema also opts out of argument conversion."""
+
+        def raw(data: tuple[int, ...]) -> str:
+            return type(data).__name__
+
+        tool = FunctionTool(raw, input_schema={})
+        self.assertEqual(
+            tool.input_schema,
+            {"type": "object", "properties": {}},
+        )
+        self.assertEqual(
+            await tool_results(tool, data=[1, 2]),
+            expected_tool_results("1", "list"),
+        )
 
     async def test_custom_schema_arguments_are_passed_as_given(self) -> None:
         """A custom schema may differ from the signature, so its arguments
@@ -2088,31 +2072,15 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             received.append(items)
             return str(len(items))
 
-        toolkit = Toolkit(
-            tools=[
-                FunctionTool(
-                    count,
-                    input_schema={
-                        "type": "object",
-                        "properties": {
-                            "items": {"type": "array"},
-                        },
-                        "required": ["items"],
-                    },
-                ),
-            ],
+        tool = FunctionTool(
+            count,
+            input_schema={
+                "type": "object",
+                "properties": {"items": {"type": "array"}},
+                "required": ["items"],
+            },
         )
-        chunks = [
-            chunk.model_dump()
-            async for chunk in toolkit.call_tool(
-                ToolCallBlock(
-                    id="1",
-                    name="count",
-                    input='{"items": [1, 2]}',
-                ),
-                AgentState(),
-            )
-        ]
+        chunks = await tool_results(tool, items=[1, 2])
         self.assertEqual(chunks, expected_tool_results("1", "2"))
         self.assertEqual(received, [[1, 2]])
 

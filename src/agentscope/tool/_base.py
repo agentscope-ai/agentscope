@@ -113,6 +113,54 @@ class ToolMiddlewareBase(ABC):
         """
 
 
+async def _run_tool_middlewares(
+    tool: "ToolBase",
+    handler: Callable,
+    kwargs: dict[str, Any],
+) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+    """Run the middleware chain with a per-call terminal handler."""
+    # Subclasses may omit super().__init__().
+    middlewares = getattr(tool, "_middlewares", [])
+    if not middlewares:
+        result = handler(**kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    # Keep the private cursor separate from tool arguments named "index".
+    async def execute_chain(
+        index: int = 0,
+        /,
+        **chain_kwargs: Any,
+    ) -> AsyncGenerator[ToolChunk, None]:
+        """Execute the tool middleware chain."""
+        if index >= len(middlewares):
+            result = handler(**chain_kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, AsyncGenerator):
+                async for chunk in result:
+                    yield chunk
+            else:
+                yield result
+        else:
+            mw = middlewares[index]
+            input_kwargs = dict(chain_kwargs)
+
+            async def next_handler(
+                **kw: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                async for chunk in execute_chain(index + 1, **kw):
+                    yield chunk
+
+            async for chunk in mw.on_tool_call(
+                tool=tool,
+                input_kwargs=input_kwargs,
+                next_handler=next_handler,
+            ):
+                yield chunk
+
+    return execute_chain(**kwargs)
+
+
 class ToolBase(ABC):
     """The tool protocol."""
 
@@ -236,54 +284,7 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
-        return await self._invoke(self.call, kwargs)
-
-    async def _invoke(
-        self,
-        handler: Callable,
-        kwargs: dict[str, Any],
-    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-        """Run the middleware chain with a per-call terminal handler."""
-        # Subclasses may omit super().__init__().
-        middlewares = getattr(self, "_middlewares", [])
-        if not middlewares:
-            result = handler(**kwargs)
-            return await result if inspect.isawaitable(result) else result
-
-        # Keep the private cursor separate from tool arguments named "index".
-        async def execute_chain(
-            index: int = 0,
-            /,
-            **chain_kwargs: Any,
-        ) -> AsyncGenerator[ToolChunk, None]:
-            """Execute the tool middleware chain."""
-            if index >= len(middlewares):
-                result = handler(**chain_kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
-                if isinstance(result, AsyncGenerator):
-                    async for chunk in result:
-                        yield chunk
-                else:
-                    yield result
-            else:
-                mw = middlewares[index]
-                input_kwargs = dict(chain_kwargs)
-
-                async def next_handler(
-                    **kw: Any,
-                ) -> AsyncGenerator[ToolChunk, None]:
-                    async for chunk in execute_chain(index + 1, **kw):
-                        yield chunk
-
-                async for chunk in mw.on_tool_call(
-                    tool=self,
-                    input_kwargs=input_kwargs,
-                    next_handler=next_handler,
-                ):
-                    yield chunk
-
-        return execute_chain(**kwargs)
+        return await _run_tool_middlewares(self, self.call, kwargs)
 
     @abstractmethod
     async def check_permissions(

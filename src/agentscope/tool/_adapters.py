@@ -13,7 +13,7 @@ from pydantic import AnyUrl, BaseModel, ValidationError
 from pydantic_core import ErrorType
 
 from ._types import Function
-from ._base import ToolBase, ToolMiddlewareBase
+from ._base import ToolBase, ToolMiddlewareBase, _run_tool_middlewares
 from ..permission import (
     PermissionBehavior,
     PermissionDecision,
@@ -132,12 +132,15 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        if not input_schema:
+        if input_schema is None:
             model, self._arguments = _build_input_model(
                 func,
                 skip_state_injected=is_state_injected,
             )
             input_schema = _remove_title_field(model.model_json_schema())
+        elif input_schema == {}:
+            # Registered tools require an object schema even for open input.
+            input_schema = {"type": "object", "properties": {}}
         self.input_schema = input_schema
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
@@ -205,12 +208,13 @@ class FunctionTool(ToolBase):
                 skip_state_injected=self.is_state_injected,
             )
         arguments = self._arguments
-        supplied = set()
+        supplied = {}
         for name, argument in arguments.items():
-            if argument.find(kwargs) is not None:
+            match = argument.find(kwargs)
+            if match is not None:
                 if argument.hidden:
                     raise ValueError("Cannot supply a hidden tool argument")
-                supplied.add(name)
+                supplied[name] = match
 
         # Respect legacy entry points, including async generators.
         if type(self).__call__ is not ToolBase.__call__:
@@ -221,21 +225,33 @@ class FunctionTool(ToolBase):
             converted = {}
             consumed = set()
             for name, argument in arguments.items():
-                match = argument.find(inputs)
+                original = supplied.get(name)
+                match = (
+                    argument.find(inputs) if self._middlewares else original
+                )
                 if match is None:
                     continue
                 path, value = match
                 consumed.add(path.path[0])
                 try:
-                    converted[name] = argument.convert(value, name in supplied)
+                    converted[name] = argument.convert(value, original)
                 except Exception as exc:
-                    key = path.path[0] if name in supplied else name
+                    key = original[0].path[0] if original else name
                     raise _model_argument_error(key, exc) from None
             for key in consumed:
                 del inputs[key]
+            # The public Python entry point treats an undeclared optional
+            # positional name as an extra keyword. JSON aliases bind slots.
+            if (
+                self._positional_only_params
+                and self._accepts_extra_keywords
+                and type(self).call is FunctionTool.call
+            ):
+                inputs.update(converted)
+                return self.__call_function(inputs, arguments)
             return self.call(**inputs, **converted)
 
-        return await self._invoke(invoke, kwargs)
+        return await _run_tool_middlewares(self, invoke, kwargs)
 
     async def call(
         self,
@@ -247,6 +263,17 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
+        return await self.__call_function(
+            kwargs,
+            self.input_schema.get("properties", {}),
+        )
+
+    async def __call_function(
+        self,
+        kwargs: dict[str, Any],
+        parameters: dict[str, Any],
+    ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+        """Use only the names declared by the current call's input contract."""
         # In a legacy pickle the callable may be restored after its tool.
         if not (
             hasattr(self, "_positional_only_params")
@@ -254,10 +281,6 @@ class FunctionTool(ToolBase):
         ):
             self._cache_call_parameters()
 
-        # An inferred schema may advertise an alias for a positional slot.
-        parameters = getattr(self, "_arguments", None) or (
-            self.input_schema.get("properties", {})
-        )
         args: list[Any] = []
         # Defaults of omitted parameters, needed only if a later
         # positional-only argument is given.

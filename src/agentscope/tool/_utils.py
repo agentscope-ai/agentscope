@@ -335,17 +335,43 @@ class _Argument:
                 match = path, value
         return match
 
-    def convert(self, value: Any, from_json: bool) -> Any:
-        """Convert JSON input and check injected values without copying."""
+    def convert(
+        self,
+        value: Any,
+        original: tuple[AliasPath, Any] | None,
+    ) -> Any:
+        """Keep middleware containers only when validation made a copy."""
         if self.adapter is None:
             return value
-        if not from_json:
-            # Middleware owns the original object, including mutable caches.
-            self.adapter.validate_python(value)
+        if original is not None and _is_json_value(value, set()):
+            result = self.adapter.validate_json(json.dumps(value))
+        else:
+            result = self.adapter.validate_python(value)
+        if (
+            (original is None or original[1] is not value)
+            and type(value) in (dict, list)
+            and _unchanged(value, result)
+        ):
             return value
-        if _is_json_value(value, set()):
-            return self.adapter.validate_json(json.dumps(value))
-        return self.adapter.validate_python(value)
+        return result
+
+
+def _unchanged(original: Any, result: Any) -> bool:
+    """Distinguish copies from coercions such as 1 to True."""
+    if original is result:
+        return True
+    if type(original) is not type(result):
+        return False
+    if type(original) is dict:
+        return len(original) == len(result) and all(
+            _unchanged(k, key) and _unchanged(v, value)
+            for (k, v), (key, value) in zip(original.items(), result.items())
+        )
+    if type(original) is list:
+        return len(original) == len(result) and all(
+            _unchanged(a, b) for a, b in zip(original, result)
+        )
+    return type(original) in (str, int, float, bool) and original == result
 
 
 def _is_json_value(value: Any, parents: set[int]) -> bool:
