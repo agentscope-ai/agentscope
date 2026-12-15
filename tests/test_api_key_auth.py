@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Tests for the opt-in API-key auth middleware (issue #3314).
 
 Verifies the service-side gate added in response to #3314 (X-User-ID
@@ -23,6 +24,7 @@ from unittest import mock
 
 import fakeredis.aioredis
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -40,14 +42,14 @@ from agentscope.app.workspace_manager import LocalWorkspaceManager
 def _build_app(api_key: str | None) -> TestClient:
     """Build a minimal Starlette app wrapped with the auth middleware."""
 
-    async def endpoint(request):
+    async def endpoint(_request: Request) -> JSONResponse:
         return JSONResponse({"ok": True})
 
     app = Starlette(
         routes=[
             Route("/agent/list", endpoint),
             Route("/health", endpoint),
-        ]
+        ],
     )
     if api_key:
         mw = APIKeyAuthMiddleware(app, api_key=api_key)
@@ -64,7 +66,10 @@ class TestAPIKeyAuthEnabled(unittest.IsolatedAsyncioTestCase):
 
     def test_valid_key_passes(self) -> None:
         """Auth enabled + correct Bearer key → 200."""
-        resp = self.client.get("/agent/list", headers={"Authorization": "Bearer sk-1"})
+        resp = self.client.get(
+            "/agent/list",
+            headers={"Authorization": "Bearer sk-1"},
+        )
         self.assertEqual(resp.status_code, 200)
 
     def test_x_api_key_header_accepted(self) -> None:
@@ -96,16 +101,18 @@ class TestAPIKeyAuthEnabled(unittest.IsolatedAsyncioTestCase):
         plain 401.
         """
 
-        async def downstream(scope, receive, send):
-            await send({"type": "http.response.start", "status": 200, "headers": []})
+        async def downstream(_scope: Any, _receive: Any, send: Any) -> None:
+            await send(
+                {"type": "http.response.start", "status": 200, "headers": []},
+            )
             await send({"type": "http.response.body", "body": b"ok"})
 
-        async def receive():
+        async def receive() -> dict[str, Any]:
             return {"type": "http.request", "body": b"", "more_body": False}
 
         sent: list = []
 
-        async def send(msg):
+        async def send(msg: dict[str, Any]) -> None:
             sent.append(msg)
 
         mw = APIKeyAuthMiddleware(downstream, api_key="sk-1")
@@ -145,7 +152,7 @@ class TestApiKeyAuthWiring(unittest.TestCase):
     silently disappearing while every unit test still passes.
     """
 
-    def _build_app(self):
+    def _build_app(self) -> Any:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
 
         class _Storage(RedisStorage):
@@ -164,12 +171,12 @@ class TestApiKeyAuthWiring(unittest.TestCase):
             async def aclose(self) -> None:
                 self._client = None
 
-        workdir = tempfile.TemporaryDirectory()
-        self.addCleanup(workdir.cleanup)
+        # pylint: disable=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
         return create_app(
             storage=_Storage(),
             message_bus=_Bus(),
-            workspace_manager=LocalWorkspaceManager(workdir.name),
+            workspace_manager=LocalWorkspaceManager(workdir),
             enable_index_worker=False,
         )
 
@@ -179,7 +186,7 @@ class TestApiKeyAuthWiring(unittest.TestCase):
             app = self._build_app()
 
         self.assertTrue(
-            any(mw.cls is APIKeyAuthMiddleware for mw in app.user_middleware)
+            any(mw.cls is APIKeyAuthMiddleware for mw in app.user_middleware),
         )
         client = TestClient(app)
         # No credentials: the gate answers 401 before routing.
@@ -198,7 +205,7 @@ class TestApiKeyAuthWiring(unittest.TestCase):
             app = self._build_app()
 
         self.assertFalse(
-            any(mw.cls is APIKeyAuthMiddleware for mw in app.user_middleware)
+            any(mw.cls is APIKeyAuthMiddleware for mw in app.user_middleware),
         )
 
 

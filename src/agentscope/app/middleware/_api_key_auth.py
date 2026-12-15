@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Opt-in API-key authentication middleware for the AgentScope service.
 
 Addresses #3314 (X-User-ID header accepted as identity without
@@ -47,6 +48,7 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        """Reject requests that lack the configured shared API key."""
         if self._is_exempt(request.url.path):
             return await call_next(request)
         key = self._extract_key(request)
@@ -55,7 +57,8 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         # (a hand-crafted request can send them) would raise TypeError
         # and show up as a 500 instead of a 401.
         if key is None or not hmac.compare_digest(
-            key.encode("utf-8"), self._api_key.encode("utf-8")
+            key.encode("utf-8"),
+            self._api_key.encode("utf-8"),
         ):
             return JSONResponse(
                 status_code=401,
