@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type {
@@ -20,18 +20,24 @@ export function useKnowledgeBases() {
 	const [loading, setLoading] = useState(false);
 	const [creating, setCreating] = useState(false);
 	const [error, setError] = useState<Error | null>(null);
+	// Indexing and deletion can trigger overlapping list refreshes.
+	const requestSeq = useRef(0);
 
 	const refetch = useCallback(async () => {
+		const seq = ++requestSeq.current;
 		setLoading(true);
 		setError(null);
 		try {
 			// The sidebar shows every knowledge base as one flat list,
 			// so drain all pages of the paginated endpoint.
-			setKnowledgeBases(await knowledgeBaseApi.listAll());
+			const list = await knowledgeBaseApi.listAll();
+			if (seq !== requestSeq.current) return;
+			setKnowledgeBases(list);
 		} catch (e) {
+			if (seq !== requestSeq.current) return;
 			setError(e as Error);
 		} finally {
-			setLoading(false);
+			if (seq === requestSeq.current) setLoading(false);
 		}
 	}, []);
 
