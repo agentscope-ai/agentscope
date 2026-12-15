@@ -12,6 +12,7 @@ from agentscope.credential import DashScopeCredential
 from agentscope.event import (
     AgentEvent,
     ExternalExecutionResultEvent,
+    ReplyStartEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
@@ -21,8 +22,8 @@ from agentscope.pipeline import TeamMember, TeamPipeline
 
 
 @dataclass
-class LeaderConsole:
-    """Show member replies only through the leader's TeamAssign results."""
+class TeamConsole:
+    """Stream the leader and one member while both members work."""
 
     team: TeamPipeline
 
@@ -34,10 +35,22 @@ class LeaderConsole:
         | UserInterruptEvent
         | ExternalExecutionResultEvent,
     ) -> AsyncGenerator[AgentEvent, None]:
-        """Consume all participants' events and stream the leader's reply."""
-        leader = self.team.leader
+        """Forward events for the replies selected for display."""
+        # Both members run concurrently, so streaming both would mix their
+        # text in the terminal. Swap the comments to watch Reviewer instead.
+        visible_names = (
+            self.team.leader.name,
+            "Planner",
+            # "Reviewer",
+        )
+        visible_ids: set[str] = set()
         async for event in self.team.reply_stream(inputs):
-            if getattr(event, "reply_id", None) == leader.state.reply_id:
+            if (
+                isinstance(event, ReplyStartEvent)
+                and event.name in visible_names
+            ):
+                visible_ids.add(event.reply_id)
+            if getattr(event, "reply_id", None) in visible_ids:
                 yield event
 
 
@@ -113,7 +126,7 @@ async def main() -> None:
         reset_members=True,
     )
     await launch_console(
-        agent=LeaderConsole(pipeline),
+        agent=TeamConsole(pipeline),
         max_tool_result_lines=None,
     )
 

@@ -19,4 +19,4 @@ export DASHSCOPE_API_KEY=sk-...
 python team_pipeline.py
 ```
 
-`LeaderConsole` forwards only the leader's events to `launch_console`. Planner and Reviewer still run concurrently. Each completed assignment appears once as a separate `TeamAssign` result, followed by the leader's streamed answer.
+`TeamConsole` streams Planner's progress while Reviewer works in parallel. Once both finish, the console shows both `TeamAssign` results and streams the leader's answer. To watch Reviewer instead, comment out `"Planner"` and uncomment `"Reviewer"` in `visible_names`. Streaming both members would mix their text in the terminal.
