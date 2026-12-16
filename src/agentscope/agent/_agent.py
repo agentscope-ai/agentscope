@@ -36,7 +36,14 @@ from ._config import (
     _validate_context_config_ratios,
 )
 from ..state import AgentState, ReplyContext
-from ._utils import _ToolCallBatch, Acting, Exit, Reasoning, _resolve_timezone
+from ._utils import (
+    _ToolCallBatch,
+    Acting,
+    Exit,
+    Reasoning,
+    _resolve_timezone,
+    _stream_through_middleware,
+)
 from .._logging import logger
 from .._utils._common import (
     _generate_id,
@@ -987,24 +994,18 @@ class Agent:
                         "inputs": inputs,
                         "structured_schema": structured_schema,
                     }
-
-                    async def next_handler(
-                        **kwargs: Any,
-                    ) -> AsyncGenerator[AgentEvent | Msg, None]:
-                        async with aclosing(
-                            execute_chain(
-                                index + 1,
-                                **{**input_kwargs, **kwargs},
-                            ),
-                        ) as stream:
-                            async for item in stream:
-                                yield item
-
                     async with aclosing(
-                        mw.on_reply(
-                            agent=self,
-                            input_kwargs=input_kwargs,
-                            next_handler=next_handler,
+                        _stream_through_middleware(
+                            lambda next_handler: mw.on_reply(
+                                agent=self,
+                                input_kwargs=input_kwargs,
+                                next_handler=next_handler,
+                            ),
+                            lambda **kwargs: execute_chain(
+                                index + 1,
+                                **kwargs,
+                            ),
+                            input_kwargs,
                         ),
                     ) as stream:
                         async for item in stream:
