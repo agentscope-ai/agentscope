@@ -264,9 +264,7 @@ class TeamPipeline:
                     assignments.extend(evt.tool_calls)
                     continue
                 if isinstance(evt, ReplyEndEvent) and self.reset_members:
-                    # Reset before yielding so a client that stops at the
-                    # completed reply still starts the next assignment with
-                    # a clean member history.
+                    # Clients may close the stream at ReplyEndEvent.
                     for member in self.members.values():
                         member.agent.state.context.clear()
                         member.agent.state.summary = ""
