@@ -266,14 +266,6 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         ``initialize`` has bound the backend; every step is idempotent
         so an interrupted bootstrap re-runs cleanly.
         """
-        try:
-            import e2b  # noqa: F401
-        except ModuleNotFoundError as error:
-            raise ImportError(
-                "E2BWorkspace requires e2b. "
-                'Install it with: pip install "agentscope[workspace-e2b]"',
-            ) from error
-
         await self._attach_or_create_sandbox()
         self._backend = E2BBackend(
             self._sandbox,
@@ -335,7 +327,13 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         "not yet routable" errors — typical on a paused sandbox that
         has just been auto-resumed via ``connect``.
         """
-        from e2b import AsyncSandbox
+        try:
+            from e2b import AsyncSandbox
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "E2BWorkspace requires e2b. "
+                'Install it with: pip install "agentscope[workspace-e2b]"',
+            ) from error
 
         # Only resources created by this attempt may be deleted on failure.
         self._sandbox_created = False
