@@ -22,10 +22,17 @@ export function explicitChunkerSeparators(separators: string[]): string[] {
 }
 
 /** Name invisible separators consistently in the editor and summary. */
-export function formatChunkerSeparator(separator: string, t: TFunction): string {
-	return Object.hasOwn(SEPARATOR_LABELS, separator)
-		? t(`chunker-summary.labels.${SEPARATOR_LABELS[separator]}`)
-		: JSON.stringify(separator).slice(1, -1).replace(/ /g, '␠');
+export function formatChunkerSeparator(
+	separator: string,
+	t: TFunction,
+	showEscapes = false,
+): string {
+	const escaped = JSON.stringify(separator).slice(1, -1);
+	if (!Object.hasOwn(SEPARATOR_LABELS, separator)) {
+		return escaped.replace(/ /g, '␠');
+	}
+	const label = t(`chunker-summary.labels.${SEPARATOR_LABELS[separator]}`);
+	return showEscapes && escaped !== separator ? `${label} (${escaped})` : label;
 }
 
 /** Format persisted chunker parameters without losing control characters. */

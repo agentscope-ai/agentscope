@@ -11,15 +11,14 @@ import {
 	formatChunkerParameterValue,
 	formatChunkerSeparator,
 } from '@/utils/chunker';
+import { isStringArray } from '@/utils/common';
 
 export function ChunkerConfigSummary({ config }: { config: ChunkerConfig }) {
 	const { t } = useTranslation();
 	const [expanded, setExpanded] = useState(false);
 	const separators =
-		config.type === 'recursive_token' &&
-		Array.isArray(config.parameters.separators) &&
-		config.parameters.separators.every((item) => typeof item === 'string')
-			? explicitChunkerSeparators(config.parameters.separators as string[])
+		config.type === 'recursive_token' && isStringArray(config.parameters.separators)
+			? explicitChunkerSeparators(config.parameters.separators)
 			: null;
 	const parameters = Object.entries(config.parameters).filter(
 		([key]) => !(separators && key === 'separators'),
@@ -90,7 +89,7 @@ export function ChunkerConfigSummary({ config }: { config: ChunkerConfig }) {
 										className="h-auto max-w-full rounded-md py-1 font-normal whitespace-normal"
 									>
 										<span className="min-w-0 break-words">
-											{formatChunkerSeparator(separator, t)}
+											{formatChunkerSeparator(separator, t, true)}
 										</span>
 									</Badge>
 								</li>

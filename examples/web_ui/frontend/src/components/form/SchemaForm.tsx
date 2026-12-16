@@ -22,10 +22,11 @@ import {
 } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { useTranslation } from '@/i18n/useI18n.ts';
+import { isStringArray } from '@/utils/common';
 
 const DEFAULT_SKIP_FIELDS = new Set(['id', 'type']);
 
-export type SchemaFormValue = string | number | boolean | string[] | null | undefined;
+export type SchemaFormValue = string | number | boolean | unknown[] | null | undefined;
 
 interface Props {
 	schema: JSONSchema;
@@ -183,16 +184,15 @@ export function SchemaForm({
 				const isPassword = prop.format === 'password';
 				const isTextarea = prop.format === 'textarea';
 				const isNumber = type === 'number' || type === 'integer';
-				const isStringArray =
-					type === 'array' &&
-					field.items &&
-					effectiveSchema(field.items).type === 'string';
 				const enumOpts = enumValues(prop);
 
 				const label = labelFor?.(key, prop) ?? prop.title ?? key.replace(/_/g, ' ');
 				const placeholder = placeholderFor?.(key, prop) ?? prop.description;
 				const description = descriptionFor?.(key, prop);
 				const current = values[key];
+				const items = current ?? [];
+				const canEditArray =
+					type === 'array' && field.items?.type === 'string' && isStringArray(items);
 
 				const labelNode = (
 					<FieldLabel htmlFor={fieldId}>
@@ -220,6 +220,22 @@ export function SchemaForm({
 							{descriptionNode}
 						</Field>
 					);
+
+				if (!canEditArray && (type === 'array' || Array.isArray(current))) {
+					return wrap(
+						<InputGroup>
+							<InputGroupInput
+								id={fieldId}
+								readOnly
+								type={isPassword ? 'password' : 'text'}
+								value={JSON.stringify(current) ?? ''}
+							/>
+							<InputGroupAddon align="inline-end" className="text-xs">
+								{t('common.readOnly')}
+							</InputGroupAddon>
+						</InputGroup>,
+					);
+				}
 
 				if (isBoolean) {
 					const boxLabel = (
@@ -310,10 +326,7 @@ export function SchemaForm({
 					);
 				}
 
-				if (isStringArray) {
-					const items = Array.isArray(current)
-						? current.filter((item): item is string => typeof item === 'string')
-						: [];
+				if (canEditArray) {
 					const minimumItems = field.minItems ?? 0;
 					const maximumItems = field.maxItems;
 

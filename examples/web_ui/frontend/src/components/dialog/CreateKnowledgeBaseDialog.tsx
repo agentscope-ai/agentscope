@@ -35,6 +35,7 @@ import { useKbEmbeddingModels } from '@/hooks/useKbEmbeddingModels';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
 import { useTranslation } from '@/i18n/useI18n.ts';
 import { explicitChunkerSeparators, formatChunkerSeparator } from '@/utils/chunker';
+import { isStringArray } from '@/utils/common';
 
 interface Props {
 	open: boolean;
@@ -113,7 +114,7 @@ export function CreateKnowledgeBaseDialog({
 			const info = chunkers.find((c) => c.type === type);
 			const schema = info?.parameter_schema;
 			const values = schema ? defaultValuesFromSchema(schema, NO_SKIP) : {};
-			if (type === 'recursive_token' && Array.isArray(values.separators)) {
+			if (type === 'recursive_token' && isStringArray(values.separators)) {
 				values.separators = explicitChunkerSeparators(values.separators);
 			}
 			setChunkerParams(values);
@@ -198,7 +199,7 @@ export function CreateKnowledgeBaseDialog({
 			}
 			if (
 				selectedChunkerType === 'recursive_token' &&
-				Array.isArray(chunkerParams.separators)
+				isStringArray(chunkerParams.separators)
 			) {
 				// Empty editor rows are drafts; the fallback is always last.
 				params.separators = [
