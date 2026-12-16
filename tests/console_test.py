@@ -3,10 +3,15 @@
 """Tests for the interactive console cancellation boundary."""
 
 import asyncio
+import os
+import select
+import subprocess
+import sys
 from collections.abc import AsyncGenerator
+from importlib.util import find_spec
 from io import StringIO
 from typing import cast
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 
 from rich.console import Console
@@ -18,6 +23,7 @@ from agentscope.event import (
     AgentEvent,
     ReplyEndEvent,
     ReplyStartEvent,
+    RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     TextBlockDeltaEvent,
     TextBlockStartEvent,
@@ -73,6 +79,9 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Create a real renderer with captured terminal output."""
         self.renderer = ConsoleRenderer(console=Console(file=StringIO()))
+        self.pending_requests: list[
+            RequireUserConfirmEvent | RequireExternalExecutionEvent
+        ] = []
 
     async def test_run_reply_propagates_caller_cancellation(self) -> None:
         """Cancelling the console task must remain visible to its caller."""
@@ -82,6 +91,7 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
                 cast(Agent, agent),
                 self.renderer,
                 UserMsg(name="user", content="hello"),
+                self.pending_requests,
             ),
         )
         await agent.started.wait()
@@ -90,6 +100,7 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
 
         with self.assertRaises(asyncio.CancelledError):
             await task
+        self.assertEqual(self.pending_requests, [])
         self.assertIsNone(self.renderer.last_msg)
         self.assertEqual(self.renderer._active_msgs, {})
 
@@ -116,12 +127,14 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
                     cast(Agent, agent),
                     self.renderer,
                     UserMsg(name="user", content="hello"),
+                    self.pending_requests,
                 ),
             )
             await agent.started.wait()
             signal_callbacks[0]()
 
             self.assertIsNone(await task)
+        self.assertEqual(self.pending_requests, [])
         self.assertIsNone(self.renderer.last_msg)
         self.assertEqual(self.renderer._active_msgs, {})
 
@@ -150,6 +163,10 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
                         block_id="t1",
                         delta="partial response",
                     ),
+                    RequireExternalExecutionEvent(
+                        reply_id=f"member-{index}",
+                        tool_calls=[],
+                    ),
                     failure,
                 ],
             )
@@ -158,8 +175,10 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
                     cast(Agent, agent),
                     self.renderer,
                     UserMsg(name="user", content="hello"),
+                    self.pending_requests,
                 )
             self.assertIs(caught.exception, failure)
+            self.assertEqual(self.pending_requests, [])
             self.assertIsNone(self.renderer.last_msg)
             self.assertEqual(self.renderer._active_msgs, {})
 
@@ -171,9 +190,77 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
             cast(Agent, agent),
             self.renderer,
             UserMsg(name="user", content="retry"),
+            self.pending_requests,
         )
         self.assertEqual(self.renderer._active_msgs, {})
         self.assertEqual(self.renderer.last_msg.id, "next")
+
+    async def test_external_execution_pause_preserves_reply(self) -> None:
+        """External input pauses retain the reply and return the request."""
+        pending = RequireExternalExecutionEvent(
+            reply_id="external",
+            tool_calls=[],
+        )
+        agent = _EventAgent(
+            [
+                ReplyStartEvent(
+                    session_id="s",
+                    reply_id="external",
+                    name="Agent",
+                ),
+                pending,
+            ],
+        )
+
+        result = await _run_reply(
+            cast(Agent, agent),
+            self.renderer,
+            UserMsg(name="user", content="hello"),
+            self.pending_requests,
+        )
+
+        self.assertIs(result, pending)
+        self.assertEqual(self.renderer.last_msg.id, "external")
+        self.assertEqual(
+            self.renderer._active_msgs,
+            {"external": self.renderer.last_msg},
+        )
+
+    async def test_ended_reply_preserves_other_queued_requests(self) -> None:
+        """Reply completion removes only that reply's pending requests."""
+        first = RequireExternalExecutionEvent(reply_id="first", tool_calls=[])
+        stale = RequireExternalExecutionEvent(reply_id="first", tool_calls=[])
+        second = RequireUserConfirmEvent(reply_id="second", tool_calls=[])
+        agent = _EventAgent(
+            [
+                ReplyStartEvent(session_id="s", reply_id="first", name="A"),
+                ReplyStartEvent(session_id="s", reply_id="second", name="B"),
+                first,
+                stale,
+                second,
+            ],
+        )
+        self.assertIs(
+            await _run_reply(
+                cast(Agent, agent),
+                self.renderer,
+                UserMsg(name="user", content="hello"),
+                self.pending_requests,
+            ),
+            first,
+        )
+        self.assertEqual(self.pending_requests, [stale, second])
+        agent.events = [ReplyEndEvent(session_id="s", reply_id="first")]
+        self.assertIs(
+            await _run_reply(
+                cast(Agent, agent),
+                self.renderer,
+                UserMsg(name="user", content="continue"),
+                self.pending_requests,
+            ),
+            second,
+        )
+        self.assertEqual(self.pending_requests, [])
 
     async def test_hitl_keeps_pending_replies_across_streams(self) -> None:
         """A normal HITL pause retains both leader and member content."""
@@ -208,6 +295,7 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
             cast(Agent, agent),
             self.renderer,
             UserMsg(name="user", content="hello"),
+            self.pending_requests,
         )
         self.assertIs(result, pending)
         member_msg = self.renderer.last_msg
@@ -238,9 +326,73 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
                     reply_id="member",
                     confirm_results=[],
                 ),
+                self.pending_requests,
             )
         warning.assert_not_called()
         self.assertIsNone(result)
         self.assertEqual(member_msg.get_text_content(), "before after")
         self.assertEqual(self.renderer.last_msg.id, "leader")
         self.assertEqual(self.renderer._active_msgs, {})
+
+
+@skipUnless(hasattr(os, "openpty"), "requires a pseudo-terminal")
+class ConsoleReadlineTest(TestCase):
+    """Check terminal input after importing the console."""
+
+    def _enter_line(self, locale_name: str, keys: bytes) -> tuple[bytes, str]:
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+
+        def read_until(marker: bytes) -> bytes:
+            output = b""
+            while marker not in output:
+                self.assertTrue(select.select([master], [], [], 15)[0], output)
+                output += os.read(master, 4096)
+            return output
+
+        script = (
+            "import asyncio, agentscope.console\n"
+            "line = asyncio.run(asyncio.to_thread(input, 'ready> '))\n"
+            "print(ascii(line), 'DONE', sep='\\n', flush=True)"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={
+                **os.environ,
+                "LC_ALL": locale_name,
+                "PYTHONUTF8": "1",
+                "TERM": "xterm",
+                "INPUTRC": os.devnull,
+            },
+        ) as proc:
+            try:
+                read_until(b"ready> ")
+                os.write(master, keys + b"\r")
+                output = read_until(b"DONE")
+                proc.wait(timeout=15)
+            finally:
+                proc.kill()
+        self.assertEqual(proc.returncode, 0, output)
+        return output, output.splitlines()[-2].decode("ascii")
+
+    @skipUnless(find_spec("readline"), "requires readline")
+    def test_utf8_backspace(self) -> None:
+        """Backspace removes one whole CJK character."""
+        locales = subprocess.check_output(["locale", "-a"]).decode("ascii")
+        for name in locales.splitlines():
+            if name.lower().replace("-", "").endswith("utf8"):
+                _, line = self._enter_line(name, "你好".encode() + b"\x7f")
+                self.assertEqual(line, ascii("你"))
+                return
+        self.skipTest("requires a UTF-8 locale")
+
+    def test_c_locale_echo(self) -> None:
+        """A UTF-8 stdin keeps its original echo in the C locale."""
+        keys = "hello你好".encode()
+        echo, line = self._enter_line("C", keys)
+        self.assertIn(keys, echo)
+        self.assertEqual(line, ascii("hello你好"))

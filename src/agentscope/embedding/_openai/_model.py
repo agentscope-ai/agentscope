@@ -2,6 +2,8 @@
 """The OpenAI embedding model."""
 from __future__ import annotations
 
+import base64
+import struct
 from datetime import datetime
 from typing import Any, Type
 
@@ -129,6 +131,9 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             `EmbeddingResponse`: Embedding vectors and usage info. The token
             count is ``None`` when a compatible endpoint omits usage, while
             the elapsed time is still recorded.
+
+        Raises:
+            `ValueError`: An input has no non-empty embedding vector.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -139,13 +144,17 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         if self.pass_dimensions:
             api_kwargs.setdefault("dimensions", self.dimensions)
 
+        cache_identifier: dict[str, Any] = {
+            "base_url": str(self.client.base_url),
+            "api_kwargs": api_kwargs,
+        }
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
             )
             if cached:
                 return EmbeddingResponse(
-                    embeddings=cached,
+                    embeddings=[_decode_embedding(value) for value in cached],
                     usage=EmbeddingUsage(tokens=0, time=0),
                     source="cache",
                 )
@@ -160,15 +169,25 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             if not isinstance(index, int):
                 index = pos
             if 0 <= index < len(inputs):
-                embeddings[index] = item.embedding or getattr(
+                value = item.embedding or getattr(
                     item,
                     "dense_embedding",
                     None,
                 )
+                embeddings[index] = (
+                    _decode_embedding(value) if value is not None else None
+                )
+
+        missing = sum(1 for vector in embeddings if not vector)
+        if missing:
+            raise ValueError(
+                f"The embedding API returned no vector for {missing} of "
+                f"{len(inputs)} inputs.",
+            )
 
         if self.embedding_cache:
             await self.embedding_cache.store(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
                 embeddings=embeddings,
             )
 
@@ -183,3 +202,16 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 time=time,
             ),
         )
+
+
+def _decode_embedding(value: list[float] | str) -> list[float]:
+    """Decode base64 vectors from the API or a legacy cache."""
+    if not isinstance(value, str):
+        return value
+    raw = base64.b64decode(value, validate=True)
+    if len(raw) % 4 != 0:
+        raise ValueError(
+            "base64 embedding payload is not a multiple of 4 bytes: "
+            f"{len(raw)} bytes",
+        )
+    return list(struct.unpack(f"<{len(raw) // 4}f", raw))

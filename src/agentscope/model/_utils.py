@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Internal utilities for the model module."""
 import base64
+from collections.abc import AsyncIterator
 from typing import Any, Self, TypeAlias
 
 from pydantic import Field
@@ -17,6 +18,51 @@ from ..message import (
     ToolCallBlock,
     URLSource,
 )
+
+
+# The name the chat-model adapters record for a tool-call delta that carries
+# no name; it is replaced as soon as a delta supplies the real one.
+_UNKNOWN_TOOL_NAME = "unknown"
+
+_CHAT_TERMINAL_REASONS = (
+    "stop",
+    "length",
+    "tool_calls",
+    "content_filter",
+    "function_call",
+    "sensitive",
+)
+
+
+def _chat_finish_reason(choices: list) -> FinishedReason:
+    """Normalize the finish reason of the selected chat choice."""
+    reason = getattr(choices[0], "finish_reason", None) if choices else None
+    if reason in ("content_filter", "sensitive"):
+        return FinishedReason.CONTENT_FILTER
+    if reason == "length":
+        return FinishedReason.LENGTH
+    return FinishedReason.COMPLETED
+
+
+async def _iter_chat_choices(
+    stream: AsyncIterator[Any],
+) -> AsyncIterator[tuple[Any, Any | None]]:
+    """Read choice zero to its terminal chunk and retain trailing usage."""
+    finished = False
+    async for chunk in stream:
+        choice = next(
+            (c for c in chunk.choices if getattr(c, "index", 0) == 0),
+            None,
+        )
+        if choice is None or finished:
+            yield chunk, None
+            continue
+        finished = choice.finish_reason in _CHAT_TERMINAL_REASONS
+        yield chunk, choice
+
+    # The SDK consumes [DONE] and also stops iterating on transport EOF.
+    if not finished:
+        raise EOFError("Chat completion stream ended without a finish_reason.")
 
 
 class _AccTextBlock(TextBlock):
@@ -76,6 +122,7 @@ class _AccToolCallBlock(ToolCallBlock):
     field holds the incremental JSON fragments until they are joined in
     ``build``."""
 
+    name: str
     input: list[str] = Field(  # type: ignore[assignment]
         default_factory=list,
     )
@@ -89,8 +136,10 @@ class _AccToolCallBlock(ToolCallBlock):
         """
         self.input.append(block.input)
         # Most providers carry ``name`` on the opening delta only, but some
-        # send an empty one first and fill the name in afterwards.
-        if not self.name and block.name:
+        # send an empty one first and fill the name in afterwards. The
+        # adapters record ``"unknown"`` for a delta without a name, so that
+        # placeholder must not win over a name that arrives later.
+        if block.name and self.name in ("", _UNKNOWN_TOOL_NAME):
             self.name = block.name
 
     def build(self) -> ToolCallBlock:
@@ -268,6 +317,9 @@ class _StreamAccumulator:
 
         if chat_response.usage:
             self.usage = chat_response.usage
+
+        if chat_response.finished_reason != FinishedReason.COMPLETED:
+            self.finished_reason = chat_response.finished_reason
 
         return self
 
