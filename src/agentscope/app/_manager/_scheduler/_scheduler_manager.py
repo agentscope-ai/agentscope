@@ -30,6 +30,29 @@ if TYPE_CHECKING:
     from apscheduler.triggers.base import BaseTrigger
 
 
+_MONTH_NUMBERS = {
+    name: str(number)
+    for number, name in enumerate(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(),
+        start=1,
+    )
+}
+
+
+def _numeric_months(field: str) -> str:
+    """Use APScheduler's numeric month parser so range steps are honored."""
+    terms = []
+    for term in field.lower().split(","):
+        bounds, slash, step = term.partition("/")
+        numeric = "-".join(
+            _MONTH_NUMBERS.get(bound, bound) for bound in bounds.split("-")
+        )
+        if any(char.isalpha() for char in numeric):
+            raise ValueError(f"Invalid month in cron expression: {term!r}")
+        terms.append(numeric + slash + step)
+    return ",".join(terms)
+
+
 class SchedulerManager:
     """The cron scheduler manager, responsible for managing scheduled-task
     lifecycle within the agent service.
@@ -403,7 +426,7 @@ class SchedulerManager:
         common = {
             "minute": minute,
             "hour": hour,
-            "month": month,
+            "month": _numeric_months(month),
             "timezone": record.data.timezone,
             "start_date": record.data.started_at,
             "end_date": record.data.ended_at,
