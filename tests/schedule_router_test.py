@@ -503,6 +503,22 @@ class ScheduleCalendarTest(TestCase):
             start = fire + timedelta(microseconds=1)
         return dates
 
+    def test_named_month_steps_keep_their_calendar(self) -> None:
+        """Match stepped month ranges within the active year."""
+        record = _record()
+        tz = ZoneInfo("UTC")
+        record.data.ended_at = datetime(2026, 12, 31, 23, tzinfo=tz)
+        for field, months in [
+            ("JAN-DEC/3", (1, 4, 7, 10)),
+            ("fEb-aUg/2,DEC", (2, 4, 6, 8, 12)),
+        ]:
+            with self.subTest(field=field):
+                record.data.cron_expression = f"0 9 1 {field} *"
+                self.assertEqual(
+                    self._fires(record, datetime(2026, 1, 1, tzinfo=tz), 13),
+                    [datetime(2026, m, 1, 9, tzinfo=tz) for m in months],
+                )
+
     def test_month_day_and_weekday_are_alternatives(self) -> None:
         """A monthly-plus-weekly task must not skip months of executions."""
         record = _record()
@@ -745,6 +761,24 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(storage.upserted, [])
+        self.assertEqual(scheduler.notified, [])
+
+    async def test_invalid_named_month_step_does_not_persist(self) -> None:
+        """Reject a malformed step before accepting the schedule."""
+        storage = _Storage()
+        scheduler = _Scheduler()
+        for field in ("JAN-DEC/0", "JAN-DEC/no", "JAN-DEC/3junk"):
+            with self.subTest(field=field):
+                with self.assertRaises(HTTPException) as ctx:
+                    await create_schedule(
+                        _request(f"0 9 1 {field} *"),
+                        user_id="user-1",
+                        storage=storage,
+                        access=_Access(),
+                        scheduler=scheduler,
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
         self.assertEqual(storage.upserted, [])
         self.assertEqual(scheduler.notified, [])
 
