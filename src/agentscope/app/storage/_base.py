@@ -1549,7 +1549,8 @@ class StorageBase(ABC):
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-    ) -> None:
+        begin_replacement: bool = False,
+    ) -> bool | None:
         """Update only the status-related fields of a document record.
 
         Used by the indexing worker as it walks the lifecycle
@@ -1581,6 +1582,15 @@ class StorageBase(ABC):
                 Atomically update only if ``processing_node`` matches
                 this token. A missing record or mismatched token is a
                 no-op. ``None`` omits the ownership condition.
+            begin_replacement (`bool`, optional):
+                Require the current lease and persist the reconciliation
+                flag before any destructive vector write. Only a terminal
+                update with a confirmed count and lease may clear it.
+
+        Returns:
+            `bool | None`:
+                Whether the transition committed. Legacy upload-only
+                backends may return ``None``.
         """
 
     async def retry_knowledge_document(

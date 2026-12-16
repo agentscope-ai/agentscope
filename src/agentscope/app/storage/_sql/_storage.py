@@ -2498,7 +2498,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-    ) -> None:
+        begin_replacement: bool = False,
+    ) -> bool:
         """Update status and payload with an optional atomic token guard."""
         async with self._session() as sess:
             row = await sess.get(KnowledgeDocumentRow, document_id)
@@ -2507,25 +2508,34 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 or row.user_id != user_id
                 or row.knowledge_base_id != knowledge_base_id
             ):
-                return
+                return False
             record = _to_record(row, KnowledgeDocumentRecord)
-            record.status = status
-            if error is not None:
-                record.data.error = error
-            if chunk_count is not None:
-                record.data.chunk_count = chunk_count
+            previous = record.data.needs_reconciliation
+            if not record.apply_index_status(
+                status,
+                error,
+                chunk_count,
+                expected_lease_token,
+                begin_replacement,
+            ):
+                return False
             record.updated_at = _utcnow()
             new_row = _from_record(KnowledgeDocumentRow, record)
+            # An older payload must not overwrite a concurrent marker.
+            marker = KnowledgeDocumentRow.payload["data"][
+                "needs_reconciliation"
+            ]
             statement = sa.update(KnowledgeDocumentRow).where(
                 KnowledgeDocumentRow.id == document_id,
                 KnowledgeDocumentRow.user_id == user_id,
                 KnowledgeDocumentRow.knowledge_base_id == knowledge_base_id,
+                sa.func.coalesce(marker.as_boolean(), sa.false()) == previous,
             )
             if expected_lease_token is not None:
                 statement = statement.where(
                     self._lease_holder_matches(expected_lease_token),
                 )
-            await sess.execute(
+            result = await sess.execute(
                 statement.values(
                     status=new_row.status,
                     payload=new_row.payload,
@@ -2533,6 +2543,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 ).execution_options(synchronize_session=False),
             )
             await sess.commit()
+            return result.rowcount > 0
 
     @staticmethod
     def _lease_columns(token: str | None, deadline: datetime | None) -> dict:

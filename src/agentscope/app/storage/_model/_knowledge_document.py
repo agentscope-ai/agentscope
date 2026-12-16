@@ -115,6 +115,9 @@ class KnowledgeDocumentData(BaseModel):
     reindex_id: str | None = None
     """The chunker-change batch for which this document was reset."""
 
+    needs_reconciliation: bool = False
+    """A replacement may have changed vectors since the last known count."""
+
     requires_configured_chunker: bool = False
     """This upload requires a worker that strictly loads the KB chunker."""
 
@@ -183,6 +186,43 @@ class KnowledgeDocumentRecord(_RecordBase):
     data: KnowledgeDocumentData
     """The mutable document payload (filename, size, blob_uri, error,
     chunk_count)."""
+
+    def apply_index_status(
+        self,
+        status: KnowledgeDocumentStatus,
+        error: str | None,
+        chunk_count: int | None,
+        expected_lease_token: str | None,
+        begin_replacement: bool,
+    ) -> bool:
+        """Validate a worker transition before the storage CAS."""
+        if (
+            expected_lease_token is not None
+            and self.processing_node != expected_lease_token
+        ):
+            return False
+        if begin_replacement:
+            if (
+                status != "indexing"
+                or self.status != "indexing"
+                or not self.data.reindex_id
+                or not expected_lease_token
+            ):
+                return False
+            self.data.needs_reconciliation = True
+        if self.data.needs_reconciliation:
+            if not expected_lease_token:
+                return False
+            if status in {"ready", "error"}:
+                if chunk_count is None:
+                    return False
+                self.data.needs_reconciliation = False
+        self.status = status
+        if error is not None:
+            self.data.error = error
+        if chunk_count is not None:
+            self.data.chunk_count = chunk_count
+        return True
 
     def can_start_retry(self, now: datetime) -> bool:
         """Check the decoded lease using the backend's timezone-aware clock."""

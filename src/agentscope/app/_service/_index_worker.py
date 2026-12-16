@@ -43,6 +43,7 @@ from ...rag import (
 from ...rag._chunker import BUILTIN_CHUNKERS
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
+from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
 from ._knowledge_reindex import (
     document_mutation_gate,
     finish_write,
@@ -429,37 +430,27 @@ class IndexWorker:
             name=f"lease-renew:{document_id}",
         )
         try:
-            # Race the pipeline against the heartbeat: if the heartbeat
-            # returns first, the lease was stolen mid-flight (e.g. the
-            # sweeper reaped this worker after a renewal gap) — we MUST
-            # stop the pipeline before it writes the vector store again,
-            # otherwise the worker that just took over and this one will
-            # both insert the same chunks.
+            # Stop new writes whenever renewal is uncertain.
             await asyncio.wait(
                 {pipeline_task, heartbeat_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
 
             if not pipeline_task.done():
-                # Heartbeat reached the end first; only `_heartbeat`'s
-                # lost-lease branch returns, so cancel the pipeline and
-                # surface it as a terminal error for this document.
+                # Drain issued writes. A failed renewal need not mean that
+                # another worker owns the lease. Leave it for recovery.
                 pipeline_task.cancel()
-                with contextlib.suppress(
-                    asyncio.CancelledError,
-                    Exception,
-                ):
-                    await pipeline_task
-                raise RuntimeError(
-                    f"Lost lease on {document_id} during processing; "
-                    "another worker has taken over.",
+                await asyncio.gather(
+                    pipeline_task,
+                    heartbeat_task,
+                    return_exceptions=True,
                 )
+                return
 
             # Pipeline finished first; stop the heartbeat and re-raise
             # whatever the pipeline raised (if anything).
             heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat_task
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
             await pipeline_task
         except asyncio.CancelledError:
             # The sweeper recovers interrupted stages by their expired lease.
@@ -717,16 +708,13 @@ class IndexWorker:
                 await finish_write(
                     store.prepare_for_replacement(knowledge.collection),
                 )
-            # CAS renewal verifies ownership and refreshes the lease
-            # immediately before writing; the heartbeat stays active.
-            if not await self._storage.renew_knowledge_document_lease(
-                user_id=user_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                processing_node=lease_token,
-                lease_ttl=self._lease_ttl,
-            ):
-                return
+            await self._confirm_write_lease(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                lease_token,
+                begin_replacement=replacing,
+            )
             chunk_count = None
             try:
                 chunk_count = await self._write_document_chunks(
@@ -737,7 +725,7 @@ class IndexWorker:
                     records,
                     replacing,
                 )
-                await self._storage.update_knowledge_document_status(
+                saved = await self._storage.update_knowledge_document_status(
                     user_id,
                     knowledge_base_id,
                     document_id,
@@ -765,6 +753,45 @@ class IndexWorker:
                     chunk_count=chunk_count,
                 ):
                     raise _RebuildRecoveryRequired from exc
+                return
+            if saved is False:
+                raise _RebuildRecoveryRequired
+
+    async def _confirm_write_lease(
+        self,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+        lease_token: str,
+        *,
+        begin_replacement: bool,
+    ) -> None:
+        """Fence the first destructive write with a durable marker."""
+        try:
+            renewed = await self._storage.renew_knowledge_document_lease(
+                user_id=user_id,
+                knowledge_base_id=kb_id,
+                document_id=document_id,
+                processing_node=lease_token,
+                lease_ttl=self._lease_ttl,
+            )
+            confirmed = renewed
+            if renewed and begin_replacement:
+                confirmed = await finish_write(
+                    self._storage.update_knowledge_document_status(
+                        user_id,
+                        kb_id,
+                        document_id,
+                        "indexing",
+                        expected_lease_token=lease_token,
+                        begin_replacement=True,
+                    ),
+                )
+        except Exception as exc:
+            logger.exception("Cannot confirm write lease for %s", document_id)
+            raise _RebuildRecoveryRequired from exc
+        if not confirmed:
+            raise _RebuildRecoveryRequired
 
     @staticmethod
     async def _write_document_chunks(
@@ -810,7 +837,7 @@ class IndexWorker:
     async def _count_failed_replacement(
         knowledge: KnowledgeBase,
         document_id: str,
-        expected: int,
+        expected: int | None,
     ) -> int | None:
         """Count survivors without masking the original indexing error."""
         store = knowledge.vector_store
@@ -822,11 +849,19 @@ class IndexWorker:
                         knowledge.collection,
                         document_id,
                         knowledge.metadata_filter,
-                        expected,
+                        expected or 0,
                     ),
                 )
                 await finish_write(store.refresh_search(knowledge.collection))
                 return count
+            if expected is None:
+                # The previous count cannot bound a new attempt's output.
+                summaries = await knowledge.list_documents()
+                return sum(
+                    item.chunk_count
+                    for item in summaries
+                    if item.document_id == document_id
+                )
             # The default finalizer echoes the input count. Read the
             # affected document only, including holes in its index range.
             count = 0
@@ -1028,18 +1063,7 @@ class IndexWorker:
         document_id: str,
         lease_token: str,
     ) -> None:
-        """Renew the lease in the background while processing runs.
-
-        Two exit paths:
-
-        - The surrounding pipeline finishes first and cancels this task.
-        - The renewal fails (the sweeper reaped this worker and
-          another worker now holds the lease).  The task **returns
-          normally** in this case; :meth:`process` is racing this task
-          against the pipeline and treats a normal return as the
-          "lost-lease" signal, cancelling the pipeline before it
-          double-writes the vector store.
-        """
+        """Stop on renewal failure even when ownership is uncertain."""
         interval_seconds = self._renew_interval.total_seconds()
         task = asyncio.current_task()
         assert task is not None
@@ -1047,18 +1071,21 @@ class IndexWorker:
         while not task.cancelling():
             try:
                 await asyncio.sleep(interval_seconds)
+                ok = await self._storage.renew_knowledge_document_lease(
+                    user_id=user_id,
+                    knowledge_base_id=knowledge_base_id,
+                    document_id=document_id,
+                    processing_node=lease_token,
+                    lease_ttl=self._lease_ttl,
+                )
             except asyncio.CancelledError:
                 return
-            ok = await self._storage.renew_knowledge_document_lease(
-                user_id=user_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                processing_node=lease_token,
-                lease_ttl=self._lease_ttl,
-            )
+            except Exception:
+                logger.exception("Lease renewal failed for %s", document_id)
+                return
             if not ok:
                 logger.warning(
-                    "Lost lease on %s while processing.",
+                    "Lease renewal rejected for %s.",
                     document_id,
                 )
                 return
@@ -1066,6 +1093,39 @@ class IndexWorker:
     # ------------------------------------------------------------------
     # Error sink
     # ------------------------------------------------------------------
+
+    async def _reconcile_interrupted_write(
+        self,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+        lease_token: str,
+        batch: str | None,
+    ) -> int | None:
+        """Recount a previous attempt even when embedding is unavailable."""
+        knowledge = await _get_lazy_knowledge(self._manager, user_id, kb_id)
+        async with self._vector_write_lock(
+            user_id,
+            kb_id,
+            document_id,
+            lease_token,
+            batch,
+            knowledge,
+        ) as admitted:
+            if not admitted:
+                return None
+            await self._confirm_write_lease(
+                user_id,
+                kb_id,
+                document_id,
+                lease_token,
+                begin_replacement=False,
+            )
+            return await self._count_failed_replacement(
+                knowledge,
+                document_id,
+                None,
+            )
 
     async def _mark_error(
         self,
@@ -1085,6 +1145,28 @@ class IndexWorker:
             exc_info=exc,
         )
         message = _sanitise_error(exc)
+        if chunk_count is None and self.supports_rebuilds:
+            try:
+                record = await self._storage.get_knowledge_document(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                )
+                if record is None or record.processing_node != lease_token:
+                    return False
+                if record.data.needs_reconciliation:
+                    chunk_count = await self._reconcile_interrupted_write(
+                        user_id,
+                        knowledge_base_id,
+                        document_id,
+                        lease_token,
+                        record.data.reindex_id,
+                    )
+                    if chunk_count is None:
+                        return False
+            except Exception:
+                logger.exception("Cannot verify count for %s", document_id)
+                return False
         # Retry a reconciled replacement once under the same lease.
         attempts = 2 if chunk_count is not None else 1
         for _ in range(attempts):
@@ -1103,7 +1185,7 @@ class IndexWorker:
                     return False
                 if chunk_count is not None:
                     status_options["chunk_count"] = chunk_count
-                await self._storage.update_knowledge_document_status(
+                saved = await self._storage.update_knowledge_document_status(
                     user_id,
                     knowledge_base_id,
                     document_id,
@@ -1111,7 +1193,7 @@ class IndexWorker:
                     error=message,
                     **status_options,
                 )
-                return True
+                return saved is not False
             except Exception:  # noqa: BLE001 — last-resort log
                 logger.exception(
                     "Failed to persist error status for %s",

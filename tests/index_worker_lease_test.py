@@ -225,8 +225,8 @@ class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
         errors = [u for u in storage.status_updates if u["status"] == "error"]
         self.assertEqual(errors, [])
 
-        # Release is still called (and is a safe no-op server-side).
-        self.assertEqual(len(storage.released), 1)
+        # A failed renewal can also mean contention on a still-live lease.
+        self.assertEqual(storage.released, [])
 
     async def test_current_holder_can_mark_pipeline_error(self) -> None:
         """A real failure is still persisted by the current lease holder."""

@@ -1732,6 +1732,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                     "error": None,
                     "chunk_count": 3,
                     "reindex_id": None,
+                    "needs_reconciliation": False,
                     "pending_since": None,
                     "requires_configured_chunker": False,
                 },

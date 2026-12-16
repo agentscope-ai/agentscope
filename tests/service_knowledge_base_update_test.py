@@ -5,7 +5,7 @@ import asyncio
 import tempfile
 import uuid
 from contextlib import AbstractContextManager, asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from importlib.util import find_spec
 from io import BytesIO
@@ -54,6 +54,9 @@ from agentscope.rag import (
     VectorRecord,
     VectorStoreBase,
 )
+
+if find_spec("sqlalchemy"):
+    from agentscope.app.storage import AsyncSQLAlchemyStorage
 
 
 def _token_config(size: int, *, overlap: int = 0) -> ChunkerConfig:
@@ -715,6 +718,89 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         await worker.process(owner, kb, doc.id)
         row = await self._storage.get_knowledge_document(owner, kb, doc.id)
         self.assertEqual((row.status, row.data.chunk_count), ("ready", 1))
+
+    @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
+    async def test_reconciliation_requires_owner_and_count(self) -> None:
+        """Both stores preserve uncertainty until a fenced confirmation."""
+        kb = await self._storage.get_knowledge_base(*self._kb_key)
+        doc = await self._store_document("interrupted", "indexing")
+        doc.data.reindex_id = "batch"
+        doc.processing_node = "first"
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        doc.lease_expires_at = now - timedelta(minutes=1)
+        key = (*self._kb_key, doc.id)
+        async with AsyncSQLAlchemyStorage(
+            "sqlite+aiosqlite:///:memory:",
+            create_tables=True,
+        ) as sql:
+            await sql.upsert_knowledge_base(kb.user_id, kb)
+            for storage in (self._storage, sql):
+                with self.subTest(backend=type(storage).__name__):
+                    await storage.upsert_knowledge_document(kb.user_id, doc)
+                    update = storage.update_knowledge_document_status
+                    self.assertFalse(
+                        await update(
+                            *key,
+                            "indexing",
+                            expected_lease_token="stale",
+                            begin_replacement=True,
+                        ),
+                    )
+                    self.assertTrue(
+                        await update(
+                            *key,
+                            "indexing",
+                            expected_lease_token="first",
+                            begin_replacement=True,
+                        ),
+                    )
+                    self.assertTrue(
+                        await storage.acquire_knowledge_document_lease(
+                            *key,
+                            "next",
+                            timedelta(minutes=1),
+                            now=now,
+                            allow_reindex=True,
+                        ),
+                    )
+                    await update(*key, "parsing", expected_lease_token="next")
+                    previous = await storage.get_knowledge_document(*key)
+                    self.assertTrue(previous.data.needs_reconciliation)
+                    for status, token, count in (
+                        ("ready", "first", 1),
+                        ("error", None, 0),
+                        ("error", "next", None),
+                        ("ready", "next", None),
+                    ):
+                        self.assertFalse(
+                            await update(
+                                *key,
+                                status,
+                                expected_lease_token=token,
+                                chunk_count=count,
+                            ),
+                        )
+                    self.assertEqual(
+                        await storage.get_knowledge_document(*key),
+                        previous,
+                    )
+                    self.assertTrue(
+                        await update(
+                            *key,
+                            "error",
+                            expected_lease_token="next",
+                            chunk_count=0,
+                        ),
+                    )
+                    row = await storage.get_knowledge_document(*key)
+                    self.assertEqual(
+                        (
+                            row.status,
+                            row.data.needs_reconciliation,
+                            row.data.chunk_count,
+                        ),
+                        ("error", False, 0),
+                    )
 
     async def test_reindex_resets_terminal_documents_before_dispatch(
         self,

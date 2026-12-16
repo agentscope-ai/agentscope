@@ -2788,7 +2788,8 @@ class RedisStorage(StorageBase):
         chunk_count: int | None = None,
         *,
         expected_lease_token: str | None = None,
-    ) -> None:
+        begin_replacement: bool = False,
+    ) -> bool:
         """Atomically update status, optionally requiring lease ownership."""
         key = self._document_key(user_id, knowledge_base_id, document_id)
         async with self._client.pipeline(transaction=True) as pipe:
@@ -2798,29 +2799,28 @@ class RedisStorage(StorageBase):
                     raw = await pipe.get(key)
                     if not raw:
                         await pipe.unwatch()
-                        return
+                        return False
                     record = KnowledgeDocumentRecord.model_validate_json(raw)
-                    if (
-                        expected_lease_token is not None
-                        and record.processing_node != expected_lease_token
+                    if not record.apply_index_status(
+                        status,
+                        error,
+                        chunk_count,
+                        expected_lease_token,
+                        begin_replacement,
                     ):
                         await pipe.unwatch()
-                        return
-                    record.status = status
-                    if error is not None:
-                        record.data.error = error
-                    if chunk_count is not None:
-                        record.data.chunk_count = chunk_count
+                        return False
                     record.updated_at = datetime.now()
                     pipe.multi()
                     pipe.set(key, record.for_storage().model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                     await pipe.execute()
-                    return
+                    return True
                 except _watch_error():
                     if attempt == 2:
                         raise
+        return False
 
     async def retry_knowledge_document(
         self,

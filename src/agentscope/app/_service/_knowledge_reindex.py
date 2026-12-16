@@ -126,7 +126,8 @@ def supports_reindex_leases(storage: "StorageBase") -> bool:
 def supports_rebuilds(storage: "StorageBase") -> bool:
     """Require a reserved lease and ownership-checked status updates."""
     return supports_reindex_leases(storage) and (
-        "expected_lease_token" in status_update_keywords(storage)
+        {"expected_lease_token", "begin_replacement"}
+        <= status_update_keywords(storage)
     )
 
 

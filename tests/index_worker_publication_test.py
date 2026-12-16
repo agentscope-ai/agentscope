@@ -885,6 +885,135 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             2,
         )
 
+    async def test_rebuild_requires_marker_before_delete(self) -> None:
+        """An unconfirmed marker must stop the first destructive write."""
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        await self._configure_chunk_size(1)
+        original = self._storage.update_knowledge_document_status
+
+        @wraps(original)
+        async def reject(*args: Any, **kwargs: Any) -> bool:
+            if kwargs.get("begin_replacement"):
+                return False
+            return await original(*args, **kwargs)
+
+        store = self._manager._vector_store
+        with (
+            patch.object(
+                self._storage,
+                "update_knowledge_document_status",
+                reject,
+            ),
+            patch.object(store, "delete", wraps=store.delete) as delete,
+        ):
+            await worker.process(*key)
+        delete.assert_not_awaited()
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual((row.status, row.data.chunk_count), ("indexing", 1))
+        self.assertIsNotNone(row.lease_expires_at)
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_heartbeat_timeout_during_insert(self) -> None:
+        """An ambiguous renewal cannot publish a stale terminal count."""
+        await self._interrupt_insert("timeout")
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_heartbeat_rejected_during_insert(self) -> None:
+        """A negative renewal can be caused by Redis contention."""
+        await self._interrupt_insert("rejected")
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_cancelled_during_insert(self) -> None:
+        """A new worker can recover an interrupted publication."""
+        await self._interrupt_insert("cancel")
+
+    async def _interrupt_insert(self, reason: str) -> None:
+        async with QdrantStore(location=":memory:") as store:
+            self._manager._vector_store = store
+            owner, kb = self._kb_key
+            doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+            key = (owner, kb, doc.id)
+            worker = self.make_worker()
+            await worker.process(*key)
+            await self._configure_chunk_size(1)
+            queue = MessageBusKeys.reindex_tasks_queue()
+            await self._bus.queue_drain(queue)
+            worker._renew_interval = timedelta(milliseconds=5)
+            insert = store.insert
+            renew = self._storage.renew_knowledge_document_lease
+            started, release = asyncio.Event(), asyncio.Event()
+            interrupted = asyncio.Event()
+
+            async def slow_insert(collection: str, records: list) -> None:
+                started.set()
+                await release.wait()
+                await insert(collection, records)
+
+            async def interrupt(**kwargs: Any) -> bool:
+                if not started.is_set() or reason == "cancel":
+                    return await renew(**kwargs)
+                interrupted.set()
+                if reason == "timeout":
+                    raise TimeoutError("renewal timed out")
+                return False
+
+            with (
+                patch.object(store, "insert", slow_insert),
+                patch.object(
+                    self._storage,
+                    "renew_knowledge_document_lease",
+                    interrupt,
+                ),
+            ):
+                task = asyncio.create_task(worker.process(*key))
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    if reason == "cancel":
+                        task.cancel()
+                    else:
+                        await asyncio.wait_for(interrupted.wait(), 3)
+                finally:
+                    release.set()
+                    results = await asyncio.gather(
+                        task,
+                        return_exceptions=True,
+                    )
+                if reason == "cancel":
+                    self.assertIsInstance(results[0], asyncio.CancelledError)
+                else:
+                    self.assertEqual(results, [None])
+            row = await self._storage.get_knowledge_document(*key)
+            self.assertEqual(row.status, "indexing")
+            self.assertTrue(row.data.needs_reconciliation)
+            self.assertIsNotNone(row.processing_node)
+            self.assertIsNotNone(row.lease_expires_at)
+            chunks = await store.list_chunks("kb_collection", doc.id)
+            self.assertEqual(len(chunks), 4)
+            row.lease_expires_at = datetime.now() - timedelta(seconds=1)
+            await self._storage.upsert_knowledge_document(owner, row)
+            await self._sweeper._sweep_once()
+            [(_, payload)] = await self._bus.queue_drain(queue)
+            self.assertEqual(payload["document_id"], doc.id)
+            await self.make_worker(node_id="next").process(*key)
+            row = await self._storage.get_knowledge_document(*key)
+            self.assertEqual(
+                (
+                    row.status,
+                    row.data.chunk_count,
+                    row.data.needs_reconciliation,
+                ),
+                ("ready", 4, False),
+            )
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_recounts_on_failed_takeover(self) -> None:
+        """An embedding outage cannot republish a previous pass's count."""
+        await self._check_partial_rebuild_failure("takeover", [])
+
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_partial_rebuild_retries_with_confirmed_count(self) -> None:
         """A transient timeout must not drop the reconciled count."""
@@ -928,7 +1057,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 raise RuntimeError("partial write")
 
             @wraps(update)
-            async def save(*args: Any, **kwargs: Any) -> None:
+            async def save(*args: Any, **kwargs: Any) -> bool:
                 if args[3] == "error":
                     counts.append(kwargs.get("chunk_count"))
                     tokens.append(kwargs.get("expected_lease_token"))
@@ -936,15 +1065,16 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                         failure == "once" and len(counts) == 1
                     ):
                         raise TimeoutError("status write")
-                await update(*args, **kwargs)
+                return await update(*args, **kwargs)
 
+            recount_fails = failure in {"count", "takeover"}
             with (
                 patch.object(store, "insert", partial_write),
                 patch.object(
                     store,
                     "finalize_document_upload",
                     wraps=store.finalize_document_upload,
-                    side_effect=TimeoutError() if failure == "count" else None,
+                    side_effect=TimeoutError() if recount_fails else None,
                 ),
                 patch.object(
                     self._storage,
@@ -980,6 +1110,20 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 (task["document_id"], task["reindex_id"]),
                 (doc.id, batch.data.reindex_id),
             )
+            if failure == "takeover":
+                handle = await self._manager.get_knowledge(owner, kb)
+                handle.embedding_model.side_effect = RuntimeError("outage")
+                worker = self.make_worker(node_id="next")
+                with self._route_knowledge(handle):
+                    await consume()
+                row = await self._storage.get_knowledge_document(*key)
+                chunks, total = await self._service.list_document_chunks(*key)
+                self.assertEqual(
+                    (row.status, row.data.error, len(chunks), total),
+                    ("error", "RuntimeError: outage", 2, 2),
+                )
+                self.assertFalse(row.data.needs_reconciliation)
+                return
             await consume()
             row = await self._storage.get_knowledge_document(*key)
             chunks, total = await self._service.list_document_chunks(*key)
