@@ -23,8 +23,10 @@ from agentscope.permission import (
     PermissionContext,
 )
 from agentscope.message import (
+    Msg,
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
     UserMsg,
     ToolResultState,
@@ -322,6 +324,67 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 "stored": normalized_input,
             },
         )
+
+    async def test_external_replay_keeps_normalized_input(self) -> None:
+        """Replaying the external execution stream keeps repaired input."""
+        self.agent.toolkit = Toolkit(
+            tools=[MockExternalSequentialTool()],
+        )
+        malformed_input = "{'input': 'test1'}"
+        self.model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.sequential_tool_name,
+                                input=malformed_input,
+                            ),
+                        ],
+                        is_last=False,
+                        usage=None,
+                    ),
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.sequential_tool_name,
+                                input=malformed_input,
+                            ),
+                        ],
+                        is_last=True,
+                        usage=None,
+                    ),
+                ],
+            ],
+        )
+
+        events = []
+        async for event in self.agent.reply_stream(
+            UserMsg(name="user", content=self.user_input_text),
+        ):
+            events.append(event)
+
+        replayed = Msg(
+            id=self.agent.state.reply_id,
+            name="Friday",
+            role="assistant",
+            content=[],
+        )
+        for event in events:
+            replayed.append_event(event)
+
+        stored_call = self.agent.state.context[-1].content[0]
+        replayed_calls = list(replayed.get_content_blocks("tool_call"))
+        self.assertEqual(len(replayed_calls), 1)
+        replayed_call = replayed_calls[0]
+        self.assertIsInstance(stored_call, ToolCallBlock)
+        self.assertIsInstance(replayed_call, ToolCallBlock)
+        assert isinstance(stored_call, ToolCallBlock)
+        assert isinstance(replayed_call, ToolCallBlock)
+        self.assertEqual(replayed_call.input, stored_call.input)
+        self.assertEqual(replayed_call.state, ToolCallState.SUBMITTED)
 
     async def test_single_external_execution(self) -> None:
         """Test single external execution tool call.
