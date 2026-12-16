@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker
+from ...rag import ApproxTokenChunker, RecursiveTokenChunker
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 
 if TYPE_CHECKING:
@@ -188,7 +188,7 @@ class IndexWorker:
             chunkers (`list[type[ChunkerBase]] | None`, optional):
                 The chunker classes that can be rebuilt from a knowledge
                 base's ``chunker_config``.  Defaults to
-                ``[ApproxTokenChunker]``.
+                ``[ApproxTokenChunker, RecursiveTokenChunker]``.
             max_concurrency (`int`, defaults to ``4``):
                 Maximum number of documents processed concurrently by
                 this worker.  Higher values trade memory for
@@ -210,7 +210,9 @@ class IndexWorker:
                 still accepted for backward compatibility; only its
                 class is used.
         """
-        chunker_classes = list(chunkers or [ApproxTokenChunker])
+        chunker_classes = list(
+            chunkers or [ApproxTokenChunker, RecursiveTokenChunker],
+        )
         if "chunker" in kwargs:
             logger.warning(
                 "The `chunker` argument of IndexWorker is deprecated, "
