@@ -21,7 +21,12 @@ from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient, StdioMCPConfig, HttpMCPConfig
 from agentscope.middleware import AgenticMemoryMiddleware, MiddlewareBase
 from agentscope.permission import PermissionContext, PermissionMode
-from agentscope.rag import ApproxTokenChunker, QdrantStore
+from agentscope.rag import (
+    ApproxTokenChunker,
+    MarkdownHeaderChunker,
+    QdrantStore,
+    RecursiveTokenChunker,
+)
 from agentscope.workspace import WorkspaceBase
 
 default_mcps = [
@@ -101,7 +106,11 @@ app = create_app(
     ),
     # Chunker classes users can pick from when creating a knowledge base;
     # the chosen type and parameters are pinned on the knowledge base.
-    knowledge_chunkers=[ApproxTokenChunker],
+    knowledge_chunkers=[
+        ApproxTokenChunker,
+        RecursiveTokenChunker,
+        MarkdownHeaderChunker,
+    ],
     # Resource hubs the UI browses under /hub. Neither needs credentials
     # of its own — an individual MCP card declares whatever key it wants
     # from the user in its ``inputs_schema``. Passing a ClawHub token

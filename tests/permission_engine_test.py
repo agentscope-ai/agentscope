@@ -1011,6 +1011,67 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
         self.assertIn("safety", decision.decision_reason.lower())
 
+    async def test_tee_into_dangerous_file_asks(self) -> None:
+        """A ``tee`` write into a protected file must trigger the same
+        bypass-immune ASK as the equivalent ``>`` redirection.
+
+        ``tee`` writes only to its own operands, and ``|`` is not a
+        redirection, so nothing else in the command names a file. If the
+        operands are not extracted, the dangerous-path check is blind to
+        the write and a user allow rule can clear it silently.
+        """
+        for command in (
+            "echo x | tee ~/.bashrc",
+            "echo x | tee -a ~/.zshrc",
+            "echo key | tee -a ~/.ssh/authorized_keys",
+        ):
+            with self.subTest(command=command):
+                decision = await self.engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+
+    async def test_tee_allow_rule_cannot_clear_dangerous_write(self) -> None:
+        """An allow rule covering ``tee`` must not clear the safety ASK."""
+        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="tee:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="user",
+            ),
+        )
+
+        for target, expected in (
+            ("out.txt", (PermissionBehavior.ALLOW, False)),
+            ("~/.bashrc", (PermissionBehavior.ASK, True)),
+        ):
+            with self.subTest(target=target):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": f"tee {target}"},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    expected,
+                )
+
+    async def test_tee_into_ordinary_file_is_unchanged(self) -> None:
+        """A ``tee`` write to an unprotected path keeps the normal flow."""
+        decision = await self.engine.check_permission(
+            Bash(),
+            {"command": "echo x | tee out.txt"},
+        )
+
+        self.assertEqual(
+            (decision.behavior, decision.bypass_immune),
+            (PermissionBehavior.ASK, False),
+        )
+
     async def test_compound_command_all_read_only(self) -> None:
         """Test compound command with all read-only operations."""
         # Both ls and cat are read-only
@@ -1125,6 +1186,123 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             "Dangerous removal operation" in decision.message
             or "dangerous pattern" in decision.message,
         )
+
+    async def test_quoted_dangerous_command_not_bypassed_by_allow_rule(
+        self,
+    ) -> None:
+        """Allow rule for ``chmod:*`` does not authorize ``chmod '777'``.
+
+        Quoting is removed by the shell, so the quoted spelling runs the
+        same command as the unquoted one and must stay bypass-immune.
+        """
+        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="chmod:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+
+        decision = await engine.check_permission(
+            Bash(),
+            {"command": "chmod '777' /tmp/x"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("chmod 777", decision.message)
+
+    async def test_literal_operands_respect_allow_rules(self) -> None:
+        """Only the delegated executable and its options can flag a command."""
+        engine = PermissionEngine(PermissionContext())
+        for prefix in ("cp", "env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{prefix}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        for command in (
+            "cp 'chmod' '777'",
+            "env --help",
+            "env --version",
+            "env -v true",
+            "env --debug true",
+            "sudo --version",
+            "sudo -V",
+            "sudo -E true",
+            "sudo --preserve-env true",
+            "sudo --preserve-env=LANG,TERM true",
+            "env -- cp 'chmod' '777'",
+            "env -i -- MODE=test cp 'chmod' '777'",
+            "env -u MODE cp 'chmod' '777'",
+            "env --unset=MODE cp 'chmod' '777'",
+            "env -u dd make",
+            "sudo -n cp 'chmod' '777'",
+            "env -iuMODE sudo -nu root -- cp 'chmod' '777'",
+            "env -- sudo -- cp 'chmod' '777'",
+            "sudo 'rmdir' example",
+            "sudo -- rmdir example",
+            "sudo rm-helper example",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ALLOW, False),
+                )
+
+    async def test_wrapper_safety_decisions(self) -> None:
+        """Distinguish a known dangerous command from an opaque wrapper."""
+        engine = PermissionEngine(PermissionContext())
+        for wrapper in ("env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{wrapper}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        dangerous = "Command contains dangerous pattern: chmod 777"
+        for command, reason in (
+            ("env -v chmod '777' file", dangerous),
+            ("env --debug chmod '777' file", dangerous),
+            ("sudo -E chmod '777' file", dangerous),
+            ("sudo --preserve-env chmod '777' file", dangerous),
+            ("sudo --preserve-env=LANG,TERM chmod '777' file", dangerous),
+            ("env -u MODE chmod '777' file", dangerous),
+            ("sudo -n chmod '777' file", dangerous),
+            (
+                "env --unknown cp 'chmod' '777'",
+                "Cannot determine the command invoked by env",
+            ),
+            ("sudo -u", "Cannot determine the command invoked by sudo"),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        decision.bypass_immune,
+                        decision.message,
+                    ),
+                    (
+                        PermissionBehavior.ASK,
+                        True,
+                        f"Permission required: {reason}",
+                    ),
+                )
 
     async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
         self,
