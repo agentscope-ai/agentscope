@@ -104,8 +104,8 @@ app = create_app(
         storage=storage,
         vector_store=vector_store,
     ),
-    # Chunker classes users can pick from when creating a knowledge base;
-    # the chosen type and parameters are pinned on the knowledge base.
+    enable_chunker_updates=True,
+    # Chunkers available when creating or editing a knowledge base.
     knowledge_chunkers=[
         ApproxTokenChunker,
         RecursiveTokenChunker,
