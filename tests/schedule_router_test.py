@@ -31,7 +31,13 @@ from agentscope.app.deps import (
     get_scheduler_manager,
     get_storage,
 )
-from agentscope.permission import PermissionMode
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionEngine,
+    PermissionMode,
+    PermissionRule,
+)
 
 
 class _Access:
@@ -908,3 +914,77 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(storage.upserted, [])
+
+
+class ScheduleCreatePermissionTest(IsolatedAsyncioTestCase):
+    """The model cannot give its own schedule a broader permission mode."""
+
+    def _tool(self) -> ScheduleCreate:
+        return ScheduleCreate(
+            user_id="user-1",
+            agent_id="agent-1",
+            chat_model_config=_request("0 9 * * *").chat_model_config,
+            storage=_Storage(),
+            scheduler_manager=_Scheduler(),
+        )
+
+    @staticmethod
+    def _engine(mode: PermissionMode) -> PermissionEngine:
+        engine = PermissionEngine(PermissionContext(mode=mode))
+        # Even a blanket allow rule for the tool must not approve a
+        # schedule that will run its tool calls unattended.
+        engine.add_rule(
+            PermissionRule(
+                tool_name="ScheduleCreate",
+                rule_content=None,
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+        return engine
+
+    @staticmethod
+    def _input(permission_mode: str | None) -> dict:
+        tool_input = {"name": "job", "cron_expression": "0 9 * * *"}
+        if permission_mode is not None:
+            tool_input["permission_mode"] = permission_mode
+        return tool_input
+
+    async def test_unattended_safe_modes_are_allowed(self) -> None:
+        """``dont_ask`` (the default) and ``explore`` need no approval."""
+        engine = self._engine(PermissionMode.DEFAULT)
+        for mode in (None, "dont_ask", "explore"):
+            decision = await engine.check_permission(
+                self._tool(),
+                self._input(mode),
+            )
+            self.assertEqual(decision.behavior, PermissionBehavior.ALLOW, mode)
+
+    async def test_broader_modes_ask_the_user(self) -> None:
+        """A schedule that can approve tool calls needs the user's ok."""
+        for session_mode in (
+            PermissionMode.DEFAULT,
+            PermissionMode.ACCEPT_EDITS,
+        ):
+            engine = self._engine(session_mode)
+            for mode in ("bypass", "accept_edits", "default"):
+                decision = await engine.check_permission(
+                    self._tool(),
+                    self._input(mode),
+                )
+                self.assertEqual(
+                    decision.behavior,
+                    PermissionBehavior.ASK,
+                    f"{session_mode.value} session, {mode} schedule",
+                )
+
+    async def test_unattended_session_cannot_create_bypass_schedule(
+        self,
+    ) -> None:
+        """A ``dont_ask`` run (e.g. a schedule) can't escalate itself."""
+        engine = self._engine(PermissionMode.DONT_ASK)
+        decision = await engine.check_permission(
+            self._tool(),
+            self._input("bypass"),
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
