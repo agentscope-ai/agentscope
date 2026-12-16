@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for Markdown heading boundaries and recursive body splitting."""
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
@@ -251,6 +252,13 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(texts, ["## B\n\nx"] * 256)
 
+    async def test_heading_only_fallback(self) -> None:
+        """Preserve heading-only text and keep blank sections empty."""
+        text = "# FAQ\n## How to install?\n## How to uninstall?"
+        await self._check(text, [(text, {})])
+        await self._check(text, [(text, {})], include_headers=False)
+        await self._check(" \r\n\t", [])
+
     async def test_multibyte_prefix_limit(self) -> None:
         """Count heading markers and newlines without splitting UTF-8."""
         title = "章" * 1000
@@ -422,15 +430,16 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
                 (
                     "file.MARKDOWN",
                     0,
-                    3,
+                    4,
                     {"page": 7, "markdown_header_1": "A"},
                     "# A\n\nbody",
                 ),
-                ("file.MARKDOWN", 1, 3, {}, image),
+                ("file.MARKDOWN", 1, 4, {}, image),
+                ("guide.md", 2, 4, {"page": 7}, "# Empty\n## Empty"),
                 (
                     "file.MD",
-                    2,
                     3,
+                    4,
                     {"page": 7, "markdown_header_2": "B"},
                     "## B\n\nend",
                 ),
@@ -460,3 +469,115 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
                 ValidationError,
             ):
                 MarkdownHeaderChunker.Parameters(**params)
+
+
+class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
+    """Verify parser limits and aggregate heading costs."""
+
+    async def test_section_heading_budgets(self) -> None:
+        """Keep the leaf on every sibling, even at the prefix boundary."""
+        for length in (1500, 2037, 2038, 65536):
+            for include in (True, False):
+                with self.subTest(length=length, include=include):
+                    parent = "a" * length
+                    text = f"# {parent}\n" + "## B\nx\n" * 1024
+                    chunker = MarkdownHeaderChunker(
+                        MarkdownHeaderChunker.Parameters(
+                            include_headers=include,
+                        ),
+                    )
+                    chunks = await chunker.chunk([_section(text)])
+                    expected = "## B\n\nx" if include else "x"
+                    self.assertEqual(len(chunks), 1024)
+                    self.assertEqual(
+                        {c.content.text for c in chunks},
+                        {expected},
+                    )
+                    self.assertEqual(
+                        {c.metadata["markdown_header_2"] for c in chunks},
+                        {"B"},
+                    )
+                    total = sum(
+                        len(value.encode("utf-8"))
+                        for c in chunks
+                        for key, value in c.metadata.items()
+                        if key.startswith("markdown_header_")
+                    )
+                    self.assertLessEqual(total, len(text.encode("utf-8")))
+
+    async def test_budget_counts_recursive_fragments(self) -> None:
+        """Charge every prefix and metadata copy, independent of overlap."""
+        body = "x" * 1000
+        title = "题" * 100
+        text = f"# {title}\n{body}"
+        size = len(text.encode("utf-8"))
+        for overlap in (0, 8):
+            with self.subTest(overlap=overlap):
+                chunker = MarkdownHeaderChunker(
+                    MarkdownHeaderChunker.Parameters(
+                        chunk_size=32,
+                        overlap=overlap,
+                    ),
+                )
+                chunks = await chunker.chunk([_section(text)])
+                prefixes = []
+                fragments = []
+                for chunk in chunks:
+                    prefix, separator, piece = chunk.content.text.partition(
+                        "\n\n",
+                    )
+                    self.assertTrue(prefix.startswith("# 题"))
+                    self.assertEqual(separator, "\n\n")
+                    prefixes.append(f"{prefix}{separator}")
+                    fragments.append(piece)
+                self.assertLessEqual(len("".join(prefixes).encode()), size)
+                self.assertLessEqual(
+                    sum(
+                        len(c.metadata["markdown_header_1"].encode())
+                        for c in chunks
+                    ),
+                    size,
+                )
+                if not overlap:
+                    self.assertEqual("".join(fragments), body)
+
+    async def test_parse_limits(self) -> None:
+        """Reject large inputs before building a line list or token tree."""
+        for ending in ("\n", "\r\n", "\r"):
+            with self.subTest(ending=ending):
+                section = _section(f"# X{ending}" * 50000 + "Body")
+                with (
+                    patch("markdown_it.MarkdownIt.parse") as parse,
+                    self.assertLogs("as", level="WARNING"),
+                ):
+                    chunks = await MarkdownHeaderChunker().chunk([section])
+                parse.assert_not_called()
+                expected = await RecursiveTokenChunker().chunk([section])
+                exclude = {"content": {"id", "created_at"}}
+                self.assertEqual(
+                    [c.model_dump(exclude=exclude) for c in chunks],
+                    [c.model_dump(exclude=exclude) for c in expected],
+                )
+
+    async def test_exact_parse_boundaries(self) -> None:
+        """Count UTF-8 bytes and logical lines before parsing."""
+        chunker = MarkdownHeaderChunker(
+            MarkdownHeaderChunker.Parameters(chunk_size=2**21),
+        )
+        for text in (
+            "# 题\n" + "a" * (4 * 1024 * 1024 - 6),
+            "# 题\r\n" * 9999 + "x",
+        ):
+            chunks = await chunker.chunk([_section(text)])
+            self.assertEqual(chunks[0].metadata["markdown_header_1"], "题")
+            oversized = f"{text}\nX"
+            with (
+                patch("markdown_it.MarkdownIt.parse") as parse,
+                self.assertLogs("as", level="WARNING"),
+            ):
+                chunks = await chunker.chunk([_section(oversized)])
+            parse.assert_not_called()
+            self.assertEqual(
+                [(c.content.text, c.metadata) for c in chunks],
+                [(oversized, {"page": 7})],
+            )

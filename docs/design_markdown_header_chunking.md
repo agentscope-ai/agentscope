@@ -46,7 +46,14 @@ Ignore headings in code, quotes and lists. A leading `---` opens front
 matter only when the text up to the next `---` or `...` parses as a YAML
 mapping. Preserve it and any introductory text as a preamble. Keep deeper
 headings in the body. A heading with no body updates the path without
-creating a standalone chunk.
+creating a standalone chunk. If the entire Section contains only headings
+and whitespace, recursively split the original outline so it stays
+searchable even with `include_headers=False`. Blank input yields no chunks.
+
+Before building a line list or parsing Markdown, check the Section size.
+Above 4 MiB of UTF-8 text or 10,000 lines, log a warning and recursively
+split the text without extracting headings. Count LF, CRLF and CR as one
+line break each.
 
 On a new heading, discard headings at the same or deeper level. Copy the
 source metadata and add the current path as `markdown_header_1` through
@@ -64,6 +71,13 @@ bytes. Drop the outermost headings first. If the deepest title alone is
 too long, keep as much as fits on a UTF-8 boundary. If no character fits,
 try the parent heading before falling back to body text alone. Cap overlap
 against the remaining body budget.
+
+Each Section has two independent budgets equal to its UTF-8 byte length.
+One covers all heading prefixes and the other covers all generated heading
+values. Count every copy, including recursive fragments. If a total exceeds
+its budget, divide that budget evenly among chunks with a heading path.
+Keep the deepest headings first. This can omit ancestors on short chapters.
+The limits exclude body overlap, input metadata and serialization overhead.
 
 Use recursive token splitting for preambles, text without matching headings
 and other file types. Pass DataBlocks through unchanged. Number all resulting
@@ -95,13 +109,28 @@ embedding model.
 - [x] Strip the leading BOM consistently for Markdown strings and bytes.
 - [x] Verify regression cases, indexing, retrieval and the RAG suite.
 
-For a 64 KiB parent title and 256 short subsections, the total size of
-serialized chunks fell from 16,843,922 to 202,386 bytes. This measures
-chunk JSON before inserting vectors.
-
 In the prefix regression case, a 64 KiB parent followed by 256 copies of
 `## B\nx\n` produced 16,779,776 bytes of chunk text at `chunk_size=32768`.
 With the cap, both 512 and 32768 produce 1,792 bytes across 256 chunks.
 
-Heading-only fallback, shared splitter extraction and special handling for
-oversized code blocks and tables remain outside this change.
+## Resource limits and heading-only sections
+
+- [x] Guard Markdown parsing before allocating line lists or parser tokens.
+- [x] Check 4 MiB and 10,000-line boundaries with LF, CRLF and CR.
+- [x] Budget prefix bytes and generated heading values independently per
+      Section, including every recursive fragment.
+- [x] Keep headings searchable when a Section has no body text.
+- [x] Verify upload, memory use, amplification and RAG regressions.
+
+For 50,000 copies of `# X\n` followed by `Body`, local peak allocations
+measured by `tracemalloc` during chunking fell from 62.09 MiB to 0.40 MiB.
+Recursive splitting produced 109 chunks and preserved the heading lines.
+These figures exclude the rest of the worker process.
+
+With a 2,037-byte parent and 1,024 copies of `## B\nx\n`, the 9,208-byte
+input produced 7,168 bytes of chunk text, down from 2,096,128 bytes.
+Generated heading values totaled 1,024 bytes. Every chunk kept its
+`B` heading and `x` body.
+
+Shared splitter extraction and special handling for oversized code blocks
+and tables remain outside this change.

@@ -587,27 +587,34 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 },
             )
             url = f"/knowledge_bases/{kb_id}/documents"
-            payload = b"# Guide\n## Linux\nRun\n## Windows\nStart"
-            resp = client.post(
-                url,
-                files={"file": ("guide.md", payload, "text/markdown")},
-            )
-            self.assertEqual(resp.status_code, 201, resp.text)
-            doc_id = resp.json()["document_id"]
-            for _ in range(100):
-                resp = client.get(f"{url}/status", params={"ids": doc_id})
-                item = resp.json()["items"][0]
-                if item["status"] in ("ready", "error"):
-                    break
-                await asyncio.sleep(0.05)
-            self.assertEqual(item["status"], "ready", item)
-            resp = client.get(f"{url}/{doc_id}/chunks")
-            self.assertEqual(resp.status_code, 200, resp.text)
-            self.assertEqual(
-                [
+
+            async def upload(
+                name: str,
+                payload: bytes,
+            ) -> list[tuple[str, dict]]:
+                resp = client.post(
+                    url,
+                    files={"file": (name, payload, "text/markdown")},
+                )
+                self.assertEqual(resp.status_code, 201, resp.text)
+                doc_id = resp.json()["document_id"]
+                for _ in range(100):
+                    resp = client.get(f"{url}/status", params={"ids": doc_id})
+                    item = resp.json()["items"][0]
+                    if item["status"] in ("ready", "error"):
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(item["status"], "ready", item)
+                resp = client.get(f"{url}/{doc_id}/chunks")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                return [
                     (c["content"]["text"], c["metadata"])
                     for c in resp.json()["chunks"]
-                ],
+                ]
+
+            payload = b"# Guide\n## Linux\nRun\n## Windows\nStart"
+            self.assertEqual(
+                await upload("guide.md", payload),
                 [
                     (
                         "Run",
@@ -626,6 +633,12 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                         },
                     ),
                 ],
+            )
+
+            outline = b"# FAQ\n## How to install?\n## How to uninstall?"
+            self.assertEqual(
+                await upload("faq.md", outline),
+                [(outline.decode("utf-8"), {"media_type": "text/markdown"})],
             )
 
     async def test_custom_chunker_input_aliases_round_trip(self) -> None:

@@ -2,7 +2,7 @@
 """Split Markdown by heading path and then by approximate token count."""
 import asyncio
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 
 import yaml
 from markdown_it import MarkdownIt
@@ -11,11 +11,27 @@ from pydantic import ConfigDict, Field, model_validator
 from ._base import ChunkerBase
 from ._recursive_token_chunker import RecursiveTokenChunker
 from .._document import Chunk, Section
+from ..._logging import logger
 from ...message import DataBlock, TextBlock
 
 
 _MAX_HEADER_BYTES = 512
 _MAX_PATH_BYTES = 2048
+_MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
+_MAX_MARKDOWN_LINES = 10000
+
+
+def _within_parse_limits(text: str) -> bool:
+    """Check input size before allocating source lines or Markdown tokens."""
+    if len(text) > _MAX_MARKDOWN_BYTES:
+        return False
+    lines = text.count("\n") + text.count("\r") - text.count("\r\n")
+    if not text.endswith(("\r", "\n")):
+        lines += 1
+    return (
+        lines <= _MAX_MARKDOWN_LINES
+        and len(text.encode("utf-8")) <= _MAX_MARKDOWN_BYTES
+    )
 
 
 def _front_matter_end(lines: list[str]) -> int:
@@ -37,18 +53,31 @@ def _front_matter_end(lines: list[str]) -> int:
     return 0
 
 
-def _heading_metadata(path: dict[int, str]) -> dict[str, str]:
-    """Share the metadata budget across levels, keeping short titles whole."""
+def _heading_metadata(
+    path: dict[int, str],
+    budget: int = _MAX_PATH_BYTES,
+) -> dict[str, str]:
+    """Share space across levels, preferring the leaf under pressure."""
     titles = {
         level: title[:_MAX_HEADER_BYTES].encode("utf-8")
         for level, title in path.items()
     }
-    remaining = _MAX_PATH_BYTES
+    if budget < _MAX_PATH_BYTES:
+        total = sum(min(len(t), _MAX_HEADER_BYTES) for t in titles.values())
+        for level in path:
+            if total <= budget or len(titles) == 1:
+                break
+            total -= min(len(titles.pop(level)), _MAX_HEADER_BYTES)
+    remaining = budget
     headers = {}
     for level in sorted(titles, key=lambda key: len(titles[key])):
-        limit = min(_MAX_HEADER_BYTES, remaining // (len(path) - len(headers)))
+        limit = min(
+            _MAX_HEADER_BYTES,
+            remaining // (len(titles) - len(headers)),
+        )
         title = titles[level][:limit].decode("utf-8", errors="ignore")
-        headers[f"markdown_header_{level}"] = title
+        if title or not titles[level]:
+            headers[f"markdown_header_{level}"] = title
         remaining -= len(title.encode("utf-8"))
     return headers
 
@@ -58,7 +87,8 @@ class MarkdownHeaderChunker(ChunkerBase):
 
     Each chunk inherits the active heading path in its metadata under
     markdown_header_1 through markdown_header_6. By default the text also
-    includes the path for embedding. Other text uses recursive splitting.
+    includes the path for embedding. Other text, heading-only sections and
+    Markdown over 4 MiB or 10,000 lines use recursive splitting.
     """
 
     chunker_type = "markdown_header"
@@ -132,33 +162,72 @@ class MarkdownHeaderChunker(ChunkerBase):
             isinstance(media_type, str)
             and media_type.partition(";")[0].strip().lower() == "text/markdown"
         )
-        chapters: Iterable[tuple[str, dict[int, str]]] = (
-            self._chapters(text.removeprefix("\ufeff"))
-            if markdown
-            else [(text, {})]
-        )
+        if markdown:
+            text = text.removeprefix("\ufeff")
+            if not _within_parse_limits(text):
+                logger.warning(
+                    "Markdown parse limit exceeded for %s. "
+                    "Using recursive token splitting.",
+                    section.source,
+                )
+                markdown = False
+
+        chapters = self._chapters(text) if markdown else ()
+        groups = []
+        count = prefix_bytes = metadata_bytes = 0
         for body, path in chapters:
             if not body.strip():
                 continue
-            metadata = {**_heading_metadata(path), **section.metadata}
             body_bytes = len(body.encode("utf-8"))
-            prefix = self._prefix(path, body_bytes)
-            prefix_bytes = len(prefix.encode("utf-8"))
-            if prefix_bytes + body_bytes <= self.parameters.chunk_size * 4:
-                yield TextBlock(text=f"{prefix}{body}"), metadata
-                continue
-            cost = (prefix_bytes + 3) // 4
-            size = self.parameters.chunk_size - cost
-            splitter = RecursiveTokenChunker(
-                RecursiveTokenChunker.Parameters(
-                    chunk_size=size,
-                    overlap=min(self.parameters.overlap, size // 2),
-                ),
-            )
-            # pylint: disable-next=protected-access
-            for piece in splitter._split_text(body):
-                if piece.strip():
-                    yield TextBlock(text=f"{prefix}{piece}"), metadata
+            cost = len(self._prefix(path, body_bytes).encode("utf-8"))
+            pieces = self._split_body(body, body_bytes, cost)
+            # Retain references to the path, not copies of repeated titles.
+            groups.append((pieces, path, body_bytes))
+            if path:
+                count += len(pieces)
+                prefix_bytes += cost * len(pieces)
+                metadata_bytes += len(pieces) * sum(
+                    len(value.encode("utf-8"))
+                    for value in _heading_metadata(path).values()
+                )
+
+        if not groups:
+            # Preserve outlines and non-Markdown inputs verbatim.
+            for piece in self._split_body(text, len(text.encode("utf-8")), 0):
+                yield TextBlock(text=piece), section.metadata
+            return
+
+        # Charge each copy, including recursive fragments. Only restrict
+        # the channel that exceeds the section budget, evenly across chunks.
+        budget = len(text.encode("utf-8"))
+        share = budget // max(1, count)
+        prefix_limit = share if prefix_bytes > budget else _MAX_PATH_BYTES
+        metadata_limit = share if metadata_bytes > budget else _MAX_PATH_BYTES
+        for pieces, path, body_bytes in groups:
+            prefix = self._prefix(path, body_bytes, prefix_limit)
+            headers = _heading_metadata(path, metadata_limit)
+            metadata = {**headers, **section.metadata}
+            for piece in pieces:
+                yield TextBlock(text=f"{prefix}{piece}"), metadata
+
+    def _split_body(
+        self,
+        body: str,
+        body_bytes: int,
+        prefix_bytes: int,
+    ) -> list[str]:
+        """Split only the body so overlap never includes a heading."""
+        if prefix_bytes + body_bytes <= self.parameters.chunk_size * 4:
+            return [body] if body.strip() else []
+        size = self.parameters.chunk_size - (prefix_bytes + 3) // 4
+        splitter = RecursiveTokenChunker(
+            RecursiveTokenChunker.Parameters(
+                chunk_size=size,
+                overlap=min(self.parameters.overlap, size // 2),
+            ),
+        )
+        # pylint: disable-next=protected-access
+        return [part for part in splitter._split_text(body) if part.strip()]
 
     def _chapters(self, text: str) -> Iterator[tuple[str, dict[int, str]]]:
         """Use CommonMark line maps while preserving original body text."""
@@ -185,14 +254,19 @@ class MarkdownHeaderChunker(ChunkerBase):
         body = "".join(lines[start:]).strip("\r\n") if path else text
         yield body, path
 
-    def _prefix(self, path: dict[int, str], body_bytes: int) -> str:
+    def _prefix(
+        self,
+        path: dict[int, str],
+        body_bytes: int,
+        limit: int = _MAX_PATH_BYTES,
+    ) -> str:
         """Keep the deepest headings that fit alongside the body."""
         if not self.parameters.include_headers or not path:
             return ""
         # Avoid repeating a huge heading for every few bytes of long text.
         size = self.parameters.chunk_size
         reserve = min(body_bytes, max(1, size // 4) * 4)
-        budget = min(size * 4 - reserve, _MAX_PATH_BYTES)
+        budget = min(size * 4 - reserve, limit)
         prefix = ""
         for level, title in reversed(path.items()):
             marker = f"{'#' * level} "
