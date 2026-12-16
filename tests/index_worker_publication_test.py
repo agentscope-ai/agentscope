@@ -885,6 +885,109 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             2,
         )
 
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_partial_rebuild_retries_with_confirmed_count(self) -> None:
+        """A transient timeout must not drop the reconciled count."""
+        await self._check_partial_rebuild_failure("once", [2, 2])
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_partial_rebuild_defers_after_count_timeout(self) -> None:
+        """Unknown counts must leave the lease in place for recovery."""
+        await self._check_partial_rebuild_failure("count", [])
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_partial_rebuild_defers_after_write_timeouts(self) -> None:
+        """Failed status retries must not release the processing lease."""
+        await self._check_partial_rebuild_failure("always", [2, 2])
+
+    async def _check_partial_rebuild_failure(
+        self,
+        failure: str,
+        expected_counts: list[int],
+    ) -> None:
+        async with QdrantStore(location=":memory:") as store:
+            self._manager._vector_store = store
+            owner, kb = self._kb_key
+            doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+            key = (owner, kb, doc.id)
+            worker = self.make_worker()
+
+            async def consume() -> None:
+                async with IndexTaskConsumer(self._bus, worker) as consumer:
+                    await asyncio.gather(*consumer._inflight)
+
+            await consume()
+            batch = await self._configure_chunk_size(1)
+            insert = store.insert
+            update = self._storage.update_knowledge_document_status
+            counts = []
+            tokens = []
+
+            async def partial_write(collection: str, records: list) -> None:
+                await insert(collection, records[:2])
+                raise RuntimeError("partial write")
+
+            @wraps(update)
+            async def save(*args: Any, **kwargs: Any) -> None:
+                if args[3] == "error":
+                    counts.append(kwargs.get("chunk_count"))
+                    tokens.append(kwargs.get("expected_lease_token"))
+                    if failure == "always" or (
+                        failure == "once" and len(counts) == 1
+                    ):
+                        raise TimeoutError("status write")
+                await update(*args, **kwargs)
+
+            with (
+                patch.object(store, "insert", partial_write),
+                patch.object(
+                    store,
+                    "finalize_document_upload",
+                    wraps=store.finalize_document_upload,
+                    side_effect=TimeoutError() if failure == "count" else None,
+                ),
+                patch.object(
+                    self._storage,
+                    "update_knowledge_document_status",
+                    save,
+                ),
+            ):
+                await consume()
+            self.assertEqual(counts, expected_counts)
+            if tokens:
+                self.assertIsNotNone(tokens[0])
+                self.assertEqual(tokens, [tokens[0], tokens[0]])
+            row = await self._storage.get_knowledge_document(*key)
+            if failure == "once":
+                chunks, total = await self._service.list_document_chunks(*key)
+                self.assertEqual(
+                    (row.status, row.data.error, len(chunks), total),
+                    ("error", "RuntimeError: partial write", 2, 2),
+                )
+                return
+
+            self.assertEqual(row.status, "indexing")
+            self.assertIsNotNone(row.processing_node)
+            self.assertIsNotNone(row.lease_expires_at)
+            queue = MessageBusKeys.reindex_tasks_queue()
+            await self._sweeper._sweep_once()
+            self.assertEqual(await self._bus.queue_read(queue), [])
+            row.lease_expires_at = datetime.now() - timedelta(seconds=1)
+            await self._storage.upsert_knowledge_document(owner, row)
+            await self._sweeper._sweep_once()
+            [(_, task)] = await self._bus.queue_read(queue)
+            self.assertEqual(
+                (task["document_id"], task["reindex_id"]),
+                (doc.id, batch.data.reindex_id),
+            )
+            await consume()
+            row = await self._storage.get_knowledge_document(*key)
+            chunks, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (row.status, len(chunks), total),
+                ("ready", 4, 4),
+            )
+
     async def test_sweep_recovers_rebuild_after_status_writes_fail(
         self,
     ) -> None:

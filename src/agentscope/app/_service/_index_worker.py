@@ -85,6 +85,10 @@ def _writes_prepared_chunks_unchanged(knowledge: KnowledgeBase) -> bool:
     )
 
 
+class _RebuildRecoveryRequired(Exception):
+    """Leave the indexing lease intact when publication is uncertain."""
+
+
 class _LeaseOptions(TypedDict, total=False):
     """Keywords supported by leases that fence reindex tasks."""
 
@@ -467,6 +471,9 @@ class IndexWorker:
                 return_exceptions=True,
             )
             raise
+        except _RebuildRecoveryRequired:
+            # A terminal write without a count prevents sweeper recovery.
+            return
         except Exception as exc:  # noqa: BLE001 — terminal error sink
             if not await self._mark_error(
                 user_id,
@@ -757,7 +764,7 @@ class IndexWorker:
                     lease_token,
                     chunk_count=chunk_count,
                 ):
-                    raise
+                    raise _RebuildRecoveryRequired from exc
 
     @staticmethod
     async def _write_document_chunks(
@@ -1078,35 +1085,39 @@ class IndexWorker:
             exc_info=exc,
         )
         message = _sanitise_error(exc)
-        try:
-            status_options: dict[str, Any] = {}
-            if "expected_lease_token" in status_update_keywords(self._storage):
-                status_options["expected_lease_token"] = lease_token
-            elif not await self._storage.renew_knowledge_document_lease(
-                user_id=user_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                processing_node=lease_token,
-                lease_ttl=self._lease_ttl,
-            ):
-                return False
-            if chunk_count is not None:
-                status_options["chunk_count"] = chunk_count
-            await self._storage.update_knowledge_document_status(
-                user_id,
-                knowledge_base_id,
-                document_id,
-                "error",
-                error=message,
-                **status_options,
-            )
-            return True
-        except Exception:  # noqa: BLE001 — last-resort log
-            logger.exception(
-                "Failed to persist error status for %s",
-                document_id,
-            )
-            return False
+        # Retry a reconciled replacement once under the same lease.
+        attempts = 2 if chunk_count is not None else 1
+        for _ in range(attempts):
+            try:
+                status_options: dict[str, Any] = {}
+                keywords = status_update_keywords(self._storage)
+                if "expected_lease_token" in keywords:
+                    status_options["expected_lease_token"] = lease_token
+                elif not await self._storage.renew_knowledge_document_lease(
+                    user_id=user_id,
+                    knowledge_base_id=knowledge_base_id,
+                    document_id=document_id,
+                    processing_node=lease_token,
+                    lease_ttl=self._lease_ttl,
+                ):
+                    return False
+                if chunk_count is not None:
+                    status_options["chunk_count"] = chunk_count
+                await self._storage.update_knowledge_document_status(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                    "error",
+                    error=message,
+                    **status_options,
+                )
+                return True
+            except Exception:  # noqa: BLE001 — last-resort log
+                logger.exception(
+                    "Failed to persist error status for %s",
+                    document_id,
+                )
+        return False
 
 
 # ----------------------------------------------------------------------
