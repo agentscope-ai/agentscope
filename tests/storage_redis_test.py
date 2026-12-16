@@ -2,11 +2,18 @@
 # pylint: disable=protected-access
 """Unit tests for RedisStorage using fakeredis."""
 
+import asyncio
 from datetime import datetime as DateTime
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import fakeredis.aioredis
+from redis.asyncio.client import Pipeline
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import NoPermissionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis.exceptions import WatchError
 
 from utils import AnyString, AnyValue
 
@@ -511,6 +518,22 @@ class TestMessage(IsolatedAsyncioTestCase):
             [m.model_dump() for m in messages],
             [updated.model_dump()],
             "Duplicate must not be created; existing entry must be replaced.",
+        )
+
+    async def test_upsert_with_single_connection(self) -> None:
+        """Insert and update with only one connection available."""
+        self.storage._client.connection_pool.max_connections = 1
+        msg = UserMsg(name="alice", content="first")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        for version in (msg, updated):
+            await self.storage.upsert_message(
+                self.user_id,
+                self.session_id,
+                version,
+            )
+        self.assertEqual(
+            await self.storage.list_messages(self.user_id, self.session_id),
+            ([updated], False),
         )
 
     async def test_replace_refreshes_message_list_ttl(self) -> None:
@@ -2268,3 +2291,298 @@ class TestRecordKeyTTL(IsolatedAsyncioTestCase):
         self.assertEqual(result, (record.model_dump_json(), AnyValue()))
         self.assertGreater(result[1], 0)
         self.assertLessEqual(result[1], 60)
+
+
+class TestUpsertMessageConcurrency(IsolatedAsyncioTestCase):
+    """Concurrent message writes preserve list and index consistency."""
+
+    async def asyncSetUp(self) -> None:
+        """Set up test fixtures."""
+        self.storage = make_storage()
+        self.addAsyncCleanup(self.storage._client.aclose)
+
+    async def test_upsert_without_scripting_permission(self) -> None:
+        """A transaction-only writer can insert and replace a message."""
+        client = self.storage._client
+        await client.execute_command(
+            "ACL",
+            "SETUSER",
+            "default",
+            "-@all",
+            "+@transaction",
+            "+@list",
+            "+@set",
+            "+exists",
+            "+expire",
+        )
+        with self.assertRaises(NoPermissionError):
+            await client.eval("return 1", 0)
+
+        self.storage.key_ttl = 60
+        msg = UserMsg(name="alice", content="first")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        for version in (msg, updated):
+            await self.storage.upsert_message("u1", "s1", version)
+            self.assertEqual(
+                await self.storage.list_messages("u1", "s1"),
+                ([version], False),
+            )
+
+    async def test_concurrent_distinct_ids_all_persist(self) -> None:
+        """All concurrent appends and replacements reach the list and index."""
+        storage = self.storage
+        count = 10
+        watch = Pipeline.watch
+        barriers = [asyncio.Barrier(n) for n in range(count, 0, -1)]
+        attempts: dict[Pipeline, int] = {}
+
+        async def watch_together(pipe: Pipeline, *keys: str) -> None:
+            await watch(pipe, *keys)
+            # With WATCH/MULTI, one writer per wave can commit.
+            attempt = attempts.get(pipe, 0)
+            attempts[pipe] = attempt + 1
+            await barriers[attempt].wait()
+
+        for content in ("first", "updated"):
+            attempts.clear()
+            messages = [
+                UserMsg(name="alice", content=content, id=f"m-{n}")
+                for n in range(count)
+            ]
+
+            with (
+                patch.object(Pipeline, "watch", watch_together),
+                patch.object(
+                    storage,
+                    "_find_message_index",
+                    wraps=storage._find_message_index,
+                ) as scan,
+                # Exercise every conflict wave within the retry window.
+                patch(
+                    "agentscope.app.storage._redis_storage.monotonic",
+                    return_value=0.0,
+                ),
+                patch(
+                    "agentscope.app.storage._redis_storage.uniform",
+                    return_value=0,
+                ),
+            ):
+                async with asyncio.timeout(5):
+                    await asyncio.gather(
+                        *(
+                            storage.upsert_message("u1", "s1", m)
+                            for m in messages
+                        ),
+                    )
+
+            rows, more = await storage.list_messages("u1", "s1")
+            self.assertCountEqual(
+                [call.args[1] for call in scan.await_args_list],
+                [m.id for m in messages] if content == "updated" else [],
+            )
+            self.assertEqual(sorted(rows, key=lambda m: m.id), messages)
+            self.assertFalse(more)
+            self.assertEqual(
+                await storage._client.smembers(
+                    storage._message_index_key("u1", "s1"),
+                ),
+                {m.id for m in messages},
+            )
+
+    async def test_concurrent_same_id_upsert_persists_once(self) -> None:
+        """A competing insert after the lookup becomes an in-place update."""
+        storage = self.storage
+        msg = UserMsg(name="alice", content="hello", id="m-1")
+        updated = UserMsg(name="alice", content="updated", id=msg.id)
+        execute = Pipeline.execute
+        first_write = True
+
+        async def race(pipe: Pipeline) -> list:
+            nonlocal first_write
+            if first_write:
+                first_write = False
+                await storage.upsert_message("u1", "s1", msg)
+            return await execute(pipe)
+
+        with patch.object(Pipeline, "execute", race):
+            await storage.upsert_message("u1", "s1", updated)
+
+        self.assertEqual(
+            await storage.list_messages("u1", "s1"),
+            ([updated], False),
+        )
+        index_key = storage._message_index_key("u1", "s1")
+        self.assertEqual(
+            await storage._client.smembers(index_key),
+            {"m-1"},
+        )
+
+    async def test_resume_after_concurrent_legacy_backfill(self) -> None:
+        """A competing backfill can finish after the initial retry window."""
+        for session in ("append", "replace"):
+            with self.subTest(session=session):
+                await self._check_concurrent_legacy_backfill(session)
+
+    async def _check_concurrent_legacy_backfill(self, session: str) -> None:
+        """Commit a competing write just before the legacy transaction."""
+        storage = self.storage
+        legacy = UserMsg(name="alice", content="old")
+        winner = UserMsg(name="alice", content="other write")
+        execute = Pipeline.execute
+        key = storage._message_key("u1", session)
+        await storage._client.rpush(key, legacy.model_dump_json())
+        msg = UserMsg(
+            name="alice",
+            content="new",
+            id=legacy.id if session == "replace" else "new-id",
+        )
+        with patch(
+            "agentscope.app.storage._redis_storage.monotonic",
+            return_value=0.0,
+        ) as clock:
+
+            async def finish_backfill(pipe: Pipeline) -> list:
+                if clock.return_value == 0.0:
+                    clock.return_value = 2.0
+                    await storage.upsert_message("u1", session, winner)
+                return await execute(pipe)
+
+            with (
+                patch.object(Pipeline, "execute", finish_backfill),
+                patch.object(
+                    storage,
+                    "_find_message_index",
+                    wraps=storage._find_message_index,
+                ) as scan,
+            ):
+                await storage.upsert_message("u1", session, msg)
+                scan.assert_not_awaited()
+
+        expected = (
+            [msg, winner] if session == "replace" else [legacy, winner, msg]
+        )
+        self.assertEqual(
+            await storage.list_messages("u1", session),
+            (expected, False),
+        )
+        self.assertEqual(
+            await storage._client.smembers(
+                storage._message_index_key("u1", session),
+            ),
+            {m.id for m in expected},
+        )
+
+    async def test_update_rechecks_position_after_delete(self) -> None:
+        """Deleting a preceding entry cannot redirect an in-place update."""
+        first, target, last = [
+            UserMsg(name="alice", content=value)
+            for value in ("first", "target", "last")
+        ]
+        for msg in (first, target, last):
+            await self.storage.upsert_message("u1", "s1", msg)
+        updated = UserMsg(name="alice", content="updated", id=target.id)
+        execute = Pipeline.execute
+        first_write = True
+
+        async def delete_before_write(pipe: Pipeline) -> list:
+            nonlocal first_write
+            if first_write:
+                first_write = False
+                await self.storage.delete_message("u1", "s1", first.id)
+            return await execute(pipe)
+
+        with patch.object(Pipeline, "execute", delete_before_write):
+            await self.storage.upsert_message("u1", "s1", updated)
+        self.assertEqual(
+            await self.storage.list_messages("u1", "s1"),
+            ([updated, last], False),
+        )
+
+    async def test_connection_failure_is_not_retried(self) -> None:
+        """Surface lost replies before and after the write without replay."""
+        for command in ("SISMEMBER", "EXEC"):
+            for error_type in (RedisConnectionError, RedisTimeoutError):
+                with self.subTest(command=command, error=error_type):
+                    await self._check_lost_reply(
+                        command,
+                        error_type("Lost Redis reply"),
+                    )
+
+    async def _check_lost_reply(
+        self,
+        lost_command: str,
+        error: Exception,
+    ) -> None:
+        """Inject one lost reply and check the caller and stored state."""
+        msg = UserMsg(name="alice", content="hello")
+        session = msg.id
+        expected = []
+        if lost_command == "EXEC":
+            legacy = UserMsg(name="alice", content="legacy")
+            key = self.storage._message_key("u1", session)
+            await self.storage._client.rpush(key, legacy.model_dump_json())
+            expected.append(legacy)
+        if lost_command != "SISMEMBER":
+            expected.append(msg)
+        parse = Pipeline.parse_response
+        watches = 0
+
+        async def lose_reply(
+            pipe: Pipeline,
+            connection: Any,
+            command: str,
+            **options: Any,
+        ) -> Any:
+            nonlocal watches
+            reply = await parse(pipe, connection, command, **options)
+            if command == "WATCH":
+                watches += 1
+            # redis-py parses EXEC as the final array in the packed replies.
+            if command == "_" and isinstance(reply, list):
+                command = "EXEC"
+            if watches == 1 and command == lost_command:
+                raise error
+            return reply
+
+        with patch.object(Pipeline, "parse_response", lose_reply):
+            with self.assertRaises(WatchError) as caught:
+                await self.storage.upsert_message("u1", session, msg)
+        self.assertIs(
+            caught.exception.__cause__ or caught.exception.__context__,
+            error,
+        )
+        self.assertEqual(watches, 1)
+        self.assertEqual(
+            await self.storage.list_messages("u1", session),
+            (expected, False),
+        )
+
+    async def test_repeated_conflicts_raise_last_error(self) -> None:
+        """Stop retrying when the contention budget expires."""
+        legacy = UserMsg(name="alice", content="legacy")
+        key = self.storage._message_key("u1", "s1")
+        await self.storage._client.rpush(key, legacy.model_dump_json())
+        conflicts = [WatchError("Watched variable changed.") for _ in range(2)]
+        with (
+            patch.object(
+                Pipeline,
+                "_execute_transaction",
+                side_effect=conflicts,
+            ) as execute,
+            patch(
+                "agentscope.app.storage._redis_storage.monotonic",
+                side_effect=[0.0, 0.1, 0.5, 1.1],
+            ),
+        ):
+            with self.assertRaises(WatchError) as caught:
+                await self.storage.upsert_message(
+                    "u1",
+                    "s1",
+                    UserMsg(name="alice", content="hello"),
+                )
+        self.assertIs(caught.exception, conflicts[-1])
+        self.assertEqual(execute.await_count, 2)
+        self.assertEqual(
+            await self.storage.list_messages("u1", "s1"),
+            ([legacy], False),
+        )

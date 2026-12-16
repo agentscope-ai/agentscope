@@ -54,6 +54,8 @@ class GatewayRemoveTest(unittest.TestCase):
     def setUp(self) -> None:
         """Register one upstream under one agent/session scope."""
         self.state = _State()
+        self.key = ("agent", "session", "playwright")
+        self.registration_id = "a" * 32 + "-1:1"
         self.params = {"agent_id": "agent", "session_id": "session"}
         self.registry_at_close: list[bool] = []
 
@@ -67,14 +69,15 @@ class GatewayRemoveTest(unittest.TestCase):
         self.state.clients[("agent", "session")] = {
             upstream.name: upstream,  # type: ignore[dict-item]
         }
+        self.state.registration_ids[self.key] = self.registration_id
         return upstream
 
-    def _delete(self) -> int:
+    def _delete(self, path: str = "/mcps/playwright") -> int:
         """Issue the scoped DELETE and return its status code."""
         return (
             _http(self.state)
             .delete(
-                "/mcps/playwright",
+                path,
                 params=self.params,
             )
             .status_code
@@ -88,15 +91,36 @@ class GatewayRemoveTest(unittest.TestCase):
 
         self.assertEqual(self.registry_at_close, [True])
         self.assertNotIn(("agent", "session"), self.state.clients)
+        self.assertNotIn(self.key, self.state.registration_ids)
 
     def test_failed_close_keeps_the_registration(self) -> None:
-        """A close error leaves the handle so a retry can close it."""
+        """A failed removal can be retried by name."""
+        self._assert_close_retry("/mcps/playwright")
+
+    def test_failed_cancellation_keeps_the_registration(self) -> None:
+        """Cancellation can retry closing the same registration by ID."""
+        self._assert_close_retry(
+            f"/mcps/playwright/registrations/{self.registration_id}",
+        )
+
+    def _assert_close_retry(self, path: str) -> None:
+        """A close error leaves the client and ID available for retry."""
         upstream = self._register(RuntimeError("upstream pipe closed"))
 
-        self.assertEqual(self._delete(), 500)
+        self.assertEqual(self._delete(path), 500)
 
         self.assertEqual(self.registry_at_close, [True])
         self.assertIs(
             self.state.clients[("agent", "session")]["playwright"],
             upstream,
         )
+        self.assertEqual(
+            self.state.registration_ids[self.key],
+            self.registration_id,
+        )
+
+        upstream.error = None
+        self.assertEqual(self._delete(path), 200)
+        self.assertEqual(self.registry_at_close, [True, True])
+        self.assertNotIn(("agent", "session"), self.state.clients)
+        self.assertNotIn(self.key, self.state.registration_ids)

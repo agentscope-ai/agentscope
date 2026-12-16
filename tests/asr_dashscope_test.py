@@ -551,6 +551,55 @@ class DashScopeRealtimeASRModelTest(IsolatedAsyncioTestCase):
                 "First. ",
             )
 
+    async def test_finished_sentences_are_marked_by_end_time(self) -> None:
+        """Recognition marks a finished sentence with ``end_time``."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+
+        for text, end_time in (("Hello. ", 1000), ("How are you?", 2000)):
+            model._handle_result(
+                {
+                    "payload": {
+                        "output": {
+                            "sentence": {
+                                "text": text,
+                                "begin_time": end_time - 1000,
+                                "end_time": end_time,
+                            },
+                        },
+                    },
+                },
+            )
+
+        self.assertEqual(model._complete_text(), "Hello. How are you?")
+
+    async def test_heartbeat_does_not_enter_the_transcript(self) -> None:
+        """A heartbeat sentence is not part of what the user said."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        model._handle_result(
+            {
+                "payload": {
+                    "output": {"sentence": {"text": "Hi.", "end_time": 1000}},
+                },
+            },
+        )
+        model._handle_result(
+            {
+                "payload": {
+                    "output": {
+                        "sentence": {"text": " heartbeat ", "heartbeat": True},
+                    },
+                },
+            },
+        )
+
+        self.assertEqual(model._complete_text(), "Hi.")
+
     async def test_streams_pcm_and_returns_partial_and_final_text(
         self,
     ) -> None:

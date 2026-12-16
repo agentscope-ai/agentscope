@@ -68,7 +68,13 @@ class ElasticsearchStore(VectorStoreBase):
     def get_client(self) -> "AsyncElasticsearch":
         """Lazily create and cache the shared async client."""
         if self._client is None:
-            from elasticsearch import AsyncElasticsearch
+            try:
+                from elasticsearch import AsyncElasticsearch
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "ElasticsearchStore requires elasticsearch. Install it "
+                    'with: pip install "agentscope[vdb-elasticsearch]"',
+                ) from error
 
             self._client = AsyncElasticsearch(
                 self._hosts,

@@ -23,8 +23,10 @@ _SCHEMA_MAP_KEYWORDS = frozenset(
 _NAMED_SCHEMA_MAPS = _SCHEMA_MAP_KEYWORDS | {"$defs", "definitions"}
 # These keywords hold instance data, which must be kept verbatim.
 _INSTANCE_VALUE_KEYWORDS = frozenset(
-    {"default", "const", "enum", "examples"},
+    {"default", "const", "enum", "example", "examples"},
 )
+
+_BARE_VALUE = re.compile(r"[A-Za-z_][\w.-]*(?=[ \t\r\n]*[,}\]])")
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
@@ -113,6 +115,24 @@ def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     return False
 
 
+def _bare_value_reference(error: json.JSONDecodeError) -> dict | None:
+    """Parse the entire object after quoting just the first invalid value."""
+    if error.msg != "Expecting value":
+        return None
+
+    text = error.doc
+    word = _BARE_VALUE.match(text, error.pos)
+    if not word or word[0].lower() in ("true", "false", "null", "none"):
+        return None
+
+    quoted = f'{text[:error.pos]}"{word[0]}"{text[word.end():]}'
+    try:
+        reference = json.loads(quoted)
+    except (ValueError, RecursionError):
+        return None
+    return reference if isinstance(reference, dict) else None
+
+
 def _json_loads_with_repair(
     json_str: str,
     schema: dict | None = None,
@@ -147,6 +167,7 @@ def _json_loads_with_repair(
         return {}
 
     parsed = None
+    reference = None
     error_message = "Error: Failed to parse your tool arguments."
     try:
         # Loads directly. A valid dict still goes through the repair below
@@ -172,6 +193,7 @@ def _json_loads_with_repair(
             else:
                 return parsed
     except json.JSONDecodeError as e:
+        reference = _bare_value_reference(e)
         error_message = (
             f"Error: When decoding your tool arguments from JSON format "
             f"to a Python dictionary, a JSONDecodeError was raised with "
@@ -196,6 +218,18 @@ def _json_loads_with_repair(
             res = parsed
 
         if isinstance(res, dict):
+            if reference is not None:
+                # Compare syntax before any schema-guided type conversions.
+                repaired = res
+                if schema is not None:
+                    repaired = repair_json(
+                        json_str,
+                        stream_stable=True,
+                        return_objects=True,
+                    )
+                if repaired != reference:
+                    raise ValueError("Repair changed a bare argument value.")
+
             if isinstance(parsed, dict) and _has_dropped_keys(parsed, res):
                 # Dropping arguments, e.g. under `additionalProperties:
                 # false`, is a rewrite rather than a type repair.
@@ -311,17 +345,19 @@ def _get_bytes_from_web_url(
         try:
             response = requests.get(url)
             response.raise_for_status()
-            return response.content.decode("utf-8")
-
-        except UnicodeDecodeError:
-            return base64.b64encode(response.content).decode("ascii")
-
+            content = response.content
         except Exception as e:
             logger.info(
                 "Failed to fetch bytes from URL %s. Error %s. Retrying...",
                 url,
                 str(e),
             )
+            continue
+
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            return base64.b64encode(content).decode("ascii")
 
     raise RuntimeError(
         f"Failed to fetch bytes from URL `{url}` after {max_retries} retries.",
@@ -521,7 +557,13 @@ def _flatten_json_schema(schema: dict) -> dict:
             return siblings
         # Adjacent applicators can interact even when their keys differ
         # (e.g. properties beside a target's additionalProperties).
-        annotations = {"title", "description", "default", "examples"}
+        annotations = {
+            "title",
+            "description",
+            "default",
+            "example",
+            "examples",
+        }
         target_keys = resolved.keys() - annotations
         sibling_keys = siblings.keys() - annotations
         if resolved.get("type") == siblings.get("type"):

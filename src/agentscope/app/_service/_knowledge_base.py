@@ -30,13 +30,15 @@ from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
 )
+from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
 from ..storage import (
     ChunkerConfig,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
 )
 from ..._logging import logger
-from ...rag import ApproxTokenChunker, Chunk
+from ...rag import Chunk
+from ...rag._chunker import BUILTIN_CHUNKERS
 from .._bus_ops import enqueue_index_task
 from ._access import (
     KnowledgeBaseStatusCounts,
@@ -103,7 +105,7 @@ class KnowledgeBaseService:
             chunkers (`list[type[ChunkerBase]] | None`, optional):
                 The chunker classes users can choose from when creating
                 a knowledge base; used to validate ``chunker_config``.
-                Defaults to ``[ApproxTokenChunker]``.
+                Defaults to the built-in chunkers.
         """
         self._storage = storage
         self._manager = knowledge_base_manager
@@ -111,7 +113,7 @@ class KnowledgeBaseService:
         self._bus = message_bus
         self._access = resource_access_service
         self._chunkers_by_type = {
-            cls.chunker_type: cls for cls in (chunkers or [ApproxTokenChunker])
+            cls.chunker_type: cls for cls in (chunkers or BUILTIN_CHUNKERS)
         }
 
     # ------------------------------------------------------------------
@@ -167,7 +169,13 @@ class KnowledgeBaseService:
                 ),
             )
         try:
-            chunker_cls.Parameters(**chunker_config.parameters)
+            parameters = chunker_cls.Parameters(**chunker_config.parameters)
+            # Custom serializers may emit keys their validators reject.
+            if chunker_cls in BUILTIN_CHUNKERS:
+                chunker_config = ChunkerConfig(
+                    type=chunker_config.type,
+                    parameters=parameters.model_dump(mode="json"),
+                )
         except (TypeError, ValueError, ValidationError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -371,10 +379,9 @@ class KnowledgeBaseService:
 
         Streams ``stream`` into the blob store (so the bytes never
         live fully in memory), records a ``pending`` document, and
-        pushes an index-task entry onto the message bus.  Returns
-        immediately — a worker (in-process or dedicated) takes over
-        from here and the client tracks progress via
-        :meth:`get_document_status`.
+        requests indexing. If dispatch fails, the sweeper can enqueue
+        the persisted document later. The client can track the worker's
+        progress via :meth:`get_document_status`.
 
         Args:
             user_id (`str`):
@@ -440,13 +447,91 @@ class KnowledgeBaseService:
             )
             raise
 
-        await enqueue_index_task(
-            self._bus,
-            user_id=owner_id,
-            knowledge_base_id=knowledge_base_id,
-            document_id=document_id,
-        )
+        await self._dispatch_for_indexing(stored)
         return stored
+
+    async def _dispatch_for_indexing(
+        self,
+        record: KnowledgeDocumentRecord,
+    ) -> None:
+        """Dispatch a persisted document, leaving it recoverable on failure."""
+        try:
+            await enqueue_index_task(
+                self._bus,
+                user_id=record.user_id,
+                knowledge_base_id=record.knowledge_base_id,
+                document_id=record.id,
+            )
+        except Exception:
+            # The push may have succeeded before the wake-up failed. The
+            # sweeper recovers pending documents even if the push failed.
+            logger.exception(
+                "Index dispatch failed for document %s",
+                record.id,
+            )
+
+    async def retry_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+    ) -> KnowledgeDocumentRecord:
+        """Retry an unleased failed document without replacing its source.
+
+        EDIT is required even for idempotent calls. Pending, processing and
+        ready records are returned without dispatch. A held or partial lease
+        and a missing blob produce 409. Persist pending before dispatch;
+        dispatch failures leave recoverable work for the existing sweeper.
+        """
+        owner_id = await self._require_edit(user_id, knowledge_base_id)
+        record = await self._storage.get_knowledge_document(
+            owner_id,
+            knowledge_base_id,
+            document_id,
+        )
+        if record is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if record.status != "error":
+            return record
+        if (
+            record.processing_node is not None
+            or record.lease_expires_at is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Document lease is held.",
+            )
+        if not await self._blob_store.exists(record.data.blob_uri):
+            raise HTTPException(
+                status_code=409,
+                detail="Document source is missing.",
+            )
+        try:
+            changed = await self._storage.retry_knowledge_document(
+                owner_id,
+                knowledge_base_id,
+                document_id,
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Storage does not support atomic retry.",
+            ) from exc
+        if changed:
+            await self._dispatch_for_indexing(record)
+        current = await self._storage.get_knowledge_document(
+            owner_id,
+            knowledge_base_id,
+            document_id,
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if not changed and current.status == "error":
+            raise HTTPException(
+                status_code=409,
+                detail="Document changed; retry again.",
+            )
+        return current
 
     async def list_documents(
         self,
@@ -838,7 +923,13 @@ class KnowledgeBaseService:
                 caller.
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        return await knowledge.search(queries=[query], top_k=top_k)
+        try:
+            return await knowledge.search(queries=[query], top_k=top_k)
+        except KnowledgeBaseNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -881,7 +972,8 @@ class KnowledgeBaseService:
             knowledge_base_id,
         )
         try:
-            return await self._manager.get_knowledge(
+            return await _get_lazy_knowledge(
+                self._manager,
                 record.user_id,
                 knowledge_base_id,
             )

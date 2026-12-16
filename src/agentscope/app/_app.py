@@ -15,6 +15,7 @@ from ._service._session import SessionBusyError
 from .rag.blob_store import BlobStoreBase, LocalBlobStore
 from .rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from .workspace_manager import WorkspaceManagerBase
+from ..workspace import AgentPurgedError
 from ._router import (
     asr_router,
     agent_router,
@@ -48,7 +49,8 @@ from .message_bus import MessageBus
 from .storage import StorageBase
 from ..agent import Agent
 from ..credential import CredentialFactory, CredentialBase
-from ..rag import ApproxTokenChunker, ChunkerBase, ParserBase, TextParser
+from ..rag import ChunkerBase, ParserBase, TextParser
+from ..rag._chunker import BUILTIN_CHUNKERS
 
 from .._logging import logger
 from .._version import __version__
@@ -210,7 +212,7 @@ def create_app(
             The chunker classes users can choose from when creating a
             knowledge base.  The chunker type and parameters are pinned
             on the knowledge base record and reconstructed by the index
-            worker.  Defaults to ``[ApproxTokenChunker]`` when
+            worker. Defaults to the built-in chunkers when
             ``knowledge_base_manager`` is set.
         blob_store (`BlobStoreBase | None`, optional):
             Backend storing uploaded document bytes between the
@@ -403,7 +405,7 @@ def create_app(
         chunker_classes = list(
             knowledge_chunkers
             if knowledge_chunkers is not None
-            else [ApproxTokenChunker],
+            else BUILTIN_CHUNKERS,
         )
         # Backward compatibility: the deprecated ``knowledge_chunker``
         # instance is only used for its class.
@@ -488,6 +490,17 @@ def create_app(
         """Allow callers to retry deletion after lock contention."""
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(AgentPurgedError)
+    async def _on_agent_purged(
+        _: Request,
+        exc: AgentPurgedError,
+    ) -> JSONResponse:
+        """A skill write that lost the race with agent deletion."""
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
             content={"detail": str(exc)},
         )
 

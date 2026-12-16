@@ -39,8 +39,10 @@ dependencies = [
     "opentelemetry-semantic-conventions>=0.60b0",
     "python-socketio",
     "rich",
+    "markdown-it-py>=2.2.0",
     "shortuuid",
     "python-frontmatter",
+    "PyYAML",
     "jinja2",
     "aiofiles",
     "tree_sitter",
@@ -134,6 +136,7 @@ vdb-milvus = [
 ]
 vdb-mongodb = ["pymongo>=4.7"]
 vdb-elasticsearch = ["elasticsearch[async]>=8.12"]
+vdb-zvec = ["zvec>=0.8.0"]
 # ------------ RAG ------------
 # Document parsers; pick a vector store via the vdb-* extras.
 rag = [
@@ -193,6 +196,7 @@ full = [
     "agentscope[vdb-milvus]",
     "agentscope[vdb-mongodb]",
     "agentscope[vdb-elasticsearch]",
+    "agentscope[vdb-zvec]",
     "agentscope[memory]",
 ]
 
@@ -207,9 +211,7 @@ dev = [
     "myst_parser",
     "matplotlib",
     # ``[lua]`` pulls in lupa so EVAL-based code paths are testable.
-    "fakeredis[lua]",
-    # Remove the cap once fakeredis ships cunla/fakeredis-py#638.
-    "redis<8.2",
+    "fakeredis[lua]>=2.41.0",
     # SQL backend tests — SQLite via aiosqlite so no server is needed.
     "aiosqlite",
     # S3-backend testing — moto[server] spins up an in-process S3

@@ -78,7 +78,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             vector_store=self.vectors,
             collection="kb-1",
         )
-        manager = SimpleNamespace(
+        self.manager = SimpleNamespace(
             get_knowledge_base=AsyncMock(
                 return_value=SimpleNamespace(
                     id="kb-1",
@@ -90,7 +90,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
         self.worker = IndexWorker(
             storage=self.storage,
             blob_store=object(),
-            knowledge_base_manager=manager,
+            knowledge_base_manager=self.manager,
             parsers=[TextParser()],
             node_id="test-node",
         )
@@ -152,6 +152,23 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(self._snapshot(), before)
 
+    async def test_dimension_mismatch_preserves_previous_chunks(self) -> None:
+        """A retry must validate the model before clearing stored vectors."""
+        self.manager.get_knowledge.return_value = KnowledgeBase(
+            "kb-1",
+            "Test knowledge base",
+            None,
+            self.vectors,
+            "kb-1",
+            model_loader=AsyncMock(return_value=self.embedding),
+            dimensions=2,
+        )
+        await self.worker.process("owner", "kb-1", "doc-1")
+
+        self.assertEqual(self.storage.record.status, "error")
+        self.vectors.delete.assert_not_awaited()
+        self.vectors.insert.assert_not_awaited()
+
     async def test_pending_document_is_still_indexed(self) -> None:
         """A pending document completes its first indexing run."""
         await self.worker.process("owner", "kb-1", "doc-1")
@@ -173,6 +190,55 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
                 1,
                 1,
             ),
+        )
+
+    async def test_index_verified_after_insertion_before_ready(self) -> None:
+        """A saved document remains indexing until the final check."""
+        checks = []
+
+        async def ensure_index() -> None:
+            if self.vectors.insert.await_count:
+                checks.append(self.storage.record.status)
+
+        with patch.object(
+            KnowledgeBase,
+            "ensure_collection",
+            side_effect=ensure_index,
+        ):
+            await self.worker.process("owner", "kb-1", "doc-1")
+        self.assertEqual(checks, ["indexing"])
+        self.assertEqual(
+            self.storage.status_writes,
+            ["parsing", "chunking", "indexing", "ready"],
+        )
+
+    async def test_index_permission_failure_keeps_saved_chunks(self) -> None:
+        """Persistent index failures surface without undoing the write."""
+
+        async def ensure_index() -> None:
+            if self.vectors.insert.await_count:
+                raise PermissionError("index creation denied")
+
+        with patch.object(
+            KnowledgeBase,
+            "ensure_collection",
+            side_effect=ensure_index,
+        ):
+            await self.worker.process("owner", "kb-1", "doc-1")
+        self.assertEqual(
+            self.storage.status_writes,
+            ["parsing", "chunking", "indexing", "error"],
+        )
+        self.assertEqual(
+            self.storage.record.data.error,
+            "PermissionError: index creation denied",
+        )
+        self.vectors.delete.assert_awaited_once()
+        self.vectors.insert.assert_awaited_once()
+        await self.worker.process("owner", "kb-1", "doc-1")
+        self.assertEqual(
+            (self.storage.record.status, self.storage.record.data.error),
+            ("ready", ""),
         )
 
     async def test_error_document_is_reindexed(self) -> None:

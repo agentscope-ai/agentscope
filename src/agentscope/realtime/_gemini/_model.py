@@ -165,15 +165,22 @@ class GeminiRealtimeModel(RealtimeModelBase):
         )
         self._ready.clear()
         self._reader = asyncio.create_task(self._read(), name="gemini-rt")
-        await self._send(
-            self._setup(
-                instructions,
-                tools,
-                kwargs.get("resumption_handle", ""),
-            ),
-        )
-        # Realtime input is rejected until the server acknowledges setup.
-        await self._ready.wait()
+        try:
+            await self._send(
+                self._setup(
+                    instructions,
+                    tools,
+                    kwargs.get("resumption_handle", ""),
+                ),
+            )
+            # Realtime input is rejected until the server acknowledges
+            # setup. A caller cancelled while waiting (client disconnect,
+            # reconnect, ``async with`` torn down) must not keep the socket
+            # and the reader alive, so release them on the way out.
+            await self._ready.wait()
+        except (Exception, asyncio.CancelledError):
+            await self.close()
+            raise
         if self._ws is None:
             raise ModelDisconnectedError("Session closed during setup.")
 

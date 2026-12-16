@@ -28,6 +28,7 @@ from agentscope.app.storage import (
     TeamData,
     TeamRecord,
 )
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.event import ReplyEndEvent, ReplyStartEvent
 from agentscope.message import AssistantMsg, ToolCallBlock, ToolCallState
 from agentscope.types import ErrorInfo, ErrorType, ReplyFinishedReason
@@ -94,7 +95,7 @@ class _Storage:
         self.messages.append(message)
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -102,7 +103,7 @@ class _WorkspaceManager:
         return SimpleNamespace(workdir="/tmp/agentscope-team-failure-test")
 
 
-class _FailingWorkspaceManager:
+class _FailingWorkspaceManager(LocalWorkspaceManager):
     """A backend that is down — assembly dies before the agent exists."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -194,7 +195,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             team=self.team,
         )
         self.bus = InMemoryMessageBus()
-        self.workspace_manager: object = _WorkspaceManager()
+        self.workspace_manager: object = _WorkspaceManager(".")
 
     async def _run(
         self,
@@ -218,7 +219,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
             return object()
 
         if workspace_fails:
-            self.workspace_manager = _FailingWorkspaceManager()
+            self.workspace_manager = _FailingWorkspaceManager(".")
         if persist_fails:
             self.storage.fail_writes = True
 
@@ -345,6 +346,26 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
                     ensure_ascii=False,
                 ),
             },
+        )
+
+    async def test_truncated_worker_turn_reaches_the_leader(self) -> None:
+        """Notify the leader of an unfinished worker reply."""
+        delivered = await self._run(
+            self.worker_session,
+            self.worker_agent.id,
+            self._events(ReplyFinishedReason.LENGTH),
+        )
+        self.assertEqual(
+            [(entry["type"], entry["hint"]) for entry in delivered],
+            [
+                (
+                    "hint",
+                    "<system-reminder>Team member 'worker' stopped at the "
+                    "model's output limit. Check any earlier reports and "
+                    "follow up with the member for the remaining work."
+                    "</system-reminder>",
+                ),
+            ],
         )
 
     async def test_completed_worker_turn_is_silent(self) -> None:

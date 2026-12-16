@@ -18,15 +18,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from ...tool import BackendBase, ExecResult
+from .._lease import SandboxLeaseLost
 
 if TYPE_CHECKING:
     from opensandbox.sandbox import Sandbox
-
-
-class SandboxLeaseLost(RuntimeError):
-    """The sandbox was reclaimed before the operation."""
-
-    status_code = 404
 
 
 class _WriteEntry:
