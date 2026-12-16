@@ -254,9 +254,11 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
 
     async def test_heading_only_fallback(self) -> None:
         """Preserve heading-only text and keep blank sections empty."""
-        text = "# FAQ\n## How to install?\n## How to uninstall?"
-        await self._check(text, [(text, {})])
-        await self._check(text, [(text, {})], include_headers=False)
+        for intro in ("", "FAQ\n\n", "---\ntitle: FAQ\n---\n"):
+            with self.subTest(intro=intro):
+                text = f"{intro}# Installation\n## Linux\n## Windows"
+                await self._check(text, [(text, {})])
+                await self._check(text, [(text, {})], include_headers=False)
         await self._check(" \r\n\t", [])
 
     async def test_multibyte_prefix_limit(self) -> None:
@@ -601,23 +603,61 @@ class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
                 if not overlap:
                     self.assertEqual("".join(fragments), body)
 
+    async def _check_parse_fallback(self, text: str) -> None:
+        """Skip both parsers and preserve the recursive chunker output."""
+        section = _section(text)
+        with (
+            patch("yaml.compose") as compose,
+            patch("markdown_it.MarkdownIt.parse") as parse,
+            self.assertLogs("as", level="WARNING"),
+        ):
+            chunks = await MarkdownHeaderChunker().chunk([section])
+        compose.assert_not_called()
+        parse.assert_not_called()
+        expected = await RecursiveTokenChunker().chunk([section])
+        exclude = {"content": {"id", "created_at"}}
+        self.assertEqual(
+            [c.model_dump(exclude=exclude) for c in chunks],
+            [c.model_dump(exclude=exclude) for c in expected],
+        )
+
     async def test_parse_limits(self) -> None:
         """Reject large inputs before building a line list or token tree."""
         for ending in ("\n", "\r\n", "\r"):
             with self.subTest(ending=ending):
-                section = _section(f"# X{ending}" * 50000 + "Body")
-                with (
-                    patch("markdown_it.MarkdownIt.parse") as parse,
-                    self.assertLogs("as", level="WARNING"),
-                ):
-                    chunks = await MarkdownHeaderChunker().chunk([section])
-                parse.assert_not_called()
-                expected = await RecursiveTokenChunker().chunk([section])
-                exclude = {"content": {"id", "created_at"}}
+                text = f"# X{ending}" * 50000 + "Body"
+                await self._check_parse_fallback(text)
+
+    async def test_front_matter_limits(self) -> None:
+        """Bound the UTF-8 payload between delimiters before composing YAML."""
+        title = "title: 题"
+        padding = "a" * (8192 - len(title.encode("utf-8")) - 1)
+        payload = f"{title}{padding}\n"
+        chunker = MarkdownHeaderChunker(
+            MarkdownHeaderChunker.Parameters(chunk_size=4096),
+        )
+        # Accept exactly 8 KiB and leave an unclosed opening rule alone.
+        for ending in ("---", "more text"):
+            with self.subTest(ending=ending):
+                intro = f"---\n{payload}{ending}"
+                section = _section(f"{intro}\n# A\nBody")
+                chunks = await chunker.chunk([section])
                 self.assertEqual(
-                    [c.model_dump(exclude=exclude) for c in chunks],
-                    [c.model_dump(exclude=exclude) for c in expected],
+                    [(c.content.text, c.metadata) for c in chunks],
+                    [
+                        (intro, {"page": 7}),
+                        (
+                            "# A\n\nBody",
+                            {"page": 7, "markdown_header_1": "A"},
+                        ),
+                    ],
                 )
+
+        await self._check_parse_fallback(f"---\n{payload}\n...\n# A\nBody")
+        tags = ",".join(["a"] * 100000)
+        await self._check_parse_fallback(
+            f"---\ntags: [{tags}]\n---\n# A\nBody",
+        )
 
     async def test_exact_parse_boundaries(self) -> None:
         """Count UTF-8 bytes and logical lines before parsing."""

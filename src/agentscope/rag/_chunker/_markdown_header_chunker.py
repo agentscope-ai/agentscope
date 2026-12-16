@@ -20,6 +20,7 @@ _MAX_PATH_BYTES = 2048
 _SMALL_SECTION_BUDGET_CAP = 16 * 1024
 _MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
 _MAX_MARKDOWN_LINES = 10000
+_MAX_FRONT_MATTER_BYTES = 8 * 1024
 
 
 def _within_parse_limits(text: str) -> bool:
@@ -35,19 +36,23 @@ def _within_parse_limits(text: str) -> bool:
     )
 
 
-def _front_matter_end(lines: list[str]) -> int:
-    """Skip only a delimited YAML mapping, leaving ordinary rules intact."""
+def _front_matter_end(lines: list[str]) -> int | None:
+    """Return the mapping end, zero for Markdown or None if oversized."""
     if lines[0].rstrip() != "---":
         return 0
+    characters = 0
     for index in range(1, len(lines)):
         if lines[index].rstrip() not in ("---", "..."):
+            characters += len(lines[index])
             continue
+        # Check only closed blocks. Avoid joining a large candidate.
+        if characters > _MAX_FRONT_MATTER_BYTES:
+            return None
+        payload = "".join(lines[1:index])
+        if len(payload.encode("utf-8")) > _MAX_FRONT_MATTER_BYTES:
+            return None
         try:
-            # Inspect the structure without constructing YAML values.
-            node = yaml.compose(
-                "".join(lines[1:index]),
-                Loader=yaml.SafeLoader,
-            )
+            node = yaml.compose(payload, Loader=yaml.SafeLoader)
         except (yaml.YAMLError, RecursionError, ValueError, OverflowError):
             return 0
         return index + 1 if isinstance(node, yaml.MappingNode) else 0
@@ -89,7 +94,8 @@ class MarkdownHeaderChunker(ChunkerBase):
     Each chunk inherits the active heading path in its metadata under
     markdown_header_1 through markdown_header_6. By default the text also
     includes the path for embedding. Other text, heading-only sections and
-    Markdown over 4 MiB or 10,000 lines use recursive splitting.
+    Markdown over 4 MiB or 10,000 lines use recursive splitting. The same
+    fallback applies to front matter over 8 KiB.
     """
 
     chunker_type = "markdown_header"
@@ -175,8 +181,12 @@ class MarkdownHeaderChunker(ChunkerBase):
 
         chapters = self._chapters(text) if markdown else ()
         groups = []
+        preamble = ""
         count = prefix_bytes = metadata_bytes = 0
         for body, path in chapters:
+            if not path:
+                preamble = body
+                continue
             if not body.strip():
                 continue
             body_bytes = len(body.encode("utf-8"))
@@ -184,18 +194,20 @@ class MarkdownHeaderChunker(ChunkerBase):
             pieces = self._split_body(body, body_bytes, cost)
             # Retain references to the path, not copies of repeated titles.
             groups.append((pieces, path, body_bytes))
-            if path:
-                count += len(pieces)
-                prefix_bytes += cost * len(pieces)
-                metadata_bytes += len(pieces) * sum(
-                    len(value.encode("utf-8"))
-                    for value in _heading_metadata(path).values()
-                )
+            count += len(pieces)
+            prefix_bytes += cost * len(pieces)
+            metadata_bytes += len(pieces) * sum(
+                len(value.encode("utf-8"))
+                for value in _heading_metadata(path).values()
+            )
 
-        if not groups:
-            # Preserve outlines and non-Markdown inputs verbatim.
-            for piece in self._split_body(text, len(text.encode("utf-8")), 0):
+        # Without a chapter body, keep the entire outline with its preamble.
+        intro = preamble if count else text
+        if intro:
+            intro_bytes = len(intro.encode("utf-8"))
+            for piece in self._split_body(intro, intro_bytes, 0):
                 yield TextBlock(text=piece), section.metadata
+        if not count:
             return
 
         # Allow up to four times the source bytes for short sections.
@@ -205,7 +217,7 @@ class MarkdownHeaderChunker(ChunkerBase):
             source_bytes,
             min(4 * source_bytes, _SMALL_SECTION_BUDGET_CAP),
         )
-        share = budget // max(1, count)
+        share = budget // count
         prefix_limit = share if prefix_bytes > budget else _MAX_PATH_BYTES
         metadata_limit = share if metadata_bytes > budget else _MAX_PATH_BYTES
         for pieces, path, body_bytes in groups:
@@ -239,6 +251,13 @@ class MarkdownHeaderChunker(ChunkerBase):
         # Match only the line endings normalized by the CommonMark parser.
         lines = re.findall(r"[^\r\n]*(?:\r\n?|\n|$)", text)
         offset = _front_matter_end(lines)
+        if offset is None:
+            logger.warning(
+                "Markdown front matter exceeds %s bytes. "
+                "Using recursive token splitting.",
+                _MAX_FRONT_MATTER_BYTES,
+            )
+            return
 
         # Keep front matter in the preamble but out of the heading parser.
         source = "".join(lines[offset:]) if offset else text

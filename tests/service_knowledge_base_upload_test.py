@@ -635,7 +635,10 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 ],
             )
 
-            outline = b"# FAQ\n## How to install?\n## How to uninstall?"
+            outline = (
+                b"---\ntitle: FAQ\n---\n"
+                b"# Installation\n## Linux\n## Windows"
+            )
             self.assertEqual(
                 await upload("faq.md", outline),
                 [(outline.decode("utf-8"), {"media_type": "text/markdown"})],
