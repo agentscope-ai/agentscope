@@ -2,6 +2,7 @@
 """The Anthropic chat model implementation."""
 import json
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
@@ -734,17 +735,28 @@ class AnthropicChatModel(ChatModelBase):
                         )
                         delta_res.usage = usage
 
-                emit_empty_metadata = (
+                    elif (
+                        finished
+                        and stop_reason is not None
+                        and usage is not None
+                    ):
+                        # Keep earlier chunks at their original elapsed time.
+                        elapsed = datetime.now() - start_datetime
+                        usage = replace(usage, time=elapsed.total_seconds())
+                        delta_res.usage = usage
+
+                emit_id_only = (
                     event.type == "message_delta"
                     and finished
                     and not has_output
-                    and (usage is not None or has_response_id)
+                    and has_response_id
+                    and usage is None
                 )
                 if (
                     delta_res.content
                     or delta_res.usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
-                    or emit_empty_metadata
+                    or emit_id_only
                 ):
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage

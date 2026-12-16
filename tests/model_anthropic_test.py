@@ -1264,7 +1264,7 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                 ChatUsage(
                     input_tokens=2000,
                     output_tokens=1,
-                    time=1.0,
+                    time=4.0,
                     cache_creation_input_tokens=200,
                     cache_input_tokens=300,
                 ),
@@ -1622,28 +1622,37 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                 },
             },
         )
-        self.mock_client.messages.create = AsyncMock(
-            return_value=_MockAsyncEventStream(_completion_events(completion)),
-        )
-
         start = datetime(2026, 10, 1, 10, 0, 0)
         first_event_at = start + timedelta(milliseconds=300)
         last_event_at = start + timedelta(seconds=20)
-        with patch(
-            "agentscope.model._anthropic._model.datetime",
-        ) as mock_datetime:
-            mock_datetime.now.side_effect = [
-                start,
-                first_event_at,
-                last_event_at,
-            ]
-            responses = [r async for r in await self.model([])]
+        for has_delta_usage, output_tokens in [(True, 5), (False, 0)]:
+            with self.subTest(has_delta_usage=has_delta_usage):
+                events = _completion_events(completion)
+                if not has_delta_usage:
+                    events[-2] = events[-2].model_copy(update={"usage": None})
+                self.mock_client.messages.create = AsyncMock(
+                    return_value=_MockAsyncEventStream(events),
+                )
+                with patch(
+                    "agentscope.model._anthropic._model.datetime",
+                ) as mock_datetime:
+                    mock_datetime.now.side_effect = [
+                        start,
+                        first_event_at,
+                        last_event_at,
+                    ]
+                    responses = [r async for r in await self.model([])]
 
-        self.assertTrue(responses[-1].is_last)
-        self.assertEqual(
-            responses[-1].usage,
-            ChatUsage(input_tokens=10, output_tokens=5, time=20.0),
-        )
+                initial = ChatUsage(input_tokens=10, output_tokens=0, time=0.3)
+                final = ChatUsage(
+                    input_tokens=10,
+                    output_tokens=output_tokens,
+                    time=20.0,
+                )
+                self.assertEqual(
+                    [(r.is_last, r.usage) for r in responses],
+                    [(False, initial), (False, initial), (True, final)],
+                )
 
     async def test_cached_tokens_counted_in_input_tokens(self) -> None:
         """The cache reads and writes count in ``input_tokens``, as for
