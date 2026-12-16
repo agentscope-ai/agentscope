@@ -691,6 +691,18 @@ class PermissionEngine:
             )
         return None
 
+    @staticmethod
+    def _restriction_rules(
+        tool: ToolBase,
+        rules: dict[str, list[PermissionRule]],
+    ) -> list[PermissionRule]:
+        """Include restrictions saved before a tool was renamed."""
+        current = rules.get(tool.name, [])
+        legacy = getattr(tool, "_legacy_restriction_name", None)
+        if legacy:
+            return current + rules.get(legacy, [])
+        return current
+
     async def _check_deny_rules(
         self,
         tool: ToolBase,
@@ -708,7 +720,7 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 DENY decision if a rule matches, None otherwise
         """
-        rules = self.context.deny_rules.get(tool.name, [])
+        rules = self._restriction_rules(tool, self.context.deny_rules)
         for rule in rules:
             if await self._rule_matches(tool, rule, input_data):
                 return PermissionDecision(
@@ -735,7 +747,7 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 ASK decision if a rule matches, None otherwise
         """
-        rules = self.context.ask_rules.get(tool.name, [])
+        rules = self._restriction_rules(tool, self.context.ask_rules)
         for rule in rules:
             if await self._rule_matches(tool, rule, input_data):
                 return PermissionDecision(

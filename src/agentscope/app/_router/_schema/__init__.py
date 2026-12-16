@@ -45,7 +45,9 @@ from ._workspace import (
     DirectoryListing,
     DownloadTokenResponse,
     MCPClientStatus,
+    SetMCPEnabledRequest,
     ToolInfo,
+    UpdateMCPToolRequest,
 )
 from ._embedding_model import (
     ListEmbeddingModelsResponse,
@@ -119,6 +121,8 @@ from ._session import (
     UpdateSessionRequest,
     ListSessionsResponse,
     ListMessagesResponse,
+    MessageSearchMatch,
+    SessionSearchResult,
     SessionStatus,
     SessionStatusResponse,
     SessionView,
@@ -158,7 +162,9 @@ __all__ = [
     "DirectoryListing",
     "DownloadTokenResponse",
     "MCPClientStatus",
+    "SetMCPEnabledRequest",
     "ToolInfo",
+    "UpdateMCPToolRequest",
     # Agent
     "CreateSOPRequest",
     "CreateSOPResponse",
@@ -257,6 +263,8 @@ __all__ = [
     "SessionStatus",
     "SessionStatusResponse",
     "SessionView",
+    "MessageSearchMatch",
+    "SessionSearchResult",
     "TeamDetailResponse",
     "TeamMemberView",
     # Voice Profile

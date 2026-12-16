@@ -16,11 +16,8 @@ persistence of knowledge-base records all belong one layer up
 (service-side :class:`KnowledgeBaseManagerBase` for hosted
 deployments; the caller directly otherwise).
 
-The backing collection is created on first use — each operation
-transparently calls :meth:`ensure_collection`, which is itself
-idempotent and memoised after the first success, so the only cost is
-one extra round-trip on the very first call against a fresh
-deployment.
+The backing collection is created on first use. The first document write
+can start a vector index build. Search checks that the index is usable.
 
 ``metadata_filter`` is the defense-in-depth scoping mechanism for
 co-locating multiple logical knowledge bases inside the same physical
@@ -32,13 +29,17 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
 from ._document import Chunk
 from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
+from .._logging import logger
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
 from ._vdb import DocumentSummary
+
+_ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
 
 
 class KnowledgeBase:
@@ -75,10 +76,13 @@ class KnowledgeBase:
         self,
         name: str,
         description: str,
-        embedding_model: EmbeddingModelBase,
+        embedding_model: EmbeddingModelBase | None,
         vector_store: VectorStoreBase,
         collection: str,
         metadata_filter: dict | None = None,
+        *,
+        model_loader: _ModelLoader | None = None,
+        dimensions: int | None = None,
     ) -> None:
         """Initialize the runtime handle.
 
@@ -91,11 +95,16 @@ class KnowledgeBase:
                 this knowledge base and when should I search it?" — the
                 LLM uses it to decide whether to call the search tool
                 in agentic mode.
-            embedding_model (`EmbeddingModelBase`):
+            embedding_model (`EmbeddingModelBase | None`):
                 The embedding model used to embed both queries and
                 inserted chunks.  Must be the same model used at
                 indexing time and at retrieval time, otherwise vectors
-                will not be comparable.
+                will not be comparable. Pass ``None`` with a loader.
+            model_loader (`Callable`, optional):
+                Async factory used on the first search or insertion. Its
+                model must match the stored vector dimensions.
+            dimensions (`int`, optional):
+                Stored vector size, required with a model loader.
             vector_store (`VectorStoreBase`):
                 The shared vector-store connection.  The store must
                 already be entered (its own ``__aenter__`` already
@@ -120,17 +129,40 @@ class KnowledgeBase:
                 deployments where every knowledge base owns its
                 collection outright.
         """
+        if (embedding_model is None) == (model_loader is None):
+            raise ValueError("Provide one embedding model or model loader.")
+        if model_loader is not None and dimensions is None:
+            raise ValueError("A model loader requires stored dimensions.")
+        self._stored_dimensions = (
+            dimensions if model_loader is not None else None
+        )
         self.name = name
         self.description = description
         self._embedding_model = embedding_model
+        self._model_loader = model_loader
+        self._model_lock = asyncio.Lock()
         self._vector_store = vector_store
         self._collection = collection
         self._metadata_filter = metadata_filter
-        # Memoise the "collection exists" check after the first
-        # successful ensure_collection so subsequent operations avoid
-        # the extra round-trip.
         self._collection_ready = False
+        self._index_submission_attempted = False
         self._collection_lock = asyncio.Lock()
+
+    def __setstate__(
+        self,
+        state: dict | tuple[dict, dict],
+    ) -> None:
+        """Restore handles saved with or without lazy model loading."""
+        # Pickle supplies a second mapping for subclasses with slots.
+        attrs, slots = state if isinstance(state, tuple) else (state, {})
+        self.__dict__.update(attrs)
+        self.__dict__.setdefault("_index_submission_attempted", False)
+        if "_model_loader" not in attrs:
+            self._model_loader = None
+            self._stored_dimensions = None
+            self._model_lock = asyncio.Lock()
+        for name, value in slots.items():
+            setattr(self, name, value)
 
     # ------------------------------------------------------------------
     # Read-only accessors
@@ -138,8 +170,30 @@ class KnowledgeBase:
 
     @property
     def embedding_model(self) -> EmbeddingModelBase:
-        """The bound embedding model."""
+        """The supplied or previously loaded model.
+
+        Raises:
+            RuntimeError: If the lazy model has yet to be loaded.
+        """
+        if self._embedding_model is None:
+            raise RuntimeError("Call await knowledge.get_embedding_model().")
         return self._embedding_model
+
+    async def get_embedding_model(self) -> EmbeddingModelBase:
+        """Load the model once per handle. Failed loads can be retried."""
+        if self._model_loader is not None:
+            async with self._model_lock:
+                if self._model_loader is not None:
+                    model = await self._model_loader()
+                    if model.dimensions != self._stored_dimensions:
+                        raise ValueError(
+                            "Embedding model dimension mismatch: "
+                            f"expected {self._stored_dimensions}, "
+                            f"got {model.dimensions}.",
+                        )
+                    self._embedding_model = model
+                    self._model_loader = None
+        return self.embedding_model
 
     @property
     def vector_store(self) -> VectorStoreBase:
@@ -160,34 +214,37 @@ class KnowledgeBase:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _get_model_dimensions(self) -> int:
+        """Read the model dimensions when the store needs them."""
+        return self.embedding_model.dimensions
+
+    @property
+    def _dimensions(self) -> int | Callable[[], int]:
+        """Use the configured size or defer reading it from the model."""
+        if self._stored_dimensions is not None:
+            return self._stored_dimensions
+        return self._get_model_dimensions
+
     async def ensure_collection(self) -> None:
-        """Idempotently create the backing collection if missing.
+        """Prepare the collection and vector index for search."""
+        await self._ensure_document_collection()
+        await self._vector_store.ensure_search_index(
+            self._collection,
+            dimensions=self._dimensions,
+        )
 
-        Called transparently at the top of every public operation —
-        callers should not need to invoke it themselves.  Memoised on
-        the instance after the first success, so subsequent calls are
-        a single ``if`` check.
-
-        Looks up the collection via
-        :meth:`VectorStoreBase.has_collection` and creates it with the
-        embedding model's :attr:`~EmbeddingModelBase.dimensions` when
-        absent.
-
-        Raises whatever the backend raises if the collection exists at
-        an incompatible dimension (the backend is the authority on
-        that; we do not double-check here).
-        """
+    async def _ensure_document_collection(self) -> None:
+        """Prepare the backing collection for document reads and writes."""
         if self._collection_ready:
             return
         async with self._collection_lock:
             # Another caller may have initialized while we waited for I/O.
             if self._collection_ready:
                 return
-            if not await self._vector_store.has_collection(self._collection):
-                await self._vector_store.create_collection(
-                    self._collection,
-                    dimensions=self._embedding_model.dimensions,
-                )
+            await self._vector_store.ensure_document_collection(
+                self._collection,
+                dimensions=self._dimensions,
+            )
             self._collection_ready = True
 
     # ------------------------------------------------------------------
@@ -243,13 +300,14 @@ class KnowledgeBase:
         if not queries:
             return []
 
-        if not self._embedding_model.supports_multimodal:
+        model = await self.get_embedding_model()
+        if not model.supports_multimodal:
             queries = [q for q in queries if not isinstance(q, DataBlock)]
             if not queries:
                 return []
 
+        response = await model(queries)
         await self.ensure_collection()
-        response = await self._embedding_model(queries)
 
         async def search_vector(
             vector: list[float],
@@ -261,10 +319,11 @@ class KnowledgeBase:
                 metadata_filter=self._metadata_filter,
             )
 
-        tasks = [
-            asyncio.create_task(search_vector(vector))
-            for vector in response.embeddings
-        ]
+        with self._vector_store.prepared_search_batch(self._collection):
+            tasks = [
+                asyncio.create_task(search_vector(vector))
+                for vector in response.embeddings
+            ]
         try:
             for completed in asyncio.as_completed(tasks):
                 await completed
@@ -361,7 +420,8 @@ class KnowledgeBase:
             return document_id or _generate_id()
         document_id = document_id or _generate_id()
 
-        await self.ensure_collection()
+        model = await self.get_embedding_model()
+        await self._ensure_document_collection()
 
         # Precedence: metadata_filter wins (security boundary), then
         # chunk metadata, then document_metadata.  See docstring.
@@ -378,9 +438,7 @@ class KnowledgeBase:
             for chunk in chunks
         ]
 
-        response = await self._embedding_model(
-            [chunk.content for chunk in chunks],
-        )
+        response = await model([chunk.content for chunk in chunks])
 
         if len(response.embeddings) != len(chunks):
             raise RuntimeError(
@@ -396,6 +454,25 @@ class KnowledgeBase:
             )
             for vector, chunk in zip(response.embeddings, chunks)
         ]
+        if not self._index_submission_attempted:
+            self._index_submission_attempted = True
+            try:
+                await self._vector_store.ensure_search_index(
+                    self._collection,
+                    dimensions=self._dimensions,
+                    wait=False,
+                )
+            except asyncio.CancelledError:
+                self._index_submission_attempted = False
+                raise
+            except Exception as exc:
+                self._index_submission_attempted = False
+                logger.warning(
+                    "Index setup for collection %s will be retried on "
+                    "the next import or search: %s",
+                    self._collection,
+                    exc,
+                )
         await self._vector_store.insert(self._collection, records)
         return document_id
 
@@ -410,7 +487,7 @@ class KnowledgeBase:
             document_id (`str`):
                 The source document id whose records should be removed.
         """
-        await self.ensure_collection()
+        await self._ensure_document_collection()
         if self._metadata_filter:
             await self._vector_store.delete(
                 self._collection,
@@ -435,7 +512,7 @@ class KnowledgeBase:
             `list[DocumentSummary]`:
                 One summary per indexed document, in unspecified order.
         """
-        await self.ensure_collection()
+        await self._ensure_document_collection()
         return await self._vector_store.list_documents(
             self._collection,
             metadata_filter=self._metadata_filter,
@@ -472,7 +549,7 @@ class KnowledgeBase:
                 If the configured vector store does not support chunk
                 listing.
         """
-        await self.ensure_collection()
+        await self._ensure_document_collection()
         return await self._vector_store.list_chunks(
             self._collection,
             document_id,
