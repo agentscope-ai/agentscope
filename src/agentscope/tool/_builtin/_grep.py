@@ -483,6 +483,22 @@ class Grep(ToolBase):
                 is_last=True,
             )
 
+        # Paging past the last result would slice to an empty string,
+        # which reads the same as a search that found nothing. Report
+        # the total so the caller can page back instead.
+        if offset >= len(results):
+            return ToolChunk(
+                content=[
+                    TextBlock(
+                        text=f"[Offset {offset} is beyond the "
+                        f"{len(results)} result(s); "
+                        "no results on this page.]",
+                    ),
+                ],
+                state=ToolResultState.SUCCESS,
+                is_last=True,
+            )
+
         limited, applied_limit = self._apply_head_limit(
             results,
             head_limit,

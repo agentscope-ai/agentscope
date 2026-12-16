@@ -248,6 +248,36 @@ class GrepToolTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_offset_beyond_results_is_reported(self) -> None:
+        """Paging past the last result must not look like no matches."""
+        # "def" matches in nested.py, test1.py and test2.py.
+        for offset in (3, 99):
+            with self.subTest(offset=offset):
+                chunk = await self.grep_tool(
+                    pattern="def",
+                    path=self.temp_dir,
+                    output_mode="files_with_matches",
+                    offset=offset,
+                )
+                self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+                self.assertEqual(
+                    chunk.content[0].text,
+                    f"[Offset {offset} is beyond the 3 result(s); "
+                    "no results on this page.]",
+                )
+
+        # A pattern with no matches keeps the no-matches message even
+        # when the offset is large.
+        chunk = await self.grep_tool(
+            pattern="NEVER_PRESENT",
+            path=self.temp_dir,
+            offset=99,
+        )
+        self.assertEqual(
+            chunk.content[0].text,
+            "No matches found for pattern: NEVER_PRESENT",
+        )
+
     async def test_search_ignores_user_ripgrep_config(self) -> None:
         """A user ripgrep config must not change the tool's regex semantics.
 
