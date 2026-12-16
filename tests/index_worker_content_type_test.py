@@ -355,7 +355,18 @@ class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
 
 
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
-    """Documents with no searchable chunks must report an error."""
+    """Check indexed content and user-facing failures."""
+
+    async def test_legacy_kb_uses_approximate_windows(self) -> None:
+        """A record without a chunker keeps the old fixed windows."""
+        worker, manager = _worker(_Storage("text/plain"), [TextParser()])
+        text = "abc " + "x" * 2048
+        worker.blob_content = text.encode("utf-8")
+        await worker.run_pipeline()
+        self.assertEqual(
+            [c.content.text for c in manager.knowledge.inserted_chunks],
+            [text[:2048], text[1848:]],
+        )
 
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""

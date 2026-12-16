@@ -25,9 +25,11 @@ from unittest.mock import patch
 
 import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from pydantic import Field
 
 from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
+from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.rag.knowledge_base_manager import (
     KnowledgeBaseManagerBase,
@@ -48,7 +50,11 @@ from agentscope.app.storage import (
     RedisStorage,
 )
 from agentscope.app.workspace_manager._base import WorkspaceManagerBase
-from agentscope.rag import VectorStoreBase
+from agentscope.rag import (
+    ApproxTokenChunker,
+    RecursiveTokenChunker,
+    VectorStoreBase,
+)
 from agentscope.rag._vdb._vector_store import (
     DocumentSummary,
     VectorRecord,
@@ -272,6 +278,7 @@ class _FakeKbManager(KnowledgeBaseManagerBase):
                 name=name,
                 description=description,
                 embedding_model_config=embedding_model_config,
+                chunker_config=chunker_config,
                 collection_name="",
             ),
         )
@@ -508,6 +515,151 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.json()["items"], [])
+
+    async def test_default_chunker_registry(self) -> None:
+        """The API should expose both built-in chunker strategies."""
+        headers = {"X-User-ID": "user-1"}
+        self.assertEqual(
+            [
+                chunker.chunker_type
+                for chunker in self._app.state.knowledge_chunkers
+            ],
+            ["approx_token", "recursive_token"],
+        )
+
+        with TestClient(self._app) as client:
+            resp = client.get(
+                "/knowledge_bases/chunkers",
+                headers=headers,
+            )
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        payload = resp.json()
+        self.assertEqual(
+            [chunker["type"] for chunker in payload["chunkers"]],
+            ["approx_token", "recursive_token"],
+        )
+        self.assertEqual(
+            payload["chunkers"][1]["parameter_schema"],
+            RecursiveTokenChunker.Parameters.model_json_schema(),
+        )
+
+    async def test_custom_chunker_input_aliases_round_trip(self) -> None:
+        """Restore custom input keys even when serialization changes them."""
+
+        class CustomChunker(ApproxTokenChunker):
+            """Use different input and output names for chunk parameters."""
+
+            chunker_type = "custom"
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Accept optional, required and validation-only aliases."""
+
+                chunk_size: int = Field(512, alias="size")
+                overlap: int = Field(50, validation_alias="shared")
+                label: str = Field(alias="name")
+
+        state = self._app.state
+        state.knowledge_chunkers = [CustomChunker]
+        params = {"size": 128, "shared": 4, "name": "test"}
+        with TestClient(self._app) as client:
+            record = client.portal.call(
+                state.knowledge_base_service.create_knowledge_base,
+                "user-1",
+                "custom",
+                "",
+                EmbeddingModelConfig(
+                    type="openai_credential",
+                    credential_id="cred-1",
+                    model="text-embedding-3-small",
+                    dimensions=1,
+                ),
+                ChunkerConfig(type="custom", parameters=params),
+            )
+            saved = client.portal.call(
+                state.storage.get_knowledge_base,
+                "user-1",
+                record.id,
+            )
+            self.assertEqual(saved.data.chunker_config.parameters, params)
+            worker = IndexWorker(
+                storage=state.storage,
+                blob_store=state.blob_store,
+                knowledge_base_manager=state.knowledge_base_manager,
+                parsers=state.knowledge_parsers,
+                chunkers=state.knowledge_chunkers,
+                node_id="test",
+            )
+            restored = worker._resolve_chunker_from_record(saved)
+            self.assertIsInstance(restored, CustomChunker)
+            self.assertEqual(
+                restored.parameters,
+                CustomChunker.Parameters(**params),
+            )
+
+    async def test_recursive_chunker_round_trip(self) -> None:
+        """Pin defaults, reload the configuration and index an upload."""
+        headers = {"X-User-ID": "user-1"}
+        config: dict[str, Any] = {"type": "recursive_token", "parameters": {}}
+        body = {
+            "name": "recursive",
+            "embedding_model_config": {
+                "type": "openai_credential",
+                "credential_id": "cred-1",
+                "model": "text-embedding-3-small",
+                "dimensions": 1,
+            },
+            "chunker_config": config,
+        }
+        with TestClient(self._app, headers=headers) as client:
+            for invalid in (
+                {"separators": ["", "|"]},
+                {"separators": ["x"] * 65},
+                {"chunk_size": 2, "overlap": 2},
+                {"chunk_size": 1024, "overlap": 1023},
+            ):
+                config["parameters"] = invalid
+                resp = client.post("/knowledge_bases/", json=body)
+                self.assertEqual(resp.status_code, 422, resp.text)
+
+            custom = {"chunk_size": 2, "overlap": 0, "separators": ["|"]}
+            for name, params in (("default", {}), ("custom", custom)):
+                config["parameters"] = params
+                body["name"] = f"recursive-{name}"
+                resp = client.post("/knowledge_bases/", json=body)
+                self.assertEqual(resp.status_code, 201, resp.text)
+                kb_id = resp.json()["knowledge_base_id"]
+                resp = client.get("/knowledge_bases/", params={"id": kb_id})
+                self.assertEqual(resp.status_code, 200, resp.text)
+                expected = RecursiveTokenChunker.Parameters(**params)
+                self.assertEqual(
+                    resp.json()["knowledge_bases"][0]["chunker_config"],
+                    {
+                        "type": "recursive_token",
+                        "parameters": expected.model_dump(mode="json"),
+                    },
+                )
+
+            url = f"/knowledge_bases/{kb_id}/documents"
+            resp = client.post(
+                url,
+                files={"file": ("test.txt", b"abc|defghijk", "text/plain")},
+            )
+            self.assertEqual(resp.status_code, 201, resp.text)
+            doc_id = resp.json()["document_id"]
+            for _ in range(100):
+                resp = client.get(f"{url}/status", params={"ids": doc_id})
+                item = resp.json()["items"][0]
+                if item["status"] in ("ready", "error"):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(item["status"], "ready", item)
+            resp = client.get(f"{url}/{doc_id}/chunks")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(
+                [c["content"]["text"] for c in resp.json()["chunks"]],
+                ["abc|", "defghijk"],
+            )
 
     async def test_failed_kb_delete_preserves_source_file_for_retry(
         self,

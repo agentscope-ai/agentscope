@@ -889,6 +889,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
         """Both formatters preserve audio-only URL and base64 messages."""
         for media_type, audio_format in (
             ("audio/mpeg", "mp3"),
+            ("audio/MPEG", "mp3"),
             ("audio/mp3", "mp3"),
             ("audio/wav", "wav"),
             ("audio/aac", "aac"),
@@ -1190,7 +1191,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
             self.assertEqual(await formatter.format([msg]), expected)
 
     async def test_audio_filtering(self) -> None:
-        """Configured input types still filter audio; unknown formats fail."""
+        """Skip audio excluded by the input policy or the Ark encoder."""
         for formatter_class in (
             VolcengineChatFormatter,
             VolcengineMultiAgentFormatter,
@@ -1217,8 +1218,80 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(await formatter.format([msg]), [])
 
-            with self.assertRaisesRegex(TypeError, "audio/ogg"):
-                await formatter_class(input_types=["audio/*"]).format([msg])
+            with self.assertLogs("as", level="WARNING") as logs:
+                skipped = await formatter_class(
+                    input_types=["audio/*"],
+                ).format([msg])
+            self.assertEqual(skipped, [])
+            self.assertIn("audio/ogg", "\n".join(logs.output))
+
+    async def test_unencodable_audio_does_not_drop_the_reply(self) -> None:
+        """Preserve message text when Ark cannot encode an audio block."""
+        text = TextBlock(text="Listen to this.")
+        for media_type in ("audio/ogg", "audio/flac", "audio/webm"):
+            for formatter_class in (
+                VolcengineChatFormatter,
+                VolcengineMultiAgentFormatter,
+            ):
+                formatter = formatter_class(
+                    input_types=["text/plain", "image/*", "audio/*"],
+                )
+                with self.subTest(
+                    media_type=media_type,
+                    formatter=formatter_class.__name__,
+                ):
+                    expected = await formatter.format(
+                        [UserMsg(name="user", content=[text])],
+                    )
+                    with self.assertLogs("as", level="WARNING") as logs:
+                        actual = await formatter.format(
+                            [
+                                UserMsg(
+                                    name="user",
+                                    content=[
+                                        text,
+                                        DataBlock(
+                                            source=Base64Source(
+                                                data="T0dH",
+                                                media_type=media_type,
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        )
+                    self.assertEqual(actual, expected)
+                    self.assertIn(media_type, "\n".join(logs.output))
+
+    async def test_unencodable_tool_audio_is_skipped(self) -> None:
+        """Audio promoted from a tool result takes the same skip path."""
+        formatter = VolcengineChatFormatter(
+            input_types=["text/plain", "image/*", "audio/*"],
+        )
+        msg = AssistantMsg(
+            name="assistant",
+            content=[
+                ToolCallBlock(id="call_1", name="record", input="{}"),
+                ToolResultBlock(
+                    id="call_1",
+                    name="record",
+                    output=[
+                        TextBlock(text="saved"),
+                        DataBlock(
+                            source=Base64Source(
+                                data="T0dH",
+                                media_type="audio/ogg",
+                            ),
+                        ),
+                    ],
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
+        with self.assertLogs("as", level="WARNING") as logs:
+            res = await formatter.format([msg])
+        self.assertNotIn("input_audio", repr(res))
+        self.assertIn("audio/ogg", "\n".join(logs.output))
 
     async def test_uppercase_media_types(self) -> None:
         """Mixed-case MIME types are matched case-insensitively."""

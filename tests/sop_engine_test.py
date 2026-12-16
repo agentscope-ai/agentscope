@@ -32,6 +32,7 @@ from agentscope.sop import (
     SOPStep,
     SOPStepBase,
     SOPStepRunState,
+    VerificationResult,
 )
 from agentscope.types import ReplyFinishedReason
 
@@ -720,3 +721,72 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 ("SOP_STEP_ENDED", {"step": "A", "phase": "failed"}),
             ],
         )
+
+    async def test_pre_exhausted_step_fails_without_dispatching(self) -> None:
+        """An exhausted step fails at entry without dispatching."""
+        for phase in (SOPPhase.PENDING, SOPPhase.RUNNING, SOPPhase.AWAITING):
+            with self.subTest(phase=phase):
+                executor = _Scripted("ex", [])
+                verifier = _Scripted("ve", [])
+                sop = SOP(
+                    name="demo",
+                    steps=[
+                        SOPStep(
+                            "A",
+                            "do a",
+                            executor,
+                            verifier,
+                            max_attempts=1,
+                        ),
+                    ],
+                )
+                state = SOPRunState(
+                    steps=[
+                        SOPStepRunState(
+                            phase=phase,
+                            verifications=[
+                                VerificationResult(
+                                    passed=False,
+                                    message="no",
+                                    verifier="human",
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                expected = state.model_copy(deep=True)
+                expected.steps[0].phase = SOPPhase.FAILED
+                engine = SOPEngine(sop, state)
+
+                events = await self._drive(engine)
+
+                self.assertListEqual(events, [])
+                self.assertEqual(engine.phase, SOPPhase.FAILED)
+                self.assertEqual(engine.state, expected)
+                self.assertListEqual(executor.asked, [])
+                self.assertListEqual(verifier.asked, [])
+
+    async def test_interrupt_closes_an_exhausted_parked_reply(self) -> None:
+        """Allow cleanup, then fail the next advance without a new turn."""
+        executor = _Scripted("ex", [[]])
+        engine = SOPEngine(
+            SOP(
+                name="demo",
+                steps=[SOPStep("A", "do a", executor, max_attempts=1)],
+            ),
+        )
+        step = engine.state.steps[0]
+        step.phase = SOPPhase.AWAITING
+        step.verifications = [VerificationResult(passed=False)]
+        expected = engine.state.model_copy(deep=True)
+        interrupt = UserInterruptEvent(reply_id="reply-1")
+
+        await self._drive(engine, interrupt)
+        expected.steps[0].phase = SOPPhase.PENDING
+        self.assertEqual(engine.state, expected)
+        self.assertListEqual(executor.asked, [interrupt])
+
+        self.assertListEqual(await self._drive(engine), [])
+        expected.steps[0].phase = SOPPhase.FAILED
+        self.assertEqual(engine.state, expected)
+        self.assertListEqual(executor.asked, [interrupt])
