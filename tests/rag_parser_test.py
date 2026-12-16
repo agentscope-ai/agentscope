@@ -3347,41 +3347,11 @@ class WordParserTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [s.model_dump() for s in sections],
             [
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "Before table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            "| A | B |\n" "| --- | --- |\n" "| 1 | 2 |\n"
-                        ),
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "After table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
+                *_expected_word_sections("Before table"),
+                *_expected_word_sections(
+                    "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+                ),
+                *_expected_word_sections("After table"),
             ],
         )
 
@@ -3398,43 +3368,13 @@ class WordParserTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [s.model_dump() for s in sections],
             [
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "Before table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            "<system-info>A table loaded as a JSON "
-                            "array:</system-info>\n"
-                            '[["A", "B"], ["1", "2"]]'
-                        ),
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "After table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
+                *_expected_word_sections("Before table"),
+                *_expected_word_sections(
+                    "<system-info>A table loaded as a JSON "
+                    "array:</system-info>\n"
+                    '[["A", "B"], ["1", "2"]]',
+                ),
+                *_expected_word_sections("After table"),
             ],
         )
 
