@@ -10,9 +10,11 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, call, patch
+from urllib.parse import urlsplit
 
 from dashscope.version import __version__ as sdk_version
 from packaging.version import Version
+from pydantic import SecretStr
 from utils import AnyValue
 
 from agentscope.credential import DashScopeCredential
@@ -235,6 +237,62 @@ class DashScopeEndpointTest(IsolatedAsyncioTestCase):
                             send.call_args.args[0].url,
                             f"{root}/services/embeddings/{route}{query}",
                         )
+
+    async def test_credential_snapshot(self) -> None:
+        """Rotating a shared credential must not redirect an existing key."""
+        for name in ("text-embedding-v4", "qwen3-vl-embedding"):
+            for explicit in (True, False):
+                with (
+                    self.subTest(model=name, explicit=explicit),
+                    patch(
+                        "dashscope.base_http_api_url",
+                        "https://sdk.example/api/v1",
+                    ),
+                    patch(
+                        "requests.Session.send",
+                        side_effect=OSError("offline"),
+                    ) as send,
+                ):
+                    credential = DashScopeCredential(api_key="old-key")
+                    if explicit:
+                        credential.base_url = "https://old.example"
+                    old = DashScopeEmbeddingModel(
+                        credential,
+                        name,
+                        dimensions=1,
+                        max_retries=0,
+                    )
+                    credential.api_key = SecretStr("new-key")
+                    credential.base_url = "https://new.example"
+                    new = DashScopeEmbeddingModel(
+                        credential,
+                        name,
+                        dimensions=1,
+                        max_retries=0,
+                    )
+                    for model, options in (
+                        (old, {}),
+                        (new, {}),
+                        (old, {"base_address": "https://override.example"}),
+                    ):
+                        with self.assertRaisesRegex(OSError, "offline"):
+                            await model(["doc"], **options)
+                    host = "old.example" if explicit else "sdk.example"
+                    requests = [c.args[0] for c in send.call_args_list]
+                    self.assertEqual(
+                        [
+                            (
+                                urlsplit(req.url).hostname,
+                                req.headers["Authorization"],
+                            )
+                            for req in requests
+                        ],
+                        [
+                            (host, "Bearer old-key"),
+                            ("new.example", "Bearer new-key"),
+                            ("override.example", "Bearer old-key"),
+                        ],
+                    )
 
     @patch("dashscope.version.__version__", "1.20.13")
     async def test_cache_isolated_by_endpoint(self) -> None:

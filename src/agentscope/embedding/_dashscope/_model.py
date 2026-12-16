@@ -130,8 +130,9 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         Args:
             credential (`CredentialBase`):
                 A :class:`~agentscope.credential.DashScopeCredential`
-                instance providing the API key. An explicit ``base_url``
-                selects the native endpoint for both embedding APIs.
+                instance. The model captures the API key and any explicit
+                ``base_url`` together at initialization for both APIs.
+                Recreate the model to pick up credential changes.
                 A non-None SDK ``base_address`` takes precedence. Endpoint
                 query parameters require DashScope 1.20.13 or later.
             model (`str`):
@@ -170,6 +171,12 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         )
         self.supports_multimodal = model.startswith(_MULTIMODAL_PREFIXES)
         self.api_key: str = credential.api_key.get_secret_value()
+        self._credential_base_url = (
+            credential.base_url
+            if isinstance(credential, DashScopeCredential)
+            and "base_url" in credential.model_fields_set
+            else None
+        )
         self.embedding_cache: EmbeddingCacheBase | None = embedding_cache
 
         # Resolve multimodal constraints.
@@ -327,11 +334,10 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             kwargs = self.parameters.model_dump(exclude_none=True) | kwargs
         if (
             "base_address" not in kwargs
-            and isinstance(self.credential, DashScopeCredential)
-            and "base_url" in self.credential.model_fields_set
+            and self._credential_base_url is not None
         ):
             kwargs["base_address"] = _dashscope_url(
-                self.credential.base_url,
+                self._credential_base_url,
                 "/api/v1",
             )
         address = kwargs.get("base_address")
