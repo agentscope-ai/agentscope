@@ -646,7 +646,7 @@ async def chat(
     # ------------------------------------------------------------------
     # ``None`` continuation — retain the direct legacy path.
     # ------------------------------------------------------------------
-    await _ensure_session(
+    session = await _ensure_session(
         storage,
         user_id,
         request.agent_id,
@@ -658,6 +658,7 @@ async def chat(
                 user_id=user_id,
                 session_id=request.session_id,
                 agent_id=request.agent_id,
+                session_generation=session.generation,
                 input_msg=request.input,
                 client_external_tools=request.client_external_tools,
                 client_builtin_tools=request.client_builtin_tools,

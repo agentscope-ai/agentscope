@@ -421,6 +421,7 @@ class ChatService:
         pipeline_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
         wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         """Drive a chat run to completion.
 
@@ -479,6 +480,8 @@ class ChatService:
                 Internal queue caller already saved this initial input.
             wakeup (`bool`, optional):
                 A dispatcher wake has no client awaiting a terminal event.
+            session_generation (`str`, optional):
+                Generation observed when accepting a continuation or wake.
         """
         try:
             await self._run_impl(
@@ -494,6 +497,7 @@ class ChatService:
                 pipeline_chat_config=pipeline_chat_config,
                 submission_id=submission_id,
                 wakeup=wakeup,
+                session_generation=session_generation,
             )
         except Exception as e:
             logger.exception(
@@ -1274,6 +1278,7 @@ class ChatService:
         pipeline_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
         wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         """The actual chat-run body; wrapped by :meth:`run` for error
         swallowing. Separated so the try/except doesn't bury the
@@ -1315,7 +1320,13 @@ class ChatService:
                     agent_id,
                     session_id,
                 )
-                if session_record is None and input_msg is None:
+                if input_msg is None and (
+                    session_record is None
+                    or (
+                        session_generation is not None
+                        and session_record.generation != session_generation
+                    )
+                ):
                     if wakeup:
                         return
                     # A continuation was accepted before deletion. Notify
@@ -1341,6 +1352,15 @@ class ChatService:
                             session_id,
                         )
                     return
+
+                # Unversioned inbox wakes can outlive their original session.
+                # Never treat an explicit continuation as an empty wake.
+                if wakeup and session_generation is None:
+                    if not await self._message_bus.queue_read(
+                        MessageBusKeys.inbox(session_id),
+                        max_count=1,
+                    ):
+                        return
 
                 # ``resolve_agent`` covers own agents (including team workers,
                 # which the owner runs directly) and cross-owner shared agents
@@ -1457,6 +1477,7 @@ class ChatService:
                             user_id=user_id,
                             session_id=session_id,
                             agent_id=agent_id,
+                            session_generation=session_record.generation,
                         )
                     return
 
@@ -1542,7 +1563,7 @@ class ChatService:
                             agent_id=agent_id,
                             timeout_secs=self._tool_offload_timeout_secs,
                             storage=self._storage,
-                            session_created_at=session_record.created_at,
+                            session_generation=session_record.generation,
                         ),
                     )
                 # Equip the member middleware for loop control
@@ -2255,6 +2276,7 @@ class ChatService:
                         user_id=user_id,
                         session_id=session_id,
                         agent_id=agent_id,
+                        session_generation=session_record.generation,
                     )
 
                 # The last turn's reply is only in ``reply_msgs`` when the

@@ -11,6 +11,7 @@ from typing import Any, Coroutine
 from fastapi import HTTPException
 
 from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.app._manager import ChatRunRegistry, WakeupDispatcher
 from agentscope.app._router._schema import UpdateSessionRequest
 from agentscope.app._router._session import update_session
 from agentscope.app._service import SessionService
@@ -180,7 +181,7 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
             self.user_id,
             self.agent_id,
             storage=self.storage,
-            session_created_at=self.session.created_at,
+            session_generation=self.session.generation,
         )
         await middleware._deliver_result(  # pylint: disable=protected-access
             self.session.id,
@@ -188,8 +189,9 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
         )
 
     async def test_recreated_session_rejects_old_result(self) -> None:
-        """A fixed scheduler or channel ID can outlive the session."""
+        """Even matching timestamps must not revive old results or wakes."""
         sid = self.session.id
+        await self._deliver_result()
         await self.service.delete_session(self.user_id, self.agent_id, sid)
         fresh = await self.storage.upsert_session(
             self.user_id,
@@ -197,16 +199,30 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
             self.session.config,
             session_id=sid,
         )
-        self.assertNotEqual(fresh.created_at, self.session.created_at)
+        self.assertNotEqual(fresh.generation, self.session.generation)
+        # Simulate two sessions created in the same MySQL DATETIME tick.
+        self.session.created_at = fresh.created_at
         await self._deliver_result()
         self.assertEqual(
             await self.bus.queue_read(MessageBusKeys.inbox(sid)),
             [],
         )
+        wakes = await self.bus.queue_read(MessageBusKeys.wakeup_queue())
         self.assertEqual(
-            await self.bus.queue_read(MessageBusKeys.wakeup_queue()),
-            [],
+            [payload["session_generation"] for _, payload in wakes],
+            [self.session.generation],
         )
+        chat = MagicMock()
+        dispatcher = WakeupDispatcher(
+            self.bus,
+            self.storage,
+            chat,
+            ChatRunRegistry(),
+        )
+        # pylint: disable-next=protected-access
+        await dispatcher._drain_and_dispatch()
+        chat.run.assert_not_called()
+        self.assertEqual(await self.bus.log_read(self.events_key), [])
 
     async def _race_delivery_and_delete(self, deliver_first: bool) -> None:
         """Block the first writer until its peer attempts the same lock."""

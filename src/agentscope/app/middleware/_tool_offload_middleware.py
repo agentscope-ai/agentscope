@@ -27,7 +27,6 @@ import json
 import time
 from contextlib import nullcontext
 from copy import deepcopy
-from datetime import datetime
 from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
 from .._manager import BackgroundTaskManager
@@ -142,8 +141,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             offloading it to the background.
         storage (`StorageBase | None`, optional):
             Session storage used to discard results after deletion.
-        session_created_at (`datetime | None`, optional):
-            Creation time of the session that started the tool.
+        session_generation (`str | None`, optional):
+            Generation of the session that started the tool.
     """
 
     def __init__(
@@ -155,7 +154,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         timeout_secs: float = 10.0,
         *,
         storage: "StorageBase | None" = None,
-        session_created_at: datetime | None = None,
+        session_generation: str | None = None,
     ) -> None:
         """Bind dependencies.
 
@@ -172,7 +171,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 Tool execution timeout before offloading to background.
             storage (`StorageBase | None`, optional):
                 Session storage used to discard results after deletion.
-            session_created_at (`datetime | None`, optional):
+            session_generation (`str | None`, optional):
                 Reject results if a new session reuses the original ID.
         """
         self._bg_manager = bg_manager
@@ -181,7 +180,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         self._agent_id = agent_id
         self._timeout_secs = timeout_secs
         self._storage = storage
-        self._session_created_at = session_created_at
+        self._session_generation = session_generation
 
     async def _deliver_result(self, session_id: str, hint: HintBlock) -> None:
         """Serialize the session check and inbox write with deletion."""
@@ -199,8 +198,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     session_id,
                 )
                 if session is None or (
-                    self._session_created_at is not None
-                    and session.created_at != self._session_created_at
+                    self._session_generation is not None
+                    and session.generation != self._session_generation
                 ):
                     return
             await deliver_to_inbox(
@@ -209,6 +208,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 session_id=session_id,
                 agent_id=self._agent_id,
                 payload=hint.model_dump(mode="json"),
+                session_generation=self._session_generation,
             )
 
     # ------------------------------------------------------------------

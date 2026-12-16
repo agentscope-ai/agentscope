@@ -101,7 +101,7 @@ class _FakeStorage:
         state = AgentState(context=context)
         if context:
             state.reply_id = context[0].id
-        return SimpleNamespace(state=state)
+        return SimpleNamespace(state=state, generation="current")
 
     async def get_agent(self, _user_id: str, _agent_id: str) -> object:
         """Return the agent name used by canonical HITL detection."""
@@ -340,6 +340,7 @@ class _FakeChatService:
         input_persisted: bool = False,
         submission_id: str | None = None,
         wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         """Record the call and signal a waiter."""
         if wakeup:
@@ -354,6 +355,8 @@ class _FakeChatService:
             call["client_external_tools"] = client_external_tools
         if client_builtin_tools is not None:
             call["client_builtin_tools"] = client_builtin_tools
+        if session_generation is not None:
+            call["session_generation"] = session_generation
         self.calls.append(call)
         self.notify.set()
 
@@ -379,6 +382,7 @@ class _BlockingChatService(_FakeChatService):
         input_persisted: bool = False,
         submission_id: str | None = None,
         wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         await super().run(
             user_id,
@@ -389,6 +393,7 @@ class _BlockingChatService(_FakeChatService):
             input_persisted=input_persisted,
             submission_id=submission_id,
             wakeup=wakeup,
+            session_generation=session_generation,
             client_external_tools=client_external_tools,
             client_builtin_tools=client_builtin_tools,
         )
@@ -1553,6 +1558,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
                     "user_id": "u",
                     "session_id": "w2",
                     "agent_id": "wa2",
+                    "session_generation": "current",
                 },
             )
             await bus.publish(MessageBusKeys.wakeup_signal(), {})
@@ -1564,6 +1570,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
 
         self.assertEqual(len(chat.calls), 1)
         self.assertEqual(chat.calls[0]["session_id"], "w2")
+        self.assertEqual(chat.calls[0]["session_generation"], "current")
         self.assertIsNone(chat.calls[0]["input_msg"])
 
 
