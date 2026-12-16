@@ -3054,6 +3054,90 @@ class BashParserReadOnlyOptionTest(unittest.TestCase):
                 )
 
 
+class BashParserReadOnlyEnvAssignmentTest(unittest.TestCase):
+    """Read-only classification of environment assignment prefixes.
+
+    These exercise only the pure command classifier (no shell is executed),
+    so they also run on Windows, where the Bash tool itself is unavailable.
+    """
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    def test_env_prefixed_commands_with_operators_are_not_read_only(
+        self,
+    ) -> None:
+        """Quoted or escaped values cannot smuggle a safe command name."""
+        commands = [
+            'DEBUG="x echo " rm -rf /',
+            'CI="foo cat " chmod 777 /etc/passwd',
+            'DEBUG="x\necho" rm -rf /',
+            'DEBUG="x; echo " rm -rf /',
+            "LANG='a ls ' python3 -c 'import os'",
+            r"DEBUG=a\ echo rm -rf /",
+            r"DEBUG=a\ echo\  rm -rf /",
+            'DEBUG="a" LANG="b echo " rm -rf /',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.parser.is_read_only_command(cmd))
+
+    def test_invalid_assignment_prefixes_are_not_read_only(self) -> None:
+        """Assignments must be plain ``=`` prefixes on valid names."""
+        commands = [
+            "DEBUG=1",
+            'DEBUG="a echo"',
+            "1=2 echo hi",
+            "DEBUG+=1 echo hi",
+            "DEBUG=(a echo) rm -rf /",
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.parser.is_read_only_command(cmd))
+
+    def test_quoted_or_escaped_command_names_are_not_read_only(self) -> None:
+        """Only a bare literal word may match the safe command list."""
+        commands = [
+            '"echo" hi',
+            "'echo' hi",
+            r"\echo hi",
+            r"e\cho hi",
+            '"ec"ho hi',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.parser.is_read_only_command(cmd))
+
+    def test_posix_env_prefixed_safe_commands_are_read_only(self) -> None:
+        """Plain POSIX assignments may precede an allowed safe command."""
+        commands = [
+            "DEBUG=1 cat file",
+            'DEBUG="hello world" echo hi',
+            "DEBUG='a b' echo hi",
+            r"DEBUG=a\ b echo hi",
+            'DEBUG="" echo hi',
+            "DEBUG= echo hi",
+            'DEBUG=1 LANG="a b" cat file.txt',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.is_read_only_command(cmd))
+
+    def test_windows_env_prefixes_are_not_read_only(self) -> None:
+        """cmd.exe does not support POSIX inline assignments."""
+        parser = BashCommandParser(os_name="nt")
+        commands = [
+            'DEBUG="x echo " rm -rf /',
+            "DEBUG='x & del secret' echo hi",
+            'DEBUG="a b" echo hi',
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(parser.is_read_only_command(cmd))
+        with self.subTest(cmd="echo hi"):
+            self.assertTrue(parser.is_read_only_command("echo hi"))
+
+
 class BashParserCompoundSedTest(unittest.TestCase):
     """Compound ``sed`` checks exercise only the parser, so they run on
     Windows as well as POSIX."""

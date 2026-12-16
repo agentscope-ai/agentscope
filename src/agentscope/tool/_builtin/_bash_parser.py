@@ -606,21 +606,95 @@ class BashCommandParser:
                 return True
 
         # Check base command for simple read-only operations
-        tokens = cmd.split()
-        if tokens:
-            base_cmd = tokens[0]
-            # Skip environment variables
-            i = 0
-            while i < len(tokens) and "=" in tokens[i]:
-                i += 1
-            if i < len(tokens):
-                base_cmd = tokens[i]
-
-            # Check if base command is in safe commands
-            if base_cmd in SAFE_COMMANDS:
-                return True
+        base_cmd = self._extract_simple_command_name(cmd)
+        if base_cmd in SAFE_COMMANDS:
+            return True
 
         return False
+
+    def _extract_simple_command_name(self, cmd: str) -> Optional[str]:
+        """Extract a literal command name from a simple command.
+
+        Only plain environment assignments may precede the command, and
+        the command name must be a single unquoted word so that quoted or
+        escaped spellings cannot masquerade as safe commands.
+
+        Args:
+            cmd (`str`):
+                A single command string (no shell operators).
+
+        Returns:
+            `Optional[str]`:
+                The literal command name, or None if it cannot be
+                extracted safely.
+        """
+        try:
+            root = self.parser.parse(cmd.encode("utf8")).root_node
+        except Exception:
+            return None
+        if root.has_error:
+            return None
+
+        statements = [
+            child for child in root.named_children if child.type != "comment"
+        ]
+        if len(statements) != 1 or statements[0].type != "command":
+            return None
+        command_node = statements[0]
+
+        for child in command_node.named_children:
+            if child.type == "variable_assignment":
+                if not self._is_valid_env_assignment(child):
+                    return None
+            elif child.type == "file_redirect":
+                child_text = child.text
+                if child_text is None or b">" in child_text:
+                    return None
+
+        name_node = command_node.child_by_field_name("name")
+        if (
+            name_node is None
+            or len(name_node.named_children) != 1
+            or name_node.named_children[0].type != "word"
+        ):
+            return None
+        word_node = name_node.named_children[0]
+        word_text = word_node.text
+        if word_text is None:
+            return None
+        return word_text.decode("utf8")
+
+    def _is_valid_env_assignment(self, node: Node) -> bool:
+        """Check whether an assignment prefix is safe to skip.
+
+        Args:
+            node (`Node`):
+                A tree-sitter ``variable_assignment`` node.
+
+        Returns:
+            `bool`:
+                True if the node is a plain ``NAME=value`` assignment that
+                may precede a command on this platform.
+        """
+        # cmd.exe has no POSIX inline assignments, and its quotes and
+        # backslashes do not delimit values the same way.
+        if self._os_name == "nt":
+            return False
+        var_name = node.child_by_field_name("name")
+        node_text = node.text
+        if var_name is None or node_text is None:
+            return False
+        var_text = var_name.text
+        if var_text is None or not re.fullmatch(
+            rb"[A-Za-z_][A-Za-z0-9_]*",
+            var_text,
+        ):
+            return False
+        name_end = var_name.end_byte - node.start_byte
+        if not node_text[name_end:].startswith(b"="):
+            return False
+        value_node = node.child_by_field_name("value")
+        return value_node is None or value_node.type != "array"
 
     @staticmethod
     def _has_read_only_search_options(args: Iterator[str]) -> bool:
