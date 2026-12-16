@@ -176,6 +176,69 @@ class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
                     (PermissionBehavior.ALLOW, expected),
                 )
 
+    async def test_env_assignment_read_only_permissions(self) -> None:
+        """Quoted or escaped env values cannot bypass permission policy."""
+        posix = Bash(backend=_PosixSandboxBackend())
+        nt_backend = _PosixSandboxBackend()
+        nt_backend.os_name = "nt"
+        nt = Bash(backend=nt_backend)
+        malicious = (
+            'DEBUG="x echo " rm -rf /',
+            "LANG='a ls ' python3 -c 'import os'",
+            'CI="foo cat " chmod 777 /etc/passwd',
+            r"DEBUG=a\ echo rm -rf /",
+            r"DEBUG=a\ echo\  rm -rf /",
+            'DEBUG="a" LANG="b echo " rm -rf /',
+        )
+        legitimate = (
+            "DEBUG=1 cat file.txt",
+            'DEBUG="a b" echo hi',
+            'DEBUG="a b" LANG="en_US.UTF-8" ls -la',
+        )
+        nt_malicious = (
+            'DEBUG="x echo " rm -rf /',
+            'DEBUG="a b" echo hi',
+        )
+        for mode in (
+            PermissionMode.DEFAULT,
+            PermissionMode.EXPLORE,
+            PermissionMode.ACCEPT_EDITS,
+            PermissionMode.DONT_ASK,
+        ):
+            context = PermissionContext(mode=mode)
+            engine = PermissionEngine(context)
+            for os_name, bash, commands, expected in (
+                ("posix", posix, malicious, False),
+                ("posix", posix, legitimate, True),
+                ("nt", nt, nt_malicious, False),
+                ("nt", nt, ("echo hi",), True),
+            ):
+                for command in commands:
+                    with self.subTest(
+                        mode=mode.value,
+                        os=os_name,
+                        command=command,
+                    ):
+                        tool_input = {"command": command}
+                        read_only = await bash.check_read_only(tool_input)
+                        tool_decision = await bash.check_permissions(
+                            tool_input,
+                            context,
+                        )
+                        decision = await engine.check_permission(
+                            bash,
+                            tool_input,
+                        )
+                        self.assertEqual(read_only, expected)
+                        self.assertEqual(
+                            (
+                                tool_decision.behavior
+                                == PermissionBehavior.ALLOW,
+                                decision.behavior == PermissionBehavior.ALLOW,
+                            ),
+                            (expected, expected),
+                        )
+
 
 class BashPathSafetyTest(IsolatedAsyncioTestCase):
     """Check path safety at tool and permission-engine entry points."""
