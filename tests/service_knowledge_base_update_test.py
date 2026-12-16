@@ -540,8 +540,13 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             with self.subTest(written=written):
                 if written:
                     await self._service.retry_document(*key)
-                with patch.object(store, "insert", fail):
+                with patch.object(store, "insert", fail), patch.object(
+                    store,
+                    "list_chunks",
+                    side_effect=NotImplementedError,
+                ) as listing:
                     await worker.process(*key)
+                listing.assert_not_awaited()
                 row = await self._storage.get_knowledge_document(*key)
                 chunks, total = await self._service.list_document_chunks(*key)
                 [view], _ = await self._service.list_knowledge_base_views(
@@ -557,6 +562,70 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     ),
                     ("error", written, written, written, written),
                 )
+
+    async def test_failed_rebuild_counts_expanded_store_output(self) -> None:
+        """Custom writes can exceed the input count and a full page."""
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"abcd" * 100)
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        other = await self._upload_text(kb, "other.txt", b"unrelated")
+        await worker.process(owner, kb, other.id)
+        await worker.process(*key)
+        await self._configure_chunk_size(1)
+        store = self._manager._vector_store
+        insert = store.insert
+
+        async def expand(collection: str, records: list) -> None:
+            rows = []
+            for index in range(130):
+                row = records[index % len(records)].model_copy(deep=True)
+                row.chunk.chunk_index = index
+                row.chunk.total_chunks = 130
+                rows.append(row)
+            await insert(collection, rows)
+            raise RuntimeError("expanded write failed")
+
+        with patch.object(store, "insert", side_effect=expand) as write:
+            await worker.process(*key)
+        self.assertEqual(len(write.await_args.args[1]), 100)
+        row = await self._storage.get_knowledge_document(*key)
+        chunks, total = await self._service.list_document_chunks(
+            *key,
+            page_size=150,
+        )
+        self.assertEqual(
+            (
+                row.status,
+                row.data.chunk_count,
+                row.data.needs_reconciliation,
+                len(chunks),
+                total,
+            ),
+            ("error", 130, False, 130, 130),
+        )
+
+    async def test_failed_rebuild_defers_on_summary_timeout(self) -> None:
+        """A failed summary read must leave the lease recoverable."""
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        await self._configure_chunk_size(1)
+        store = self._manager._vector_store
+        with (
+            patch.object(store, "insert", side_effect=RuntimeError),
+            patch.object(store, "list_documents", side_effect=TimeoutError),
+        ):
+            await worker.process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (row.status, row.data.chunk_count, row.data.needs_reconciliation),
+            ("indexing", 1, True),
+        )
+        self.assertIsNotNone(row.processing_node)
+        self.assertIsNotNone(row.lease_expires_at)
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_partial_rebuild_compacts_sparse_pages(self) -> None:

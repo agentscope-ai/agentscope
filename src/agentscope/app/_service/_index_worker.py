@@ -854,25 +854,13 @@ class IndexWorker:
                 )
                 await finish_write(store.refresh_search(knowledge.collection))
                 return count
-            if expected is None:
-                # The previous count cannot bound a new attempt's output.
-                summaries = await knowledge.list_documents()
-                return sum(
-                    item.chunk_count
-                    for item in summaries
-                    if item.document_id == document_id
-                )
-            # The default finalizer echoes the input count. Read the
-            # affected document only, including holes in its index range.
-            count = 0
-            for offset in range(0, expected, 128):
-                page = await knowledge.list_chunks(
-                    document_id,
-                    offset=offset,
-                    limit=128,
-                )
-                count += len(page)
-            return count
+            # Custom stores can expand the input and omit list_chunks().
+            summaries = await knowledge.list_documents()
+            return sum(
+                item.chunk_count
+                for item in summaries
+                if item.document_id == document_id
+            )
         except Exception:
             logger.warning(
                 "Could not verify chunk count for %s after replacement",
