@@ -8,7 +8,7 @@ import {
 	Trash2,
 	X,
 } from 'lucide-react';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 
@@ -36,6 +36,7 @@ interface KnowledgeDocumentsPanelProps {
 	knowledgeBaseId: string;
 	editable: boolean;
 	documentState: ReturnType<typeof useKnowledgeDocuments>;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
 /**
@@ -263,7 +264,9 @@ function RowView({ row, onCancel, onDismiss, onDelete, onOpen, onRetry }: RowVie
 					/>
 				</div>
 			)}
-			{phase === 'error' && error && <p className="text-destructive text-xs">{error}</p>}
+			{phase === 'error' && error && (
+				<p className="text-destructive text-xs wrap-anywhere">{error}</p>
+			)}
 			{phase === 'error' && row.kind === 'server' && (
 				<p className="text-muted-foreground text-xs">
 					{t('knowledge.document.indexFailureHint')}
@@ -277,6 +280,7 @@ export function KnowledgeDocumentsPanel({
 	knowledgeBaseId,
 	editable,
 	documentState,
+	onDocumentsChange,
 }: KnowledgeDocumentsPanelProps) {
 	const { t } = useTranslation();
 	const fileInputRef = useRef<HTMLInputElement>(null);
@@ -304,6 +308,25 @@ export function KnowledgeDocumentsPanel({
 		() => [...extensions, ...mediaTypes].join(','),
 		[extensions, mediaTypes],
 	);
+
+	// Polling already merges the full records into the document list.
+	// Refresh the sidebar only when a document reaches a terminal state.
+	const previousDocuments = useRef(documents);
+	useEffect(() => {
+		const previous = previousDocuments.current;
+		previousDocuments.current = documents;
+		if (!previous || !documents) return;
+		const statuses = new Map(previous.map((doc) => [doc.id, doc.status]));
+		if (
+			documents.some(
+				(doc) =>
+					(doc.status === 'ready' || doc.status === 'error') &&
+					statuses.get(doc.id) !== doc.status,
+			)
+		) {
+			void onDocumentsChange(knowledgeBaseId);
+		}
+	}, [documents, knowledgeBaseId, onDocumentsChange]);
 
 	// Keep local uploads first until their server document arrives.
 	const rows: Row[] = useMemo(() => {
@@ -383,14 +406,15 @@ export function KnowledgeDocumentsPanel({
 
 	const onDragLeave = useCallback(() => setDragOver(false), []);
 
-	const handleDelete = useCallback(async () => {
+	const handleDelete = async () => {
 		if (!deleteTarget) return;
 		try {
 			await deleteDocument(deleteTarget.id);
+			await onDocumentsChange(knowledgeBaseId);
 		} catch {
 			toast.error(t('knowledge.document.deleteError'));
 		}
-	}, [deleteTarget, deleteDocument, t]);
+	};
 
 	const handleRetry = async (doc: KnowledgeDocumentView) => {
 		try {
@@ -408,7 +432,7 @@ export function KnowledgeDocumentsPanel({
 
 	return (
 		<div className="flex flex-col gap-y-4">
-			<div className="flex items-center justify-between">
+			<div className="flex flex-wrap items-center justify-between gap-2">
 				<h3 className="flex items-center gap-x-2 text-[13.5px] font-medium text-foreground">
 					{t('knowledge.document.title')}
 					<span className="font-mono text-[11px] text-text-data">{totalCount}</span>

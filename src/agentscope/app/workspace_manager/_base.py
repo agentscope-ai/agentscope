@@ -288,8 +288,9 @@ class WorkspaceManagerBase(ABC):
         failures are logged and swallowed so the original initialization
         error keeps propagating.
 
-        Providers whose ``close`` only pauses — OpenSandbox and Daytona —
-        override this to delete newly created remote instances outright.
+        Providers whose ``close`` only pauses — E2B, OpenSandbox, and
+        Daytona — override this to delete newly created remote instances
+        outright.
 
         Args:
             workspace (`WorkspaceBase`):

@@ -85,7 +85,13 @@ class MilvusLiteStore(VectorStoreBase):
     def get_client(self) -> "MilvusClient":
         """Lazily create and cache the Milvus client."""
         if self._client is None:
-            from pymilvus import MilvusClient
+            try:
+                from pymilvus import MilvusClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "MilvusLiteStore requires pymilvus. "
+                    'Install it with: pip install "agentscope[vdb-milvus]"',
+                ) from error
 
             self._client = MilvusClient(uri=self._uri, **self._client_kwargs)
         return self._client

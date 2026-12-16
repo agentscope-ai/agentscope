@@ -118,8 +118,7 @@ async def run_worker(
             explicit routing.
         chunkers (`list[type[ChunkerBase]] | None`, optional):
             The chunker classes that can be rebuilt from a knowledge
-            base's ``chunker_config``.  Defaults to
-            ``[ApproxTokenChunker]``.
+            base's ``chunker_config``. Defaults to the built-in chunkers.
         node_id (`str | None`, optional):
             Stable identifier for this worker process used on the
             storage lease. Defaults to

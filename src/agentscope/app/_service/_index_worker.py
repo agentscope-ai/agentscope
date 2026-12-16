@@ -34,11 +34,13 @@ from ...rag import (
     ApproxTokenChunker,
     ElasticsearchStore,
     KnowledgeBase,
+    MarkdownHeaderChunker,
     MilvusLiteStore,
     MongoDBStore,
     QdrantStore,
     ZvecStore,
 )
+from ...rag._chunker import BUILTIN_CHUNKERS
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ._knowledge_reindex import (
@@ -113,6 +115,7 @@ _EXTENSION_MEDIA_TYPES: dict[str, str] = {
     ".md": "text/markdown",
     ".markdown": "text/markdown",
     ".rst": "text/x-rst",
+    ".tsv": "text/tab-separated-values",
     ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
     ".xlsx": (
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -238,8 +241,7 @@ class IndexWorker:
                 ``f"{hostname}:{pid}:{uuid}"``.
             chunkers (`list[type[ChunkerBase]] | None`, optional):
                 The chunker classes that can be rebuilt from a knowledge
-                base's ``chunker_config``.  Defaults to
-                ``[ApproxTokenChunker]``.
+                base's ``chunker_config``. Defaults to the built-in chunkers.
             max_concurrency (`int`, defaults to ``4``):
                 Maximum number of documents processed concurrently by
                 this worker.  Higher values trade memory for
@@ -264,7 +266,7 @@ class IndexWorker:
                 still accepted for backward compatibility; only its
                 class is used.
         """
-        chunker_classes = list(chunkers or [ApproxTokenChunker])
+        chunker_classes = list(chunkers or BUILTIN_CHUNKERS)
         if "chunker" in kwargs:
             logger.warning(
                 "The `chunker` argument of IndexWorker is deprecated, "
@@ -613,6 +615,22 @@ class IndexWorker:
             "chunking",
             **status_options,
         )
+        if media_type == "text/markdown" and isinstance(
+            chunker,
+            MarkdownHeaderChunker,
+        ):
+            # The source name alone may not carry a Markdown suffix.
+            sections = [
+                section.model_copy(
+                    update={
+                        "metadata": {
+                            "media_type": media_type,
+                            **section.metadata,
+                        },
+                    },
+                )
+                for section in sections
+            ]
         chunks = await chunker.chunk(sections)
         if not chunks:
             if media_type == "application/pdf":

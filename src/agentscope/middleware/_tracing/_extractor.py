@@ -43,6 +43,9 @@ _BASE_URL_PROVIDER_MAP = [
     ("dashscope", ProviderNameValues.DASHSCOPE),
     ("deepseek", ProviderNameValues.DEEPSEEK),
     ("moonshot", ProviderNameValues.MOONSHOT),
+    ("minimax.io", ProviderNameValues.MINIMAX),
+    ("minimax.cn", ProviderNameValues.MINIMAX),
+    ("minimaxi.com", ProviderNameValues.MINIMAX),
     ("volces.com", ProviderNameValues.VOLCENGINE),
     ("bigmodel.cn", ProviderNameValues.ZHIPU),
     ("z.ai", ProviderNameValues.ZHIPU),
@@ -348,10 +351,9 @@ def _get_chat_response_finish_reason(
     if not chat_response.is_last:
         return None
 
-    if chat_response.finished_reason == FinishedReason.INTERRUPTED:
-        return "interrupted"
-
-    return "stop"
+    if chat_response.finished_reason == FinishedReason.COMPLETED:
+        return "stop"
+    return chat_response.finished_reason
 
 
 def _get_llm_response_attributes(

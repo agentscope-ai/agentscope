@@ -17,40 +17,27 @@ issue #2360:
   with inline-vs-attachment disposition and token / header auth.
 """
 import io
-import tempfile
 from email.message import EmailMessage
 from types import SimpleNamespace
 from typing import Any
-from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
 
-from service_knowledge_base_upload_test import (
-    _FakeKbManager,
-    _FakeVectorStore,
-    _NoopWorkspaceManager,
-    _make_bus,
-    _make_storage,
+from knowledge_base_test_support import (
+    FakeVectorStore,
+    KnowledgeBaseAppTestCase,
 )
 
-from agentscope.app import create_app
 from agentscope.app.access import (
     ResourceAccessPolicyBase,
     ResourceKind,
     ResourcePermission,
     ResourceRef,
 )
-from agentscope.app.rag.blob_store import LocalBlobStore
-from agentscope.app.rag.knowledge_base_manager import (
-    CollectionPerKbManager,
-    KnowledgeBaseManagerBase,
-)
+from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
 from agentscope.app.storage import (
     EmbeddingModelConfig,
-    KnowledgeBaseData,
-    KnowledgeBaseRecord,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
     SessionConfig,
@@ -66,7 +53,7 @@ from agentscope.rag._vdb._vector_store import VectorRecord
 from agentscope.tool import ToolBase
 
 
-class _NoChunkListingVectorStore(_FakeVectorStore):
+class _NoChunkListingVectorStore(FakeVectorStore):
     """Fake store that pretends chunk listing is unsupported."""
 
     async def list_chunks(
@@ -117,56 +104,14 @@ class _ShareToViewerPolicy(ResourceAccessPolicyBase):
         return []
 
 
-class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
-    """Shared app bootstrap + seed data for the detail endpoints."""
-
-    vector_store_cls: type[_FakeVectorStore] = _FakeVectorStore
-    manager_cls: type[KnowledgeBaseManagerBase] = _FakeKbManager
+class _KnowledgeBaseDetailTestBase(KnowledgeBaseAppTestCase):
+    """Seed a readable document and out-of-order chunks for detail tests."""
 
     async def asyncSetUp(self) -> None:
-        """Boot the app and seed a KB, a ready document and chunks."""
-        # pylint: disable=consider-using-with
-        self._tmp = tempfile.TemporaryDirectory()
-        self._fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        self._vector_store = self.vector_store_cls()
-        storage = _make_storage(self._fr)
-        message_bus = _make_bus(self._fr)
-        self._blob_store = LocalBlobStore(root_dir=self._tmp.name)
-
-        self._share_policy = _ShareToViewerPolicy()
-        self._app = create_app(
-            storage=storage,
-            message_bus=message_bus,
-            workspace_manager=_NoopWorkspaceManager(),
-            knowledge_base_manager=self.manager_cls(
-                storage=storage,
-                vector_store=self._vector_store,
-            ),
-            blob_store=self._blob_store,
-            resource_access_policy=self._share_policy,
-        )
-
-        # Seed a knowledge base, a ready document (blob included) and
-        # its chunks directly, bypassing the async indexing pipeline.
-        kb_record = KnowledgeBaseRecord(
-            user_id="user-1",
-            data=KnowledgeBaseData(
-                name="kb",
-                description="",
-                embedding_model_config=EmbeddingModelConfig(
-                    type="openai_credential",
-                    credential_id="cred-1",
-                    model="text-embedding-3-small",
-                    dimensions=1,
-                ),
-                collection_name="",
-            ),
-        )
-        kb_record.data.collection_name = f"kb_{kb_record.id}"
-        collection = kb_record.data.collection_name
-        await self._vector_store.create_collection(collection, 1)
-        self._kb_id = kb_record.id
-        self._share_policy.knowledge_base_id = kb_record.id
+        policy = _ShareToViewerPolicy()
+        self.resource_access_policy = policy
+        await super().asyncSetUp()
+        policy.knowledge_base_id = self._kb_id
 
         self._file_bytes = b"# Hello\n\nchunked markdown body\n"
         async with self._blob_store as blob_store:
@@ -188,7 +133,7 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
             ),
         )
         await self._vector_store.insert(
-            collection,
+            self._collection,
             [
                 VectorRecord(
                     vector=[0.0],
@@ -205,23 +150,16 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
             ],
         )
 
-        storage._client = self._fr
-        await storage.upsert_knowledge_base("user-1", kb_record)
-        await storage.upsert_knowledge_document("user-1", document)
-        await storage.upsert_credential(
-            "user-1",
-            OpenAICredential(
-                id="cred-1",
-                name="My OpenAI Key",
-                api_key="sk-secret",
-            ),
-        )
-        storage._client = None
-
-    async def asyncTearDown(self) -> None:
-        """Release fakeredis and the temporary blob directory."""
-        await self._fr.aclose()
-        self._tmp.cleanup()
+        async with self._app.state.storage as storage:
+            await storage.upsert_knowledge_document("user-1", document)
+            await storage.upsert_credential(
+                "user-1",
+                OpenAICredential(
+                    id="cred-1",
+                    name="My OpenAI Key",
+                    api_key="sk-secret",
+                ),
+            )
 
 
 class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):

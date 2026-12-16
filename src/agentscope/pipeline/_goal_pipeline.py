@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The goal pipeline class."""
 
+from contextlib import aclosing
 from copy import deepcopy
 from typing import AsyncGenerator, Literal, TypeAlias
 
@@ -227,8 +228,11 @@ class GoalPipeline:
             parked = (
                 self.verifier if verifier_inputs is not None else self.executor
             )
-            async for _ in parked.reply_stream(inputs=inputs):
-                yield _
+            async with aclosing(
+                parked.reply_stream(inputs=inputs),
+            ) as stream:
+                async for _ in stream:
+                    yield _
             return
 
         # Start the pipeline loop
@@ -239,29 +243,32 @@ class GoalPipeline:
             if executor_inputs is not None:
                 while execution_report is None:
                     # Run the executor with the given inputs
-                    async for _ in self.executor.reply_stream(
-                        inputs=executor_inputs,
-                        structured_schema=_ExecutionReport,
-                        yield_final_msg=True,
-                    ):
-                        yield _
-                        if isinstance(
-                            _,
-                            (
-                                RequireExternalExecutionEvent,
-                                RequireUserConfirmEvent,
-                            ),
-                        ):
-                            break_loop = True
-                        elif (
-                            isinstance(_, Msg)
-                            and _.finished_reason
-                            == ReplyFinishedReason.COMPLETED
-                            and _.structured_output
-                        ):
-                            execution_report = _.structured_output.get(
-                                "report",
-                            )
+                    async with aclosing(
+                        self.executor.reply_stream(
+                            inputs=executor_inputs,
+                            structured_schema=_ExecutionReport,
+                            yield_final_msg=True,
+                        ),
+                    ) as stream:
+                        async for _ in stream:
+                            yield _
+                            if isinstance(
+                                _,
+                                (
+                                    RequireExternalExecutionEvent,
+                                    RequireUserConfirmEvent,
+                                ),
+                            ):
+                                break_loop = True
+                            elif (
+                                isinstance(_, Msg)
+                                and _.finished_reason
+                                == ReplyFinishedReason.COMPLETED
+                                and _.structured_output
+                            ):
+                                execution_report = _.structured_output.get(
+                                    "report",
+                                )
 
                     if break_loop:
                         # Break the loop for hitl events
@@ -317,31 +324,35 @@ class GoalPipeline:
             )
             verifier_inputs = None
             while final_msg is None:
-                async for _ in self.verifier.reply_stream(
-                    inputs=instruction,
-                    structured_schema=_VerificationResult,
-                    yield_final_msg=True,
-                ):
-                    if (
-                        isinstance(_, Msg)
-                        and _.finished_reason == ReplyFinishedReason.COMPLETED
-                    ):
-                        final_msg = _
-                    elif isinstance(
-                        _,
-                        (
-                            RequireExternalExecutionEvent,
-                            RequireUserConfirmEvent,
-                        ),
-                    ) or (
-                        isinstance(_, (Msg, ReplyEndEvent))
-                        and _.finished_reason
-                        == ReplyFinishedReason.INTERRUPTED
-                    ):
-                        break_loop = True
-                        yield _
-                    else:
-                        yield _
+                async with aclosing(
+                    self.verifier.reply_stream(
+                        inputs=instruction,
+                        structured_schema=_VerificationResult,
+                        yield_final_msg=True,
+                    ),
+                ) as stream:
+                    async for _ in stream:
+                        if (
+                            isinstance(_, Msg)
+                            and _.finished_reason
+                            == ReplyFinishedReason.COMPLETED
+                        ):
+                            final_msg = _
+                        elif isinstance(
+                            _,
+                            (
+                                RequireExternalExecutionEvent,
+                                RequireUserConfirmEvent,
+                            ),
+                        ) or (
+                            isinstance(_, (Msg, ReplyEndEvent))
+                            and _.finished_reason
+                            == ReplyFinishedReason.INTERRUPTED
+                        ):
+                            break_loop = True
+                            yield _
+                        else:
+                            yield _
 
                 # A partial HITL result can leave calls pending without
                 # emitting another request. Drain the stream before stopping.

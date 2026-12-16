@@ -48,7 +48,8 @@ from .message_bus import MessageBus
 from .storage import StorageBase
 from ..agent import Agent
 from ..credential import CredentialFactory, CredentialBase
-from ..rag import ApproxTokenChunker, ChunkerBase, ParserBase, TextParser
+from ..rag import ChunkerBase, ParserBase, TextParser
+from ..rag._chunker import BUILTIN_CHUNKERS
 
 from .._logging import logger
 from .._version import __version__
@@ -212,7 +213,7 @@ def create_app(
             knowledge base. The selected type and parameters are stored
             on the knowledge base record, may be updated with a full
             reindex, and are reconstructed by the index worker. Defaults
-            to ``[ApproxTokenChunker]`` when
+            to the built-in chunkers when
             ``knowledge_base_manager`` is set.
         blob_store (`BlobStoreBase | None`, optional):
             Backend storing uploaded document bytes between the
@@ -409,7 +410,7 @@ def create_app(
         chunker_classes = list(
             knowledge_chunkers
             if knowledge_chunkers is not None
-            else [ApproxTokenChunker],
+            else BUILTIN_CHUNKERS,
         )
         # Backward compatibility: the deprecated ``knowledge_chunker``
         # instance is only used for its class.

@@ -458,11 +458,12 @@ export interface JSONSchemaProperty {
 	/** Pydantic lookup order for a field that accepts nested input. */
 	'x-input-paths'?: (string | number)[][];
 	type?: string;
+	items?: JSONSchemaProperty;
 	format?: string;
 	description?: string;
 	default?: unknown;
 	const?: unknown;
-	anyOf?: Array<{ type: string }>;
+	anyOf?: JSONSchemaProperty[];
 	enum?: unknown[];
 	title?: string;
 	writeOnly?: boolean;
@@ -470,6 +471,8 @@ export interface JSONSchemaProperty {
 	maximum?: number;
 	exclusiveMinimum?: number;
 	exclusiveMaximum?: number;
+	minItems?: number;
+	maxItems?: number;
 }
 
 export interface JSONSchema {
@@ -580,15 +583,23 @@ export interface MCPClient {
 	/** Opt in to tool progress streaming; omitted means false. */
 	stream_progress?: boolean;
 	mcp_config: StdioMCPConfig | HttpMCPConfig;
+	enable_tools?: string[] | null;
+	disable_tools?: string[] | null;
 }
 
 export interface ToolInfo {
 	name: string;
+	raw_name: string;
 	description?: string | null;
+	input_schema?: Record<string, unknown>;
+	enabled: boolean;
 }
 
 export interface MCPClientStatus extends MCPClient {
-	is_healthy: boolean;
+	enabled: boolean;
+	is_healthy: boolean | null;
+	tool_catalog_read_only?: boolean;
+	tool_catalog_available: boolean;
 	tools: ToolInfo[];
 	/**
 	 * Why listing this MCP's tools failed. `null` when healthy — a red dot

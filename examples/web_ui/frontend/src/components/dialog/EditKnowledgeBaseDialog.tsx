@@ -7,6 +7,7 @@ import {
 	SchemaForm,
 	defaultValuesFromSchema,
 } from '@/components/form/SchemaForm';
+import { ChunkerConfigSummary } from '@/components/knowledge/ChunkerConfigSummary';
 import { ChunkerSelect } from '@/components/select/ChunkerSelect';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Badge } from '@/components/ui/badge.tsx';
@@ -27,6 +28,8 @@ import { useChunkers } from '@/hooks/useChunkers';
 import { useTranslation } from '@/i18n/useI18n.ts';
 import { formatApiErrorForAlert } from '@/lib/api-error.ts';
 import { chunkerFormValues, chunkerRequestParameters } from '@/lib/chunker-parameters';
+import { formatChunkerSeparator } from '@/utils/chunker';
+import { isStringArray } from '@/utils/common';
 
 interface Props {
 	open: boolean;
@@ -139,20 +142,26 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, upd
 		setChunkerParams(initialParameters);
 	}, [open, knowledgeBase, chunkersLoading, currentType, initialParameters]);
 
-	const submittedParameters = useMemo(
-		() =>
-			Object.fromEntries(
-				Object.entries(chunkerParams).filter(([, value]) => value !== undefined),
-			),
-		[chunkerParams],
-	);
+	const submittedParameters = useMemo(() => {
+		const params = { ...chunkerParams };
+		if (selectedChunkerType === 'recursive_token' && isStringArray(params.separators)) {
+			// Only the final empty separator denotes the character fallback.
+			params.separators = params.separators.filter(
+				(value, index, items) => value !== '' || index === items.length - 1,
+			);
+		}
+		return params;
+	}, [chunkerParams, selectedChunkerType]);
 
 	const chunkerChanged = useMemo(() => {
 		if (!canEditChunker || !knowledgeBase || !selectedChunkerType) return false;
+		const defined = Object.fromEntries(
+			Object.entries(submittedParameters).filter(([, value]) => value !== undefined),
+		);
 		return (
 			currentType !== selectedChunkerType ||
 			stableParameters({ ...currentDefaults, ...initialParameters }) !==
-				stableParameters({ ...currentDefaults, ...submittedParameters })
+				stableParameters({ ...currentDefaults, ...defined })
 		);
 	}, [
 		canEditChunker,
@@ -185,7 +194,7 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, upd
 						parameters: chunkerRequestParameters(
 							chunkerParamSchema,
 							selectedChunkerType === currentType ? savedParameters : {},
-							chunkerParams,
+							submittedParameters,
 						),
 					}
 				: undefined;
@@ -194,11 +203,15 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, upd
 				description: description.trim(),
 				...(chunkerConfig && { chunker_config: chunkerConfig }),
 			});
+			// Built-in chunkers persist defaults even for omitted fields.
+			const defaults = chunkerParamSchema
+				? defaultValuesFromSchema(chunkerParamSchema, NO_SKIP)
+				: {};
 			if (
 				chunkerConfig &&
 				(view.chunker_config?.type !== chunkerConfig.type ||
-					stableParameters(view.chunker_config.parameters) !==
-						stableParameters(chunkerConfig.parameters))
+					stableParameters({ ...defaults, ...view.chunker_config.parameters }) !==
+						stableParameters({ ...defaults, ...chunkerConfig.parameters }))
 			) {
 				setErrorKey('dialog-knowledge-base-edit.errors.chunkerNotSaved');
 				return;
@@ -289,6 +302,14 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, upd
 											: chunkerParams
 									}
 									onChange={handleChunkerParamChange}
+									arrayItemDescriptionFor={(key, value) =>
+										selectedChunkerType === 'recursive_token' &&
+										key === 'separators'
+											? value === ''
+												? t('chunker-summary.automaticFallback')
+												: formatChunkerSeparator(value, t)
+											: undefined
+									}
 									skipFields={NO_SKIP}
 									idPrefix="edit-chunker-param"
 									orientation="horizontal"
@@ -312,6 +333,17 @@ export function EditKnowledgeBaseDialog({ open, onOpenChange, knowledgeBase, upd
 								/>
 							)}
 						</>
+					)}
+					{!canEditChunker && knowledgeBase?.chunker_config && (
+						<Field>
+							<FieldLabel>{t('dialog-knowledge-base-edit.chunker.label')}</FieldLabel>
+							<div className="min-w-0 rounded-lg border border-border bg-muted/30 p-3">
+								<ChunkerConfigSummary
+									key={knowledgeBase.id}
+									config={knowledgeBase.chunker_config}
+								/>
+							</div>
+						</Field>
 					)}
 					{errorKey && <p className="text-destructive text-sm">{t(errorKey)}</p>}
 					{errorMessage && <p className="text-destructive text-sm">{errorMessage}</p>}

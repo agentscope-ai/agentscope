@@ -49,6 +49,7 @@ from ..storage import (
 )
 from ..._logging import logger
 from ...rag import ApproxTokenChunker, Chunk
+from ...rag._chunker import BUILTIN_CHUNKERS
 from .._bus_ops import enqueue_index_task
 from ._access import (
     KnowledgeBaseStatusCounts,
@@ -174,7 +175,7 @@ class KnowledgeBaseService:
             chunkers (`list[type[ChunkerBase]] | None`, optional):
                 The chunker classes users can choose from when creating
                 a knowledge base; used to validate ``chunker_config``.
-                Defaults to ``[ApproxTokenChunker]``.
+                Defaults to the built-in chunkers.
             enable_chunker_updates (`bool`):
                 Allow changing an existing KB's chunker after API cutover.
         """
@@ -185,7 +186,7 @@ class KnowledgeBaseService:
         self._bus = message_bus
         self._access = resource_access_service
         self._chunkers_by_type = {
-            cls.chunker_type: cls for cls in (chunkers or [ApproxTokenChunker])
+            cls.chunker_type: cls for cls in (chunkers or BUILTIN_CHUNKERS)
         }
 
     # ------------------------------------------------------------------
@@ -545,9 +546,14 @@ class KnowledgeBaseService:
                 ),
             )
         try:
-            _request_parameters(chunker_cls.Parameters).model_validate(
-                chunker_config.parameters,
-            )
+            schema = _request_parameters(chunker_cls.Parameters)
+            parameters = schema.model_validate(chunker_config.parameters)
+            # Only built-ins can safely reload their serialized defaults.
+            if chunker_cls in BUILTIN_CHUNKERS:
+                return ChunkerConfig(
+                    type=chunker_config.type,
+                    parameters=parameters.model_dump(mode="json"),
+                )
         except (TypeError, ValueError, ValidationError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

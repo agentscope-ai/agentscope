@@ -25,6 +25,7 @@ from ..message import (
     URLSource,
     Base64Source,
 )
+from ..message._base import _join_text_blocks
 
 
 class _OllamaFormatterBase(FormatterBase, ABC):
@@ -143,13 +144,13 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     pending_media = []
 
                 if isinstance(block, TextBlock):
-                    content_parts.append(block.text)
+                    content_parts.append(block)
 
                 elif isinstance(block, HintBlock):
                     if content_parts or images:
                         msg_flush = {
                             "role": msg.role,
-                            "content": "\n".join(content_parts),
+                            "content": _join_text_blocks(content_parts),
                         }
                         if images:
                             msg_flush["images"] = images
@@ -224,7 +225,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     if content_parts or images:
                         msg_flush = {
                             "role": msg.role,
-                            "content": "\n".join(content_parts),
+                            "content": _join_text_blocks(content_parts),
                         }
                         if images:
                             msg_flush["images"] = images
@@ -290,9 +291,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
             if content_parts or images:
                 msg_ollama: dict[str, Any] = {
                     "role": msg.role,
-                    "content": "\n".join(content_parts)
-                    if content_parts
-                    else "",
+                    "content": _join_text_blocks(content_parts),
                 }
                 if images:
                     msg_ollama["images"] = images
@@ -303,7 +302,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
     def _format_tool_call_message(
         self,
         role: str,
-        content_parts: list[str],
+        content_parts: list[TextBlock],
         images: list[str],
         block: ToolCallBlock,
     ) -> dict[str, Any]:
@@ -318,7 +317,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         Args:
             role (`str`):
                 The role of the message.
-            content_parts (`list[str]`):
+            content_parts (`list[TextBlock]`):
                 Pending text blocks accumulated for this message.
             images (`list[str]`):
                 Pending formatted images accumulated for this message.
@@ -332,7 +331,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         """
         tool_call_msg: dict[str, Any] = {
             "role": role,
-            "content": "\n".join(content_parts) if content_parts else "",
+            "content": _join_text_blocks(content_parts),
             "tool_calls": [
                 {
                     "function": {
@@ -482,13 +481,11 @@ class OllamaMultiAgentFormatter(_OllamaFormatterBase):
         images: list[str] = []
 
         for msg in msgs:
-            msg_text_parts = []
-            if msg.name:
-                msg_text_parts.append(f"{msg.name}:")
+            text_blocks = []
 
             for block in msg.get_content_blocks():
                 if isinstance(block, TextBlock):
-                    msg_text_parts.append(block.text)
+                    text_blocks.append(block)
                 elif isinstance(block, DataBlock):
                     formatted_image = await self._format_ollama_data_block(
                         block,
@@ -503,8 +500,10 @@ class OllamaMultiAgentFormatter(_OllamaFormatterBase):
                         type(block),
                     )
 
-            if msg_text_parts:
-                accumulated_text.append("\n".join(msg_text_parts))
+            if msg.name:
+                accumulated_text.append(f"{msg.name}:")
+            if text_blocks:
+                accumulated_text.append(_join_text_blocks(text_blocks))
 
         if accumulated_text:
             conversation_blocks.append(

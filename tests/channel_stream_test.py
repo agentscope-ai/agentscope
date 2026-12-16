@@ -94,13 +94,13 @@ class _SeamBus(InMemoryMessageBus):
 
     def __init__(self) -> None:
         super().__init__()
-        self.seam_published = asyncio.Event()
+        self._seam_published = False
 
     async def log_read(self, key: str, **kwargs: object) -> list:
         """Slip one event into the window, then replay as usual."""
-        if not self.seam_published.is_set():
+        if not self._seam_published:
+            self._seam_published = True
             await _publish(self, "s-1", _start())
-            self.seam_published.set()
         return await super().log_read(key, **kwargs)
 
 
@@ -120,6 +120,7 @@ class _BrokenSubscriptionBus(InMemoryMessageBus):
         on_ready: Callable[[], None] | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Raise before or after reporting that the subscription is live."""
+        del key
         if self.fail_before_ready:
             raise RuntimeError("subscription failed")
         if callable(on_ready):
@@ -258,11 +259,12 @@ class EventStreamTest(IsolatedAsyncioTestCase):
         bus = _SeamBus()
         await _publish(bus, "s-1", _start())
 
-        async def _finish() -> None:
-            await asyncio.wait_for(bus.seam_published.wait(), timeout=2)
+        stream = await open_reply_stream(bus, "s-1")
+        async with aclosing(stream), asyncio.timeout(5):
+            # Let replay reach both starts before publishing the terminal.
+            drained = [(await anext(stream))["type"] for _ in range(2)]
             await _publish(bus, "s-1", _end())
-
-        drained, _ = await asyncio.gather(_drain(bus, "s-1"), _finish())
+            drained.extend([event["type"] async for event in stream])
         self.assertListEqual(
             drained,
             ["REPLY_START", "REPLY_START", "REPLY_END"],

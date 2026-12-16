@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Any
@@ -90,6 +91,30 @@ _DEFAULT_LIMITS = _MultimodalLimits(
     max_images=1,
     max_videos=1,
 )
+
+
+def _embedding_error(api: str, response: Any) -> RuntimeError:
+    """Keep provider diagnostics in the traceback, outside the UI message."""
+    status = response.status_code
+    detail = str(status) if isinstance(status, int) else "unknown status"
+    code = getattr(response, "code", None)
+    if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,64}", code, re.ASCII):
+        detail = f"{detail}, {code}"
+
+    message = f"DashScope {api} embedding API error ({detail})"
+    reason = getattr(response, "message", None)
+    if isinstance(reason, str) and "text total input length" in reason.lower():
+        message += (
+            ": The total text input length is outside the model's allowed "
+            "range. Check the chunk size and batch size."
+        )
+    elif code == "InvalidParameter":
+        message += ": Check the embedding input and model parameters."
+    else:
+        message += "."
+    error = RuntimeError(message)
+    error.add_note(str(response))
+    return error
 
 
 class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
@@ -383,9 +408,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         time = (datetime.now() - start_time).total_seconds()
 
         if response.status_code != 200:
-            raise RuntimeError(
-                f"DashScope text embedding API error: {response}",
-            )
+            raise _embedding_error("text", response)
 
         embeddings = [
             entry["embedding"]
@@ -472,9 +495,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         time = (datetime.now() - start_time).total_seconds()
 
         if res.status_code != 200:
-            raise RuntimeError(
-                f"DashScope multimodal embedding API error: {res}",
-            )
+            raise _embedding_error("multimodal", res)
 
         embeddings = [
             entry["embedding"]

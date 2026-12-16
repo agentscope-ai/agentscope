@@ -367,8 +367,131 @@ class IndexWorkerTextXmlContentTypeTest(IsolatedAsyncioTestCase):
                 )
 
 
+class IndexWorkerTsvContentTypeTest(IsolatedAsyncioTestCase):
+    """TSV uploads reach the text parser without changing their cells."""
+
+    async def test_tsv_upload_without_system_mime_mapping(self) -> None:
+        """The filename still selects text when MIME guessing fails."""
+        text = "name\tcity\nAlice\tTokyo\n"
+        for content_type in (None, "application/octet-stream"):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="records.tsv",
+                    size=len(text.encode()),
+                )
+                worker, manager = _worker(storage, [TextParser()])
+                worker.blob_content = text.encode()
+                with (
+                    patch("mimetypes.guess_type", return_value=(None, None)),
+                    patch.multiple(
+                        storage,
+                        acquire_knowledge_document_lease=AsyncMock(
+                            return_value=True,
+                        ),
+                        release_knowledge_document_lease=AsyncMock(),
+                        create=True,
+                    ),
+                ):
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(storage.statuses[-1], "ready")
+                self.assertEqual(
+                    [
+                        chunk.content.text
+                        for chunk in manager.knowledge.inserted_chunks
+                    ],
+                    [text],
+                )
+                self.assertEqual(
+                    manager.knowledge.inserted_metadata["media_type"],
+                    "text/tab-separated-values",
+                )
+
+    async def test_tsv_uploads_preserve_tabular_text(self) -> None:
+        """Explicit and inferred TSV types preserve tabs and empty cells."""
+        text = "name\tcity\tnote\r\nAlice\t東京\t\r\nBob\t\tready\r\n"
+        payload = text.encode("utf-8-sig")
+        for content_type in (
+            "text/tab-separated-values",
+            "text/tab-separated-values; charset=UTF-8",
+            "application/octet-stream",
+            None,
+        ):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="records.tsv",
+                    size=len(payload),
+                )
+                worker, manager = _worker(storage, [TextParser()])
+                worker.blob_content = payload
+                with patch.multiple(
+                    storage,
+                    acquire_knowledge_document_lease=AsyncMock(
+                        return_value=True,
+                    ),
+                    release_knowledge_document_lease=AsyncMock(),
+                    create=True,
+                ):
+                    await worker.process("user-1", "kb-1", "doc-1")
+
+                self.assertEqual(storage.statuses[-1], "ready")
+                self.assertEqual(
+                    [
+                        chunk.content.text
+                        for chunk in manager.knowledge.inserted_chunks
+                    ],
+                    [text],
+                )
+                self.assertEqual(
+                    manager.knowledge.inserted_metadata["media_type"],
+                    "text/tab-separated-values",
+                )
+
+
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
-    """Documents with no searchable chunks must report an error."""
+    """Check indexed content and user-facing failures."""
+
+    async def test_markdown_without_suffix(self) -> None:
+        """The worker makes a normalized MIME type available to chunking."""
+        storage = _Storage(" TEXT/Markdown ; charset=utf-8", filename="README")
+        worker, manager = _worker(storage, [TextParser()])
+        worker.blob_content = b"# A\nOne\n# B\nTwo"
+        record = await manager.get_knowledge_base()
+        record.data.chunker_config = SimpleNamespace(
+            type="markdown_header",
+            parameters={},
+        )
+        with patch.object(manager, "get_knowledge_base", return_value=record):
+            await worker.run_pipeline()
+        self.assertEqual(
+            [
+                (c.content.text, c.metadata)
+                for c in manager.knowledge.inserted_chunks
+            ],
+            [
+                (
+                    "# A\n\nOne",
+                    {"media_type": "text/markdown", "markdown_header_1": "A"},
+                ),
+                (
+                    "# B\n\nTwo",
+                    {"media_type": "text/markdown", "markdown_header_1": "B"},
+                ),
+            ],
+        )
+
+    async def test_legacy_kb_uses_approximate_windows(self) -> None:
+        """A record without a chunker keeps the old fixed windows."""
+        worker, manager = _worker(_Storage("text/plain"), [TextParser()])
+        text = "abc " + "x" * 2048
+        worker.blob_content = text.encode("utf-8")
+        await worker.run_pipeline()
+        self.assertEqual(
+            [c.content.text for c in manager.knowledge.inserted_chunks],
+            [text[:2048], text[1848:]],
+        )
 
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""
