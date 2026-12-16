@@ -638,6 +638,7 @@
 			"counts": "Contents",
 			"countsValue": "{{documents}} documents · {{chunks}} chunks",
 			"status": "Indexing",
+			"preparingReindex": "Preparing to reindex documents",
 			"statusValue": "{{ready}} ready · {{indexing}} in progress · {{failed}} failed",
 			"createdAt": "Created"
 		},

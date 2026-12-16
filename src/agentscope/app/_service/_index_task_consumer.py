@@ -30,6 +30,8 @@ class IndexTaskConsumer:
             in-flight calls for workers that only implement ``process``.
     """
 
+    _POLL_INTERVAL = 30.0
+
     def __init__(
         self,
         message_bus: "MessageBus",
@@ -116,27 +118,36 @@ class IndexTaskConsumer:
                 can publish a signal immediately after start-up
                 without racing.
         """
-        try:
-            async for _signal in self._bus.subscribe(
-                MessageBusKeys.index_tasks_signal(),
-                on_ready=ready.set,
-            ):
-                self._wake.set()
-        except Exception:  # pylint: disable=broad-except
-            logger.exception(
-                "IndexTaskConsumer loop crashed; subscription ended.",
-            )
-        finally:
-            # If ``subscribe`` raises before ``on_ready`` fires, the
-            # ``__aenter__`` coroutine would deadlock on ``ready.wait()``.
-            # Set the event unconditionally on the way out so startup
-            # cannot stall on a transient bus failure.
-            ready.set()
+        delay = 0.1
+        while not self._stopping:
+            try:
+                # On reconnect drain tasks queued during the outage.
+                async for _signal in self._bus.subscribe(
+                    MessageBusKeys.index_tasks_signal(),
+                    on_ready=self._wake.set if ready.is_set() else ready.set,
+                ):
+                    if self._stopping:
+                        return
+                    delay = 0.1
+                    self._wake.set()
+            except Exception:  # pylint: disable=broad-except
+                logger.exception("Index subscription failed, reconnecting.")
+            finally:
+                # Startup must also proceed if the first SUBSCRIBE fails.
+                ready.set()
+            if not self._stopping:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 5.0)
 
     async def _dispatch_loop(self) -> None:
         """Coalesce queue signals and task completions into one drain."""
         while not self._stopping:
-            await self._wake.wait()
+            try:
+                async with asyncio.timeout(self._POLL_INTERVAL):
+                    await self._wake.wait()
+            except TimeoutError:
+                # A durable push can succeed even when publishing fails.
+                pass
             self._wake.clear()
             await self._drain_and_dispatch()
 

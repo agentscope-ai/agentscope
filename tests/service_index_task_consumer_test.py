@@ -404,6 +404,44 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
 class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
     """Tests covering the ``__aenter__`` / ``__aexit__`` ACM behaviour."""
 
+    async def test_reconnect_drains_missed_work(self) -> None:
+        """Resume a broken subscription even without a new publication."""
+        bus = _FakeBus()
+        worker = _RecordingWorker()
+        subscribe = bus.subscribe
+        disconnect = asyncio.Event()
+        job = {"user_id": "u", "knowledge_base_id": "kb", "document_id": "d"}
+
+        async def flaky(
+            key: str,
+            *,
+            on_ready: Callable[[], None],
+        ) -> AsyncGenerator[dict, None]:
+            if not disconnect.is_set():
+                on_ready()
+                await disconnect.wait()
+                raise ConnectionError("lost subscription")
+            async for signal in subscribe(key, on_ready=on_ready):
+                yield signal
+
+        with patch.object(bus, "subscribe", flaky):
+            async with IndexTaskConsumer(bus, worker):
+                await bus.queue_push(MessageBusKeys.index_tasks_queue(), job)
+                disconnect.set()
+                await asyncio.wait_for(worker.notify.wait(), 2)
+                self.assertEqual(worker.calls, [job])
+
+    async def test_missing_wakeup_does_not_strand_work(self) -> None:
+        """A successful enqueue may be followed by a failed publish."""
+        bus = _FakeBus()
+        worker = _RecordingWorker()
+        job = {"user_id": "u", "knowledge_base_id": "kb", "document_id": "d"}
+        with patch.object(IndexTaskConsumer, "_POLL_INTERVAL", 0.01):
+            async with IndexTaskConsumer(bus, worker):
+                await bus.queue_push(MessageBusKeys.index_tasks_queue(), job)
+                await asyncio.wait_for(worker.notify.wait(), 2)
+                self.assertEqual(worker.calls, [job])
+
     async def test_exit_when_queue_drain_returns_after_cancel(self) -> None:
         """A completed Redis command may return despite cancellation."""
         bus = _FakeBus()

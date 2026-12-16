@@ -146,8 +146,6 @@ function ConfigCard({
 	const embedding = knowledgeBase.embedding_model_config;
 	const chunker = knowledgeBase.chunker_config;
 
-	// Only worth showing when something is not ready — a KB where every
-	// document indexed cleanly says nothing extra beyond the totals.
 	let counts = knowledgeBase.status_counts;
 	let chunks = knowledgeBase.chunk_count;
 	if (documents !== null) {
@@ -159,14 +157,16 @@ function ConfigCard({
 		}
 	}
 	const unfinished = counts.pending + counts.parsing + counts.chunking + counts.indexing;
-	const statusValue =
-		counts.error > 0 || unfinished > 0
-			? t('knowledge.config.statusValue', {
-					ready: counts.ready,
-					indexing: unfinished,
-					failed: counts.error,
-				})
-			: null;
+	let statusValue = null;
+	if (knowledgeBase.reindex_pending) {
+		statusValue = t('knowledge.config.preparingReindex');
+	} else if (counts.error > 0 || unfinished > 0 || (knowledgeBase.reindex_id && counts.ready)) {
+		statusValue = t('knowledge.config.statusValue', {
+			ready: counts.ready,
+			indexing: unfinished,
+			failed: counts.error,
+		});
+	}
 
 	return (
 		<div className="flex flex-col gap-y-3">

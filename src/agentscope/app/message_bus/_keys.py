@@ -214,6 +214,11 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         return f"agentscope:knowledge_document:write_lock:{scope}"
 
     @classmethod
+    def knowledge_vector_write_guard(cls, doc_lock: str) -> str:
+        """Track issued writes independently of the document lease."""
+        return f"{doc_lock}:inflight"
+
+    @classmethod
     def knowledge_vector_writes(cls, user_id: str, kb_id: str) -> str:
         """Map active processing leases to documents entering vector writes."""
         return f"{cls.knowledge_base_mutation_lock(user_id, kb_id)}:writes"

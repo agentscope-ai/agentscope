@@ -25,6 +25,7 @@ interface PollingInput {
 	/** Currently-listed server documents. */
 	documents: KnowledgeDocumentView[];
 	beginPoll: () => (items: KnowledgeDocumentView[]) => KnowledgeDocumentView[];
+	onMissing: (ids: string[]) => Promise<void>;
 }
 
 /**
@@ -38,7 +39,12 @@ interface PollingInput {
  * `applyServerStatuses`, so the in-flight upload cards reflect the
  * worker's progress without any extra wiring at the call site.
  */
-export function useDocumentStatusPolling({ knowledgeBaseId, documents, beginPoll }: PollingInput) {
+export function useDocumentStatusPolling({
+	knowledgeBaseId,
+	documents,
+	beginPoll,
+	onMissing,
+}: PollingInput) {
 	const { pollableDocumentIds, applyServerStatuses } = useUploadContext();
 
 	// Server-side non-terminal docs from the list (catches reload state).
@@ -93,6 +99,10 @@ export function useDocumentStatusPolling({ knowledgeBaseId, documents, beginPoll
 						error: i.error,
 					})),
 				);
+				if (items.length < ids.length) {
+					const returned = new Set(items.map((item) => item.id));
+					await onMissing(ids.filter((id) => !returned.has(id)));
+				}
 			} catch {
 				// Swallow transient errors — the next tick will retry.
 				// We deliberately don't surface a toast: a flaky network
@@ -109,5 +119,5 @@ export function useDocumentStatusPolling({ knowledgeBaseId, documents, beginPoll
 			controller.abort();
 			window.clearTimeout(handle);
 		};
-	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses, beginPoll]);
+	}, [knowledgeBaseId, watchIdsKey, applyServerStatuses, beginPoll, onMissing]);
 }

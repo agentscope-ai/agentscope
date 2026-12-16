@@ -489,12 +489,14 @@ class KnowledgeBaseService:
                         detail="This manager cannot update the chunker.",
                     ) from exc
                 options.clear()
-        record = await self._manager.update_knowledge_base(
-            user_id=owner_id,
-            knowledge_base_id=knowledge_base_id,
-            name=name,
-            description=description,
-            **options,
+        record = await finish_write(
+            self._manager.update_knowledge_base(
+                user_id=owner_id,
+                knowledge_base_id=knowledge_base_id,
+                name=name,
+                description=description,
+                **options,
+            ),
         )
         if record is None:
             raise HTTPException(
@@ -665,7 +667,7 @@ class KnowledgeBaseService:
         knowledge_base_id: str,
     ) -> None:
         """Delete the KB while excluding configuration and upload writes."""
-        attempts = await wait_for_document_writes(
+        writing_ids = await wait_for_document_writes(
             self._bus,
             owner_id,
             knowledge_base_id,
@@ -678,7 +680,7 @@ class KnowledgeBaseService:
         await self._check_vector_writes(
             owner_id,
             knowledge_base_id,
-            [doc for doc in documents if doc.processing_node in attempts],
+            [doc for doc in documents if doc.id in writing_ids],
         )
         blob_uris = [doc.data.blob_uri for doc in documents]
         try:
@@ -750,10 +752,9 @@ class KnowledgeBaseService:
 
         Streams ``stream`` into the blob store (so the bytes never
         live fully in memory), records a ``pending`` document, and
-        pushes an index-task entry onto the message bus.  Returns
-        immediately — a worker (in-process or dedicated) takes over
-        from here and the client tracks progress via
-        :meth:`get_document_status`.
+        requests indexing. If dispatch fails, the sweeper can enqueue
+        the persisted document later. The client can track the worker's
+        progress via :meth:`get_document_status`.
 
         Args:
             user_id (`str`):
@@ -831,21 +832,38 @@ class KnowledgeBaseService:
                 stored = await finish_write(
                     self._storage.upsert_knowledge_document(owner_id, record),
                 )
-                await enqueue_index_task(
-                    self._bus,
-                    user_id=owner_id,
-                    knowledge_base_id=knowledge_base_id,
-                    document_id=document_id,
-                    requires_new_worker=stored.data.requires_new_worker,
-                    reindex_id=stored.data.reindex_id,
-                    first_upload=True,
-                )
+                await self._dispatch_for_indexing(stored, first_upload=True)
         except (Exception, asyncio.CancelledError):
             # Once dispatched, a lost reply can precede the remote commit.
             if not write_started:
                 await self._delete_blob_quietly(blob_uri)
             raise
         return stored
+
+    async def _dispatch_for_indexing(
+        self,
+        record: KnowledgeDocumentRecord,
+        *,
+        first_upload: bool = False,
+    ) -> None:
+        """Dispatch a persisted document, leaving it recoverable on failure."""
+        try:
+            await enqueue_index_task(
+                self._bus,
+                user_id=record.user_id,
+                knowledge_base_id=record.knowledge_base_id,
+                document_id=record.id,
+                requires_new_worker=record.data.requires_new_worker,
+                reindex_id=record.data.reindex_id,
+                first_upload=first_upload,
+            )
+        except Exception:
+            # The push may have succeeded before the wake-up failed. The
+            # sweeper recovers pending documents even if the push failed.
+            logger.exception(
+                "Index dispatch failed for document %s",
+                record.id,
+            )
 
     async def retry_document(
         self,
@@ -922,24 +940,6 @@ class KnowledgeBaseService:
                     status_code=503,
                     detail="Storage does not support atomic retry.",
                 ) from exc
-            if changed:
-                try:
-                    await enqueue_index_task(
-                        self._bus,
-                        user_id=owner_id,
-                        knowledge_base_id=knowledge_base_id,
-                        document_id=document_id,
-                        requires_new_worker=(
-                            configured or record.data.requires_new_worker
-                        ),
-                        reindex_id=batch,
-                    )
-                except Exception:
-                    # The sweeper can redispatch the persisted retry.
-                    logger.exception(
-                        "Retry dispatch failed for document %s",
-                        document_id,
-                    )
             current = await self._storage.get_knowledge_document(
                 owner_id,
                 knowledge_base_id,
@@ -950,7 +950,9 @@ class KnowledgeBaseService:
                     status_code=404,
                     detail="Document not found.",
                 )
-            if not changed and current.status == "error":
+            if changed:
+                await self._dispatch_for_indexing(current)
+            elif current.status == "error":
                 held = (
                     current.processing_node is not None
                     or current.lease_expires_at is not None
@@ -1320,6 +1322,19 @@ class KnowledgeBaseService:
         documents: list[KnowledgeDocumentRecord],
     ) -> None:
         """Reject deletion while an indexing lease has an admitted write."""
+        for doc in documents:
+            lock = MessageBusKeys.knowledge_document_write_lock(
+                owner_id,
+                kb_id,
+                doc.id,
+            )
+            if await self._bus.is_locked(
+                MessageBusKeys.knowledge_vector_write_guard(lock),
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    detail="Vector write in progress. Retry DELETE.",
+                )
         # The worker persists ready after its last vector write completes.
         active = {
             doc.processing_node: doc.id

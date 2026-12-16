@@ -45,6 +45,8 @@ async def document_mutation_gate(
     user_id: str,
     kb_id: str,
     document_id: str,
+    *,
+    wait_for_guard: bool = False,
 ) -> AsyncIterator[str]:
     """Hold the KB lock only once the document has no admitted writer."""
     kb_lock = MessageBusKeys.knowledge_base_mutation_lock(user_id, kb_id)
@@ -54,13 +56,18 @@ async def document_mutation_gate(
         document_id,
     )
     while True:
+        wait_lock = doc_lock
         async with bus.acquire_lock(kb_lock):
             if not await bus.is_locked(doc_lock):
-                yield doc_lock
-                return
+                wait_lock = MessageBusKeys.knowledge_vector_write_guard(
+                    doc_lock,
+                )
+                if not wait_for_guard or not await bus.is_locked(wait_lock):
+                    yield doc_lock
+                    return
         # Only a holder of the KB lock can admit a new writer. Waiters
         # release this document lock before trying to enter the KB again.
-        async with bus.acquire_lock(doc_lock):
+        async with bus.acquire_lock(wait_lock):
             pass
 
 
@@ -69,11 +76,12 @@ async def wait_for_document_writes(
     user_id: str,
     kb_id: str,
 ) -> set[str]:
-    """Wait for document locks and return the attempts seen at entry."""
+    """Wait for document locks and return the document IDs seen at entry."""
     writers = await bus.registry_getall(
         MessageBusKeys.knowledge_vector_writes(user_id, kb_id),
     )
-    for doc_id in set(writers.values()):
+    document_ids = set(writers.values())
+    for doc_id in document_ids:
         # Writers release the document lock without re-entering the KB.
         async with bus.acquire_lock(
             MessageBusKeys.knowledge_document_write_lock(
@@ -83,7 +91,7 @@ async def wait_for_document_writes(
             ),
         ):
             pass
-    return set(writers)
+    return document_ids
 
 
 def status_update_keywords(storage: "StorageBase") -> set[str]:
@@ -146,7 +154,10 @@ async def resume_knowledge_base_reindex(
             record.id,
             doc_id,
         )
-        if await message_bus.is_locked(lock):
+        guard = MessageBusKeys.knowledge_vector_write_guard(lock)
+        if await message_bus.is_locked(lock) or await message_bus.is_locked(
+            guard,
+        ):
             return
     documents = await storage.list_knowledge_documents(
         record.user_id,
@@ -161,7 +172,9 @@ async def resume_knowledge_base_reindex(
             document.lease_expires_at = None
             document.data.error = None
             document.data.reindex_id = batch
-            await storage.upsert_knowledge_document(record.user_id, document)
+            await finish_write(
+                storage.upsert_knowledge_document(record.user_id, document),
+            )
         if document.status == "pending":
             tasks.append((record.user_id, record.id, document.id, batch))
     if tasks:
@@ -172,4 +185,4 @@ async def resume_knowledge_base_reindex(
         )
     record = record.model_copy(deep=True)
     record.data.reindex_pending = False
-    await storage.upsert_knowledge_base(record.user_id, record)
+    await finish_write(storage.upsert_knowledge_base(record.user_id, record))

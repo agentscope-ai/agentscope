@@ -638,6 +638,7 @@
 			"counts": "内容",
 			"countsValue": "{{documents}} 个文档 · {{chunks}} 个分块",
 			"status": "索引状态",
+			"preparingReindex": "正在准备重建文档索引",
 			"statusValue": "{{ready}} 就绪 · {{indexing}} 处理中 · {{failed}} 失败",
 			"createdAt": "创建时间"
 		},

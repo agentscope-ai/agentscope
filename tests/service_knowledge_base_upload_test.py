@@ -17,6 +17,7 @@ delete flow through ``TestClient``.  Verifies that:
 """
 import asyncio
 import io
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -34,7 +35,9 @@ from knowledge_base_test_support import (
 
 from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
+from agentscope.app._service._index_sweeper import IndexSweeper
 from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app.message_bus import MessageBusKeys
 from agentscope.app.rag.knowledge_base_manager import (
     KnowledgeBaseNotFoundError,
 )
@@ -241,6 +244,94 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
                 [],
             )
             self.assertFalse(call(self._blob_store.exists, doc.data.blob_uri))
+
+    def test_upload_survives_queue_push_failure(self) -> None:
+        """A failed push leaves the upload available for the sweeper."""
+        self._check_upload_dispatch_failure("queue_push")
+
+    def test_upload_survives_publish_failure(self) -> None:
+        """A failed signal leaves the original task in the queue."""
+        self._check_upload_dispatch_failure("publish")
+
+    def _check_upload_dispatch_failure(self, method: str) -> None:
+        """Check both the persisted upload and its eventual redispatch."""
+        state = self._app.state
+        state.enable_index_worker = False
+        bus = state.message_bus
+        url = f"/knowledge_bases/{self._kb_id}/documents"
+        content = b"monthly report"
+        with TestClient(
+            self._app,
+            headers=self._headers,
+            raise_server_exceptions=False,
+        ) as client:
+            with patch.object(
+                bus,
+                method,
+                side_effect=ConnectionError("index bus unavailable"),
+            ) as failed_dispatch:
+                response = client.post(
+                    url,
+                    files={"file": ("report.txt", content, "text/plain")},
+                )
+            failed_dispatch.assert_awaited_once()
+            self.assertEqual(response.status_code, 201, response.text)
+            (stored,) = client.portal.call(
+                state.storage.list_knowledge_documents,
+                "user-1",
+                self._kb_id,
+            )
+            self.assertEqual(
+                response.json(),
+                {
+                    "document_id": stored.id,
+                    "filename": "report.txt",
+                    "status": "pending",
+                },
+            )
+            status = client.get(f"{url}/status", params={"ids": stored.id})
+            self.assertEqual(status.status_code, 200, status.text)
+            self.assertEqual(
+                status.json(),
+                {
+                    "items": [
+                        {
+                            "id": stored.id,
+                            "filename": "report.txt",
+                            "size": len(content),
+                            "content_type": "text/plain",
+                            "status": "pending",
+                            "error": None,
+                            "chunk_count": 0,
+                            "created_at": stored.created_at.isoformat(),
+                            "updated_at": stored.updated_at.isoformat(),
+                        },
+                    ],
+                },
+            )
+
+            expected = [
+                {
+                    "user_id": "user-1",
+                    "knowledge_base_id": self._kb_id,
+                    "document_id": stored.id,
+                },
+            ]
+            queue = MessageBusKeys.index_tasks_queue()
+            queued = client.portal.call(bus.queue_drain, queue)
+            self.assertEqual(
+                [payload for _, payload in queued],
+                expected if method == "publish" else [],
+            )
+            sweeper = IndexSweeper(state.storage, bus)
+            sweep_at = stored.created_at + timedelta(minutes=6)
+            with patch(
+                "agentscope.app._service._index_sweeper.datetime",
+            ) as clock:
+                clock.now.return_value = sweep_at
+                client.portal.call(sweeper._sweep_once)
+            queued = client.portal.call(bus.queue_drain, queue)
+            self.assertEqual([payload for _, payload in queued], expected)
 
     async def test_status_for_unknown_id_is_silently_skipped(self) -> None:
         """Asking for a non-existent doc returns an empty items list."""

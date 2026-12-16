@@ -785,9 +785,19 @@ class IndexWorker:
                     user_id,
                     kb_id,
                     document_id,
+                    wait_for_guard=True,
                 ) as doc_lock:
                     await write.enter_async_context(
                         self._bus.acquire_lock(doc_lock),
+                    )
+                    # A lost lock cancels the worker but cannot retract an
+                    # issued insert. Keep a longer independent lease until
+                    # finish_write drains it, even after a lease takeover.
+                    guard = MessageBusKeys.knowledge_vector_write_guard(
+                        doc_lock,
+                    )
+                    await write.enter_async_context(
+                        self._bus.acquire_lock(guard, ttl_secs=1200),
                     )
                     current = await self._storage.get_knowledge_document(
                         user_id,

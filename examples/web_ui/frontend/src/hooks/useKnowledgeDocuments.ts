@@ -52,48 +52,59 @@ export function useKnowledgeDocuments(knowledgeBaseId: string | null) {
 		const order = ++nextOrder.current;
 		return (items: KnowledgeDocumentView[]) => applyStatuses(items, order);
 	}, [applyStatuses]);
-	useDocumentStatusPolling({
-		knowledgeBaseId,
-		documents: documents ?? emptyDocuments,
-		beginPoll,
-	});
 	// Starts true when there is something to fetch, so the first render
 	// already says "loading" instead of "no documents".
 	const [loading, setLoading] = useState(knowledgeBaseId !== null);
 	const [error, setError] = useState<Error | null>(null);
 	const requestSeq = useRef(0);
 
-	const refetch = useCallback(async () => {
-		const seq = ++requestSeq.current;
-		if (!knowledgeBaseId) {
-			publish([]);
-			setLoading(false);
-			return;
-		}
-		const knownAtStart = new Set(latest.current.map((doc) => doc.id));
-		const order = ++nextOrder.current;
-		setLoading(true);
-		setError(null);
-		try {
-			// The panel merges rows with in-flight upload tasks and the
-			// status poller into one flat list, so drain all pages of
-			// the paginated endpoint.
-			const list = await knowledgeBaseApi.listAllDocuments(knowledgeBaseId);
-			if (seq !== requestSeq.current) return;
-			const listed = new Set(list.map((doc) => doc.id));
-			// Drop deleted rows and keep uploads discovered while fetching pages.
-			const rows = merge(list, order);
-			const retained = latest.current.filter(
-				(doc) => !listed.has(doc.id) && !knownAtStart.has(doc.id),
-			);
-			publish([...list.map((doc) => rows.get(doc.id) ?? doc), ...retained]);
-		} catch (e) {
-			if (seq !== requestSeq.current) return;
-			setError(e as Error);
-		} finally {
-			if (seq === requestSeq.current) setLoading(false);
-		}
-	}, [knowledgeBaseId, merge, publish]);
+	const refetch = useCallback(
+		async (missing: string[] = []) => {
+			const seq = ++requestSeq.current;
+			if (!knowledgeBaseId) {
+				publish([]);
+				setLoading(false);
+				return;
+			}
+			const knownAtStart = new Set(latest.current.map((doc) => doc.id));
+			const order = ++nextOrder.current;
+			setLoading(true);
+			setError(null);
+			try {
+				// The panel merges rows with in-flight upload tasks and the
+				// status poller into one flat list, so drain all pages of
+				// the paginated endpoint.
+				const list = await knowledgeBaseApi.listAllDocuments(knowledgeBaseId);
+				if (seq !== requestSeq.current) return;
+				const listed = new Set(list.map((doc) => doc.id));
+				// Confirm omissions before removing uploads from the poll set.
+				for (const id of missing) {
+					if (listed.has(id) || (appliedOrder.current.get(id) ?? 0) > order) continue;
+					deletedIds.current.add(id);
+					dismissDocument(knowledgeBaseId, id);
+				}
+				// Drop deleted rows and keep uploads discovered while fetching pages.
+				const rows = merge(list, order);
+				const retained = latest.current.filter(
+					(doc) => !listed.has(doc.id) && !knownAtStart.has(doc.id),
+				);
+				publish([...list.map((doc) => rows.get(doc.id) ?? doc), ...retained]);
+			} catch (e) {
+				if (seq !== requestSeq.current) return;
+				setError(e as Error);
+			} finally {
+				if (seq === requestSeq.current) setLoading(false);
+			}
+		},
+		[knowledgeBaseId, merge, publish, dismissDocument],
+	);
+
+	useDocumentStatusPolling({
+		knowledgeBaseId,
+		documents: documents ?? emptyDocuments,
+		beginPoll,
+		onMissing: refetch,
+	});
 
 	useEffect(() => {
 		void refetch();

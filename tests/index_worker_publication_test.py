@@ -733,9 +733,14 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             "queue_push",
             side_effect=OSError("offline"),
         ):
-            with self.assertRaisesRegex(OSError, "offline"):
-                await self._upload_text(kb, "note.txt", b"abc", "text/plain")
+            accepted = await self._upload_text(
+                kb,
+                "note.txt",
+                b"abc",
+                "text/plain",
+            )
         [doc] = await self._storage.list_knowledge_documents(owner, kb)
+        self.assertEqual(accepted, doc)
         queue = (
             MessageBusKeys.configured_uploads_queue()
             if doc.data.requires_new_worker

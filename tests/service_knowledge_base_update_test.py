@@ -843,8 +843,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
 
         async def paused(*args: Any, **kwargs: Any) -> Any:
             """Signal the barrier before running the original operation."""
-            reached.set()
-            await proceed.wait()
+            if not reached.is_set():
+                reached.set()
+                await proceed.wait()
             return await original(*args, **kwargs)
 
         with patch.object(target, phase, side_effect=paused):
@@ -1131,6 +1132,51 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 )
                 self.assertEqual(row.status, "error")
                 await self._service.delete_document(*self._kb_key, document.id)
+                await self._assert_race_document_deleted(document)
+
+    async def test_takeover_waits_for_insert_after_lock_loss(self) -> None:
+        """An old insert must finish before a replacement can publish."""
+        async with _make_bus(self._redis) as bus:
+            with (
+                patch.object(self, "_bus", bus),
+                patch.object(self._service, "_bus", bus),
+            ):
+                seen = asyncio.Event()
+                register = bus.registry_set
+
+                async def observe(*args: Any) -> None:
+                    await register(*args)
+                    seen.set()
+
+                async with self._paused_reindex("insert") as document:
+                    key = (*self._kb_key, document.id)
+                    await self._redis.delete(
+                        MessageBusKeys.knowledge_document_write_lock(*key),
+                    )
+                    row = await self._storage.get_knowledge_document(*key)
+                    row.lease_expires_at = datetime.now() - timedelta(
+                        seconds=1,
+                    )
+                    await self._storage.upsert_knowledge_document(
+                        row.user_id,
+                        row,
+                    )
+                    worker = self.make_worker(node_id="replacement")
+                    with patch.object(bus, "registry_set", observe):
+                        takeover = asyncio.create_task(worker.process(*key))
+                        await asyncio.wait_for(seen.wait(), 2)
+                    done, _ = await asyncio.wait({takeover}, timeout=0.2)
+                    self.assertFalse(done)
+                    with self.assertRaises(HTTPException) as conflict:
+                        await asyncio.wait_for(
+                            self._service.delete_document(*key),
+                            2,
+                        )
+                    self.assertEqual(conflict.exception.status_code, 409)
+                await asyncio.wait_for(takeover, 5)
+                row = await self._storage.get_knowledge_document(*key)
+                self.assertEqual(row.status, "ready")
+                await self._service.delete_document(*key)
                 await self._assert_race_document_deleted(document)
 
     async def test_lost_lease_before_final_write_skips_vectors(self) -> None:
@@ -1601,6 +1647,49 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await self._storage.list_knowledge_documents(*self._kb_key),
             [],
         )
+
+    async def test_cancelled_reindex_holds_lock_until_commit(self) -> None:
+        """Neither a late reset nor a completion may undo a deletion."""
+        await self._store_document("doc-delete", "ready")
+        await self._service.update_knowledge_base(
+            *self._kb_key,
+            chunker_config=_token_config(8),
+        )
+        for method in ("upsert_knowledge_document", "upsert_knowledge_base"):
+            with self.subTest(method=method):
+                await self._cancel_during_write(method)
+        await self._service.delete_knowledge_base(*self._kb_key)
+        self.assertIsNone(
+            await self._storage.get_knowledge_base(*self._kb_key),
+        )
+
+    async def _cancel_during_write(self, method: str) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = getattr(self._storage, method)
+
+        async def delayed(*args: Any) -> Any:
+            entered.set()
+            await release.wait()
+            return await original(*args)
+
+        with patch.object(self._storage, method, delayed):
+            task = asyncio.create_task(self._sweeper._resume_reindexes())
+            await asyncio.wait_for(entered.wait(), 2)
+            try:
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(
+                    await self._bus.is_locked(
+                        MessageBusKeys.knowledge_base_mutation_lock(
+                            *self._kb_key,
+                        ),
+                    ),
+                )
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
 
     async def test_completed_batch_recovers_failed_final_commit(self) -> None:
         """A lost completion write does not redo already indexed work."""
