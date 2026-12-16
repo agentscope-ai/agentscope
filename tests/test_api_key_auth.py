@@ -49,6 +49,7 @@ def _build_app(api_key: str | None) -> TestClient:
         routes=[
             Route("/agent/list", endpoint),
             Route("/health", endpoint),
+            Route("/workspace/files", endpoint),
         ],
     )
     if api_key:
@@ -91,6 +92,26 @@ class TestAPIKeyAuthEnabled(unittest.IsolatedAsyncioTestCase):
         """/health passes without credentials even when auth is on."""
         resp = self.client.get("/health")
         self.assertEqual(resp.status_code, 200)
+
+    def test_cors_preflight_not_blocked(self) -> None:
+        """OPTIONS preflight cannot carry credentials -> not 401."""
+        resp = self.client.options("/agent/list")
+        self.assertEqual(resp.status_code, 405)
+
+    def test_workspace_download_token_passes(self) -> None:
+        """GET /workspace/files?token=... skips the gate."""
+        resp = self.client.get("/workspace/files?token=signed")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_workspace_files_without_token_rejected(self) -> None:
+        """GET /workspace/files without token still needs the key."""
+        resp = self.client.get("/workspace/files")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_token_param_does_not_bypass_other_routes(self) -> None:
+        """?token= only exempts the token-verifying download route."""
+        resp = self.client.get("/agent/list?token=signed")
+        self.assertEqual(resp.status_code, 401)
 
     async def test_non_ascii_credentials_401_not_500(self) -> None:
         """Raw non-ASCII credential bytes -> 401, never a TypeError.

@@ -49,7 +49,7 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         """Reject requests that lack the configured shared API key."""
-        if self._is_exempt(request.url.path):
+        if self._is_exempt(request):
             return await call_next(request)
         key = self._extract_key(request)
         # Encode to bytes before comparing: compare_digest's str mode
@@ -75,5 +75,21 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         return request.headers.get("X-API-Key") or None
 
     @staticmethod
-    def _is_exempt(path: str) -> bool:
-        return path == "/health" or path.startswith("/health/")
+    def _is_exempt(request: Request) -> bool:
+        """Requests that do not need the shared key.
+
+        - ``/health`` probes.
+        - ``OPTIONS``: CORS preflight requests cannot carry
+          credentials.
+        - ``GET /workspace/files?token=...``: browser-native
+          download; the route verifies the signed token itself,
+          while minting that token stays behind this gate.
+        """
+        path = request.url.path
+        if path == "/health" or path.startswith("/health/"):
+            return True
+        if request.method == "OPTIONS":
+            return True
+        return path.rstrip("/") == "/workspace/files" and bool(
+            request.query_params.get("token"),
+        )
