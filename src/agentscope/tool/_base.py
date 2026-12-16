@@ -4,6 +4,7 @@
 import inspect
 import os
 from abc import abstractmethod, ABC
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
 
@@ -118,12 +119,14 @@ async def _run_tool_middlewares(
     handler: Callable,
     kwargs: dict[str, Any],
 ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-    """Run the middleware chain with a per-call terminal handler."""
+    """Run a tool call and close its middleware streams on exit."""
     # Subclasses may omit super().__init__().
     middlewares = getattr(tool, "_middlewares", [])
     if not middlewares:
         result = handler(**kwargs)
         return await result if inspect.isawaitable(result) else result
+
+    streams = AsyncExitStack()
 
     # Keep the private cursor separate from tool arguments named "index".
     async def execute_chain(
@@ -137,6 +140,7 @@ async def _run_tool_middlewares(
             if inspect.isawaitable(result):
                 result = await result
             if isinstance(result, AsyncGenerator):
+                streams.push_async_callback(result.aclose)
                 async for chunk in result:
                     yield chunk
             else:
@@ -145,20 +149,31 @@ async def _run_tool_middlewares(
             mw = middlewares[index]
             input_kwargs = dict(chain_kwargs)
 
-            async def next_handler(
+            def next_handler(
                 **kw: Any,
             ) -> AsyncGenerator[ToolChunk, None]:
-                async for chunk in execute_chain(index + 1, **kw):
-                    yield chunk
+                stream = execute_chain(index + 1, **kw)
+                streams.push_async_callback(stream.aclose)
+                return stream
 
-            async for chunk in mw.on_tool_call(
+            stream = mw.on_tool_call(
                 tool=tool,
                 input_kwargs=input_kwargs,
                 next_handler=next_handler,
-            ):
+            )
+            streams.push_async_callback(stream.aclose)
+            async for chunk in stream:
                 yield chunk
 
-    return execute_chain(**kwargs)
+    async def stream_tool_result() -> AsyncGenerator[ToolChunk, None]:
+        # Own forwarded streams even when middleware only iterates them.
+        async with streams:
+            stream = execute_chain(**kwargs)
+            streams.push_async_callback(stream.aclose)
+            async for chunk in stream:
+                yield chunk
+
+    return stream_tool_result()
 
 
 class ToolBase(ABC):
