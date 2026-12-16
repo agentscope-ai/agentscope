@@ -29,7 +29,11 @@ from knowledge_base_test_support import KnowledgeBaseAppTestCase
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
 from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.storage import ChunkerConfig, KnowledgeDocumentRecord
-from agentscope.rag import ApproxTokenChunker, RecursiveTokenChunker
+from agentscope.rag import (
+    ApproxTokenChunker,
+    MarkdownHeaderChunker,
+    RecursiveTokenChunker,
+)
 
 
 class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
@@ -48,12 +52,13 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         kb_id: str,
         filename: str,
         payload: bytes,
+        media_type: str = "text/plain",
     ) -> KnowledgeDocumentRecord:
         """Upload text and wait for the embedded worker to finish."""
         url = f"/knowledge_bases/{kb_id}/documents"
         resp = client.post(
             url,
-            files={"file": (filename, payload, "text/plain")},
+            files={"file": (filename, payload, media_type)},
         )
         self.assertEqual(resp.status_code, 201, resp.text)
         body = resp.json()
@@ -144,13 +149,13 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
             self.assertEqual(resp.json()["items"], [])
 
     async def test_default_chunker_registry(self) -> None:
-        """The API should expose both built-in chunker strategies."""
+        """The API should expose all built-in chunker strategies."""
         self.assertEqual(
             [
                 chunker.chunker_type
                 for chunker in self._app.state.knowledge_chunkers
             ],
-            ["approx_token", "recursive_token"],
+            ["approx_token", "recursive_token", "markdown_header"],
         )
 
         with TestClient(self._app, headers=self._headers) as client:
@@ -160,12 +165,108 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         payload = resp.json()
         self.assertEqual(
             [chunker["type"] for chunker in payload["chunkers"]],
-            ["approx_token", "recursive_token"],
+            ["approx_token", "recursive_token", "markdown_header"],
         )
         self.assertEqual(
             payload["chunkers"][1]["parameter_schema"],
             RecursiveTokenChunker.Parameters.model_json_schema(),
         )
+        self.assertEqual(
+            payload["chunkers"][2]["parameter_schema"],
+            MarkdownHeaderChunker.Parameters.model_json_schema(),
+        )
+
+    async def test_markdown_chunker_round_trip(self) -> None:
+        """Validate and persist the strategy, then index a Markdown file."""
+        body: dict[str, Any] = {
+            "name": "markdown",
+            "embedding_model_config": self._embedding_config.model_dump(
+                mode="json",
+            ),
+            "chunker_config": {
+                "type": "markdown_header",
+                "parameters": {"max_header_level": 7},
+            },
+        }
+        with TestClient(self._app, headers=self._headers) as client:
+            resp = client.post("/knowledge_bases/", json=body)
+            self.assertEqual(resp.status_code, 422, resp.text)
+            body["chunker_config"]["parameters"] = {"include_headers": False}
+            resp = client.post("/knowledge_bases/", json=body)
+            self.assertEqual(resp.status_code, 201, resp.text)
+            kb_id = resp.json()["knowledge_base_id"]
+            resp = client.get("/knowledge_bases/", params={"id": kb_id})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(
+                resp.json()["knowledge_bases"][0]["chunker_config"],
+                {
+                    "type": "markdown_header",
+                    "parameters": {
+                        "chunk_size": 512,
+                        "overlap": 50,
+                        "max_header_level": 3,
+                        "include_headers": False,
+                    },
+                },
+            )
+            url = f"/knowledge_bases/{kb_id}/documents"
+
+            async def upload(
+                name: str,
+                payload: bytes,
+            ) -> list[tuple[str, dict]]:
+                doc = await self._upload_and_wait(
+                    client,
+                    kb_id,
+                    name,
+                    payload,
+                    media_type="text/markdown",
+                )
+                resp = client.get(f"{url}/{doc.id}/chunks")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                return [
+                    (c["content"]["text"], c["metadata"])
+                    for c in resp.json()["chunks"]
+                ]
+
+            payload = b"# Guide\n## Linux\nRun\n## Windows\nStart"
+            guide_metadata = {
+                "filename": "guide.md",
+                "media_type": "text/markdown",
+                "size_bytes": len(payload),
+                "markdown_header_1": "Guide",
+            }
+            self.assertEqual(
+                await upload("guide.md", payload),
+                [
+                    (
+                        "Run",
+                        {**guide_metadata, "markdown_header_2": "Linux"},
+                    ),
+                    (
+                        "Start",
+                        {**guide_metadata, "markdown_header_2": "Windows"},
+                    ),
+                ],
+            )
+
+            outline = (
+                b"---\ntitle: FAQ\n---\n"
+                b"# Installation\n## Linux\n## Windows"
+            )
+            self.assertEqual(
+                await upload("faq.md", outline),
+                [
+                    (
+                        outline.decode("utf-8"),
+                        {
+                            "filename": "faq.md",
+                            "media_type": "text/markdown",
+                            "size_bytes": len(outline),
+                        },
+                    ),
+                ],
+            )
 
     async def test_custom_chunker_input_aliases_round_trip(self) -> None:
         """Restore custom input keys even when serialization changes them."""

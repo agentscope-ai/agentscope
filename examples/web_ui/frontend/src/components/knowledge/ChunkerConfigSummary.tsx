@@ -39,7 +39,9 @@ export function ChunkerConfigSummary({ config }: { config: ChunkerConfig }) {
 								})}
 							</dt>
 							<dd className="min-w-0 break-words tabular-nums">
-								{formatChunkerParameterValue(value)}
+								{typeof value === 'boolean'
+									? t(value ? 'common.yes' : 'common.no')
+									: formatChunkerParameterValue(value)}
 							</dd>
 						</div>
 					))}

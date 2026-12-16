@@ -31,7 +31,8 @@ from pydantic import ValidationError
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker, RecursiveTokenChunker
+from ...rag import ApproxTokenChunker, MarkdownHeaderChunker
+from ...rag._chunker import BUILTIN_CHUNKERS
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 
 if TYPE_CHECKING:
@@ -188,8 +189,7 @@ class IndexWorker:
                 ``f"{hostname}:{pid}:{uuid}"``.
             chunkers (`list[type[ChunkerBase]] | None`, optional):
                 The chunker classes that can be rebuilt from a knowledge
-                base's ``chunker_config``.  Defaults to
-                ``[ApproxTokenChunker, RecursiveTokenChunker]``.
+                base's ``chunker_config``. Defaults to the built-in chunkers.
             max_concurrency (`int`, defaults to ``4``):
                 Maximum number of documents processed concurrently by
                 this worker.  Higher values trade memory for
@@ -211,9 +211,7 @@ class IndexWorker:
                 still accepted for backward compatibility; only its
                 class is used.
         """
-        chunker_classes = list(
-            chunkers or [ApproxTokenChunker, RecursiveTokenChunker],
-        )
+        chunker_classes = list(chunkers or BUILTIN_CHUNKERS)
         if "chunker" in kwargs:
             logger.warning(
                 "The `chunker` argument of IndexWorker is deprecated, "
@@ -495,6 +493,22 @@ class IndexWorker:
             document_id,
             "chunking",
         )
+        if media_type == "text/markdown" and isinstance(
+            chunker,
+            MarkdownHeaderChunker,
+        ):
+            # The source name alone may not carry a Markdown suffix.
+            sections = [
+                section.model_copy(
+                    update={
+                        "metadata": {
+                            "media_type": media_type,
+                            **section.metadata,
+                        },
+                    },
+                )
+                for section in sections
+            ]
         chunks = await chunker.chunk(sections)
         if not chunks:
             if media_type == "application/pdf":

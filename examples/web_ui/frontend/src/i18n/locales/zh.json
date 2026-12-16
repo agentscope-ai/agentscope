@@ -731,6 +731,27 @@
 				}
 			}
 		},
+		"markdown_header": {
+			"label": "Markdown 标题分块",
+			"params": {
+				"chunk_size": {
+					"label": "块大小",
+					"description": "每个分块的最大近似 Token 数量，包含标题路径。"
+				},
+				"overlap": {
+					"label": "重叠大小",
+					"description": "同一章节内相邻分块的正文重叠量，最多为块大小的 50%。"
+				},
+				"max_header_level": {
+					"label": "最大标题层级",
+					"description": "从一级标题切分到指定层级（1–6）。更深的标题保留在正文中。"
+				},
+				"include_headers": {
+					"label": "保留标题路径",
+					"description": "在每个分块的正文前添加标题路径。关闭后，标题路径仍保存在元数据中。"
+				}
+			}
+		},
 		"recursive_token": {
 			"label": "递归 Token 分块",
 			"params": {

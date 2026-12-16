@@ -440,6 +440,35 @@ class IndexWorkerTsvContentTypeTest(IsolatedAsyncioTestCase):
 class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
     """Check indexed content and user-facing failures."""
 
+    async def test_markdown_without_suffix(self) -> None:
+        """The worker makes a normalized MIME type available to chunking."""
+        storage = _Storage(" TEXT/Markdown ; charset=utf-8", filename="README")
+        worker, manager = _worker(storage, [TextParser()])
+        worker.blob_content = b"# A\nOne\n# B\nTwo"
+        record = await manager.get_knowledge_base()
+        record.data.chunker_config = SimpleNamespace(
+            type="markdown_header",
+            parameters={},
+        )
+        with patch.object(manager, "get_knowledge_base", return_value=record):
+            await worker.run_pipeline()
+        self.assertEqual(
+            [
+                (c.content.text, c.metadata)
+                for c in manager.knowledge.inserted_chunks
+            ],
+            [
+                (
+                    "# A\n\nOne",
+                    {"media_type": "text/markdown", "markdown_header_1": "A"},
+                ),
+                (
+                    "# B\n\nTwo",
+                    {"media_type": "text/markdown", "markdown_header_1": "B"},
+                ),
+            ],
+        )
+
     async def test_legacy_kb_uses_approximate_windows(self) -> None:
         """A record without a chunker keeps the old fixed windows."""
         worker, manager = _worker(_Storage("text/plain"), [TextParser()])
