@@ -4,13 +4,19 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse
+from .._content_block import (
+    _normalize_openai_compatible_content_error,
+    _openai_compatible_response_block_error,
+)
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _chat_finish_reason, _iter_chat_choices
 from ..._utils._common import _generate_id
 from ...credential import MoonshotCredential
+from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, MoonshotChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -37,7 +43,9 @@ class MoonshotChatModel(ChatModelBase):
     ``max_completion_tokens`` takes precedence over ``max_tokens``.
     """
 
-    class Parameters(BaseModel):
+    _include_prefix_reasoning = True
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Moonshot AI chat model."""
 
         max_tokens: int | None = Field(
@@ -103,6 +111,9 @@ class MoonshotChatModel(ChatModelBase):
         context_size: int = 131072,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Moonshot AI chat model.
 
@@ -131,6 +142,13 @@ class MoonshotChatModel(ChatModelBase):
             client_kwargs (`dict[str, Any] | None`, defaults to `None`):
                 Extra keyword arguments forwarded to ``openai.AsyncClient``
                 (e.g. ``timeout``, ``default_headers``, ``http_client``).
+            raise_on_content_filter (`bool`, defaults to `False`):
+                Raise ``ContentBlockedError`` for supported filter signals.
+                Disabled by default. See ``ChatModelBase.__init__`` for
+                compatibility, structured-output, and stream retry limits.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
+                Zero disables automatic continuation.
         """
         super().__init__(
             credential=credential,
@@ -140,6 +158,8 @@ class MoonshotChatModel(ChatModelBase):
             max_retries=max_retries,
             retry_delay=retry_delay,
             context_size=context_size,
+            raise_on_content_filter=raise_on_content_filter,
+            max_continuations=max_continuations,
         )
         self.formatter = formatter or MoonshotChatFormatter()
         self.client_kwargs = client_kwargs or {}
@@ -171,12 +191,31 @@ class MoonshotChatModel(ChatModelBase):
 
         return (openai.BadRequestError,)
 
+    def _normalize_exception(self, error: Exception) -> Exception:
+        """Normalize explicit Moonshot content-filter errors."""
+        if not self.raise_on_content_filter:
+            return error
+        normalized = _normalize_openai_compatible_content_error(
+            error,
+            provider="moonshot",
+            blocked_codes={"content_filter"},
+            phase=ContentBlockedPhase.UNKNOWN,
+            code_field="type",
+        )
+        return normalized or error
+
+    def _native_prefix(self, kwargs: dict) -> dict:
+        """Moonshot uses partial assistant messages."""
+        return {"partial": True}
+
     async def _call_api(
         self,
         model_name: str,
         messages: list[Msg],
         tools: list[dict] | None = None,
         tool_choice: ToolChoice | None = None,
+        *,
+        _continuation: dict | None = None,
         **generate_kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the Moonshot AI chat API (OpenAI-compatible).
@@ -200,6 +239,8 @@ class MoonshotChatModel(ChatModelBase):
                 enabled.
         """
         formatted_messages = await self.formatter.format(messages)
+        if _continuation is not None:
+            formatted_messages = [*formatted_messages, _continuation]
 
         kwargs: dict[str, Any] = {
             "model": model_name,
@@ -311,9 +352,10 @@ class MoonshotChatModel(ChatModelBase):
         thinking_id: str = _generate_id()
         # The mapping from index to tool call id
         tool_call_mapping: dict = OrderedDict()
+        has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -341,7 +383,7 @@ class MoonshotChatModel(ChatModelBase):
                         else 0,
                     )
 
-                if not chunk.choices:
+                if choice is None:
                     # MoonShot emits a trailing usage-only chunk with no
                     # choices; forward it as an empty-content delta so the
                     # base class ``__call__`` can absorb ``usage`` into
@@ -352,7 +394,16 @@ class MoonshotChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                delta_res.finished_reason = _chat_finish_reason([choice])
+                blocked_error = _openai_compatible_response_block_error(
+                    choice,
+                    include_content_filter=self.raise_on_content_filter,
+                    provider="moonshot",
+                    request_id=response_id,
+                    partial_output=has_output,
+                )
+                if blocked_error is not None:
+                    raise blocked_error
                 delta = choice.delta
 
                 # Thinking
@@ -392,7 +443,12 @@ class MoonshotChatModel(ChatModelBase):
                         input=delta_args or "",
                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
+                    has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
 
@@ -417,6 +473,14 @@ class MoonshotChatModel(ChatModelBase):
 
         if response.choices:
             choice = response.choices[0]
+            blocked_error = _openai_compatible_response_block_error(
+                choice,
+                include_content_filter=self.raise_on_content_filter,
+                provider="moonshot",
+                request_id=getattr(response, "id", None),
+            )
+            if blocked_error is not None:
+                raise blocked_error
             reasoning = getattr(choice.message, "reasoning_content", None)
             if reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -452,6 +516,7 @@ class MoonshotChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "finished_reason": _chat_finish_reason(response.choices),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

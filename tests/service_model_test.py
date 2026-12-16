@@ -4,12 +4,64 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from pydantic import ValidationError
+
 from agentscope.app._service._model import get_model
 from agentscope.app.storage import ChatModelConfig
 from agentscope.credential import CredentialFactory, OpenAICredential
-from agentscope.model import OpenAIChatModel, OpenAIResponseModel
+from agentscope.model import (
+    ChatModelBase,
+    ChatResponse,
+    DeepSeekChatModel,
+    ModelCard,
+    OpenAIChatModel,
+    OpenAIResponseModel,
+)
 
 _CREDENTIAL = {"type": "deepseek_credential", "api_key": "test"}
+
+
+class ContinuationConfigTest(IsolatedAsyncioTestCase):
+    """Saved App model settings configure the model instance."""
+
+    async def test_continuation_setting_round_trip(self) -> None:
+        """Restore the constructor budget from saved settings."""
+        access = MagicMock(
+            resolve_credential=AsyncMock(
+                return_value=SimpleNamespace(data=_CREDENTIAL),
+            ),
+        )
+        cases: list[tuple[dict, int]] = [
+            ({}, 0),
+            ({"max_continuations": 2}, 2),
+        ]
+        for options, expected in cases:
+            with self.subTest(options=options):
+                settings = {"max_tokens": 64, **options}
+                config = ChatModelConfig(
+                    type="deepseek",
+                    credential_id="cred-1",
+                    model="deepseek-v4-flash",
+                    parameters=settings,
+                )
+                saved = config.model_dump_json()
+                restored = ChatModelConfig.model_validate_json(saved)
+                model = await get_model("user-1", restored, access)
+                try:
+                    self.assertEqual(
+                        (
+                            model.max_continuations,
+                            model.parameters.max_tokens,
+                            restored.parameters,
+                        ),
+                        (expected, 64, settings),
+                    )
+                    self.assertNotIn(
+                        "max_continuations",
+                        model.parameters.model_dump(),
+                    )
+                finally:
+                    await model.client.close()
 
 
 class _CustomOpenAIChatModel(OpenAIChatModel):
@@ -71,15 +123,20 @@ class OpenAICredentialModelTest(IsolatedAsyncioTestCase):
                     type="openai_credential",
                     credential_id="cred-1",
                     model="custom-model",
-                    parameters={"max_tokens": 123},
+                    parameters={"max_tokens": 123, "max_continuations": 2},
                 ),
                 access,
             )
         try:
             get_classes.assert_not_called()
             self.assertEqual(
-                (type(model), model.model, model.parameters.max_tokens),
-                (_CustomOpenAIChatModel, "custom-model", 123),
+                (
+                    type(model),
+                    model.model,
+                    model.parameters.max_tokens,
+                    model.max_continuations,
+                ),
+                (_CustomOpenAIChatModel, "custom-model", 123, 2),
             )
         finally:
             await model.client.close()
@@ -194,3 +251,293 @@ class GetModelContextSizeTest(IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(65536, model.context_size)
+
+
+class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
+    """Card defaults apply only when the configuration omits a parameter."""
+
+    async def _build_model(
+        self,
+        parameters: dict,
+        model_name: str = "claude-opus-4-8",
+        credential_type: str = "anthropic_credential",
+        model_class: str = "",
+    ) -> ChatModelBase:
+        access = SimpleNamespace(
+            resolve_credential=AsyncMock(
+                return_value=SimpleNamespace(
+                    data={"type": credential_type, "api_key": "test"},
+                ),
+            ),
+        )
+        model = await get_model(
+            "user-1",
+            ChatModelConfig(
+                type=credential_type.removesuffix("_credential"),
+                credential_id="cred-1",
+                model=model_name,
+                model_class=model_class,
+                parameters=parameters,
+            ),
+            access,
+        )
+        self.addAsyncCleanup(model.client.close)
+        return model
+
+    async def test_explicit_model_class_uses_its_card_defaults(self) -> None:
+        """Card defaults belong to the selected adapter, not the legacy one."""
+        card = ModelCard(
+            name="shared-model",
+            label="Shared model",
+            status="active",
+            context_size=64000,
+            output_size=4096,
+            parameter_schema={},
+            parameters_overrides={
+                "max_tokens": {"default": 1024},
+                "temperature": {"default": 0.5},
+            },
+        )
+        with patch.object(
+            OpenAIResponseModel,
+            "list_models",
+            return_value=[card],
+        ):
+            model = await self._build_model(
+                {"temperature": 0},
+                model_name=card.name,
+                credential_type="openai_credential",
+                model_class=OpenAIResponseModel.type,
+            )
+
+        self.assertIsInstance(model, OpenAIResponseModel)
+        self.assertEqual(
+            {"max_tokens": 1024, "temperature": 0},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+
+    async def test_applies_shipped_card_defaults_to_empty_parameters(
+        self,
+    ) -> None:
+        """Selecting Opus without editing parameters enables its defaults."""
+        model = await self._build_model({})
+
+        self.assertEqual(
+            {"thinking_mode": "adaptive", "thinking_display": "summarized"},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+        self.assertEqual(1000000, model.context_size)
+
+    async def test_partial_configuration_keeps_missing_card_defaults(
+        self,
+    ) -> None:
+        """Setting one parameter does not discard defaults for the others."""
+        model = await self._build_model({"max_tokens": 1024})
+
+        self.assertEqual(
+            {
+                "max_tokens": 1024,
+                "thinking_mode": "adaptive",
+                "thinking_display": "summarized",
+            },
+            model.parameters.model_dump(exclude_unset=True),
+        )
+
+    async def test_audio_output_requires_an_explicit_voice(self) -> None:
+        """Audio-capable chat models request audio only for a chosen voice."""
+        for name, credential, voice in (
+            ("qwen3.5-omni-plus", "dashscope_credential", "Tina"),
+            ("gpt-audio-mini", "openai_credential", "alloy"),
+        ):
+            for selected_voice in (None, voice):
+                params = {"voice": selected_voice} if selected_voice else {}
+                with self.subTest(model=name, params=params):
+                    model = await self._build_model(params, name, credential)
+                    with patch.object(
+                        model.client.chat.completions,
+                        "create",
+                        new_callable=AsyncMock,
+                    ) as create:
+                        await model([])
+                    expected_request: dict = {
+                        "model": name,
+                        "messages": [],
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    }
+                    if credential == "dashscope_credential":
+                        expected_request["extra_body"] = {}
+                    if selected_voice is not None:
+                        expected_request["audio"] = {
+                            "voice": selected_voice,
+                            "format": "pcm16",
+                        }
+                        expected_request["modalities"] = ["text", "audio"]
+                    create.assert_awaited_once_with(**expected_request)
+
+    async def test_explicit_values_override_card_defaults(self) -> None:
+        """Users can disable thinking and omit summaries explicitly."""
+        model = await self._build_model(
+            {"thinking_mode": "disabled", "thinking_display": "omitted"},
+        )
+
+        self.assertEqual(
+            {"thinking_mode": "disabled", "thinking_display": "omitted"},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+
+    async def test_explicit_null_overrides_card_defaults(self) -> None:
+        """A configured null is not treated as an omitted parameter."""
+        model = await self._build_model(
+            {"thinking_mode": None, "thinking_display": None},
+        )
+
+        self.assertEqual(
+            {"thinking_mode": None, "thinking_display": None},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+
+    async def test_falsy_defaults_are_applied_without_mutating_the_card(
+        self,
+    ) -> None:
+        """Zero and false defaults must survive default extraction."""
+        overrides = {
+            "temperature": {"default": 0},
+            "thinking_enable": {"default": False},
+            "max_tokens": {"maximum": 4096},
+        }
+        card = ModelCard(
+            name="card-test",
+            label="Card test",
+            status="active",
+            context_size=64000,
+            output_size=4096,
+            parameter_schema={},
+            parameters_overrides=overrides,
+        )
+        with patch.object(
+            DeepSeekChatModel,
+            "list_models",
+            return_value=[card],
+        ):
+            model = await self._build_model(
+                {},
+                model_name="card-test",
+                credential_type="deepseek_credential",
+            )
+
+        self.assertEqual(
+            {"temperature": 0, "thinking_enable": False},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+        self.assertEqual(overrides, card.parameters_overrides)
+
+    async def test_unknown_model_preserves_explicit_parameters(self) -> None:
+        """Custom model names still use the provider Parameters defaults."""
+        model = await self._build_model(
+            {"max_tokens": 1024},
+            model_name="custom-model",
+        )
+
+        self.assertEqual(
+            {"max_tokens": 1024},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+        self.assertEqual(200000, model.context_size)
+
+    async def test_card_lookup_failure_keeps_provider_defaults(self) -> None:
+        """Optional card discovery does not prevent model construction."""
+        with patch.object(
+            DeepSeekChatModel,
+            "list_models",
+            side_effect=RuntimeError("card discovery failed"),
+        ):
+            model = await self._build_model(
+                {"temperature": 0},
+                model_name="custom-model",
+                credential_type="deepseek_credential",
+            )
+
+        self.assertEqual(
+            {"temperature": 0},
+            model.parameters.model_dump(exclude_unset=True),
+        )
+        self.assertEqual(65536, model.context_size)
+
+    async def test_card_defaults_are_validated_as_provider_parameters(
+        self,
+    ) -> None:
+        """Invalid defaults cannot bypass provider parameter validation."""
+        card = ModelCard(
+            name="card-test",
+            label="Card test",
+            status="active",
+            context_size=64000,
+            output_size=4096,
+            parameter_schema={},
+            parameters_overrides={"temperature": {"default": -1}},
+        )
+        with patch.object(
+            DeepSeekChatModel,
+            "list_models",
+            return_value=[card],
+        ):
+            with self.assertRaises(ValidationError):
+                await self._build_model(
+                    {},
+                    model_name="card-test",
+                    credential_type="deepseek_credential",
+                )
+
+    async def test_custom_model_without_formatter_still_builds(self) -> None:
+        """A formatter is not part of the ChatModelBase contract."""
+
+        class CustomChatModel(ChatModelBase):
+            """A custom model that does not expose a formatter."""
+
+            async def _call_api(
+                self,
+                *_args: object,
+                **_kwargs: object,
+            ) -> ChatResponse:
+                """The construction-only test never invokes the model."""
+                return ChatResponse(content=[], is_last=True)
+
+        card = ModelCard(
+            name="custom-card",
+            label="Custom card",
+            status="active",
+            context_size=64000,
+            output_size=4096,
+            parameter_schema={},
+            parameters_overrides={},
+        )
+        credential = SimpleNamespace(
+            get_chat_model_class=lambda: CustomChatModel,
+        )
+        access = SimpleNamespace(
+            resolve_credential=AsyncMock(
+                return_value=SimpleNamespace(data={}),
+            ),
+        )
+        with (
+            patch.object(
+                CredentialFactory,
+                "from_dict",
+                return_value=credential,
+            ),
+            patch.object(CustomChatModel, "list_models", return_value=[card]),
+        ):
+            model = await get_model(
+                "user-1",
+                ChatModelConfig(
+                    type="custom",
+                    credential_id="cred-1",
+                    model=card.name,
+                    parameters={},
+                ),
+                access,
+            )
+
+        self.assertIsInstance(model, CustomChatModel)
+        self.assertEqual(64000, model.context_size)
