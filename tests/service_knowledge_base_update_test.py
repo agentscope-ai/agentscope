@@ -451,8 +451,12 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         await worker.process(*key)
         reader = await self._manager.get_knowledge(owner, kb)
         self.assertEqual(len(client.written[reader.collection]), 4)
+        client.indices.refresh.assert_not_awaited()
+        client.delete_by_query.assert_not_awaited()
         await self._configure_chunk_size(2)
         await worker.process(*key)
+        self.assertEqual(client.indices.refresh.await_count, 2)
+        client.delete_by_query.assert_awaited_once()
         row = await self._storage.get_knowledge_document(*key)
         hits = await reader.search(["query"], top_k=10)
         self.assertEqual(
@@ -462,6 +466,69 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 sorted(h.chunk.content.text for h in hits),
             ),
             ("ready", 2, ["abcdefgh", "ijklmnop"]),
+        )
+
+    async def test_fresh_upload_defers_refresh_until_retry(self) -> None:
+        """A lost first bulk reply still requires cleanup on retry."""
+        client = _SnapshotESClient()
+        store = ElasticsearchStore("http://mock", refresh=False)
+        store._client = client
+        self._manager._vector_store = store
+        owner, kb = self._kb_key
+        await store.create_collection("kb_collection", dimensions=1)
+        client.indices.exists.reset_mock()
+        doc = await self._upload_text(kb, "note.txt", b"abcd")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        bulk = client.bulk.side_effect
+
+        async def lost_reply(operations: list, refresh: bool) -> dict:
+            await bulk(operations, refresh)
+            raise TimeoutError("lost bulk reply")
+
+        client.bulk.side_effect = lost_reply
+        await worker.process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual(row.status, "error")
+        self.assertEqual(len(client.written["kb_collection"]), 1)
+        client.indices.exists.assert_awaited_once()
+        client.indices.refresh.assert_not_awaited()
+        client.delete_by_query.assert_not_awaited()
+
+        client.bulk.side_effect = bulk
+        await self._service.retry_document(*key)
+        await worker.process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual((row.status, row.data.chunk_count), ("ready", 1))
+        client.indices.refresh.assert_awaited_once()
+        client.delete_by_query.assert_awaited_once()
+
+    async def test_upload_takeover_removes_interrupted_write(self) -> None:
+        """A new lease must clear rows even without a published count."""
+        owner, kb = self._kb_key
+        await self._configure_chunk_size(1)
+        doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
+        key = (owner, kb, doc.id)
+        store = self._manager._vector_store
+        insert = store.insert
+
+        async def interrupt(collection: str, records: list) -> None:
+            await insert(collection, records[:1])
+            raise asyncio.CancelledError
+
+        with patch.object(store, "insert", interrupt), self.assertRaises(
+            asyncio.CancelledError,
+        ):
+            await self.make_worker().process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual((row.status, row.data.chunk_count), ("indexing", 0))
+        row.lease_expires_at = datetime.now() - timedelta(seconds=1)
+        await self._storage.upsert_knowledge_document(owner, row)
+        await self.make_worker(node_id="next").process(*key)
+        chunks, total = await self._service.list_document_chunks(*key)
+        self.assertEqual(
+            ([c.content.text for c in chunks], total),
+            (["abcd", "efgh"], 2),
         )
 
     async def test_failed_replacement_retries_the_complete_document(
@@ -691,6 +758,32 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ("error", 1, ["abcdefgh"]),
         )
         self.assertIn("Expected 1 embedding dimensions", row.data.error)
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_hosted_search_during_qdrant_delete(self) -> None:
+        """A delayed query cannot recreate a deleted collection."""
+        async with QdrantStore(location=":memory:") as store:
+            self._manager._vector_store = store
+            owner, kb = self._kb_key
+            doc = await self._upload_text(kb, "note.txt", b"abcd")
+            await self.make_worker().process(owner, kb, doc.id)
+            reader = await self._manager.get_knowledge(owner, kb)
+            with patch.object(store, "has_collection") as exists:
+                hits = await reader.read_existing(reader.search(["q"]))
+                self.assertEqual([hit.document_id for hit in hits], [doc.id])
+                exists.assert_not_awaited()
+
+            search = store.search
+
+            async def delayed(**kwargs: Any) -> list:
+                await self._service.delete_knowledge_base(owner, kb)
+                return await search(**kwargs)
+
+            with patch.object(store, "search", delayed):
+                with self.assertRaises(HTTPException) as error:
+                    await self._service.search(owner, kb, "q")
+            self.assertEqual(error.exception.status_code, 404)
+            self.assertFalse(await store.has_collection(reader.collection))
 
     async def test_hosted_reads_racing_kb_delete_cannot_create_collection(
         self,

@@ -34,12 +34,18 @@ from contextvars import ContextVar
 from typing import TypeVar
 
 from ._document import Chunk
-from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
+from ._vdb import (
+    DocumentSummary,
+    ElasticsearchStore,
+    QdrantStore,
+    VectorRecord,
+    VectorSearchResult,
+    VectorStoreBase,
+)
 from .._logging import logger
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
-from ._vdb import DocumentSummary
 
 _ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
 
@@ -346,7 +352,13 @@ class KnowledgeBase:
                 return []
 
         response = await model(queries)
-        await self.ensure_collection()
+        # These native searches cannot create a collection. read_existing()
+        # checks for concurrent deletion on failure, saving a round trip.
+        if _read_handle.get() is not self or type(self._vector_store) not in (
+            ElasticsearchStore,
+            QdrantStore,
+        ):
+            await self.ensure_collection()
 
         async def search_vector(
             vector: list[float],

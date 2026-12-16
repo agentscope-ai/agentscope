@@ -802,6 +802,7 @@ class KnowledgeBaseService:
                 size=size,
                 content_type=content_type,
                 blob_uri=blob_uri,
+                first_upload=True,
                 pending_since=datetime.now(timezone.utc),
             ),
         )

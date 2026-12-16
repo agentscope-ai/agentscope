@@ -56,7 +56,11 @@ if TYPE_CHECKING:
     from ..message_bus import MessageBus
     from ..rag.blob_store import BlobStoreBase
     from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
-    from ..storage import KnowledgeBaseRecord, StorageBase
+    from ..storage import (
+        KnowledgeBaseRecord,
+        KnowledgeDocumentRecord,
+        StorageBase,
+    )
     from ...rag import Chunk, ChunkerBase, ParserBase, Section, VectorRecord
 
 
@@ -531,6 +535,7 @@ class IndexWorker:
             return
         data = record.data
         replacing = data.reindex_id is not None
+        first_upload = data.first_upload and not replacing
         chunker = self._resolve_chunker_from_record(
             kb_record,
             strict=data.requires_new_worker,
@@ -696,15 +701,18 @@ class IndexWorker:
             lease_token,
             data.reindex_id,
             knowledge,
-        ) as admitted:
-            if not admitted:
+        ) as current:
+            if current is None:
                 return
+            # Only skip cleanup if the status writes consumed the marker.
+            # Legacy storage may leave it set across attempts.
+            cleanup = not first_upload or current.data.first_upload
             store = (
                 knowledge.vector_store
                 if isinstance(knowledge, KnowledgeBase)
                 else None
             )
-            if store is not None:
+            if cleanup and store is not None:
                 await finish_write(
                     store.prepare_for_replacement(knowledge.collection),
                 )
@@ -723,7 +731,8 @@ class IndexWorker:
                     chunks,
                     metadata,
                     records,
-                    replacing,
+                    replacing=replacing,
+                    cleanup=cleanup,
                 )
                 saved = await self._storage.update_knowledge_document_status(
                     user_id,
@@ -800,10 +809,13 @@ class IndexWorker:
         chunks: list["Chunk"],
         metadata: dict,
         records: list["VectorRecord"] | None,
+        *,
         replacing: bool,
+        cleanup: bool,
     ) -> int:
-        """Replace the document under its write lock and count the result."""
-        await finish_write(knowledge.delete_document(document_id))
+        """Write the document under its write lock and count the result."""
+        if cleanup:
+            await finish_write(knowledge.delete_document(document_id))
         if records is None:
             await finish_write(
                 knowledge.insert_document(
@@ -878,7 +890,7 @@ class IndexWorker:
         lease_token: str,
         reindex_id: str | None,
         knowledge: KnowledgeBase,
-    ) -> AsyncIterator[bool]:
+    ) -> AsyncIterator["KnowledgeDocumentRecord | None"]:
         """Admit under the KB lock and hold the document lock through write."""
         namespace = MessageBusKeys.knowledge_vector_writes(user_id, kb_id)
         async with contextlib.AsyncExitStack() as write:
@@ -910,12 +922,14 @@ class IndexWorker:
                     await write.enter_async_context(
                         self._bus.acquire_lock(guard, ttl_secs=1200),
                     )
-                    current = await self._storage.get_knowledge_document(
-                        user_id,
-                        kb_id,
-                        document_id,
+                    current, kb = await asyncio.gather(
+                        self._storage.get_knowledge_document(
+                            user_id,
+                            kb_id,
+                            document_id,
+                        ),
+                        self._manager.get_knowledge_base(user_id, kb_id),
                     )
-                    kb = await self._manager.get_knowledge_base(user_id, kb_id)
                     admitted = (
                         current is not None
                         and current.status not in {"ready", "error"}
@@ -937,7 +951,7 @@ class IndexWorker:
                         await finish_write(
                             knowledge.ensure_document_collection(),
                         )
-                yield admitted
+                yield current if admitted else None
             finally:
                 # Clear our attempt before a waiting DELETE takes the doc lock.
                 try:
@@ -1099,8 +1113,8 @@ class IndexWorker:
             lease_token,
             batch,
             knowledge,
-        ) as admitted:
-            if not admitted:
+        ) as current:
+            if current is None:
                 return None
             await self._confirm_write_lease(
                 user_id,

@@ -118,6 +118,9 @@ class KnowledgeDocumentData(BaseModel):
     needs_reconciliation: bool = False
     """A replacement may have changed vectors since the last known count."""
 
+    first_upload: bool = False
+    """Set only at registration and consumed before the first vector write."""
+
     requires_configured_chunker: bool = False
     """This upload requires a worker that strictly loads the KB chunker."""
 
@@ -217,6 +220,7 @@ class KnowledgeDocumentRecord(_RecordBase):
                 if chunk_count is None:
                     return False
                 self.data.needs_reconciliation = False
+        self.data.first_upload = False
         self.status = status
         if error is not None:
             self.data.error = error
@@ -243,6 +247,7 @@ class KnowledgeDocumentRecord(_RecordBase):
     ) -> None:
         """Start a pending pass and retain the last count during a rebuild."""
         self.status = "pending"
+        self.data.first_upload = False
         self.processing_node = None
         self.lease_expires_at = None
         self.data.error = None
