@@ -334,8 +334,9 @@ function objectFields(schema: unknown, root: Schema) {
 		}
 		for (const variants of [node.anyOf, node.oneOf]) {
 			if (!Array.isArray(variants)) continue;
+			// Only branches that can describe an object constrain its child fields.
 			const branches = variants
-				.filter((part) => part !== false)
+				.filter((part) => part !== false && !isNullBranch(part))
 				.map((part) => visit(part, next));
 			if (
 				variants === node.oneOf &&
