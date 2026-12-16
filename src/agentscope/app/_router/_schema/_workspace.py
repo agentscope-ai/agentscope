@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
 """Schemas for equipping a workspace with MCPs and skills."""
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from ....mcp import MCPClient
-
-
-class AddSkillRequest(BaseModel):
-    """The request to add skill."""
-
-    skill_path: str
+from ....mcp._config import MCPToolSummary
 
 
 class AddFromLibraryRequest(BaseModel):
@@ -102,17 +99,34 @@ class DownloadTokenResponse(BaseModel):
     )
 
 
-class ToolInfo(BaseModel):
-    """The tool info."""
+class ToolInfo(MCPToolSummary):
+    """Display metadata and the session's selection for one tool."""
 
-    name: str
-    description: str | None = None
+    input_schema: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=lambda schema: schema is None,
+    )
+    enabled: bool = True
+
+
+class SetMCPEnabledRequest(BaseModel):
+    """Request to pause or resume one workspace MCP server."""
+
+    enabled: bool
+
+
+class UpdateMCPToolRequest(SetMCPEnabledRequest):
+    """Request to change one raw MCP tool's effective state."""
+
+    tool_name: str = Field(min_length=1)
 
 
 class MCPClientStatus(MCPClient):
     """MCPClient enriched with live tool list and health status."""
 
-    is_healthy: bool = False
+    is_healthy: bool | None = False
+    tool_catalog_read_only: bool = False
+    tool_catalog_available: bool = False
     tools: list[ToolInfo] = Field(default_factory=list)
     error: str | None = Field(
         default=None,

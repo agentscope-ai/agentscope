@@ -18,8 +18,11 @@ issue #2360:
 """
 import io
 import tempfile
+from email.message import EmailMessage
+from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
 
 import fakeredis.aioredis
 from fastapi.testclient import TestClient
@@ -40,17 +43,27 @@ from agentscope.app.access import (
     ResourceRef,
 )
 from agentscope.app.rag.blob_store import LocalBlobStore
+from agentscope.app.rag.knowledge_base_manager import (
+    CollectionPerKbManager,
+    KnowledgeBaseManagerBase,
+)
 from agentscope.app.storage import (
     EmbeddingModelConfig,
     KnowledgeBaseData,
     KnowledgeBaseRecord,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
+    SessionConfig,
+    SessionKnowledgeConfig,
+    SessionRecord,
 )
 from agentscope.credential import OpenAICredential
-from agentscope.message import TextBlock
-from agentscope.rag import Chunk
+from agentscope.embedding import EmbeddingModelBase
+from agentscope.message import TextBlock, ToolResultState
+from agentscope.middleware import RAGMiddleware
+from agentscope.rag import Chunk, ElasticsearchStore, KnowledgeBase
 from agentscope.rag._vdb._vector_store import VectorRecord
+from agentscope.tool import ToolBase
 
 
 class _NoChunkListingVectorStore(_FakeVectorStore):
@@ -108,6 +121,7 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
     """Shared app bootstrap + seed data for the detail endpoints."""
 
     vector_store_cls: type[_FakeVectorStore] = _FakeVectorStore
+    manager_cls: type[KnowledgeBaseManagerBase] = _FakeKbManager
 
     async def asyncSetUp(self) -> None:
         """Boot the app and seed a KB, a ready document and chunks."""
@@ -124,7 +138,7 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
             storage=storage,
             message_bus=message_bus,
             workspace_manager=_NoopWorkspaceManager(),
-            knowledge_base_manager=_FakeKbManager(
+            knowledge_base_manager=self.manager_cls(
                 storage=storage,
                 vector_store=self._vector_store,
             ),
@@ -210,6 +224,253 @@ class _KnowledgeBaseDetailTestBase(IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
 
+class KnowledgeModelAvailabilityTest(_KnowledgeBaseDetailTestBase):
+    """Check direct model access through the default manager."""
+
+    manager_cls = CollectionPerKbManager
+
+    def test_default_handle_has_model_immediately(self) -> None:
+        """Existing callers can read the model synchronously."""
+        with TestClient(self._app) as client:
+            knowledge = client.portal.call(
+                self._app.state.knowledge_base_manager.get_knowledge,
+                "user-1",
+                self._kb_id,
+            )
+            self.assertIsInstance(
+                knowledge.embedding_model,
+                EmbeddingModelBase,
+            )
+
+
+class ChatKnowledgeAvailabilityTest(_KnowledgeBaseDetailTestBase):
+    """Check the knowledge bases advertised to the model."""
+
+    manager_cls = CollectionPerKbManager
+
+    def test_chat_only_advertises_available_knowledge_bases(self) -> None:
+        """Filter stale credentials before building the tool schema."""
+        state = self._app.state
+
+        async def search_tools() -> list[ToolBase]:
+            session = SessionRecord(
+                user_id="user-1",
+                agent_id="agent",
+                config=SessionConfig(
+                    workspace_id="workspace",
+                    knowledge_config=SessionKnowledgeConfig(
+                        knowledge_base_ids=[self._kb_id, healthy.id],
+                    ),
+                ),
+            )
+            service = state.realtime_service
+            middlewares = await service._build_delegation_middlewares(
+                user_id="user-1",
+                agent_id="agent",
+                session_id=session.id,
+                session=session,
+                workspace=object(),
+            )
+            for middleware in middlewares:
+                if isinstance(middleware, RAGMiddleware):
+                    return await middleware.list_tools()
+            return []
+
+        headers = {"X-User-ID": "user-1"}
+        with TestClient(self._app, headers=headers) as client:
+            updated = client.patch(
+                "/credential/cred-1",
+                json={
+                    "data": {
+                        "type": "dashscope_credential",
+                        "name": "replacement",
+                        "api_key": "test",
+                    },
+                },
+            )
+            self.assertEqual(updated.status_code, 200)
+            search = client.post(
+                f"/knowledge_bases/{self._kb_id}/search",
+                json={"query": "query"},
+            )
+            self.assertEqual(search.status_code, 400)
+            healthy = client.portal.call(
+                state.knowledge_base_manager.create_knowledge_base,
+                "user-1",
+                "healthy",
+                "Current documents",
+                EmbeddingModelConfig(
+                    type="dashscope_credential",
+                    credential_id="cred-1",
+                    model="text-embedding-v3",
+                    dimensions=1024,
+                ),
+            )
+            tools = client.portal.call(search_tools)
+            self.assertEqual(len(tools), 1)
+            tool = tools[0]
+            schema = tool.input_schema["properties"]["knowledge_bases"]
+            array = next(v for v in schema["anyOf"] if v["type"] == "array")
+            self.assertEqual(array["items"]["enum"], ["healthy"])
+            self.assertIn("**healthy**", tool.description)
+            self.assertNotIn("**kb**", tool.description)
+            with patch.object(KnowledgeBase, "search", return_value=[]):
+                result = client.portal.call(tool.call, "query")
+            self.assertEqual(
+                (result.state, result.content[0].text),
+                (ToolResultState.SUCCESS, "No relevant content found."),
+            )
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            self.assertEqual(client.portal.call(search_tools), [])
+
+
+class _LazyManager(CollectionPerKbManager):
+    """Return lazy handles through the original manager signature."""
+
+    async def get_knowledge(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> KnowledgeBase:
+        """Leave model validation to the caller."""
+        return await super().get_knowledge(
+            user_id,
+            knowledge_base_id,
+            lazy=True,
+        )
+
+
+class LazyChatKnowledgeAvailabilityTest(ChatKnowledgeAvailabilityTest):
+    """Apply the same tool visibility checks to custom lazy handles."""
+
+    manager_cls = _LazyManager
+
+
+class RemovedEmbeddingCredentialTest(_KnowledgeBaseDetailTestBase):
+    """Stored documents remain manageable after their credential is removed."""
+
+    manager_cls = CollectionPerKbManager
+
+    def test_missing_collection_needs_no_search_index(self) -> None:
+        """Prepare only the document collection for preview and deletion."""
+        store = self._vector_store
+        collection = f"kb_{self._kb_id}"
+        path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        with (
+            TestClient(self._app, headers={"X-User-ID": "user-1"}) as client,
+            patch.object(
+                store,
+                "ensure_document_collection",
+                side_effect=store.create_collection,
+            ) as prepare,
+            patch.object(store, "create_collection") as create,
+            patch.object(store, "ensure_search_index") as index,
+        ):
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            client.portal.call(store.delete_collection, collection)
+            page = client.get(f"{path}/chunks")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.json()["chunks"], [])
+            prepare.assert_awaited_once_with(collection, dimensions=1)
+
+            prepare.reset_mock()
+            client.portal.call(store.delete_collection, collection)
+            self.assertEqual(client.delete(path).status_code, 204)
+            prepare.assert_awaited_once_with(collection, dimensions=1)
+            create.assert_not_awaited()
+            index.assert_not_awaited()
+
+    def test_browse_and_delete_indexed_document(self) -> None:
+        """Only operations that embed new input still need the credential."""
+        kb = f"/knowledge_bases/{self._kb_id}"
+        path = f"{kb}/documents/doc-1"
+        with TestClient(self._app, headers={"X-User-ID": "user-1"}) as client:
+            removed = client.delete("/credential/cred-1")
+            self.assertEqual(removed.status_code, 204)
+            search = client.post(f"{kb}/search", json={"query": "hello"})
+            self.assertEqual(search.status_code, 404)
+            self.assertIn("cred-1", search.json()["detail"])
+
+            page = client.get(f"{path}/chunks", params={"page_size": 2})
+            deleted = client.delete(path)
+            self.assertEqual(
+                (page.status_code, deleted.status_code),
+                (200, 204),
+            )
+            self.assertEqual(page.json()["total"], 5)
+            self.assertEqual(
+                [item["content"]["text"] for item in page.json()["chunks"]],
+                ["chunk-0", "chunk-1"],
+            )
+            self.assertEqual(client.get(path).status_code, 404)
+            self.assertEqual(
+                client.portal.call(
+                    self._vector_store.list_chunks,
+                    f"kb_{self._kb_id}",
+                    "doc-1",
+                ),
+                [],
+            )
+
+
+class _CustomCollectionManager(CollectionPerKbManager):
+    """Serve a different vector collection through the existing runtime API."""
+
+    async def get_knowledge(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> KnowledgeBase:
+        """Use a custom collection for this manager's documents."""
+        return KnowledgeBase(
+            name="custom",
+            description="",
+            collection="custom",
+            vector_store=self._vector_store,
+            embedding_model=AsyncMock(spec=EmbeddingModelBase),
+        )
+
+
+class CustomDocumentCollectionTest(_KnowledgeBaseDetailTestBase):
+    """A manager's runtime selects the collection used for file operations."""
+
+    manager_cls = _CustomCollectionManager
+
+    async def test_browse_and_delete_use_custom_collection(self) -> None:
+        """Read and remove the custom chunk, preserving the default ones."""
+        record = VectorRecord(
+            vector=[1.0],
+            document_id="doc-1",
+            chunk=Chunk(
+                content=TextBlock(text="custom content"),
+                source="hello.md",
+                chunk_index=0,
+                total_chunks=1,
+            ),
+        )
+        await self._vector_store.insert("custom", [record])
+        path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        with TestClient(self._app, headers={"X-User-ID": "user-1"}) as client:
+            page = client.get(f"{path}/chunks")
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(
+                [c["content"]["text"] for c in page.json()["chunks"]],
+                ["custom content"],
+            )
+            self.assertEqual(client.delete(path).status_code, 204)
+        self.assertEqual(
+            await self._vector_store.list_chunks("custom", "doc-1"),
+            [],
+        )
+        remaining = await self._vector_store.list_chunks(
+            f"kb_{self._kb_id}",
+            "doc-1",
+        )
+        self.assertEqual(len(remaining), 5)
+
+
 class DocumentChunkBrowsingTest(_KnowledgeBaseDetailTestBase):
     """``GET .../documents/{doc}/chunks`` behaviour."""
 
@@ -280,6 +541,66 @@ class DocumentChunkBrowsingUnsupportedTest(_KnowledgeBaseDetailTestBase):
                 headers={"X-User-ID": "user-1"},
             )
             self.assertEqual(response.status_code, 501)
+
+
+class DocumentDeletionTest(_KnowledgeBaseDetailTestBase):
+    """A partial vector deletion must leave the document retryable."""
+
+    def test_incomplete_elasticsearch_delete_can_be_retried(self) -> None:
+        """A version conflict preserves the record and the original file."""
+        elasticsearch = SimpleNamespace(
+            indices=SimpleNamespace(exists=AsyncMock(return_value=True)),
+            delete_by_query=AsyncMock(
+                side_effect=[
+                    {"deleted": 4, "version_conflicts": 1},
+                    {"deleted": 1, "version_conflicts": 0},
+                ],
+            ),
+        )
+        store = ElasticsearchStore(hosts="http://localhost:9200")
+        knowledge = KnowledgeBase(
+            name="kb",
+            description="",
+            embedding_model=AsyncMock(spec=EmbeddingModelBase),
+            vector_store=store,
+            collection=f"kb_{self._kb_id}",
+        )
+        state = self._app.state
+        path = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        headers = {"X-User-ID": "user-1"}
+        with (
+            TestClient(self._app, raise_server_exceptions=False) as client,
+            patch.object(store, "get_client", return_value=elasticsearch),
+            patch.object(
+                state.knowledge_base_manager,
+                "get_knowledge",
+                return_value=knowledge,
+            ),
+        ):
+            record = client.portal.call(
+                state.storage.get_knowledge_document,
+                "user-1",
+                self._kb_id,
+                "doc-1",
+            )
+
+            response = client.delete(path, headers=headers)
+            self.assertEqual(response.status_code, 500)
+            response = client.get(path, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, self._file_bytes)
+
+            response = client.delete(path, headers=headers)
+            self.assertEqual(response.status_code, 204)
+            self.assertEqual(elasticsearch.delete_by_query.await_count, 2)
+            response = client.get(path, headers=headers)
+            self.assertEqual(response.status_code, 404)
+            self.assertFalse(
+                client.portal.call(
+                    self._blob_store.exists,
+                    record.data.blob_uri,
+                ),
+            )
 
 
 class DocumentContentTest(_KnowledgeBaseDetailTestBase):
@@ -358,6 +679,53 @@ class DocumentContentTest(_KnowledgeBaseDetailTestBase):
                     "attachment;",
                 ),
             )
+
+    def test_download_filename_encoding(self) -> None:
+        """Download filenames round-trip through RFC 5987 encoding."""
+
+        async def _set_filename(filename: str) -> None:
+            storage = self._app.state.storage
+            record = await storage.get_knowledge_document(
+                "user-1",
+                self._kb_id,
+                "doc-1",
+            )
+            record.data.filename = filename
+            await storage.upsert_knowledge_document("user-1", record)
+
+        cases = (
+            ("reports/quarterly.pdf", "reports%2Fquarterly.pdf"),
+            ("uploads/报告 1.pdf", "uploads%2F%E6%8A%A5%E5%91%8A%201.pdf"),
+            ("notes.pdf", "notes.pdf"),
+        )
+        with TestClient(self._app) as client:
+            for filename, encoded in cases:
+                with self.subTest(filename=filename):
+                    client.portal.call(_set_filename, filename)
+                    response = client.get(
+                        f"/knowledge_bases/{self._kb_id}/documents/doc-1",
+                        params={"download": "true"},
+                        headers={"X-User-ID": "user-1"},
+                    )
+                    header = response.headers["content-disposition"]
+                    message = EmailMessage()
+                    message["Content-Disposition"] = header
+                    self.assertEqual(
+                        {
+                            "status": response.status_code,
+                            "content": response.content,
+                            "disposition": header,
+                            "filename": message.get_filename(),
+                        },
+                        {
+                            "status": 200,
+                            "content": self._file_bytes,
+                            "disposition": (
+                                f"attachment; filename*=UTF-8''{encoded}"
+                            ),
+                            "filename": filename,
+                        },
+                    )
 
     def test_scriptable_media_type_is_never_inline(self) -> None:
         """Scriptable media types are forced to attachment."""

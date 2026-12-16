@@ -12,8 +12,8 @@ This example puts AgentScope on both ends of the
 `A2AAgent` deliberately exposes Agent-like methods without inheriting from
 `Agent`. A local `Agent` owns a model, toolkit, state and reasoning loop;
 `A2AAgent` delegates all of that to the remote server and owns only the remote
-conversation (`context_id`) and the Task the next message continues
-(`task_id`).
+conversation (`context_id`) and the unfinished Task to check before sending
+the next message (`task_id`).
 
 ## Prerequisites
 
@@ -114,12 +114,12 @@ response stream ends the reply. The state it ended on decides how:
 - `CANCELED` → `INTERRUPTED`.
 - `FAILED`, `REJECTED` → `ERROR`.
 
-`state.task_id` is kept only while the server is waiting for input
-(`INPUT_REQUIRED` / `AUTH_REQUIRED`); the next message then continues that
-Task. Any other outcome clears it and the next message starts a new Task
-inside the same `context_id`. A Task the server has since forgotten degrades
-into a new one; a Task still running is reported as an error, because sending
-to it would run it a second time.
+Once the server reports a `SUBMITTED` or `WORKING` Task, the adapter keeps
+its ID even if the reply stream is interrupted. The next `reply()` checks
+the Task before sending. If it is still running, the call raises
+`RuntimeError`. If it needs input (`INPUT_REQUIRED` or `AUTH_REQUIRED`),
+the message continues that Task. If the Task has finished or the server
+has forgotten it, the message starts a new Task in the same `context_id`.
 
 A2A carries credentials out of band, so an `AUTH_REQUIRED` Task cannot be
 approved through this adapter — follow the instructions in the status message.

@@ -14,18 +14,29 @@ through the constructor arguments:
 """
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Literal
+from uuid import uuid4
 
 from ._vector_store import (
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _reject_none_metadata_values,
+    _rollback_collection,
 )
 from .._document import Chunk
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
+
+
+_prepared_index: ContextVar[tuple["MongoDBStore", str] | None] = ContextVar(
+    "mongodb_prepared_index",
+    default=None,
+)
 
 
 class MongoDBStore(VectorStoreBase):
@@ -113,7 +124,13 @@ class MongoDBStore(VectorStoreBase):
                 The shared async client instance.
         """
         if self._client is None:
-            from pymongo import AsyncMongoClient
+            try:
+                from pymongo import AsyncMongoClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "MongoDBStore requires pymongo. "
+                    'Install it with: pip install "agentscope[vdb-mongodb]"',
+                ) from error
 
             self._client = AsyncMongoClient(
                 self._uri,
@@ -145,9 +162,7 @@ class MongoDBStore(VectorStoreBase):
         return self._db()[collection]
 
     async def create_collection(self, name: str, dimensions: int) -> None:
-        """Create a new MongoDB collection with a vector search index.
-
-        No-op if the collection already exists.
+        """Create any missing collection or index and wait until queryable.
 
         Args:
             name (`str`):
@@ -155,19 +170,118 @@ class MongoDBStore(VectorStoreBase):
             dimensions (`int`):
                 The fixed vector dimensionality for this collection.
         """
-        if await self.has_collection(name):
+        await self.ensure_collection(name, dimensions)
+
+    async def ensure_document_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Ensure the MongoDB collection exists for document operations."""
+        if not await self.has_collection(name):
+            from pymongo.errors import OperationFailure
+
+            try:
+                await self._db().create_collection(name, check_exists=False)
+            except OperationFailure as exc:
+                if exc.code != 48:  # NamespaceExists
+                    raise
+
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> Callable[[], Awaitable[None]]:
+        """Finish a cancelled allocation and roll back the verified UUID."""
+        allocation = asyncio.create_task(self._allocate_collection(name))
+        try:
+            return await asyncio.shield(allocation)
+        except asyncio.CancelledError:
+
+            async def undo() -> None:
+                rollback = await allocation
+                await rollback()
+
+            await _rollback_collection(name, undo)
+            raise
+
+    async def _allocate_collection(
+        self,
+        name: str,
+    ) -> Callable[[], Awaitable[None]]:
+        """Verify ownership and bind rollback to the collection UUID."""
+        db = self._db()
+        validator = {"$jsonSchema": {"description": uuid4().hex}}
+        await db.create_collection(
+            name,
+            check_exists=False,
+            validator=validator,
+        )
+        cursor = await db.list_collections(filter={"name": name})
+        metadata = await anext(cursor, {})
+        collection_uuid = metadata.get("info", {}).get("uuid")
+        if (
+            metadata.get("options", {}).get("validator") != validator
+            or collection_uuid is None
+        ):
+            raise RuntimeError(f"Could not verify ownership of {name!r}.")
+
+        async def rollback() -> None:
+            await db.command({"drop": name, "collectionUUID": collection_uuid})
+
+        return rollback
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
+    ) -> None:
+        """Submit a missing index and optionally wait until it is queryable.
+
+        If the build fails, repair the index in MongoDB and retry.
+        Existing definitions are managed by the index owner.
+        """
+        col = self._col(name)
+        index = await self._get_vector_index(col)
+        if index is None:
+            from pymongo.errors import OperationFailure
+            from pymongo.operations import SearchIndexModel
+
+            model = SearchIndexModel(
+                definition=self._vector_index_definition(dimensions),
+                name=self._index_name,
+                type="vectorSearch",
+            )
+            try:
+                await col.create_search_index(model)
+            except OperationFailure as exc:
+                if exc.code != 68:  # IndexAlreadyExists
+                    raise
+        elif index.get("queryable"):
             return
 
-        from pymongo.operations import SearchIndexModel
+        if wait:
+            await self._wait_for_index_ready(col, name)
 
-        await self._db().create_collection(name)
-        col = self._col(name)
+    async def _get_vector_index(self, col: Any) -> dict | None:
+        """Return the named search index, or None if it is missing."""
+        cursor = await col.list_search_indexes(self._index_name)
+        return await anext(cursor, None)
 
+    def _vector_index_definition(
+        self,
+        dimensions: int | Callable[[], int],
+    ) -> dict:
+        """Build the configured definition for a new vector search index."""
         fields: list[dict[str, Any]] = [
             {
                 "type": "vector",
                 "path": "vector",
-                "numDimensions": dimensions,
+                "numDimensions": (
+                    dimensions() if callable(dimensions) else dimensions
+                ),
                 "similarity": self._distance,
             },
         ]
@@ -176,13 +290,7 @@ class MongoDBStore(VectorStoreBase):
             for field_path in self._filter_fields
         )
 
-        model = SearchIndexModel(
-            definition={"fields": fields},
-            name=self._index_name,
-            type="vectorSearch",
-        )
-        await col.create_search_index(model)
-        await self._wait_for_index_ready(col, name)
+        return {"fields": fields}
 
     async def delete_collection(self, name: str) -> None:
         """Delete a collection and all its data.
@@ -223,17 +331,23 @@ class MongoDBStore(VectorStoreBase):
                 :class:`TimeoutError`.
 
         Raises:
+            `RuntimeError`:
+                If MongoDB reports a failed, non-queryable index.
             `TimeoutError`:
                 If the index is not queryable within ``timeout`` seconds.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            async for index in await collection.list_search_indexes(
-                self._index_name,
-            ):
+            index = await self._get_vector_index(collection)
+            if index is not None:
                 if index.get("queryable"):
                     return
-                break
+                if index.get("status") == "FAILED":
+                    raise RuntimeError(
+                        f"Vector search index {self._index_name!r} on "
+                        f"collection {collection_name!r} failed to build. "
+                        "Repair the index in MongoDB and retry.",
+                    )
             await asyncio.sleep(0.5)
 
         raise TimeoutError(
@@ -243,6 +357,8 @@ class MongoDBStore(VectorStoreBase):
 
     async def _ensure_index_ready(self, collection: str) -> None:
         """Ensure the vector search index is queryable before reads."""
+        if _prepared_index.get() == (self, collection):
+            return
         await self._wait_for_index_ready(self._col(collection), collection)
 
     # ------------------------------------------------------------------
@@ -271,9 +387,9 @@ class MongoDBStore(VectorStoreBase):
         if not records:
             return
 
+        col = self._col(collection)
         from pymongo import ReplaceOne
 
-        col = self._col(collection)
         operations = [
             ReplaceOne(
                 {"_id": f"{record.document_id}_{record.chunk.chunk_index}"},
@@ -293,6 +409,7 @@ class MongoDBStore(VectorStoreBase):
         self,
         collection: str,
         document_id: str,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> None:
         """Delete all records belonging to one source document.
 
@@ -305,12 +422,26 @@ class MongoDBStore(VectorStoreBase):
             document_id (`str`):
                 The source document ID whose records should be
                 removed.
+            metadata_filter (`dict[str, Any] | None`, optional):
+                Restrict deletion to records matching every metadata pair
+                in addition to the document ID. ``None`` disables filtering.
         """
-        await self._col(collection).delete_many({"document_id": document_id})
+        query = {"document_id": document_id}
+        query.update(self._build_metadata_filter(metadata_filter) or {})
+        await self._col(collection).delete_many(query)
 
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def prepared_search_batch(self, collection: str) -> Iterator[None]:
+        """Share readiness with the vector queries spawned in this batch."""
+        token = _prepared_index.set((self, collection))
+        try:
+            yield
+        finally:
+            _prepared_index.reset(token)
 
     async def search(
         self,
@@ -321,13 +452,16 @@ class MongoDBStore(VectorStoreBase):
     ) -> list[VectorSearchResult]:
         """Find the most similar records to a query vector.
 
+        The search considers at least 100 candidates and targets 20 times
+        ``top_k``, capped at MongoDB's 10,000-candidate limit.
+
         Args:
             collection (`str`):
                 The collection to search.
             query_vector (`list[float]`):
                 The query embedding vector.
             top_k (`int`, defaults to ``5``):
-                Maximum number of results to return.
+                Maximum number of results to return. Cannot exceed 10,000.
             metadata_filter (`dict[str, Any] | None`, optional):
                 If provided, restrict the search to records whose
                 ``chunk.metadata`` matches every ``key == value`` pair
@@ -338,7 +472,14 @@ class MongoDBStore(VectorStoreBase):
         Returns:
             `list[VectorSearchResult]`:
                 Results ordered by descending similarity score.
+
+        Raises:
+            `ValueError`:
+                If ``top_k`` exceeds MongoDB's 10,000-candidate ANN limit.
         """
+        if top_k > 10_000:
+            raise ValueError("top_k cannot exceed MongoDB's 10000 ANN limit")
+        filter_expr = self._build_metadata_filter(metadata_filter)
         await self._ensure_index_ready(collection)
         col = self._col(collection)
 
@@ -346,10 +487,9 @@ class MongoDBStore(VectorStoreBase):
             "index": self._index_name,
             "path": "vector",
             "queryVector": query_vector,
-            "numCandidates": max(100, top_k * 20),
+            "numCandidates": min(10_000, max(100, top_k * 20)),
             "limit": top_k,
         }
-        filter_expr = self._build_metadata_filter(metadata_filter)
         if filter_expr is not None:
             vector_search["filter"] = filter_expr
 
@@ -396,6 +536,7 @@ class MongoDBStore(VectorStoreBase):
         """
         if not metadata_filter:
             return None
+        _reject_none_metadata_values("MongoDBStore", metadata_filter)
 
         return {
             "$and": [
@@ -425,17 +566,19 @@ class MongoDBStore(VectorStoreBase):
             metadata_filter (`dict[str, Any] | None`, optional):
                 If provided, restrict aggregation to records whose
                 ``chunk.metadata`` matches every ``key == value`` pair.
+                Values are matched literally, including dictionaries.
 
         Returns:
             `list[DocumentSummary]`:
                 One summary per distinct ``document_id``.
         """
+        _reject_none_metadata_values("MongoDBStore", metadata_filter)
         pipeline: list[dict[str, Any]] = []
         if metadata_filter:
             pipeline.append(
                 {
                     "$match": {
-                        f"chunk.metadata.{key}": value
+                        f"chunk.metadata.{key}": {"$eq": value}
                         for key, value in metadata_filter.items()
                     },
                 },
@@ -493,16 +636,18 @@ class MongoDBStore(VectorStoreBase):
                 Maximum number of chunks to return.
             metadata_filter (`dict[str, Any] | None`, optional):
                 Extra ``chunk.metadata`` equality constraints.
+                Values are matched literally, including dictionaries.
 
         Returns:
             `list[Chunk]`:
                 At most ``limit`` chunks, ``chunk_index`` ascending.
         """
+        _reject_none_metadata_values("MongoDBStore", metadata_filter)
         if limit <= 0:
             return []
         query: dict[str, Any] = {"document_id": document_id}
         for key, value in (metadata_filter or {}).items():
-            query[f"chunk.metadata.{key}"] = value
+            query[f"chunk.metadata.{key}"] = {"$eq": value}
 
         cursor = (
             self._col(collection)

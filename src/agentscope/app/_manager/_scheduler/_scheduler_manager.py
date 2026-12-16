@@ -27,7 +27,30 @@ from ...storage import (
 )
 
 if TYPE_CHECKING:
-    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.base import BaseTrigger
+
+
+_MONTH_NUMBERS = {
+    name: str(number)
+    for number, name in enumerate(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(),
+        start=1,
+    )
+}
+
+
+def _numeric_months(field: str) -> str:
+    """Use APScheduler's numeric month parser so range steps are honored."""
+    terms = []
+    for term in field.lower().split(","):
+        bounds, slash, step = term.partition("/")
+        numeric = "-".join(
+            _MONTH_NUMBERS.get(bound, bound) for bound in bounds.split("-")
+        )
+        if any(char.isalpha() for char in numeric):
+            raise ValueError(f"Invalid month in cron expression: {term!r}")
+        terms.append(numeric + slash + step)
+    return ",".join(terms)
 
 
 class SchedulerManager:
@@ -91,6 +114,10 @@ class SchedulerManager:
         # ``updated_at`` of each registered job, so a reconcile can tell
         # an edited schedule from an unchanged one.
         self._versions: dict[str, datetime] = {}
+        # Serialises reconcile. The periodic loop and the lifecycle listener
+        # both call it, and a slow read must not apply its stale snapshot
+        # after a newer reconcile has already changed the job set.
+        self._reconcile_lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
 
     # ------------------------------------------------------------------
@@ -329,7 +356,7 @@ class SchedulerManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def validate_schedule(record: ScheduleRecord) -> "CronTrigger":
+    def validate_schedule(record: ScheduleRecord) -> "BaseTrigger":
         """Build the record's cron trigger, rejecting a bad schedule.
 
         Writers call this before persisting so an invalid schedule never
@@ -341,12 +368,17 @@ class SchedulerManager:
         ``start_date`` / ``end_date``, so the configured activation
         window would be dropped.
 
+        Restricted day-of-month and day-of-week fields are alternatives,
+        as in standard cron: ``0 9 1 * 1`` runs at 09:00 on every month's
+        first day and every Monday, once when they coincide. If either day
+        field contains ``*``, both fields must match instead.
+
         Args:
             record (`ScheduleRecord`):
                 The schedule to check.
 
         Returns:
-            `CronTrigger`:
+            `BaseTrigger`:
                 The trigger the job would fire on.
 
         Raises:
@@ -355,6 +387,7 @@ class SchedulerManager:
                 window is invalid.
         """
         from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.combining import OrTrigger
 
         fields = record.data.cron_expression.split()
         if len(fields) != 5:
@@ -387,16 +420,31 @@ class SchedulerManager:
                 for d in days
             )
 
+        # Standard cron ORs the two day fields only when both are restricted.
+        # Wildcards, including stepped ones, retain intersection semantics.
+        union_days = "*" not in day and "*" not in day_of_week
+        common = {
+            "minute": minute,
+            "hour": hour,
+            "month": _numeric_months(month),
+            "timezone": record.data.timezone,
+            "start_date": record.data.started_at,
+            "end_date": record.data.ended_at,
+        }
         try:
             trigger = CronTrigger(
-                minute=minute,
-                hour=hour,
+                **common,
                 day=day,
-                month=month,
-                day_of_week=",".join(weekdays),
-                timezone=record.data.timezone,
-                start_date=record.data.started_at,
-                end_date=record.data.ended_at,
+                day_of_week="*" if union_days else ",".join(weekdays),
+            )
+            weekday_trigger = (
+                CronTrigger(
+                    **common,
+                    day="*",
+                    day_of_week=",".join(weekdays),
+                )
+                if union_days
+                else None
             )
         except (ValueError, ZoneInfoNotFoundError) as exc:
             # Field ranges, expression syntax and the timezone are all
@@ -411,6 +459,8 @@ class SchedulerManager:
         ):
             raise ValueError("ended_at must be later than started_at")
 
+        if weekday_trigger is not None:
+            return OrTrigger([trigger, weekday_trigger])
         return trigger
 
     async def notify_changed(self, schedule_id: str) -> None:
@@ -443,7 +493,19 @@ class SchedulerManager:
         no longer enabled, and re-registers those whose ``updated_at``
         moved. Safe to call repeatedly — that is how a dropped
         notification heals.
+
+        Both the periodic loop and the lifecycle listener call this
+        method, so concurrent runs are serialised across the storage read
+        and the resulting job updates. Without that ordering an older read
+        can finish last and restore a job a newer reconcile had just
+        deleted or disabled, or overwrite an edited job with its previous
+        record.
         """
+        async with self._reconcile_lock:
+            await self._reconcile_locked()
+
+    async def _reconcile_locked(self) -> None:
+        """Apply one storage snapshot; caller must hold the reconcile lock."""
         try:
             records = await self._storage.list_all_schedules()
         except Exception:  # pylint: disable=broad-except
@@ -615,6 +677,7 @@ class SchedulerManager:
                 scheduler=self._scheduler,
                 storage=self._storage,
                 message_bus=self._message_bus,
+                scheduler_manager=self,
             ),
             ScheduleList(
                 user_id=user_id,

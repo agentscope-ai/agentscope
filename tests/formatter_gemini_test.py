@@ -3,6 +3,9 @@
 GeminiMultiAgentFormatter, following the reference test style with exact
 ground-truth comparisons.
 """
+import base64
+import tempfile
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
 from agentscope.formatter import (
@@ -19,6 +22,7 @@ from agentscope.message import (
     ToolResultBlock,
     ToolResultState,
     Base64Source,
+    URLSource,
     ThinkingBlock,
     HintBlock,
 )
@@ -27,7 +31,9 @@ from agentscope.message import (
 _FIXED_ID = "TESTID1234567"
 
 
-class TestGeminiFormatter(IsolatedAsyncioTestCase):
+class TestGeminiFormatter(  # pylint: disable=too-many-public-methods
+    IsolatedAsyncioTestCase,
+):
     """Comprehensive tests for Gemini Chat and MultiAgent formatters."""
 
     async def asyncSetUp(self) -> None:
@@ -316,6 +322,48 @@ class TestGeminiFormatter(IsolatedAsyncioTestCase):
             res,
         )
 
+    async def test_chat_formatter_percent_encoded_local_image(self) -> None:
+        """Local file:// image paths with spaces and '#' are decoded."""
+        image_bytes = b"spaced-name-bytes"
+        expected_b64 = base64.b64encode(image_bytes).decode("utf-8")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "my file #1.png"
+            path.write_bytes(image_bytes)
+            fmt = GeminiChatFormatter()
+            res = await fmt.format(
+                [
+                    UserMsg(
+                        name="user",
+                        content=[
+                            TextBlock(text="What's in this image?"),
+                            DataBlock(
+                                source=URLSource(
+                                    url=path.as_uri(),
+                                    media_type="image/png",
+                                ),
+                            ),
+                        ],
+                    ),
+                ],
+            )
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "What's in this image?"},
+                        {
+                            "inline_data": {
+                                "data": expected_b64,
+                                "mime_type": "image/png",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
     async def test_chat_formatter_thinking_preserved(self) -> None:
         """ThinkingBlock becomes a part with thought=True in Gemini format."""
         fmt = GeminiChatFormatter()
@@ -502,6 +550,42 @@ class TestGeminiFormatter(IsolatedAsyncioTestCase):
                     "role": "model",
                     "parts": [
                         {"text": "Here is the map of Tokyo."},
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_chat_formatter_uppercase_base64_image_media_type(
+        self,
+    ) -> None:
+        """A mixed-case MIME type is matched case-insensitively."""
+        fmt = GeminiChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data=self.image_b64,
+                            media_type="IMAGE/PNG",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "inline_data": {
+                                "data": self.image_b64,
+                                "mime_type": "image/png",
+                            },
+                        },
                     ],
                 },
             ],
@@ -714,11 +798,6 @@ class TestGeminiFormatter(IsolatedAsyncioTestCase):
                                 "response": {"output": "result_1"},
                             },
                         },
-                    ],
-                },
-                {
-                    "role": "user",
-                    "parts": [
                         {
                             "function_response": {
                                 "id": "call_2",
@@ -783,6 +862,212 @@ class TestGeminiFormatter(IsolatedAsyncioTestCase):
                     "parts": [
                         {"thought": True, "text": "thinking_3"},
                         {"text": "text_3"},
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_parallel_tool_results_share_one_user_turn(self) -> None:
+        """Parallel function responses go into a single user content, so
+        their count matches the function calls of the model turn."""
+        fmt = GeminiChatFormatter()
+        res = await fmt.format(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ToolCallBlock(
+                            id="call_1",
+                            name="get_weather",
+                            input='{"city": "Beijing"}',
+                        ),
+                        ToolCallBlock(
+                            id="call_2",
+                            name="get_weather",
+                            input='{"city": "Shanghai"}',
+                        ),
+                        ToolResultBlock(
+                            id="call_1",
+                            name="get_weather",
+                            output=[TextBlock(text="Beijing: sunny")],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                        ToolResultBlock(
+                            id="call_2",
+                            name="get_weather",
+                            output=[TextBlock(text="Shanghai: rainy")],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                ),
+            ],
+        )
+        self.assertListEqual(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {
+                                "id": "call_1",
+                                "name": "get_weather",
+                                "args": {"city": "Beijing"},
+                            },
+                        },
+                        {
+                            "function_call": {
+                                "id": "call_2",
+                                "name": "get_weather",
+                                "args": {"city": "Shanghai"},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "function_response": {
+                                "id": "call_1",
+                                "name": "get_weather",
+                                "response": {"output": "Beijing: sunny"},
+                            },
+                        },
+                        {
+                            "function_response": {
+                                "id": "call_2",
+                                "name": "get_weather",
+                                "response": {"output": "Shanghai: rainy"},
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_chat_formatter_parallel_tool_media_after_tool_msgs(
+        self,
+    ) -> None:
+        """Media promoted from a tool result must not split the function
+        responses that answer one model turn's function calls."""
+        fmt = GeminiChatFormatter()
+        msgs = [
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolCallBlock(
+                        id="call_shot",
+                        name="screenshot",
+                        input="{}",
+                    ),
+                    ToolCallBlock(
+                        id="call_title",
+                        name="get_title",
+                        input="{}",
+                    ),
+                    ToolResultBlock(
+                        id="call_shot",
+                        name="screenshot",
+                        output=[
+                            TextBlock(text="Screenshot taken."),
+                            DataBlock(
+                                id=_FIXED_ID,
+                                source=Base64Source(
+                                    data=self.image_b64,
+                                    media_type="image/png",
+                                ),
+                            ),
+                        ],
+                        state=ToolResultState.SUCCESS,
+                    ),
+                    ToolResultBlock(
+                        id="call_title",
+                        name="get_title",
+                        output=[TextBlock(text="Example Domain")],
+                        state=ToolResultState.SUCCESS,
+                    ),
+                    TextBlock(text="The page is Example Domain."),
+                ],
+            ),
+        ]
+
+        res = await fmt.format(msgs)
+
+        shot_output = (
+            "Screenshot taken.\n"
+            "<system-reminder>A(n) image file is returned and will be "
+            "presented to you with the identifier "
+            f"[{_FIXED_ID}].</system-reminder>"
+        )
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {
+                                "id": "call_shot",
+                                "name": "screenshot",
+                                "args": {},
+                            },
+                        },
+                        {
+                            "function_call": {
+                                "id": "call_title",
+                                "name": "get_title",
+                                "args": {},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "function_response": {
+                                "id": "call_shot",
+                                "name": "screenshot",
+                                "response": {"output": shot_output},
+                            },
+                        },
+                        {
+                            "function_response": {
+                                "id": "call_title",
+                                "name": "get_title",
+                                "response": {"output": "Example Domain"},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "<system-reminder>The multimodal data "
+                                "and their identifiers are listed as "
+                                "follows:"
+                            ),
+                        },
+                        {
+                            "text": f"- {_FIXED_ID} (image file): ",
+                        },
+                        {
+                            "inline_data": {
+                                "data": self.image_b64,
+                                "mime_type": "image/png",
+                            },
+                        },
+                        {"text": "</system-reminder>"},
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "The page is Example Domain."},
                     ],
                 },
             ],
@@ -913,6 +1198,44 @@ class TestGeminiFormatter(IsolatedAsyncioTestCase):
             res,
         )
 
+    async def test_chat_formatter_media_extra_params(self) -> None:
+        """DataBlock extra params are forwarded beside inline_data."""
+        fmt = GeminiChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    TextBlock(text="Summarize this video."),
+                    DataBlock(
+                        source=Base64Source(
+                            data=self.image_b64,
+                            media_type="video/mp4",
+                        ),
+                        video_metadata={"fps": 2},
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "Summarize this video."},
+                        {
+                            "inline_data": {
+                                "data": self.image_b64,
+                                "mime_type": "video/mp4",
+                            },
+                            "video_metadata": {"fps": 2},
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
     async def test_tool_call_with_incomplete_input_does_not_crash(
         self,
     ) -> None:
@@ -946,3 +1269,173 @@ class TestGeminiFormatter(IsolatedAsyncioTestCase):
             if "function_call" in part
         ][0]["function_call"]
         self.assertIsInstance(function_call["args"], dict)
+
+    async def test_chat_formatter_failed_tool_result_uses_error_key(
+        self,
+    ) -> None:
+        """A failed tool call reaches Gemini under the ``error`` key of the
+        function response, a successful one under ``output``."""
+        res = await GeminiChatFormatter().format(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ToolCallBlock(
+                            id="call_1",
+                            name="get_weather",
+                            input='{"city": "Paris"}',
+                        ),
+                        ToolCallBlock(
+                            id="call_2",
+                            name="get_weather",
+                            input='{"city": "Atlantis"}',
+                        ),
+                        ToolResultBlock(
+                            id="call_1",
+                            name="get_weather",
+                            output=[TextBlock(text="sunny")],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                        ToolResultBlock(
+                            id="call_2",
+                            name="get_weather",
+                            output=[TextBlock(text="Unknown city: Atlantis")],
+                            state=ToolResultState.ERROR,
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        self.assertListEqual(
+            res,
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "function_call": {
+                                "id": "call_1",
+                                "name": "get_weather",
+                                "args": {"city": "Paris"},
+                            },
+                        },
+                        {
+                            "function_call": {
+                                "id": "call_2",
+                                "name": "get_weather",
+                                "args": {"city": "Atlantis"},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "function_response": {
+                                "id": "call_1",
+                                "name": "get_weather",
+                                "response": {"output": "sunny"},
+                            },
+                        },
+                        {
+                            "function_response": {
+                                "id": "call_2",
+                                "name": "get_weather",
+                                "response": {
+                                    "error": "Unknown city: Atlantis",
+                                },
+                            },
+                        },
+                    ],
+                },
+            ],
+        )
+
+
+class GeminiMultiAgentSystemMessageTest(IsolatedAsyncioTestCase):
+    """A system message must never emit a ``text: None`` part."""
+
+    async def test_empty_system_message_emits_a_string(self) -> None:
+        """An empty system message emits an empty string and keeps history."""
+        res = await GeminiMultiAgentFormatter().format(
+            [SystemMsg("sys", []), UserMsg("u", "hi")],
+        )
+        self.assertEqual(
+            res,
+            [
+                {"role": "user", "parts": [{"text": ""}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "# Conversation History\n"
+                                "The content between <history></history> tags "
+                                "contains your conversation history\n"
+                                "<history>\nu: hi\n</history>"
+                            ),
+                        },
+                    ],
+                },
+            ],
+        )
+
+    async def test_non_empty_system_message_is_unchanged(self) -> None:
+        """A normal system prompt still comes through verbatim."""
+        res = await GeminiMultiAgentFormatter().format(
+            [SystemMsg("sys", "be brief"), UserMsg("u", "hi")],
+        )
+        self.assertEqual(
+            res,
+            [
+                {"role": "user", "parts": [{"text": "be brief"}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "# Conversation History\n"
+                                "The content between <history></history> tags "
+                                "contains your conversation history\n"
+                                "<history>\nu: hi\n</history>"
+                            ),
+                        },
+                    ],
+                },
+            ],
+        )
+
+    async def test_unrepairable_tool_call_input_degrades_to_empty_dict(
+        self,
+    ) -> None:
+        """Truncated mid-key or non-object tool arguments degrade to ``{}``
+        instead of raising ``ToolJSONDecodeError``."""
+        fmt = GeminiChatFormatter()
+        for bad_input in ('{"city', "[1, 2]", "not json"):
+            with self.subTest(bad_input=bad_input):
+                res = await fmt.format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    input=bad_input,
+                                ),
+                                ToolResultBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    output="Error: recorrect JSON",
+                                    state=ToolResultState.ERROR,
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertEqual(
+                    res[0]["parts"][0]["function_call"]["args"],
+                    {},
+                )
