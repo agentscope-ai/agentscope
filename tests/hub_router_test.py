@@ -1278,7 +1278,8 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "tools": [
                             {
                                 "name": (
-                                    "mcp__browser__" "goxtoxxpagexxsection"
+                                    "mcp__browser-go-to--page--secti-"
+                                    "41ea219c82f76c4b396f9e3777c0c787"
                                 ),
                                 "raw_name": raw.name,
                                 "description": "",

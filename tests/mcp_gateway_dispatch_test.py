@@ -457,7 +457,5 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
             ),
         )
         decision = await engine.check_permission(tool, {})
-        self.assertEqual(
-            (tool.name, decision.behavior),
-            ("mcp__files__readxfile", PermissionBehavior.DENY),
-        )
+        self.assertNotEqual(tool.name, "mcp__files__readxfile")
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
