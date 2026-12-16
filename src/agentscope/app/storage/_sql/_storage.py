@@ -136,9 +136,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 when ``engine`` is provided.
             create_tables (`bool`, defaults to `True`):
                 When `True`, run ``Base.metadata.create_all`` on the
-                engine at ``__aenter__`` — convenient for tests and
-                single-node dev deployments where Alembic overhead is
-                unwanted.
+                engine at ``__aenter__``. This creates missing tables
+                for tests and new deployments. Existing tables need an
+                Alembic migration when the schema changes.
             auto_migrate (`bool`, defaults to `False`):
                 When `True`, run ``alembic upgrade head`` against the
                 packaged migration scripts at ``__aenter__``.
@@ -147,7 +147,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 **Not recommended for multi-replica production**:
                 two replicas racing on the same migration is unsafe.
                 In that setup keep this `False` and run
-                ``alembic upgrade head`` as a discrete deploy step.
+                ``alembic upgrade head`` with other writers stopped.
             engine (`AsyncEngine | None`, optional):
                 An externally managed engine.  When supplied the
                 engine is used as-is and **not** disposed by
@@ -1782,9 +1782,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         now = _utcnow()
         payload = msg.model_dump(mode="json")
 
-        # Atomic upsert on the composite key: insert a new event, or
-        # replace the payload of an existing ``(session_id, msg_id)``
-        # while keeping its original ``created_at``.
+        # Updating only the payload preserves the message's position.
         values = {
             "session_id": session_id,
             "msg_id": msg.id,
@@ -1858,9 +1856,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
         Mirrors :meth:`RedisStorage.list_messages`: returns up to
         *limit* messages in chronological order together with a
         ``has_more`` flag that is ``True`` when older messages exist
-        before the returned page. ``before`` is a message-id cursor —
-        when set, the page ends just before that message; when ``None``
-        the latest page is returned. An unknown ``before`` cursor
+        before the returned page. Equal timestamps use insertion order.
+        The page ends just before the ``before`` message ID. When
+        ``before`` is ``None``, the latest page is returned. An unknown cursor
         yields ``([], False)``. The legacy ``offset`` keyword is
         accepted only to emit a ``DeprecationWarning`` and is ignored.
         """
@@ -1883,7 +1881,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     await sess.execute(
                         sa.select(
                             MessageRow.created_at,
-                            MessageRow.msg_id,
+                            MessageRow.sequence_id,
                         ).where(
                             MessageRow.session_id == session_id,
                             MessageRow.msg_id == before,
@@ -1892,7 +1890,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 ).one_or_none()
                 if cursor is None:
                     return [], False
-                boundary = (cursor.created_at, cursor.msg_id)
+                boundary = (cursor.created_at, cursor.sequence_id)
             rows, more = await self._read_message_page(
                 sess,
                 session_id,
@@ -1906,26 +1904,26 @@ class AsyncSQLAlchemyStorage(StorageBase):
         sess: "AsyncSession",
         session_id: str,
         limit: int,
-        boundary: tuple[datetime, str] | None,
+        boundary: tuple[datetime, int] | None,
     ) -> tuple[list[MessageRow], bool]:
         """Read one chronological page strictly before the stored boundary."""
         query = sa.select(MessageRow).where(
             MessageRow.session_id == session_id,
         )
         if boundary is not None:
-            created_at, msg_id = boundary
+            created_at, sequence_id = boundary
             query = query.where(
                 sa.or_(
                     MessageRow.created_at < created_at,
                     sa.and_(
                         MessageRow.created_at == created_at,
-                        MessageRow.msg_id < msg_id,
+                        MessageRow.sequence_id < sequence_id,
                     ),
                 ),
             )
         query = query.order_by(
             MessageRow.created_at.desc(),
-            MessageRow.msg_id.desc(),
+            MessageRow.sequence_id.desc(),
         ).limit(limit + 1)
         rows = (await sess.scalars(query)).all()
         return list(reversed(rows[:limit])), len(rows) > limit
@@ -1949,7 +1947,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             yield [Msg.model_validate(row.payload) for row in rows]
             if not more or not rows:
                 return
-            boundary = (rows[0].created_at, rows[0].msg_id)
+            boundary = (rows[0].created_at, rows[0].sequence_id)
 
     async def iter_search_text_pages(
         self,
@@ -1989,7 +1987,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
               AND json_extract(messages.payload, '$.role')
                   IN ('user', 'assistant')
               AND visible_text REGEXP :pattern
-            ORDER BY messages.created_at DESC, msg_id DESC
+            ORDER BY messages.created_at DESC, messages.sequence_id DESC
             LIMIT 1
             """,
         )
@@ -2021,7 +2019,11 @@ class AsyncSQLAlchemyStorage(StorageBase):
         newer: int,
     ) -> MessageWindow | None:
         """Read the anchor and bounded neighbors in one scoped snapshot."""
-        columns = MessageRow.created_at, MessageRow.msg_id, MessageRow.payload
+        columns = (
+            MessageRow.created_at,
+            MessageRow.sequence_id,
+            MessageRow.payload,
+        )
         pivot = (
             sa.select(*columns)
             .join(SessionRow, SessionRow.id == MessageRow.session_id)
@@ -2033,8 +2035,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
             )
             .cte("anchor")
         )
-        order = sa.tuple_(MessageRow.created_at, MessageRow.msg_id)
-        boundary = sa.tuple_(pivot.c.created_at, pivot.c.msg_id)
+        order = sa.tuple_(MessageRow.created_at, MessageRow.sequence_id)
+        boundary = sa.tuple_(pivot.c.created_at, pivot.c.sequence_id)
         neighbors = (
             sa.select(*columns)
             .select_from(MessageRow)
@@ -2043,13 +2045,16 @@ class AsyncSQLAlchemyStorage(StorageBase):
         )
         left = (
             neighbors.where(order < boundary)
-            .order_by(MessageRow.created_at.desc(), MessageRow.msg_id.desc())
+            .order_by(
+                MessageRow.created_at.desc(),
+                MessageRow.sequence_id.desc(),
+            )
             .limit(older + 1)
             .subquery()
         )
         right = (
             neighbors.where(order > boundary)
-            .order_by(MessageRow.created_at, MessageRow.msg_id)
+            .order_by(MessageRow.created_at, MessageRow.sequence_id)
             .limit(newer + 1)
             .subquery()
         )
@@ -2060,7 +2065,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         ).subquery()
         query = sa.select(rows.c.payload).order_by(
             rows.c.created_at,
-            rows.c.msg_id,
+            rows.c.sequence_id,
         )
         async with self._session() as sess:
             page = [

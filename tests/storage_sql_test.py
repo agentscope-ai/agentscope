@@ -551,11 +551,16 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
     async def test_messages_upsert_and_pagination(self) -> None:
         """Same-id upsert replaces; distinct ids append; pagination
         yields chronological order."""
-        m1 = UserMsg(name="u", content="hello")
-        m2 = AssistantMsg(name="a", content="hi")
+        m1 = UserMsg(id="z-first", name="u", content="hello")
+        m2 = AssistantMsg(id="a-second", name="a", content="hi")
 
-        await self.storage.upsert_message("user-1", "sess-1", m1)
-        await self.storage.upsert_message("user-1", "sess-1", m2)
+        with patch.object(
+            sql_storage,
+            "_utcnow",
+            return_value=datetime(2026, 1, 1),
+        ):
+            await self.storage.upsert_message("user-1", "sess-1", m1)
+            await self.storage.upsert_message("user-1", "sess-1", m2)
 
         # Replace m1 in place (build a fresh Msg with the same id so
         # Pydantic re-validates the content list rather than accepting
@@ -611,6 +616,65 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 "sess-1",
                 offset=1,
             )
+
+    async def test_tied_message_reads_use_insertion_order(self) -> None:
+        """Search, page iteration and windows agree when timestamps tie."""
+        await self.storage.upsert_session(
+            "user-1",
+            "agent-x",
+            _session_config(),
+            session_id="sess-1",
+        )
+        message_ids = ["z-first", "m-middle", "a-last"]
+        with patch.object(
+            sql_storage,
+            "_utcnow",
+            return_value=datetime(2026, 1, 1),
+        ):
+            for message_id in message_ids:
+                await self.storage.upsert_message(
+                    "user-1",
+                    "sess-1",
+                    UserMsg(id=message_id, name="u", content="needle"),
+                )
+
+        with self.subTest(read="page iteration"):
+            self.assertEqual(
+                [
+                    [msg.id for msg in page]
+                    async for page in self.storage.iter_message_pages(
+                        "user-1",
+                        "sess-1",
+                        page_size=1,
+                    )
+                ],
+                [[message_id] for message_id in reversed(message_ids)],
+            )
+
+        with self.subTest(read="search"):
+            pages = self.storage.iter_search_text_pages(
+                "user-1",
+                "sess-1",
+                "needle",
+            )
+            self.assertEqual(
+                [list(page) async for page in pages],
+                [[("a-last", "needle")]],
+            )
+
+        with self.subTest(read="window"):
+            window = await self.storage.read_message_window(
+                "user-1",
+                "agent-x",
+                "sess-1",
+                anchor="m-middle",
+                older=1,
+                newer=1,
+            )
+            self.assertIsNotNone(window)
+            self.assertEqual([msg.id for msg in window.messages], message_ids)
+            self.assertIsNone(window.before)
+            self.assertIsNone(window.after)
 
     async def test_messages_max_width_ids(self) -> None:
         """Composite key stores ids a concatenated key couldn't hold.
@@ -1694,6 +1758,93 @@ class AsyncSQLAlchemyStorageAutoMigrateTest(IsolatedAsyncioTestCase):
     ``:memory:`` gives a private DB per connection, which would let
     Alembic build tables that the storage's engine can't see.
     """
+
+    async def test_message_order_migration_preserves_history(self) -> None:
+        """Legacy order survives upgrade and new tied messages append."""
+        timestamp = datetime(2026, 1, 1)
+        first = UserMsg(id="m-old", name="u", content="你好")
+        second = AssistantMsg(id="z-old", name="a", content="second")
+        latest = UserMsg(id="a-new", name="u", content="latest")
+        legacy_messages = sa.table(
+            "messages",
+            sa.column("session_id", sa.String),
+            sa.column("msg_id", sa.String),
+            sa.column("created_at", sa.DateTime),
+            sa.column("payload", sa.JSON),
+        )
+        with TemporaryDirectory() as tmp:
+            url = URL.create(
+                "sqlite+aiosqlite",
+                database=str(Path(tmp) / "as.db"),
+            ).render_as_string(hide_password=False)
+            alembic_dir = Path(sql_storage.__file__).parent / "_alembic"
+            config = Config(str(alembic_dir / "alembic.ini"))
+            config.set_main_option("script_location", str(alembic_dir))
+            config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+            revision = "0006_session_list_index"
+            await asyncio.to_thread(command.upgrade, config, revision)
+            async with AsyncSQLAlchemyStorage(
+                url,
+                create_tables=False,
+            ) as storage:
+                async with storage._engine.begin() as connection:
+                    # Physical insertion order differs from the legacy query.
+                    await connection.execute(
+                        legacy_messages.insert(),
+                        [
+                            {
+                                "session_id": "sess",
+                                "msg_id": msg.id,
+                                "created_at": timestamp,
+                                "payload": msg.model_dump(mode="json"),
+                            }
+                            for msg in (second, first)
+                        ],
+                    )
+            async with AsyncSQLAlchemyStorage(
+                url,
+                auto_migrate=True,
+                create_tables=False,
+            ) as storage:
+                with patch.object(
+                    sql_storage,
+                    "_utcnow",
+                    return_value=timestamp,
+                ):
+                    await storage.upsert_message("user", "sess", latest)
+                page, more = await storage.list_messages(
+                    "user",
+                    "sess",
+                    limit=1,
+                )
+                self.assertEqual((page, more), ([latest], True))
+                self.assertEqual(
+                    await storage.list_messages(
+                        "user",
+                        "sess",
+                        before=latest.id,
+                    ),
+                    ([first, second], False),
+                )
+
+            await asyncio.to_thread(command.downgrade, config, revision)
+            async with AsyncSQLAlchemyStorage(
+                url,
+                create_tables=False,
+            ) as storage:
+                async with storage._engine.connect() as connection:
+                    rows = await connection.execute(
+                        sa.select(legacy_messages.c.payload).order_by(
+                            legacy_messages.c.msg_id,
+                        ),
+                    )
+                    self.assertEqual(
+                        rows.scalars().all(),
+                        [
+                            msg.model_dump(mode="json")
+                            for msg in (latest, first, second)
+                        ],
+                    )
 
     async def test_auto_migrate_creates_schema(self) -> None:
         """After ``auto_migrate=True`` the tables exist and CRUD works."""

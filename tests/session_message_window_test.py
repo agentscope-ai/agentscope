@@ -56,7 +56,7 @@ class MessageWindowTest(IsolatedAsyncioTestCase):
                 SessionConfig(name="Chat", workspace_id="ws"),
                 session_id="session",
             )
-        # SQL ties sort by ID; Redis uses append order.
+        # Equal SQL timestamps exercise its insertion-order tie-break.
         with patch.object(
             _storage,
             "_utcnow",
