@@ -30,7 +30,7 @@ class _SpeechQueue:
     def __init__(self) -> None:
         self.fragments: dict[str, list[str]] = {}
         self.ended: set[str] = set()
-        self.started: set[str] = set()
+        self.has_speech: set[str] = set()
 
     def operations(
         self,
@@ -41,49 +41,49 @@ class _SpeechQueue:
         parts = self.fragments.setdefault(event.block_id, [])
         if isinstance(event, TextBlockDeltaEvent) and event.delta:
             parts.append(event.delta)
+            if (
+                realtime
+                and event.block_id not in self.has_speech
+                and event.delta.strip()
+            ):
+                self.has_speech.add(event.block_id)
         elif isinstance(event, TextBlockEndEvent):
             self.ended.add(event.block_id)
 
         while (first := next(iter(self.fragments), None)) is not None:
             parts = self.fragments[first]
-            if realtime:
-                if parts and (
-                    first in self.started
-                    or any(part.strip() for part in parts)
-                ):
-                    text = "".join(parts)
-                    parts.clear()
-                    self.started.add(first)
-                    yield text, True
-                if first not in self.ended:
-                    break
-                self.ended.remove(first)
-                self.fragments.pop(first)
-                if first in self.started:
-                    self.started.remove(first)
-                    yield "", False
-            else:
-                if first not in self.ended:
-                    break
-                self.ended.remove(first)
-                yield "".join(self.fragments.pop(first)), False
+            if realtime and parts and first in self.has_speech:
+                text = "".join(parts)
+                parts.clear()
+                yield text, True
+            if first not in self.ended:
+                break
+            self.ended.remove(first)
+            self.fragments.pop(first)
+            if not realtime:
+                yield "".join(parts), False
+            elif first in self.has_speech:
+                self.has_speech.remove(first)
+                yield "", False
 
 
 class TTSMiddleware(MiddlewareBase):
-    """Synthesize speech for every text block produced during reasoning and
-    inject the audio as ``DATA_BLOCK_*`` events into the stream.
+    """Synthesize speech for text blocks produced during reasoning and
+    inject the audio as ``DATA_BLOCK_*`` events into the stream. Both modes
+    skip empty and whitespace-only blocks.
 
     - Non-realtime TTS (``realtime=False``): on each
       ``TextBlockEndEvent`` the accumulated text is sent to
       :meth:`TTSModelBase.synthesize`; the resulting audio chunks are
       emitted as one ``DATA_BLOCK_START`` + N ``DATA_BLOCK_DELTA`` +
       ``DATA_BLOCK_END``.
-    - Realtime TTS (``realtime=True``): each
-      ``TextBlockDeltaEvent`` for the active block is pushed via
-      :meth:`TTSModelBase.push`; any audio produced is emitted immediately.
-      On ``TextBlockEndEvent`` :meth:`TTSModelBase.synthesize` is called
-      to drain remaining audio, and the data block is closed. Deltas for
-      later blocks wait until earlier blocks have finished.
+    - Realtime TTS (``realtime=True``): the middleware buffers leading
+      whitespace and sends it with the first non-whitespace text via
+      :meth:`TTSModelBase.push`. It pushes subsequent non-empty deltas
+      immediately and emits audio as it arrives. On ``TextBlockEndEvent``,
+      it calls :meth:`TTSModelBase.synthesize` to drain remaining audio
+      only if it pushed text for that block. Later blocks wait until
+      earlier blocks finish.
 
     Each ``DataBlockDeltaEvent.data`` carries an **incremental** base64 PCM
     chunk; the full audio is the concatenation of every delta's decoded

@@ -27,6 +27,7 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.middleware import TTSMiddleware
+from agentscope.middleware._tts_middleware import _SpeechQueue
 from agentscope.model import ChatResponse
 from agentscope.tts import TTSModelBase, TTSResponse
 
@@ -61,6 +62,33 @@ def _make_agent_stub(
 
 class TestTTSBlockBoundaries(IsolatedAsyncioTestCase):
     """Independent reasoning blocks produce independent speech."""
+
+    def test_leading_whitespace_is_checked_once(self) -> None:
+        """Later deltas must not rescan buffered whitespace."""
+        checked: list[str] = []
+
+        class TrackedText(str):
+            """Record whitespace checks without timing the event loop."""
+
+            def strip(self, chars: str | None = None) -> str:
+                checked.append(self)
+                return super().strip(chars)
+
+        queue = _SpeechQueue()
+        operations = []
+        for block_id, text in (("a", " "), ("a", "\t"), ("b", "Next")):
+            event = TextBlockDeltaEvent.model_construct(
+                reply_id="reply-1",
+                block_id=block_id,
+                delta=TrackedText(text),
+            )
+            operations.extend(queue.operations(event, realtime=True))
+        for block_id in ("b", "a"):
+            end = TextBlockEndEvent(reply_id="reply-1", block_id=block_id)
+            operations.extend(queue.operations(end, realtime=True))
+
+        self.assertEqual(operations, [("Next", True), ("", False)])
+        self.assertEqual(checked, [" ", "\t", "Next"])
 
     async def test_overlapping_text_blocks(self) -> None:
         """Speak text in block order even when their deltas interleave."""
