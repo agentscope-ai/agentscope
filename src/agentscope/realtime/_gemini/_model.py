@@ -74,6 +74,15 @@ class GeminiRealtimeModel(RealtimeModelBase):
             title="Transcribe Input",
             description="Whether to transcribe the user's speech.",
         )
+        setup_timeout_s: float = Field(
+            default=15.0,
+            gt=0,
+            title="Setup Timeout",
+            description=(
+                "Maximum seconds to wait for the server to acknowledge "
+                "session setup."
+            ),
+        )
 
     type = "gemini_realtime"
     supports_text_input = True
@@ -177,7 +186,16 @@ class GeminiRealtimeModel(RealtimeModelBase):
             # setup. A caller cancelled while waiting (client disconnect,
             # reconnect, ``async with`` torn down) must not keep the socket
             # and the reader alive, so release them on the way out.
-            await self._ready.wait()
+            try:
+                await asyncio.wait_for(
+                    self._ready.wait(),
+                    timeout=self.parameters.setup_timeout_s,
+                )
+            except asyncio.TimeoutError as exc:
+                await self.close()
+                raise ModelDisconnectedError(
+                    "Timed out waiting for Gemini session setup.",
+                ) from exc
         except (Exception, asyncio.CancelledError):
             await self.close()
             raise
