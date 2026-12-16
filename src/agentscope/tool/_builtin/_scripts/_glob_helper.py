@@ -53,7 +53,12 @@ def _glob_part_to_regex(part: str) -> re.Pattern[str]:
     return re.compile(f"^{regex_str}$")
 
 
-def _collect_all(current_dir: str, results: list[str]) -> None:
+def _collect_all(
+    current_dir: str,
+    results: list[str],
+    *,
+    seen_files: set[str] | None = None,
+) -> None:
     """Recursively collect all file paths under *current_dir*.
 
     Uses :func:`os.walk` to traverse the directory tree.
@@ -63,12 +68,19 @@ def _collect_all(current_dir: str, results: list[str]) -> None:
     Args:
         current_dir: Root directory to walk.
         results: Accumulator list; matched file paths are appended
-            in-place.
+            in-place in discovery order without duplicates.
+        seen_files: Optional set of file paths already appended to
+            *results*.  Initialized from *results* when omitted.
     """
+    if seen_files is None:
+        seen_files = set(results)
     try:
         for root, _dirs, files in os.walk(current_dir):
             for fname in files:
-                results.append(os.path.join(root, fname))
+                path = os.path.join(root, fname)
+                if path not in seen_files:
+                    seen_files.add(path)
+                    results.append(path)
     except (PermissionError, OSError):
         pass
 
@@ -78,6 +90,9 @@ def _match_parts(
     part_index: int,
     current_dir: str,
     results: list[str],
+    *,
+    visited_states: set[tuple[int, str]] | None = None,
+    seen_files: set[str] | None = None,
 ) -> None:
     """Recursively match glob pattern *parts* against directory entries.
 
@@ -86,7 +101,10 @@ def _match_parts(
     specially: it matches zero or more intermediate directories by
     recursing into every subdirectory while keeping the same
     *part_index*, and also advancing to the next segment in the
-    current directory.
+    current directory.  Consecutive ``**`` segments are collapsed
+    during matching, and already visited ``(part_index, current_dir)``
+    traversal states and emitted file paths are skipped so redundant
+    traversals and duplicate results are avoided.
 
     Args:
         parts: The glob pattern split into path segments
@@ -95,19 +113,45 @@ def _match_parts(
             being matched at this recursion level.
         current_dir: The directory currently being scanned.
         results: Accumulator list; matched file paths are appended
-            in-place.
+            in-place in discovery order without duplicates.
+        visited_states: Optional set of ``(part_index, current_dir)``
+            traversal states already processed.  Created internally
+            when omitted.
+        seen_files: Optional set of file paths already appended to
+            *results*.  Initialized from *results* when omitted.
     """
     if part_index >= len(parts):
         return
 
+    if visited_states is None:
+        visited_states = set()
+    if seen_files is None:
+        seen_files = set(results)
+
     part = parts[part_index]
+    if part == "**":
+        while part_index + 1 < len(parts) and parts[part_index + 1] == "**":
+            part_index += 1
+
+    state = (part_index, current_dir)
+    if state in visited_states:
+        return
+    visited_states.add(state)
+
     is_last = part_index == len(parts) - 1
 
     if part == "**":
         if is_last:
-            _collect_all(current_dir, results)
+            _collect_all(current_dir, results, seen_files=seen_files)
         else:
-            _match_parts(parts, part_index + 1, current_dir, results)
+            _match_parts(
+                parts,
+                part_index + 1,
+                current_dir,
+                results,
+                visited_states=visited_states,
+                seen_files=seen_files,
+            )
             try:
                 with os.scandir(current_dir) as entries:
                     for entry in entries:
@@ -117,13 +161,22 @@ def _match_parts(
                                 part_index,
                                 entry.path,
                                 results,
+                                visited_states=visited_states,
+                                seen_files=seen_files,
                             )
             except (PermissionError, OSError):
                 pass
     elif part == "..":
         # Let the filesystem resolve symlinks before '..', including at root.
         parent = os.path.join(current_dir, os.pardir)
-        _match_parts(parts, part_index + 1, parent, results)
+        _match_parts(
+            parts,
+            part_index + 1,
+            parent,
+            results,
+            visited_states=visited_states,
+            seen_files=seen_files,
+        )
     else:
         regex = _glob_part_to_regex(part)
         try:
@@ -136,7 +189,8 @@ def _match_parts(
                                 is_match = entry.is_file()
                             except OSError:
                                 is_match = False
-                            if is_match:
+                            if is_match and full_path not in seen_files:
+                                seen_files.add(full_path)
                                 results.append(full_path)
                         elif entry.is_dir(follow_symlinks=False):
                             _match_parts(
@@ -144,6 +198,8 @@ def _match_parts(
                                 part_index + 1,
                                 full_path,
                                 results,
+                                visited_states=visited_states,
+                                seen_files=seen_files,
                             )
         except (PermissionError, OSError):
             pass
@@ -152,12 +208,13 @@ def _match_parts(
 def glob_match(pattern: str, base_dir: str) -> list[str]:
     """Match files against a glob pattern starting from *base_dir*.
 
-    Splits *pattern* on path separators (``/`` or ``\\``) and
-    delegates to :func:`_match_parts` for recursive directory
-    traversal, ignoring standalone current-directory (``.``) segments
-    and resolving ``..`` segments to the parent directory.
-    Supports ``*`` (any characters within a segment),
-    ``?`` (single character), and ``**`` (zero or more directories).
+    Splits *pattern* on path separators (``/`` or ``\\``), skips
+    empty and standalone current-directory (``.``) segments, collapses
+    consecutive ``**`` segments, and delegates to :func:`_match_parts`
+    for recursive directory traversal, resolving ``..`` segments to
+    the parent directory.  Supports ``*`` (any characters within a
+    segment), ``?`` (single character), and ``**`` (zero or more
+    directories).
 
     Args:
         pattern: Glob pattern such as ``"**/*.py"`` or
@@ -165,12 +222,18 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         base_dir: Absolute path of the directory to search from.
 
     Returns:
-        A list of absolute file paths that match *pattern*.  The
-        list is unsorted; callers should sort as needed (e.g. by
-        modification time).
+        A list of unique absolute file paths that match *pattern*
+        in discovery order.  The list is unsorted; callers should
+        sort as needed (e.g. by modification time).
     """
     results: list[str] = []
-    parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
+    parts: list[str] = []
+    for segment in re.split(r"[\\/]+", pattern):
+        if not segment or segment == ".":
+            continue
+        if segment == "**" and parts and parts[-1] == "**":
+            continue
+        parts.append(segment)
     _match_parts(parts, 0, base_dir, results)
     return results
 

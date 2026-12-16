@@ -163,6 +163,69 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         self.assertIn("test2.py", content)
         self.assertIn("test3.py", content)
 
+    async def test_consecutive_recursive_segments(self) -> None:
+        """Consecutive ``**`` segments return each match exactly once."""
+        python_files = sorted(
+            [
+                os.path.join(self.temp_dir, "test1.py"),
+                os.path.join(self.temp_dir, "test2.py"),
+                os.path.join(self.temp_dir, "subdir", "test3.py"),
+            ],
+        )
+        all_files = sorted(
+            python_files + [os.path.join(self.temp_dir, "test.txt")],
+        )
+        for pattern, expected in (
+            ("**/**/*.py", python_files),
+            ("**/**/**/*.py", python_files),
+            ("**/./**/*.py", python_files),
+            (r"**\**\*.py", python_files),
+            ("**/**", all_files),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertEqual(chunk.state, "running")
+                lines = chunk.content[0].text.splitlines()
+                self.assertEqual(len(lines), len(set(lines)))
+                self.assertListEqual(sorted(lines), expected)
+
+    async def test_non_consecutive_recursive_segments(self) -> None:
+        """Non-consecutive ``**`` segments return each path once."""
+        nested_dir = os.path.join(self.temp_dir, "a", "a")
+        os.makedirs(nested_dir)
+        top_py = os.path.join(self.temp_dir, "a", "top.py")
+        nested_py = os.path.join(nested_dir, "nested.py")
+        for file_path in (top_py, nested_py):
+            with open(file_path, "w", encoding="utf-8"):
+                pass
+
+        expected = sorted([top_py, nested_py])
+        for pattern, pattern_expected in (
+            ("**/a/**/*.py", expected),
+            (
+                "**/*/**/*.py",
+                sorted(
+                    [
+                        os.path.join(self.temp_dir, "subdir", "test3.py"),
+                        top_py,
+                        nested_py,
+                    ],
+                ),
+            ),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertEqual(chunk.state, "running")
+                lines = chunk.content[0].text.splitlines()
+                self.assertEqual(len(lines), len(set(lines)))
+                self.assertListEqual(sorted(lines), pattern_expected)
+
     async def test_current_directory_segments(self) -> None:
         """Standalone dot segments do not change the matched files."""
         for pattern, expected in (
@@ -635,3 +698,26 @@ class GlobToolTest(IsolatedAsyncioTestCase):
                         matches,
                         [regular.path, file_symlink.path],
                     )
+
+    def test_match_parts_deduplicates_consecutive_recursive_segments(
+        self,
+    ) -> None:
+        """Direct _match_parts calls handle consecutive ``**`` once."""
+        results: list[str] = []
+        _glob_helper._match_parts(  # pylint: disable=protected-access
+            ["**", "**", "*.py"],
+            0,
+            self.temp_dir,
+            results,
+        )
+        self.assertEqual(len(results), len(set(results)))
+        self.assertListEqual(
+            sorted(results),
+            sorted(
+                [
+                    os.path.join(self.temp_dir, "test1.py"),
+                    os.path.join(self.temp_dir, "test2.py"),
+                    os.path.join(self.temp_dir, "subdir", "test3.py"),
+                ],
+            ),
+        )
