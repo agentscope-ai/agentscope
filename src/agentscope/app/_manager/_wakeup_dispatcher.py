@@ -491,6 +491,7 @@ class WakeupDispatcher:
                     session_id=session_id,
                     agent_id=agent_id,
                     input_msg=input_msg,
+                    wakeup=kind == MessageBusKeys.WAKEUP_KIND_WAKE,
                     client_external_tools=client_external_tools or None,
                     client_builtin_tools=client_builtin_tools or None,
                 )

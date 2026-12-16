@@ -543,8 +543,8 @@ async def chat(
 
     Raises:
         `HTTPException`:
-            HTTP 404 if an ordinary-message session is not owned by the
-            caller; HTTP 409 for a conflicting direct ``None`` continuation;
+            HTTP 404 if a message or continuation targets a missing or
+            unowned session; HTTP 409 for a conflicting continuation;
             HTTP 429 when a queue quota is full; or HTTP 503 when queue
             mutation is temporarily busy.
     """
@@ -646,6 +646,12 @@ async def chat(
     # ------------------------------------------------------------------
     # ``None`` continuation — retain the direct legacy path.
     # ------------------------------------------------------------------
+    await _ensure_session(
+        storage,
+        user_id,
+        request.agent_id,
+        request.session_id,
+    )
     try:
         task = chat_run_registry.spawn(
             chat_service.run(

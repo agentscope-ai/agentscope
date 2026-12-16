@@ -321,6 +321,7 @@ class _FakeChatService:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.notify = asyncio.Event()
+        self.wakeups: list[str] = []
 
     async def resolve_agent(self, _user_id: str, _agent_id: str) -> object:
         """Return the agent used by queue parked-state checks."""
@@ -338,8 +339,11 @@ class _FakeChatService:
         queue_item_id: str | None = None,
         input_persisted: bool = False,
         submission_id: str | None = None,
+        wakeup: bool = False,
     ) -> None:
         """Record the call and signal a waiter."""
+        if wakeup:
+            self.wakeups.append(session_id)
         call: dict[str, Any] = {
             "user_id": user_id,
             "session_id": session_id,
@@ -374,6 +378,7 @@ class _BlockingChatService(_FakeChatService):
         queue_item_id: str | None = None,
         input_persisted: bool = False,
         submission_id: str | None = None,
+        wakeup: bool = False,
     ) -> None:
         await super().run(
             user_id,
@@ -383,6 +388,7 @@ class _BlockingChatService(_FakeChatService):
             queue_item_id=queue_item_id,
             input_persisted=input_persisted,
             submission_id=submission_id,
+            wakeup=wakeup,
             client_external_tools=client_external_tools,
             client_builtin_tools=client_builtin_tools,
         )
@@ -475,6 +481,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
                 },
             ],
         )
+        self.assertEqual(chat.wakeups, [])
 
     async def test_signal_drives_dispatch(self) -> None:
         """A wake-up signal causes the queue to be drained and each
@@ -633,6 +640,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
             ],
         )
 
+        self.assertEqual(chat.wakeups, ["live"])
         self.assertEqual(bus.log_appends, [])
 
     async def test_wrong_user_message_trigger_never_deletes_queue(

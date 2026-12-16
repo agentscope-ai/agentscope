@@ -108,6 +108,7 @@ from ._projectors import SubagentHitlProjector
 from ..._logging import logger
 from ...agent import Agent, ModelConfig
 from ...state import AgentState
+from ...types import ErrorInfo, ErrorType
 from ...model import ChatModelBase
 from ...event import (
     AgentEvent,
@@ -419,6 +420,7 @@ class ChatService:
         pipeline_tts_config: TTSModelConfig | None = None,
         pipeline_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
+        wakeup: bool = False,
     ) -> None:
         """Drive a chat run to completion.
 
@@ -475,6 +477,8 @@ class ChatService:
                 Language models reserved for the initial pipeline input.
             input_persisted (`bool`, optional):
                 Internal queue caller already saved this initial input.
+            wakeup (`bool`, optional):
+                A dispatcher wake has no client awaiting a terminal event.
         """
         try:
             await self._run_impl(
@@ -489,6 +493,7 @@ class ChatService:
                 pipeline_tts_config=pipeline_tts_config,
                 pipeline_chat_config=pipeline_chat_config,
                 submission_id=submission_id,
+                wakeup=wakeup,
             )
         except Exception as e:
             logger.exception(
@@ -1268,6 +1273,7 @@ class ChatService:
         pipeline_tts_config: TTSModelConfig | None = None,
         pipeline_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
+        wakeup: bool = False,
     ) -> None:
         """The actual chat-run body; wrapped by :meth:`run` for error
         swallowing. Separated so the try/except doesn't bury the
@@ -1310,7 +1316,30 @@ class ChatService:
                     session_id,
                 )
                 if session_record is None and input_msg is None:
-                    # An idle wakeup can race deletion after dispatch.
+                    if wakeup:
+                        return
+                    # A continuation was accepted before deletion. Notify
+                    # live clients without recreating the replay log.
+                    end = ReplyEndEvent(
+                        session_id=session_id,
+                        reply_id="",
+                        finished_reason=ReplyFinishedReason.ERROR,
+                        error=ErrorInfo(
+                            type=ErrorType.INVALID_REQUEST,
+                            message="Session no longer exists.",
+                        ),
+                    )
+                    try:
+                        await self._message_bus.publish(
+                            MessageBusKeys.session_events(session_id),
+                            end.model_dump(mode="json"),
+                        )
+                    except Exception:
+                        # Never fall through to persistent error reporting.
+                        logger.exception(
+                            "Failed to notify deleted session %s.",
+                            session_id,
+                        )
                     return
 
                 # ``resolve_agent`` covers own agents (including team workers,
@@ -1513,6 +1542,7 @@ class ChatService:
                             agent_id=agent_id,
                             timeout_secs=self._tool_offload_timeout_secs,
                             storage=self._storage,
+                            session_created_at=session_record.created_at,
                         ),
                     )
                 # Equip the member middleware for loop control

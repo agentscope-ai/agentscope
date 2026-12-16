@@ -9,8 +9,11 @@ from typing import AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from fastapi import HTTPException
+
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.app._router._chat import ChatRequest, chat
 from agentscope.app._service import ChatService
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
@@ -234,6 +237,53 @@ async def _get_model(*_: object, **__: object) -> object:
 class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
     """Verify mutable session state is loaded after lock acquisition."""
 
+    async def test_missing_continuation_returns_404(self) -> None:
+        """A client cannot start a continuation on a missing session."""
+        request = ChatRequest(agent_id="a", session_id="s", input=None)
+        storage = Mock(get_session=AsyncMock(return_value=None))
+        registry = ChatRunRegistry()
+        service = Mock(run=AsyncMock())
+        with self.assertRaises(HTTPException) as ctx:
+            await chat(request, "u", storage, service, registry, Mock())
+        self.assertEqual(ctx.exception.status_code, 404)
+        service.run.assert_not_called()
+        self.assertIsNone(registry.get("s"))
+
+    async def test_deleted_continuation_only_notifies_live_clients(
+        self,
+    ) -> None:
+        """Deletion after acceptance must end the turn without persistence."""
+        bus = InMemoryMessageBus()
+        storage = Mock(
+            get_session=AsyncMock(side_effect=[object(), None]),
+            upsert_message=AsyncMock(),
+        )
+        service = ChatService(storage, Mock(), Mock(), Mock(), bus, Mock())
+        registry = ChatRunRegistry()
+        request = ChatRequest(agent_id="a", session_id="s", input=None)
+        with patch.object(bus, "publish", wraps=bus.publish) as publish:
+            async with bus.acquire_lock(MessageBusKeys.session_lock("s")):
+                response = await chat(
+                    request,
+                    "u",
+                    storage,
+                    service,
+                    registry,
+                    bus,
+                )
+                self.assertEqual(response.status, "started")
+                task = registry.get("s")
+            await task
+        publish.assert_awaited_once()
+        key, payload = publish.await_args.args
+        self.assertEqual(key, MessageBusKeys.session_events("s"))
+        event = ReplyEndEvent.model_validate(payload)
+        self.assertEqual(event.session_id, "s")
+        self.assertEqual(event.finished_reason, "error")
+        self.assertEqual(event.error.message, "Session no longer exists.")
+        self.assertEqual(await bus.log_read(key), [])
+        storage.upsert_message.assert_not_awaited()
+
     async def test_idle_wakeup_after_deletion_does_not_write_events(
         self,
     ) -> None:
@@ -257,7 +307,10 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                 ),
             ),
         )
-        await service.run("user-1", "deleted", "agent-1")
+        with patch.object(bus, "publish", wraps=bus.publish) as publish:
+            await service.run("user-1", "deleted", "agent-1", wakeup=True)
+        publish.assert_not_awaited()
+        storage.upsert_message.assert_not_awaited()
         self.assertEqual(
             await bus.log_read(MessageBusKeys.session_events("deleted")),
             [],
