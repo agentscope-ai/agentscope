@@ -59,12 +59,13 @@ def _filename_extension(filename: str) -> str:
     return f".{suffix}".lower() if dot and suffix else ""
 
 
-# Text and workbook formats that may be missing from the system MIME table.
+# Formats that may be missing from the system MIME table.
 _EXTENSION_MEDIA_TYPES: dict[str, str] = {
     ".md": "text/markdown",
     ".markdown": "text/markdown",
     ".rst": "text/x-rst",
     ".tsv": "text/tab-separated-values",
+    ".webp": "image/webp",
     ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
     ".xlsx": (
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
