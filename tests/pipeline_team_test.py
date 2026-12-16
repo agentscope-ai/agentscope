@@ -2,6 +2,7 @@
 # pylint: disable=redefined-builtin
 """Test the team pipeline."""
 import asyncio
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -302,6 +303,27 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(self.researcher.state.context, [])
+
+    async def test_member_history_reset_before_completed_event(self) -> None:
+        """Reset member history even if the client closes at reply end."""
+        state = self.researcher.state
+        state.context.append(UserMsg(name="user", content="old task"))
+        state.summary = "old summary"
+        self.leader.model.set_responses([_text("done")])
+
+        async with aclosing(self.pipeline.reply_stream(self.query)) as stream:
+            async for evt in stream:
+                if (
+                    isinstance(evt, ReplyEndEvent)
+                    and evt.reply_id == self.leader.state.reply_id
+                ):
+                    self.assertEqual(evt.finished_reason, "completed")
+                    self.assertEqual((state.context, state.summary), ([], ""))
+                    break
+            else:
+                self.fail("Missing leader ReplyEndEvent")
+
+        self.assertEqual((state.context, state.summary), ([], ""))
 
     async def test_member_model_failure_clears_parked_assignment(self) -> None:
         """Close a failed assignment and let the same member work next turn."""
