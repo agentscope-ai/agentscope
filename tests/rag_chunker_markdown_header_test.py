@@ -474,13 +474,73 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
 class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
     """Verify parser limits and aggregate heading costs."""
 
+    async def test_shared_subheadings_keep_parent_context(self) -> None:
+        """Distinguish identical instructions under different systems."""
+        systems = ("Ubuntu Linux 22.04", "Windows Server 2022")
+        steps = (("Setup", "Run"), ("Test", "OK"), ("Stop", "End"))
+        text = "".join(
+            f"# {system}\n## Setup\nRun\n## Test\nOK\n## Stop\nEnd\n"
+            for system in systems
+        )
+        for include in (True, False):
+            with self.subTest(include_headers=include):
+                chunker = MarkdownHeaderChunker(
+                    MarkdownHeaderChunker.Parameters(include_headers=include),
+                )
+                chunks = await chunker.chunk([_section(text)])
+                self.assertEqual(
+                    [(c.content.text, c.metadata) for c in chunks],
+                    [
+                        (
+                            f"# {system}\n## {step}\n\n{body}"
+                            if include
+                            else body,
+                            {
+                                "page": 7,
+                                "markdown_header_1": system,
+                                "markdown_header_2": step,
+                            },
+                        )
+                        for system in systems
+                        for step, body in steps
+                    ],
+                )
+
+    async def test_section_budget_boundaries(self) -> None:
+        """Check the 4 KiB and 16 KiB transitions with repeated paths."""
+        for size, prefix_size, keep_parent in (
+            (4095, 512, False),
+            (4096, 512, True),
+            (8192, 513, False),
+            (16384, 513, False),
+            (16416, 513, True),
+        ):
+            with self.subTest(size=size, prefix_size=prefix_size):
+                # Each complete path adds nine bytes around the parent.
+                parent = "a" * (prefix_size - 9)
+                text = f"# {parent}\n" + "## B\nx\n" * 32
+                padding = " " * (size - len(text) - 1)
+                section = _section(f"{padding}\n{text}")
+                chunks = await MarkdownHeaderChunker().chunk([section])
+                prefix = f"# {parent}\n" if keep_parent else ""
+                self.assertEqual(
+                    [c.content.text for c in chunks],
+                    [f"{prefix}## B\n\nx"] * 32,
+                )
+
     async def test_section_heading_budgets(self) -> None:
         """Keep the leaf on every sibling, even at the prefix boundary."""
-        for length in (1500, 2037, 2038, 65536):
+        for length, count in (
+            (512, 30),
+            (1500, 1024),
+            (2037, 1024),
+            (2038, 1024),
+            (65536, 1024),
+        ):
             for include in (True, False):
                 with self.subTest(length=length, include=include):
                     parent = "a" * length
-                    text = f"# {parent}\n" + "## B\nx\n" * 1024
+                    text = f"# {parent}\n" + "## B\nx\n" * count
                     chunker = MarkdownHeaderChunker(
                         MarkdownHeaderChunker.Parameters(
                             include_headers=include,
@@ -488,7 +548,7 @@ class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
                     )
                     chunks = await chunker.chunk([_section(text)])
                     expected = "## B\n\nx" if include else "x"
-                    self.assertEqual(len(chunks), 1024)
+                    self.assertEqual(len(chunks), count)
                     self.assertEqual(
                         {c.content.text for c in chunks},
                         {expected},
@@ -510,7 +570,7 @@ class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
         body = "x" * 1000
         title = "题" * 100
         text = f"# {title}\n{body}"
-        size = len(text.encode("utf-8"))
+        budget = 4 * len(text.encode("utf-8"))
         for overlap in (0, 8):
             with self.subTest(overlap=overlap):
                 chunker = MarkdownHeaderChunker(
@@ -530,13 +590,13 @@ class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
                     self.assertEqual(separator, "\n\n")
                     prefixes.append(f"{prefix}{separator}")
                     fragments.append(piece)
-                self.assertLessEqual(len("".join(prefixes).encode()), size)
+                self.assertLessEqual(len("".join(prefixes).encode()), budget)
                 self.assertLessEqual(
                     sum(
                         len(c.metadata["markdown_header_1"].encode())
                         for c in chunks
                     ),
-                    size,
+                    budget,
                 )
                 if not overlap:
                     self.assertEqual("".join(fragments), body)

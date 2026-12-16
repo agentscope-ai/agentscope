@@ -17,6 +17,7 @@ from ...message import DataBlock, TextBlock
 
 _MAX_HEADER_BYTES = 512
 _MAX_PATH_BYTES = 2048
+_SMALL_SECTION_BUDGET_CAP = 16 * 1024
 _MAX_MARKDOWN_BYTES = 4 * 1024 * 1024
 _MAX_MARKDOWN_LINES = 10000
 
@@ -197,9 +198,13 @@ class MarkdownHeaderChunker(ChunkerBase):
                 yield TextBlock(text=piece), section.metadata
             return
 
-        # Charge each copy, including recursive fragments. Only restrict
-        # the channel that exceeds the section budget, evenly across chunks.
-        budget = len(text.encode("utf-8"))
+        # Allow up to four times the source bytes for short sections.
+        # Cap this allowance at 16 KiB until the source itself is larger.
+        source_bytes = len(text.encode("utf-8"))
+        budget = max(
+            source_bytes,
+            min(4 * source_bytes, _SMALL_SECTION_BUDGET_CAP),
+        )
         share = budget // max(1, count)
         prefix_limit = share if prefix_bytes > budget else _MAX_PATH_BYTES
         metadata_limit = share if metadata_bytes > budget else _MAX_PATH_BYTES
