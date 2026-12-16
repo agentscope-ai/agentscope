@@ -401,6 +401,24 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             "Error: offset must be non-negative.",
         )
 
+    async def test_consecutive_globstars_do_not_duplicate(self) -> None:
+        """Consecutive ``**`` segments match each file only once."""
+        chunk = await self.glob_tool(
+            pattern="**/**/*.py",
+            path=self.temp_dir,
+        )
+
+        paths = chunk.content[0].text.splitlines()
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(
+            set(paths),
+            {
+                os.path.join(self.temp_dir, "test1.py"),
+                os.path.join(self.temp_dir, "test2.py"),
+                os.path.join(self.temp_dir, "subdir", "test3.py"),
+            },
+        )
+
     async def test_windows_style_separator_pattern(self) -> None:
         """Test glob patterns that use backslashes as path separators."""
         chunk = await self.glob_tool(
