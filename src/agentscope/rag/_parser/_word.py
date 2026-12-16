@@ -638,8 +638,11 @@ class WordParser(ParserBase):
                     "(.//w:drawing | .//w:pict)"
                     "[not(ancestor::w:del or ancestor::w:moveFrom)]",
                 ):
-                    flush_text()
-                    for block in _extract_image_blocks(para, filename):
+                    # A drawing can be a text box without any pictures.
+                    pictures = _extract_image_blocks(para, filename)
+                    if pictures:
+                        flush_text()
+                    for block in pictures:
                         sections.append(
                             Section(
                                 content=block,
