@@ -1902,8 +1902,8 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         ).json()
         self.assertEqual([skill["name"] for skill in listed], ["gifgrep"])
 
-    def test_upload_racing_agent_deletion_is_not_found(self) -> None:
-        """An upload that loses the race with deletion leaves nothing."""
+    def test_skill_requests_racing_agent_deletion(self) -> None:
+        """Reject late uploads but keep skill deletion idempotent."""
         resolve = WorkspaceService.resolve
 
         async def resolve_then_purge(
@@ -1937,8 +1937,14 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 },
                 files=[("files", ("SKILL.md", content, "text/markdown"))],
             )
+            removed = self._client.delete(
+                "/workspace/skill/gifgrep",
+                params=self._scope,
+                headers=HEADERS,
+            )
 
         self.assertEqual(response.status_code, 404)
+        self.assertEqual((removed.status_code, removed.content), (204, b""))
         agent_id = self._scope["agent_id"]
         self.assertEqual(
             list(Path(self._workdir).glob(f"**/skills/{agent_id}")),

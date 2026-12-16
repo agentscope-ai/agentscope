@@ -588,11 +588,39 @@ class SessionService:
             if schedule.agent_id == agent_id:
                 await self.delete_schedule(user_id, schedule.id)
 
+        # Purging permanently blocks skill writes on this workspace.
+        # Only do it once storage has committed the agent deletion.
+        deleted = await self._storage.delete_agent(user_id, agent_id)
+        if not deleted or not workspaces or not self._workspace_manager:
+            return deleted
+
+        # A retry cannot recover the bindings from the deleted sessions.
+        # Finish all purges even if the caller cancels repeatedly.
+        cleanup = asyncio.create_task(
+            self._purge_agent_workspaces(user_id, agent_id, workspaces),
+        )
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            cleanup.result()
+            raise
+        return deleted
+
+    async def _purge_agent_workspaces(
+        self,
+        user_id: str,
+        agent_id: str,
+        workspaces: dict[str, str],
+    ) -> None:
+        """Clean up the agent's partitions using the saved bindings."""
         # Best-effort: a workspace that cannot be resolved (backend
         # down, sandbox gone) must not fail a committed deletion.
         for workspace_id, session_id in workspaces.items():
-            if not self._workspace_manager:
-                break
             try:
                 workspace = await self._workspace_manager.get_workspace(
                     user_id,
@@ -608,12 +636,6 @@ class SessionService:
                     agent_id,
                     e,
                 )
-
-        # storage.delete_agent re-iterates sessions and schedules —
-        # those re-runs are idempotent no-ops because the records were
-        # already removed above. What remains is the agent record,
-        # the agent index entry, and team back-reference scrubbing.
-        return await self._storage.delete_agent(user_id, agent_id)
 
     async def delete_schedule(
         self,

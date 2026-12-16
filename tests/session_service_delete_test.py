@@ -2,8 +2,10 @@
 """Session deletion preserves unowned state and cleans up owned state."""
 
 import asyncio
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +22,8 @@ from agentscope.app.storage import (
     AsyncSQLAlchemyStorage,
     SessionConfig,
 )
+from agentscope.app.workspace_manager import LocalWorkspaceManager
+from agentscope.workspace import LocalWorkspace
 
 
 class SessionDeleteTest(IsolatedAsyncioTestCase):
@@ -76,6 +80,79 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Close both in-memory backends."""
         await self._stack.aclose()
+
+    async def _agent_workspace(self) -> tuple[LocalWorkspace, Path]:
+        """Bind the session to a real workspace and prepare a skill."""
+        root = self._stack.enter_context(tempfile.TemporaryDirectory())
+        manager = await self._stack.enter_async_context(
+            LocalWorkspaceManager(root),
+        )
+        self.service = SessionService(self.storage, self.bus, manager)
+        workspace = await manager.get_workspace(
+            self.user_id,
+            self.agent_id,
+            self.session.id,
+            self.session.config.workspace_id,
+        )
+        source = Path(root) / "demo"
+        source.mkdir()
+        (source / "SKILL.md").write_text(
+            "---\nname: demo\ndescription: Demo skill\n---\nBody\n",
+            encoding="utf-8",
+        )
+        return workspace, source
+
+    async def test_failed_agent_delete_allows_skill_install(self) -> None:
+        """A failed storage delete must not mark a live agent as gone."""
+        workspace, source = await self._agent_workspace()
+        with patch.object(
+            self.storage,
+            "delete_agent",
+            side_effect=RuntimeError("storage failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "storage failure"):
+                await self.service.delete_agent(self.user_id, self.agent_id)
+
+        self.assertIsNotNone(
+            await self.storage.get_agent(self.user_id, self.agent_id),
+        )
+        await workspace.add_skill(str(source), agent_id=self.agent_id)
+        skills = await workspace.list_skills(agent_id=self.agent_id)
+        self.assertEqual([skill.name for skill in skills], ["demo"])
+
+    async def test_cancelled_agent_delete_finishes_purge(self) -> None:
+        """Cancellation during cleanup must not strand a skill partition."""
+        workspace, source = await self._agent_workspace()
+        await workspace.add_skill(str(source), agent_id=self.agent_id)
+        partition = Path(workspace.workdir) / "skills" / self.agent_id
+        self.assertTrue(partition.is_dir())
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        purge = workspace.purge_agent
+
+        async def blocked_purge(*, agent_id: str) -> None:
+            entered.set()
+            await release.wait()
+            await purge(agent_id=agent_id)
+
+        with patch.object(workspace, "purge_agent", blocked_purge):
+            deletion = asyncio.create_task(
+                self.service.delete_agent(self.user_id, self.agent_id),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                deletion.cancel()
+                await asyncio.sleep(0)
+                deletion.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(deletion, 5)
+
+        self.assertFalse(partition.exists())
+        self.assertIsNone(
+            await self.storage.get_agent(self.user_id, self.agent_id),
+        )
 
     async def _race_patch_and_delete(self, patch_first: bool) -> None:
         """Pause the first SQLite write until its competitor reaches it."""
