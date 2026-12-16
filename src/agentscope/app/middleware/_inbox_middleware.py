@@ -5,8 +5,7 @@ Producers push :class:`~agentscope.message.HintBlock` payloads into
 the per-session inbox via :class:`~agentscope.app._message_bus.MessageBus`.
 This middleware drains the inbox at the start of each reasoning step
 and injects the HintBlocks into ``agent.state.context`` — appended to
-the last assistant message's content list (same pattern as
-:class:`ToolOffloadMiddleware`).
+the current reply's assistant message content list.
 
 Each injected HintBlock also yields a one-shot ``HintBlockEvent``
 so the front-end SSE stream can render it in real time.
@@ -27,8 +26,8 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
 
     Each entry in the inbox is a serialised
     :class:`~agentscope.message.HintBlock`. The middleware
-    deserializes them, appends to the last assistant message in
-    ``agent.state.context``, and yields a one-shot ``HintBlockEvent``
+    deserializes them, appends to the current reply's assistant message
+    in ``agent.state.context``, and yields a one-shot ``HintBlockEvent``
     for each so the front-end sees them.
 
     Args:
@@ -96,23 +95,18 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 agent.state.session_id,
             )
 
-            # Inject into agent context (same pattern as
-            # ToolOffloadMiddleware).
-            if len(agent.state.context) > 0:
-                last_msg = agent.state.context[-1]
-                if (
-                    last_msg.role == "assistant"
-                    and last_msg.name == agent.name
-                ):
-                    last_msg.content.extend(hint_blocks)
-                else:
-                    agent.state.context.append(
-                        AssistantMsg(
-                            id=agent.state.reply_id,
-                            name=agent.name,
-                            content=list(hint_blocks),
-                        ),
-                    )
+            # Inject into the current reply's message only. A wake-up can
+            # start a new reply while the previous reply is still the context
+            # tail, and the HintBlockEvent (plus the reply persisted from it)
+            # carries the new reply_id.
+            last_msg = agent.state.context[-1] if agent.state.context else None
+            if (
+                last_msg is not None
+                and last_msg.role == "assistant"
+                and last_msg.name == agent.name
+                and last_msg.id == agent.state.reply_id
+            ):
+                last_msg.content.extend(hint_blocks)
             else:
                 agent.state.context.append(
                     AssistantMsg(
