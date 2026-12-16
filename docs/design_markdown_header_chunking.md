@@ -56,8 +56,9 @@ Clip generated titles at UTF-8 character boundaries to 512 bytes each and
 unused space from short titles to longer ones.
 
 Only the text is embedded, so prepend the path to each body fragment by
-default. Reserve its UTF-8 cost before recursive
-splitting. For long bodies, reserve a quarter of the token budget (rounded
+default. Cap the prefix at 2048 UTF-8 bytes, including heading markers,
+spaces and newlines, regardless of `chunk_size`. Deduct its cost before
+recursive splitting. For long bodies, reserve a quarter of the budget (rounded
 down, at least one token) to avoid repeating a large heading every few
 bytes. Drop the outermost headings first. If the deepest title alone is
 too long, keep as much as fits on a UTF-8 boundary. If no character fits,
@@ -86,6 +87,8 @@ embedding model.
 
 - [x] Validate leading YAML as a mapping before excluding it from parsing.
 - [x] Limit heading metadata to 512 UTF-8 bytes per title and 2048 per path.
+- [x] Cap the embedded prefix at 2048 bytes even for large chunk sizes.
+- [x] Check repeated parent titles and multibyte leaf titles at the cap.
 - [x] Preserve a useful heading prefix when the deepest title is too long.
 - [x] Isolate generated keys under `markdown_header_1` to `markdown_header_6`.
 - [x] Recognize Markdown from the media type as well as the source suffix.
@@ -95,6 +98,10 @@ embedding model.
 For a 64 KiB parent title and 256 short subsections, the total size of
 serialized chunks fell from 16,843,922 to 202,386 bytes. This measures
 chunk JSON before inserting vectors.
+
+In the prefix regression case, a 64 KiB parent followed by 256 copies of
+`## B\nx\n` produced 16,779,776 bytes of chunk text at `chunk_size=32768`.
+With the cap, both 512 and 32768 produce 1,792 bytes across 256 chunks.
 
 Heading-only fallback, shared splitter extraction and special handling for
 oversized code blocks and tables remain outside this change.

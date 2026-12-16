@@ -234,6 +234,41 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
         self.assertLessEqual(max(sizes), 512)
         self.assertLessEqual(sum(sizes), 2048)
 
+    async def test_repeated_parent_prefix_limit(self) -> None:
+        """Large chunk sizes must not repeat an unbounded parent title."""
+        parent = "a" * 65536
+        section = _section(f"# {parent}\n" + "## B\nx\n" * 256)
+        for size in (512, 32768):
+            with self.subTest(chunk_size=size):
+                chunker = MarkdownHeaderChunker(
+                    MarkdownHeaderChunker.Parameters(chunk_size=size),
+                )
+                chunks = await chunker.chunk([section])
+                texts = [chunk.content.text for chunk in chunks]
+                self.assertEqual(
+                    sum(len(text.encode("utf-8")) for text in texts),
+                    1792,
+                )
+                self.assertEqual(texts, ["## B\n\nx"] * 256)
+
+    async def test_multibyte_prefix_limit(self) -> None:
+        """Count heading markers and newlines without splitting UTF-8."""
+        title = "章" * 1000
+        # The H3 marker and two newlines leave 2042 bytes for 680 characters.
+        await self._check(
+            f"# 指南\n### {title}\n正文",
+            [
+                (
+                    f"### {'章' * 680}\n\n正文",
+                    {
+                        "markdown_header_1": "指南",
+                        "markdown_header_3": "章" * 170,
+                    },
+                ),
+            ],
+            chunk_size=32768,
+        )
+
     async def test_oversized_leaf_heading(self) -> None:
         """Prefer a UTF-8-safe leaf fragment, then a fitting parent."""
         title = "章" * 100

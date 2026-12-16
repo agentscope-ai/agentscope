@@ -192,7 +192,7 @@ class MarkdownHeaderChunker(ChunkerBase):
         # Avoid repeating a huge heading for every few bytes of long text.
         size = self.parameters.chunk_size
         reserve = min(body_bytes, max(1, size // 4) * 4)
-        budget = size * 4 - reserve
+        budget = min(size * 4 - reserve, _MAX_PATH_BYTES)
         prefix = ""
         for level, title in reversed(path.items()):
             marker = f"{'#' * level} "
