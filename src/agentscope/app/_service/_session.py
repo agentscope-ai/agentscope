@@ -551,9 +551,21 @@ class SessionService:
             `bool`:
                 ``True`` if the agent record existed and was deleted.
         """
-        # Collected before the sessions go, since a deleted session can
-        # no longer tell us which workspace held the agent's skills.
-        workspaces: dict[str, str] = {}
+        if self._workspace_manager is None:
+            return await self._delete_agent(user_id, agent_id, {})
+        async with self._workspace_manager.agent_deletion_bindings(
+            user_id,
+            agent_id,
+        ) as workspaces:
+            return await self._delete_agent(user_id, agent_id, workspaces)
+
+    async def _delete_agent(
+        self,
+        user_id: str,
+        agent_id: str,
+        workspaces: dict[str, str],
+    ) -> bool:
+        """Merge current bindings with those saved by a failed attempt."""
         for session in await self._storage.list_sessions(user_id, agent_id):
             if session.config.workspace_id:
                 workspaces[session.config.workspace_id] = session.id
@@ -591,10 +603,11 @@ class SessionService:
         # Purging permanently blocks skill writes on this workspace.
         # Only do it once storage has committed the agent deletion.
         deleted = await self._storage.delete_agent(user_id, agent_id)
-        if not deleted or not workspaces or not self._workspace_manager:
+        if not workspaces or self._workspace_manager is None:
+            return deleted
+        if not deleted and await self._storage.get_agent(user_id, agent_id):
             return deleted
 
-        # A retry cannot recover the bindings from the deleted sessions.
         # Finish all purges even if the caller cancels repeatedly.
         cleanup = asyncio.create_task(
             self._purge_agent_workspaces(user_id, agent_id, workspaces),
@@ -636,6 +649,7 @@ class SessionService:
                     agent_id,
                     e,
                 )
+        workspaces.clear()
 
     async def delete_schedule(
         self,
