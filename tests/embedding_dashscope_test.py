@@ -11,6 +11,8 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from dashscope.version import __version__ as sdk_version
+from packaging.version import Version
 from utils import AnyValue
 
 from agentscope.credential import DashScopeCredential
@@ -181,6 +183,13 @@ class DashScopeEndpointTest(IsolatedAsyncioTestCase):
             api_key="k",
             base_url=regional + "/compatible-mode/v1",
         )
+        gateway = DashScopeCredential(
+            api_key="k",
+            base_url=(
+                "https://gateway.example/prefix/compatible-mode/v1"
+                "?tenant=blue&tag=a&tag=b&empty=#ignored"
+            ),
+        )
         with (
             patch("dashscope.base_http_api_url", sdk_root),
             patch(
@@ -188,10 +197,17 @@ class DashScopeEndpointTest(IsolatedAsyncioTestCase):
                 side_effect=OSError("offline"),
             ) as send,
         ):
-            for credential, options, root in (
-                (configured, {}, regional + "/api/v1"),
-                (configured, {"base_address": override}, override),
-                (_cred(), {}, sdk_root),
+            for credential, options, root, query in (
+                (configured, {}, regional + "/api/v1", ""),
+                (configured, {"base_address": None}, regional + "/api/v1", ""),
+                (configured, {"base_address": override}, override, ""),
+                (_cred(), {}, sdk_root, ""),
+                (
+                    gateway,
+                    {"extra_url_parameters": {"lang": "en"}},
+                    "https://gateway.example/prefix/api/v1",
+                    "?tenant=blue&tag=a&tag=b&empty=&lang=en",
+                ),
             ):
                 for model, route in (
                     ("text-embedding-v4", "text-embedding/text-embedding"),
@@ -207,12 +223,60 @@ class DashScopeEndpointTest(IsolatedAsyncioTestCase):
                             dimensions=1024,
                             max_retries=0,
                         )
+                        if query and Version(sdk_version) < Version("1.20.13"):
+                            send.reset_mock()
+                            with self.assertRaisesRegex(ValueError, "1.20.13"):
+                                await embed(["document"], **options)
+                            send.assert_not_called()
+                            continue
                         with self.assertRaisesRegex(OSError, "offline"):
                             await embed(["document"], **options)
                         self.assertEqual(
                             send.call_args.args[0].url,
-                            f"{root}/services/embeddings/{route}",
+                            f"{root}/services/embeddings/{route}{query}",
                         )
+
+    @patch("dashscope.version.__version__", "1.20.13")
+    async def test_cache_isolated_by_endpoint(self) -> None:
+        """Both APIs cache vectors per effective host and tenant."""
+        for name, target in (
+            ("text-embedding-v4", "dashscope.embeddings.TextEmbedding.call"),
+            ("qwen3-vl-embedding", "dashscope.MultiModalEmbedding.call"),
+        ):
+            with (
+                self.subTest(model=name),
+                TemporaryDirectory() as directory,
+                patch(target) as sdk,
+            ):
+                cache = FileEmbeddingCache(directory)
+                results = []
+                for host, tenant, value in [
+                    ("a", "blue", 1.0),
+                    ("b", "blue", 2.0),
+                    ("b", "red", 3.0),
+                ] * 2:
+                    model = DashScopeEmbeddingModel(
+                        credential=DashScopeCredential(
+                            api_key="k",
+                            base_url=f"https://{host}.example?tenant={tenant}",
+                        ),
+                        model=name,
+                        dimensions=1,
+                        embedding_cache=cache,
+                        max_retries=0,
+                    )
+                    sdk.return_value = _text_resp([[value]])
+                    response = await model(["doc"], base_address=None)
+                    results.append((response.source, response.embeddings))
+                self.assertEqual(
+                    results,
+                    [
+                        (source, [[value]])
+                        for source in ("api", "cache")
+                        for value in (1.0, 2.0, 3.0)
+                    ],
+                )
+                self.assertEqual(sdk.call_count, 3)
 
 
 class DashScopeTextCallTest(IsolatedAsyncioTestCase):
@@ -236,10 +300,11 @@ class DashScopeTextCallTest(IsolatedAsyncioTestCase):
         )
         sdk.return_value = _text_resp([[1.0]])
         await model(["document"])
+        await model(["document"], base_address=None)
         await model(["document"], base_address=call_url)
         self.assertEqual(
             [request.kwargs["base_address"] for request in sdk.call_args_list],
-            [model_url, call_url],
+            [model_url, model_url, call_url],
         )
 
     @patch("dashscope.embeddings.TextEmbedding.call")
