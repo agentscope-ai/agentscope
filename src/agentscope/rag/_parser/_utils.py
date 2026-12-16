@@ -14,6 +14,7 @@ and :class:`PPTParser`:
   caller picks ``table_format="json"`` to preserve the extracted cell
   strings instead of Markdown rendering.
 """
+
 import json
 
 
@@ -100,22 +101,21 @@ def _table_to_markdown(table_data: list[list[str]]) -> str:
     if not table_data:
         return ""
 
-    num_cols = len(table_data[0])
+    # The widest row defines the column count so no cell is dropped.
+    num_cols = max(len(row) for row in table_data)
     if num_cols == 0:
         return ""
 
-    header = [_format_markdown_table_cell(cell) for cell in table_data[0]]
+    def _render(row: list[str]) -> str:
+        padded = list(row) + [""] * (num_cols - len(row))
+        cells = [_format_markdown_table_cell(cell) for cell in padded]
+        return "| " + " | ".join(cells) + " |"
+
     lines = [
-        "| " + " | ".join(header) + " |",
+        _render(table_data[0]),
         "| " + " | ".join(["---"] * num_cols) + " |",
     ]
-    for row in table_data[1:]:
-        # Pad short rows so column counts match the header.
-        padded = list(row) + [""] * max(0, num_cols - len(row))
-        cells = [
-            _format_markdown_table_cell(cell) for cell in padded[:num_cols]
-        ]
-        lines.append("| " + " | ".join(cells) + " |")
+    lines.extend(_render(row) for row in table_data[1:])
     return "\n".join(lines) + "\n"
 
 
