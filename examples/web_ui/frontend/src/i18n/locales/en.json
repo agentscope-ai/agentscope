@@ -731,6 +731,27 @@
 				}
 			}
 		},
+		"markdown_header": {
+			"label": "Markdown Header",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum approximate tokens per chunk, including the heading path."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Maximum overlap in approximate tokens within a chapter, up to half the chunk size."
+				},
+				"max_header_level": {
+					"label": "Maximum Heading Level",
+					"description": "Split at headings from level 1 through this level (1–6). Deeper headings stay in the body."
+				},
+				"include_headers": {
+					"label": "Include Heading Path",
+					"description": "Prepend headings to each chunk. The path stays in metadata even when this is off."
+				}
+			}
+		},
 		"recursive_token": {
 			"label": "Recursive Token",
 			"params": {
