@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """A token-aware chunker that preserves natural text boundaries."""
+import asyncio
 from collections.abc import Iterable, Iterator
 
 from pydantic import ConfigDict, Field, model_validator
@@ -132,6 +133,10 @@ class RecursiveTokenChunker(ChunkerBase):
             `list[Chunk]`:
                 Chunks in document order with continuous indices.
         """
+        return await asyncio.to_thread(self._chunk_sync, sections)
+
+    def _chunk_sync(self, sections: list[Section]) -> list[Chunk]:
+        """Split sections and build all chunks off the event loop."""
         chunks: list[Chunk] = []
         for section in sections:
             contents: list[TextBlock | DataBlock]

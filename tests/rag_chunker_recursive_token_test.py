@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the RecursiveTokenChunker class."""
+import asyncio
 import tracemalloc
+from threading import Event, get_ident
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
@@ -84,6 +87,39 @@ def _make_chunker(
 
 class RecursiveTokenChunkerTest(IsolatedAsyncioTestCase):
     """Test recursive, token-aware chunking behavior."""
+
+    async def test_event_loop_runs_during_split(self) -> None:
+        """The event loop must run callbacks before splitting finishes."""
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        callback_ran = Event()
+        chunker = RecursiveTokenChunker()
+        section = Section(content=TextBlock(text="hello"), source="a.txt")
+
+        def split(text: str) -> list[str]:
+            self.assertNotEqual(get_ident(), loop_thread)
+            loop.call_soon_threadsafe(callback_ran.set)
+            self.assertTrue(callback_ran.wait(timeout=5))
+            return [text]
+
+        with patch.object(chunker, "_split_text", side_effect=split):
+            chunks = await chunker.chunk([section])
+
+        self.assertTrue(callback_ran.is_set())
+        self.assertEqual(
+            _dump_chunks(chunks),
+            [_text_chunk("hello", "a.txt", 0, 1)],
+        )
+
+    async def test_split_error_propagates(self) -> None:
+        """Pass splitting errors back to the caller of chunk()."""
+        chunker = RecursiveTokenChunker()
+        section = Section(content=TextBlock(text="hello"), source="a.txt")
+        error = ValueError("split failed")
+        with patch.object(chunker, "_split_text", side_effect=error):
+            with self.assertRaises(ValueError) as caught:
+                await chunker.chunk([section])
+        self.assertIs(caught.exception, error)
 
     async def test_short_text_single_chunk(self) -> None:
         """Short text should produce one complete chunk."""
