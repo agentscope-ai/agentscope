@@ -1234,21 +1234,21 @@ class WordParserInlineSeparatorTest(IsolatedAsyncioTestCase):
                 ),
             )
             paragraph.add_run("2026")
-        buffer = io.BytesIO()
-        doc.save(buffer)
 
         sections = await WordParser(
             include_image=False,
             separate_table=True,
             table_format="json",
-        ).parse(buffer.getvalue(), "demo.docx")
+        ).parse(_document_bytes(doc), "demo.docx")
 
         self.assertEqual(
-            [section.content.text for section in sections],
+            [section.model_dump() for section in sections],
             [
-                "Invoice\t2026",
-                "<system-info>A table loaded as a JSON array:</system-info>\n"
-                + json.dumps([["Invoice\t2026"]]),
+                *_expected_word_sections("Invoice\t2026"),
+                *_expected_word_sections(
+                    "<system-info>A table loaded as a JSON "
+                    "array:</system-info>\n" + json.dumps([["Invoice\t2026"]]),
+                ),
             ],
         )
 
