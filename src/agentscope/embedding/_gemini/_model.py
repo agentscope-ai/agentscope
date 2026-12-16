@@ -435,13 +435,13 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         config: Any,
         cache_key: JSONSerializableObject,
     ) -> EmbeddingResponse:
-        """Return one vector per input, repairing wrong-count cache hits."""
+        """Return one non-empty vector per input, repairing invalid hits."""
         expected = len(contents)
         cache = self.embedding_cache
         cached = None
         if cache is not None:
             cached = await cache.retrieve(identifier=cache_key)
-            if cached is not None and len(cached) == expected:
+            if cached is not None and len(cached) == expected and all(cached):
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -463,6 +463,11 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 f"embeddings for {expected} inputs.",
             )
         embeddings = [item.values for item in items]
+        if not all(embeddings):
+            raise ValueError(
+                f"Gemini embedding model {self.model!r} returned a missing "
+                "or empty embedding vector.",
+            )
 
         if cache is not None:
             await cache.store(

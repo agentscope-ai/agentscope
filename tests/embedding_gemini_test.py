@@ -3,6 +3,7 @@
 """Unit tests for GeminiEmbeddingModel."""
 import asyncio
 from dataclasses import asdict
+from itertools import product
 import json
 import os
 from tempfile import TemporaryDirectory
@@ -211,11 +212,16 @@ class GeminiBatchCountTest(IsolatedAsyncioTestCase):
                     sdk.assert_awaited_once()
                     self.assertEqual(os.listdir(directory), [])
 
-    async def test_wrong_count_cache_is_repaired(self) -> None:
+    async def test_invalid_cache_is_repaired(self) -> None:
         """Keep a stale entry until a complete batch can replace it."""
-        for name in ("gemini-embedding-001", "gemini-embedding-2"):
+        models = ("gemini-embedding-001", "gemini-embedding-2")
+        vector = [0.9, 0.8]
+        for name, stale in product(
+            models,
+            ([], [vector], [vector] * 3, [[], []]),
+        ):
             with (
-                self.subTest(model=name),
+                self.subTest(model=name, stale=stale),
                 TemporaryDirectory() as directory,
                 patch("google.genai.Client") as client,
             ):
@@ -226,8 +232,7 @@ class GeminiBatchCountTest(IsolatedAsyncioTestCase):
                     "contents": inputs,
                     "output_dimensionality": 2,
                 }
-                stale = [[0.9, 0.8]]
-                expected = [[0.1, 0.2], [0.3, 0.4]]
+                expected = [[0.0, 0.0], [0.3, 0.4]]
                 await cache.store(embeddings=stale, identifier=key)
                 model = GeminiEmbeddingModel(
                     credential=GeminiCredential(api_key="test"),
@@ -236,22 +241,31 @@ class GeminiBatchCountTest(IsolatedAsyncioTestCase):
                     embedding_cache=cache,
                     max_retries=0,
                 )
-                sdk = AsyncMock(
-                    side_effect=[
-                        types.EmbedContentResponse(embeddings=[]),
-                        types.EmbedContentResponse(
-                            embeddings=[
-                                types.ContentEmbedding(values=vector)
-                                for vector in expected
-                            ],
-                        ),
-                    ],
-                )
+                sdk = AsyncMock()
                 client.return_value.aio.models.embed_content = sdk
 
-                with self.assertRaisesRegex(ValueError, "for 2 inputs"):
-                    await model(inputs)
-                self.assertEqual(await cache.retrieve(key), stale)
+                for values, error in (
+                    ([], "for 2 inputs"),
+                    ([vector, None], "empty"),
+                    ([vector, []], "empty"),
+                ):
+                    with self.subTest(values=values):
+                        sdk.return_value = types.EmbedContentResponse(
+                            embeddings=[
+                                types.ContentEmbedding(values=value)
+                                for value in values
+                            ],
+                        )
+                        with self.assertRaisesRegex(ValueError, error):
+                            await model(inputs)
+                        self.assertEqual(await cache.retrieve(key), stale)
+
+                sdk.return_value = types.EmbedContentResponse(
+                    embeddings=[
+                        types.ContentEmbedding(values=value)
+                        for value in expected
+                    ],
+                )
                 repaired = await model(inputs)
                 cached = await model(inputs)
 
@@ -262,7 +276,7 @@ class GeminiBatchCountTest(IsolatedAsyncioTestCase):
                 self.assertEqual(repaired.embeddings, expected)
                 self.assertEqual(cached.embeddings, expected)
                 self.assertEqual(await cache.retrieve(key), expected)
-                self.assertEqual(sdk.await_count, 2)
+                self.assertEqual(sdk.await_count, 4)
 
 
 class GeminiMultimodalParametersTest(IsolatedAsyncioTestCase):
