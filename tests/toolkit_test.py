@@ -65,6 +65,7 @@ from agentscope.tool import (
     ToolGroup,
     FunctionTool,
     TaskList,
+    ToolMiddlewareBase,
 )
 from agentscope.permission import (
     PermissionContext,
@@ -1818,6 +1819,49 @@ class FunctionToolInputTest(IsolatedAsyncioTestCase):
             (FunctionTool(annotated), {"count": "4"}, "(4, [])"),
             (FunctionTool(assigned), {}, "5"),
             (FunctionTool(assigned), {"count": "6"}, "6"),
+        ):
+            with self.subTest(tool=tool.name, args=args):
+                self.assertEqual(
+                    await tool_results(tool, **args),
+                    expected_tool_results("1", expected),
+                )
+
+    async def test_field_defaults_follow_pydantic_semantics(self) -> None:
+        """Validated defaults, context factories and dropped arguments."""
+
+        def coerce(
+            count: Annotated[int, Field(default="42", validate_default=True)],
+        ) -> str:
+            return repr(count)
+
+        def derived(
+            x: int,
+            y: Annotated[
+                int, Field(default_factory=lambda data: data["x"] + 1)
+            ],
+        ) -> str:
+            return repr((x, y))
+
+        def assigned(count: int = Field(5)) -> str:
+            return repr(count)
+
+        class _Drop(ToolMiddlewareBase):
+            """Remove ``count`` before the tool runs."""
+
+            async def on_tool_call(  # pylint: disable=unused-argument
+                self,
+                tool: Any,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> Any:
+                input_kwargs.pop("count", None)
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+
+        for tool, args, expected in (
+            (FunctionTool(coerce), {}, "42"),
+            (FunctionTool(derived), {"x": 10}, "(10, 11)"),
+            (FunctionTool(assigned, middlewares=[_Drop()]), {"count": 9}, "5"),
         ):
             with self.subTest(tool=tool.name, args=args):
                 self.assertEqual(
