@@ -102,3 +102,8 @@ class TextParserTest(IsolatedAsyncioTestCase):
                 f.write(b"\xef\xbb\xbfname,age\n")
             sections = await parser.parse(path, "x.csv")
         self.assertEqual(sections[0].content.text, "name,age\n")
+
+        # A pre-decoded string keeps the mark when the caller decoded
+        # with plain UTF-8 instead of UTF-8-SIG; drop it the same way.
+        sections = await parser.parse("\ufeffname,age\n", "x.csv")
+        self.assertEqual(sections[0].content.text, "name,age\n")
