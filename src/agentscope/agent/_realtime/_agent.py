@@ -422,6 +422,7 @@ class RealtimeAgent:
         for future in self._confirmations.values():
             future.cancel()
         self._confirmations.clear()
+        self._confirmation_replies.clear()
         timeout_tasks = [
             delegation.timeout_task
             for delegation in self._delegations.values()
@@ -452,8 +453,12 @@ class RealtimeAgent:
         self._reset_user_turns()
         self._connected = False
         self._connected_event.clear()
-        await self.model.close()
-        self._finish_live_replies(ReplyFinishedReason.COMPLETED)
+        try:
+            await self.model.close()
+        finally:
+            self._finish_reply(ReplyFinishedReason.INTERRUPTED)
+            self._background_tools.clear()
+            self._finish_live_replies(ReplyFinishedReason.COMPLETED)
 
     def _on_downlink_done(self, task: asyncio.Task) -> None:
         """Surface a crashed downlink instead of a silently dead session."""
@@ -2487,6 +2492,7 @@ class RealtimeAgent:
                         if (
                             not work.pending
                             and work.model_done
+                            and not self._closing
                             and self._reply_id == reply_id
                         ):
                             self._finish_reply(ReplyFinishedReason.COMPLETED)
