@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """Edit tool test case."""
+import asyncio
 import os
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from agentscope.tool import Edit
+from agentscope.message import ToolResultState
+from agentscope.state import AgentState
+from agentscope.tool import Edit, Read
 from agentscope.permission import (
     PermissionContext,
     PermissionBehavior,
@@ -352,3 +355,52 @@ class EditToolTest(IsolatedAsyncioTestCase):
                         PermissionBehavior.ASK,
                     ],
                 )
+
+    async def test_concurrent_edits_second_editor_errors(self) -> None:
+        """Two agents editing the same file at once: the second editor
+        is rejected instead of silently overwriting the first one
+        (#4316).
+        """
+        from agentscope.tool._builtin._backend import LocalBackend
+
+        file_path = os.path.join(
+            os.path.dirname(self.temp_file.name),
+            "notes.md",
+        )
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write("# notes\n- item\n")
+
+        backend = LocalBackend()
+        read_tool = Read(backend=backend)
+        edit_tool = Edit(backend=backend)
+        state_a, state_b = AgentState(), AgentState()
+        await read_tool.call(file_path=file_path, _agent_state=state_a)
+        await read_tool.call(file_path=file_path, _agent_state=state_b)
+
+        chunk_a, chunk_b = await asyncio.gather(
+            edit_tool.call(
+                file_path=file_path,
+                old_string="- item",
+                new_string="- from A",
+                _agent_state=state_a,
+            ),
+            edit_tool.call(
+                file_path=file_path,
+                old_string="- item",
+                new_string="- from B",
+                _agent_state=state_b,
+            ),
+        )
+
+        # Exactly one editor wins; the loser is told to re-read.
+        self.assertEqual(
+            {chunk_a.state, chunk_b.state},
+            {ToolResultState.RUNNING, ToolResultState.ERROR},
+        )
+        loser = (
+            chunk_b if chunk_a.state == ToolResultState.RUNNING else chunk_a
+        )
+        self.assertIn("read", loser.content[0].text)
+        with open(file_path, "r", encoding="utf-8") as f:
+            winner = "A" if chunk_a.state == ToolResultState.RUNNING else "B"
+            self.assertEqual(f.read(), f"# notes\n- from {winner}\n")
