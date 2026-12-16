@@ -13,6 +13,7 @@ from ._openai import OpenAICredential
 from ._typesafe import TypeSafeCredential
 from ._xai import XAICredential
 from ._volcengine import VolcengineCredential
+from ._zhipu import ZhipuCredential
 from ._factory import CredentialFactory
 
 
@@ -29,5 +30,6 @@ __all__ = [
     "TypeSafeCredential",
     "XAICredential",
     "VolcengineCredential",
+    "ZhipuCredential",
     "CredentialFactory",
 ]

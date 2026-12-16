@@ -29,7 +29,7 @@ from ...event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
-from ...message import Msg, TextBlock, UserMsg
+from ...message import Msg, TextBlock, ToolResultState, UserMsg
 from ..._utils._common import _generate_id
 from ...sop import (
     SOP,
@@ -170,15 +170,9 @@ class SessionSOPStep(SOPStepBase):
                 return
             filed = stored.state.steps[self._index]
             state.submission = filed.submission
-            verdicts = list(filed.verifications)
-
-            if len(verdicts) > len(state.verifications):
-                state.verifications = verdicts
-                if verdicts[-1].passed:
-                    state.phase = SOPPhase.COMPLETED
-                else:
-                    state.submission = None
-                    state.phase = SOPPhase.PENDING
+            if len(filed.verifications) > len(state.verifications):
+                state.verifications = list(filed.verifications)
+                state.phase = filed.phase
                 return
 
             if not reviewing and state.submission is not None:
@@ -548,7 +542,8 @@ class SOPService:
             `KeyError`:
                 If the user has no such run, or it has no such step.
             `ValueError`:
-                If that step is not judged by a person, or not waiting.
+                If the step is not waiting for a person or cannot accept
+                another verdict.
         """
         async with self._message_bus.acquire_lock(
             MessageBusKeys.sop_run_lock(sop_run_id),
@@ -572,7 +567,7 @@ class SOPService:
                 )
 
             # The same tool an agent reviewer calls.
-            await SubmitVerdict(
+            result = await SubmitVerdict(
                 storage=self._storage,
                 user_id=user_id,
                 sop_run_id=sop_run_id,
@@ -584,6 +579,8 @@ class SOPService:
 
         if updated is None:
             raise KeyError(f"SOP run {sop_run_id!r} not found.")
+        if result.state == ToolResultState.ERROR:
+            raise ValueError(f"Step {step_index} cannot accept a verdict.")
         return updated
 
     async def run(self, user_id: str, sop_run_id: str) -> SOPRunState:
