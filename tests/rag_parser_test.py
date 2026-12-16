@@ -11,6 +11,7 @@ import json
 import os
 import warnings
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -381,6 +382,16 @@ def _document_bytes(document: Any) -> bytes:
     buffer = io.BytesIO()
     document.save(buffer)
     return buffer.getvalue()
+
+
+def _mark_row_deleted(row: Any, index: int) -> None:
+    """Mark a Word table row as deleted with change tracking."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    row._tr.get_or_add_trPr().append(  # pylint: disable=protected-access
+        parse_xml(f'<w:del {nsdecls("w")} w:id="{index}" w:author="Test"/>'),
+    )
 
 
 def _make_docx_with_table() -> bytes:
@@ -789,8 +800,10 @@ def _make_docx_with_alternate_picture(
 def _expected_word_picture_sections(
     text: str,
     images: list[tuple[str, str]],
+    *,
+    after: str = "After",
 ) -> list[dict]:
-    """Return the expected output: *text*, the images, then "After".
+    """Return the expected output: *text*, the images, then *after*.
 
     Each image is a ``(base64 data, media type)`` pair.
     """
@@ -815,7 +828,7 @@ def _expected_word_picture_sections(
             }
             for data, media_type in images
         ),
-        *_expected_word_sections("After"),
+        *_expected_word_sections(after),
     ]
 
 
@@ -943,6 +956,10 @@ def _make_xlsx_simple(
 
 class TextParserTest(IsolatedAsyncioTestCase):
     """Behavioural coverage for :class:`TextParser`."""
+
+    def test_tsv_extension_is_advertised(self) -> None:
+        """The upload picker accepts tab-separated text files."""
+        self.assertIn(".tsv", TextParser.supported_extensions())
 
     async def test_decode_bytes(self) -> None:
         """Bytes are decoded with the configured encoding."""
@@ -2313,6 +2330,38 @@ class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
         )
         book.close()
 
+    async def test_binary_xls_preserves_native_cell_values(self) -> None:
+        """Both sheets contain BIFF error cells, blanks and mixed 0/1/bools."""
+        fixture = Path(__file__).with_name("fixtures") / "native-values.xls"
+        sections = await ExcelParser(
+            table_format="json",
+            separate_sheet=True,
+            include_sheet_names=False,
+        ).parse(fixture.read_bytes(), fixture.name)
+        self.assertEqual(len(sections), 2)
+        for section, leading_values in zip(
+            sections,
+            (["True", "1", "False", "0"], ["1", "True", "0", "False"]),
+        ):
+            with self.subTest(sheet=section.metadata["sheet"]):
+                rows = [
+                    json.loads(line)
+                    for line in section.content.text.splitlines()[1:]
+                ]
+                self.assertEqual(
+                    rows,
+                    [
+                        ["value", "error", "control"],
+                        [leading_values[0], "#NULL!", "00123"],
+                        [leading_values[1], "#DIV/0!", "NA"],
+                        [leading_values[2], "#VALUE!", "#DIV/0!"],
+                        [leading_values[3], "#REF!", ""],
+                        ["1.25", "#NAME?", ""],
+                        ["2025-03-04 00:00:00", "#NUM!", ""],
+                        ["", "#N/A", ""],
+                    ],
+                )
+
     async def test_boolean_and_numeric_cells_keep_their_values(self) -> None:
         """Equal boolean/numeric values must not overwrite one another."""
         from openpyxl import Workbook
@@ -3372,41 +3421,11 @@ class WordParserTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [s.model_dump() for s in sections],
             [
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "Before table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            "| A | B |\n" "| --- | --- |\n" "| 1 | 2 |\n"
-                        ),
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "After table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
+                *_expected_word_sections("Before table"),
+                *_expected_word_sections(
+                    "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+                ),
+                *_expected_word_sections("After table"),
             ],
         )
 
@@ -3423,45 +3442,108 @@ class WordParserTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [s.model_dump() for s in sections],
             [
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "Before table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": (
-                            "<system-info>A table loaded as a JSON "
-                            "array:</system-info>\n"
-                            '[["A", "B"], ["1", "2"]]'
-                        ),
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "After table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "demo.docx",
-                    "metadata": {},
-                },
+                *_expected_word_sections("Before table"),
+                *_expected_word_sections(
+                    "<system-info>A table loaded as a JSON "
+                    "array:</system-info>\n"
+                    '[["A", "B"], ["1", "2"]]',
+                ),
+                *_expected_word_sections("After table"),
             ],
         )
+
+    async def test_tracked_deleted_table_row_is_dropped(self) -> None:
+        """A row deleted with tracking is omitted, as Word renders it."""
+        from docx import Document
+
+        doc = Document()
+        table = doc.add_table(rows=3, cols=2)
+        values = [("Item", "Status"), ("Retired", "Old"), ("Pilot", "Active")]
+        for row, pair in zip(table.rows, values):
+            row.cells[0].text, row.cells[1].text = pair
+        _mark_row_deleted(table.rows[1], 1)
+        content = _document_bytes(doc)
+        expected = {
+            "markdown": "| Item | Status |\n| --- | --- |\n"
+            "| Pilot | Active |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Item", "Status"], ["Pilot", "Active"]]',
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
+                sections = await WordParser(
+                    include_image=False,
+                    separate_table=True,
+                    table_format=fmt,
+                ).parse(content, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(text),
+                )
+
+    async def test_all_rows_deleted_keeps_text_together(self) -> None:
+        """A fully deleted table emits no section or separator."""
+        from docx import Document
+
+        doc = Document(io.BytesIO(_make_docx_with_table()))
+        for index, row in enumerate(doc.tables[0].rows):
+            _mark_row_deleted(row, index)
+        content = _document_bytes(doc)
+        for fmt in ("markdown", "json"):
+            for separate in (False, True):
+                parser = WordParser(table_format=fmt, separate_table=separate)
+                with self.subTest(table_format=fmt, separate_table=separate):
+                    sections = await parser.parse(content, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        _expected_word_sections("Before table\nAfter table"),
+                    )
+
+    async def test_deleted_rows_hide_nested_text_and_pictures(self) -> None:
+        """Read visible rows directly in a cell and inside its text box."""
+        # pylint: disable=protected-access
+        from docx import Document
+        from docx.oxml import parse_xml
+
+        doc = Document()
+        deleted, header, visible = doc.add_table(rows=3, cols=1).rows
+        header.cells[0].text = "Item"
+        cell = visible.cells[0]
+        cell.text = "Pilot"
+        nested = cell.add_table(rows=2, cols=1)
+        active = nested.cell(1, 0).paragraphs[0]
+        active.text = "Active"
+        active.add_run().add_picture(io.BytesIO(_PNG_PIXEL))
+        for index, row in enumerate((deleted, nested.rows[0]), start=1):
+            retired = row.cells[0].paragraphs[0]
+            retired.text = "Retired"
+            retired.add_run().add_picture(io.BytesIO(_GIF_PIXEL))
+            _mark_row_deleted(row, index)
+        doc.add_paragraph("After")
+        direct = _document_bytes(doc)
+
+        run = parse_xml(
+            f"<w:r {_DOCX_TEXT_BOX_NS}><w:pict><v:shape><v:textbox>"
+            "<w:txbxContent/></v:textbox></v:shape></w:pict></w:r>",
+        )
+        run.xpath(".//w:txbxContent")[0].append(nested._tbl)
+        cell.paragraphs[0]._p.append(run)
+        boxed = _document_bytes(doc)
+        expected = {
+            "markdown": "| Item |\n| --- |\n| Pilot<br>Active |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Item"], ["Pilot\\nActive"]]',
+        }
+        for fmt, text in expected.items():
+            parser = WordParser(table_format=fmt)
+            pictures = [(_PNG_PIXEL_B64, "image/png")]
+            for name, content in (("cell", direct), ("text box", boxed)):
+                with self.subTest(table_format=fmt, location=name):
+                    sections = await parser.parse(content, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        _expected_word_picture_sections(text, pictures),
+                    )
 
     async def test_image_emits_data_block(self) -> None:
         """Embedded images become DataBlock sections."""
@@ -3494,56 +3576,53 @@ class WordParserTest(IsolatedAsyncioTestCase):
         self.assertIn("see screenshot", joined)
         self.assertIn("After table", joined)
 
+    async def test_custom_xml_row_keeps_only_visible_pictures(self) -> None:
+        """Picture extraction is independent of the table's text rows."""
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        doc = Document(io.BytesIO(_make_docx_with_image_in_table_cell()))
+        row = doc.tables[0].rows[0]
+        row.cells[0].paragraphs[0].clear()
+        wrapper = OxmlElement("w:customXml")
+        wrapper.set(qn("w:element"), "record")
+        element = row._tr  # pylint: disable=protected-access
+        element.addprevious(wrapper)
+        wrapper.append(element)
+        visible = _document_bytes(doc)
+        _mark_row_deleted(row, 1)
+        deleted = _document_bytes(doc)
+
+        for fmt in ("markdown", "json"):
+            with self.subTest(table_format=fmt):
+                parser = WordParser(table_format=fmt)
+                sections = await parser.parse(visible, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_picture_sections(
+                        "Before table",
+                        [(_PNG_PIXEL_B64, "image/png")],
+                        after="After table",
+                    ),
+                )
+                sections = await parser.parse(deleted, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections("Before table\nAfter table"),
+                )
+
     async def test_image_in_table_text_box_emitted_once(self) -> None:
         """An image in a nested text-box paragraph is emitted once."""
         docx_bytes = _make_docx_with_image_in_table_text_box()
-        sections = await WordParser(include_image=True).parse(
-            docx_bytes,
-            "text-box.docx",
-        )
-
+        sections = await WordParser().parse(docx_bytes, "demo.docx")
         self.assertEqual(
             [section.model_dump() for section in sections],
-            [
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "Before table\n|  |\n| --- |\n",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "text-box.docx",
-                    "metadata": {},
-                },
-                {
-                    "content": {
-                        "type": "data",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                        "source": {
-                            "type": "base64",
-                            "data": _PNG_PIXEL_B64,
-                            "media_type": "image/png",
-                        },
-                        "name": "text-box.docx",
-                    },
-                    "source": "text-box.docx",
-                    "metadata": {"media_type": "image/png"},
-                },
-                {
-                    "content": {
-                        "type": "text",
-                        "text": "After table",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                    "source": "text-box.docx",
-                    "metadata": {},
-                },
-            ],
+            _expected_word_picture_sections(
+                "Before table\n|  |\n| --- |\n",
+                [(_PNG_PIXEL_B64, "image/png")],
+                after="After table",
+            ),
         )
 
     async def test_image_inside_table_cell_excluded_when_disabled(
@@ -4120,6 +4199,64 @@ class WordParserParagraphTest(IsolatedAsyncioTestCase):
                         "Second paragraph\nAfter",
                     ),
                 )
+
+    async def test_text_box_keeps_interior_blank_paragraphs(self) -> None:
+        """Keep blank lines between visible paragraphs in the chosen box."""
+        paragraphs = (
+            "<w:p><w:r><w:t>First</w:t></w:r></w:p>"
+            "<w:p/>"
+            "<w:p><w:pPr/><w:r/></w:p>"
+            "<w:p><w:r><w:t>Last</w:t></w:r></w:p>"
+        )
+        for name, template in (
+            ("modern", _DOCX_MODERN_TEXT_BOX),
+            (
+                "fallback_only",
+                _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+                    "<w:t>{inside}</w:t>",
+                    "<w:t/>",
+                    1,
+                ),
+            ),
+        ):
+            with self.subTest(shape=name):
+                template = template.replace(
+                    "<w:p><w:r><w:t>{inside}</w:t></w:r></w:p>",
+                    paragraphs,
+                )
+                sections = await WordParser(include_image=False).parse(
+                    _make_docx_with_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(
+                        "Paragraph text\nFirst\n\n\nLast\nAfter",
+                    ),
+                )
+
+    async def test_text_box_blank_in_content_control(self) -> None:
+        """A block control must not hide a blank text-box paragraph."""
+        blank = "<w:p/>"
+        for depth in range(3):
+            with self.subTest(depth=depth):
+                template = _DOCX_MODERN_TEXT_BOX.replace(
+                    "<w:p><w:r><w:t>{inside}</w:t></w:r></w:p>",
+                    "<w:p><w:r><w:t>First</w:t></w:r></w:p>"
+                    f"{blank}"
+                    "<w:p><w:r><w:t>Last</w:t></w:r></w:p>",
+                )
+                sections = await WordParser(include_image=False).parse(
+                    _make_docx_with_text_box(template),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(
+                        "Paragraph text\nFirst\n\nLast\nAfter",
+                    ),
+                )
+            blank = f"<w:sdt><w:sdtContent>{blank}</w:sdtContent></w:sdt>"
 
     async def test_text_box_paragraphs_keep_inline_separators(self) -> None:
         """Keep paragraph and inline boundaries with no surrounding text."""

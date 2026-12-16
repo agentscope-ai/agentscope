@@ -251,6 +251,46 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             **kwargs,
         )
 
+    async def test_saved_event_follows_reply_write(self) -> None:
+        """Notify live searches after saving, without replaying the hint."""
+        writing = asyncio.Event()
+        release = asyncio.Event()
+        save = self.storage.upsert_message
+        key = MessageBusKeys.session_events(self.session.id)
+        publish = self.bus.publish
+        notifications = []
+
+        async def record(channel: str, event: dict) -> None:
+            if event.get("name") == "messages_saved":
+                notifications.append((channel, event["type"], event["value"]))
+            await publish(channel, event)
+
+        async def delay_reply(user: str, sid: str, msg: Msg) -> None:
+            if msg.role == "assistant":
+                writing.set()
+                await release.wait()
+            await save(user, sid, msg)
+
+        with (
+            patch.object(self.storage, "upsert_message", delay_reply),
+            patch.object(self.bus, "publish", record),
+        ):
+            task = asyncio.create_task(self._run(UserMsg("u", "hello")))
+            try:
+                await asyncio.wait_for(writing.wait(), 3)
+                events = [event for _, event in await self.bus.log_read(key)]
+                self.assertEqual(events[-1]["type"], "REPLY_END")
+                self.assertEqual(notifications, [])
+            finally:
+                release.set()
+                await task
+        self.assertEqual(notifications, [(key, "CUSTOM", {})])
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(self.session.id),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        self.assertEqual(await self.bus.log_read(key, since=cursor), [])
+
     async def test_persist_partial_and_completed_audio(self) -> None:
         """Checkpoint interleaved blocks even without the final block end."""
 
