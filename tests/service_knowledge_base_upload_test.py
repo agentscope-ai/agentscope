@@ -616,6 +616,7 @@ class KnowledgeBaseUploadFlowTest(IsolatedAsyncioTestCase):
                 {"separators": ["", "|"]},
                 {"separators": ["x"] * 65},
                 {"chunk_size": 2, "overlap": 2},
+                {"chunk_size": 1024, "overlap": 1023},
             ):
                 config["parameters"] = invalid
                 resp = client.post("/knowledge_bases/", json=body)

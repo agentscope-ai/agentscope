@@ -740,7 +740,7 @@
 				},
 				"overlap": {
 					"label": "重叠大小",
-					"description": "相邻分块之间共享的近似 Token 数量。"
+					"description": "相邻分块之间共享的近似 Token 数量，最多为块大小的 50%。"
 				},
 				"separators": {
 					"label": "分隔符优先级",

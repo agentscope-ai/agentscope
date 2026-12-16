@@ -127,6 +127,27 @@ class RecursiveTokenChunkerTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_paragraph_line_endings(self) -> None:
+        """Preserve LF and CRLF paragraphs before splitting single lines."""
+        chunker = _make_chunker(chunk_size=3, overlap=0)
+        for paragraph in ("\n\n", "\r\n\r\n"):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(paragraph=paragraph, newline=newline):
+                    first = f"abc{paragraph}"
+                    second = f"xyz{newline}abcde"
+                    section = Section(
+                        content=TextBlock(text=first + second),
+                        source="lines.txt",
+                    )
+                    chunks = await chunker.chunk([section])
+                    self.assertEqual(
+                        _dump_chunks(chunks),
+                        [
+                            _text_chunk(first, "lines.txt", 0, 2),
+                            _text_chunk(second, "lines.txt", 1, 2),
+                        ],
+                    )
+
     async def test_short_sentences_are_merged(self) -> None:
         """Short sentence splits should be packed up to the budget."""
         chunker = _make_chunker(chunk_size=4, overlap=0)
@@ -258,6 +279,22 @@ class RecursiveTokenChunkerTest(IsolatedAsyncioTestCase):
                 _text_chunk(piece, "zh.txt", index, 4)
                 for index, piece in enumerate(pieces)
             ],
+        )
+
+    async def test_overlap_limit(self) -> None:
+        """Reject excessive overlap before allocating sliding windows."""
+        for size, overlap in ((1024, 1023), (1024, 513), (5, 3)):
+            with self.subTest(size=size, overlap=overlap):
+                with self.assertRaises(ValidationError):
+                    _make_chunker(size, overlap)
+
+        self.assertEqual(_make_chunker(5, 2).overlap, 2)
+        text = "x" * (32 * 1024)
+        section = Section(content=TextBlock(text=text), source="big.txt")
+        chunks = await _make_chunker(1024, 512).chunk([section])
+        self.assertEqual(
+            _dump_chunks(chunks),
+            [_text_chunk("x" * 4096, "big.txt", i, 15) for i in range(15)],
         )
 
     async def test_large_sections_use_bounded_memory(self) -> None:
@@ -399,7 +436,9 @@ class RecursiveTokenChunkerTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             schema["properties"]["separators"]["default"],
             [
+                "\r\n\r\n",
                 "\n\n",
+                "\r\n",
                 "\n",
                 "。",
                 "！",

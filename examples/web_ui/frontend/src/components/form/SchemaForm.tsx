@@ -49,8 +49,10 @@ interface Props {
 	className?: string;
 }
 
-function effectiveType(prop: JSONSchemaProperty): string {
-	return prop.type ?? prop.anyOf?.find((t) => t.type !== 'null')?.type ?? 'string';
+function effectiveSchema(prop: JSONSchemaProperty): JSONSchemaProperty {
+	if (prop.type) return prop;
+	const variant = prop.anyOf?.find((item) => item.type !== 'null');
+	return variant ? { ...variant, ...prop } : prop;
 }
 
 /** Surface enum values whether they appear at the property root or inside an
@@ -59,8 +61,7 @@ function effectiveType(prop: JSONSchemaProperty): string {
 function enumValues(prop: JSONSchemaProperty): unknown[] | null {
 	if (prop.enum) return prop.enum;
 	for (const variant of prop.anyOf ?? []) {
-		const v = (variant as JSONSchemaProperty).enum;
-		if (v) return v;
+		if (variant.enum) return variant.enum;
 	}
 	return null;
 }
@@ -176,13 +177,16 @@ export function SchemaForm({
 			{entries.map(([key, prop]) => {
 				const fieldId = `${idPrefix}-${key}`;
 				const isRequired = schema.required?.includes(key) ?? false;
-				const type = effectiveType(prop);
+				const field = effectiveSchema(prop);
+				const type = field.type ?? 'string';
 				const isBoolean = type === 'boolean';
 				const isPassword = prop.format === 'password';
 				const isTextarea = prop.format === 'textarea';
 				const isNumber = type === 'number' || type === 'integer';
 				const isStringArray =
-					type === 'array' && prop.items && effectiveType(prop.items) === 'string';
+					type === 'array' &&
+					field.items &&
+					effectiveSchema(field.items).type === 'string';
 				const enumOpts = enumValues(prop);
 
 				const label = labelFor?.(key, prop) ?? prop.title ?? key.replace(/_/g, ' ');
@@ -310,8 +314,8 @@ export function SchemaForm({
 					const items = Array.isArray(current)
 						? current.filter((item): item is string => typeof item === 'string')
 						: [];
-					const minimumItems = prop.minItems ?? 0;
-					const maximumItems = prop.maxItems;
+					const minimumItems = field.minItems ?? 0;
+					const maximumItems = field.maxItems;
 
 					return wrap(
 						<div className="space-y-1.5">

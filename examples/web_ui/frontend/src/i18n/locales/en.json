@@ -740,7 +740,7 @@
 				},
 				"overlap": {
 					"label": "Overlap",
-					"description": "Number of approximate tokens shared between consecutive chunks."
+					"description": "Number of approximate tokens shared between consecutive chunks, up to 50% of the chunk size."
 				},
 				"separators": {
 					"label": "Separator Priority",

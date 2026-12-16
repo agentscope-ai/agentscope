@@ -11,7 +11,9 @@ from ...message import DataBlock, TextBlock
 
 
 _DEFAULT_SEPARATORS = [
+    "\r\n\r\n",
     "\n\n",
+    "\r\n",
     "\n",
     "。",
     "！",
@@ -63,7 +65,7 @@ class RecursiveTokenChunker(ChunkerBase):
             title="Overlap",
             description=(
                 "Number of approximate tokens shared between "
-                "consecutive chunks."
+                "consecutive chunks, at most half the chunk size."
             ),
         )
         separators: list[str] = Field(
@@ -82,9 +84,9 @@ class RecursiveTokenChunker(ChunkerBase):
         def _validate_parameters(
             self,
         ) -> "RecursiveTokenChunker.Parameters":
-            if self.overlap >= self.chunk_size:
+            if self.overlap > self.chunk_size // 2:
                 raise ValueError(
-                    "overlap must be less than chunk_size, got "
+                    "overlap must not exceed half of chunk_size, got "
                     f"overlap={self.overlap}, "
                     f"chunk_size={self.chunk_size}.",
                 )
