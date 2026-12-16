@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 from pypdf import PdfWriter
 
-from rag_parser_test import (
+from rag_parser_test_support.fixtures import (
     _PNG_PIXEL,
     _dump_pdf_text,
     _make_pdf,
