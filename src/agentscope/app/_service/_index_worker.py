@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from ..rag.blob_store import BlobStoreBase
     from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
     from ..storage import KnowledgeBaseRecord, StorageBase
-    from ...rag import ChunkerBase, ParserBase, Section
+    from ...rag import Chunk, ChunkerBase, ParserBase, Section, VectorRecord
 
 
 # These implementations upsert every prepared chunk at its original index.
@@ -720,43 +720,124 @@ class IndexWorker:
                 lease_ttl=self._lease_ttl,
             ):
                 return
-            chunk_count = len(chunks)
-            await finish_write(knowledge.delete_document(document_id))
-            if records is None:
-                await finish_write(
-                    insert(
-                        chunks=chunks,
-                        document_id=document_id,
-                        document_metadata=metadata,
-                    ),
-                )
-            else:
-                await finish_write(knowledge.write_document_records(records))
-            if store is not None and (
-                records is None
-                or not _writes_prepared_chunks_unchanged(
+            chunk_count = None
+            try:
+                chunk_count = await self._write_document_chunks(
                     knowledge,
+                    document_id,
+                    chunks,
+                    metadata,
+                    records,
+                    replacing,
                 )
+                await self._storage.update_knowledge_document_status(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                    "ready",
+                    chunk_count=chunk_count,
+                    **status_options,
+                )
+            except Exception as exc:
+                if not replacing or store is None:
+                    raise
+                # An insert can commit a prefix before reporting failure.
+                # Reconcile before a new writer can replace those rows.
+                if chunk_count is None:
+                    chunk_count = await self._count_failed_replacement(
+                        knowledge,
+                        document_id,
+                        max(len(chunks), data.chunk_count),
+                    )
+                if chunk_count is None or not await self._mark_error(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                    exc,
+                    lease_token,
+                    chunk_count=chunk_count,
+                ):
+                    raise
+
+    @staticmethod
+    async def _write_document_chunks(
+        knowledge: KnowledgeBase,
+        document_id: str,
+        chunks: list["Chunk"],
+        metadata: dict,
+        records: list["VectorRecord"] | None,
+        replacing: bool,
+    ) -> int:
+        """Replace the document under its write lock and count the result."""
+        await finish_write(knowledge.delete_document(document_id))
+        if records is None:
+            await finish_write(
+                knowledge.insert_document(
+                    chunks=chunks,
+                    document_id=document_id,
+                    document_metadata=metadata,
+                ),
+            )
+        else:
+            await finish_write(knowledge.write_document_records(records))
+        count = len(chunks)
+        if isinstance(knowledge, KnowledgeBase):
+            store = knowledge.vector_store
+            if records is None or not _writes_prepared_chunks_unchanged(
+                knowledge,
             ):
-                chunk_count = await finish_write(
+                count = await finish_write(
                     store.finalize_document_upload(
                         knowledge.collection,
                         document_id,
                         knowledge.metadata_filter,
-                        chunk_count,
+                        count,
                     ),
                 )
-            if replacing and store is not None:
+            if replacing:
                 await finish_write(store.refresh_search(knowledge.collection))
-            await finish_write(knowledge.ensure_collection())
-            await self._storage.update_knowledge_document_status(
-                user_id,
-                knowledge_base_id,
+        await finish_write(knowledge.ensure_collection())
+        return count
+
+    @staticmethod
+    async def _count_failed_replacement(
+        knowledge: KnowledgeBase,
+        document_id: str,
+        expected: int,
+    ) -> int | None:
+        """Count survivors without masking the original indexing error."""
+        store = knowledge.vector_store
+        try:
+            if isinstance(store, tuple(_NATIVE_INSERTS)):
+                # Built-in stores compact sparse indices for pagination.
+                count = await finish_write(
+                    store.finalize_document_upload(
+                        knowledge.collection,
+                        document_id,
+                        knowledge.metadata_filter,
+                        expected,
+                    ),
+                )
+                await finish_write(store.refresh_search(knowledge.collection))
+                return count
+            # The default finalizer echoes the input count. Read the
+            # affected document only, including holes in its index range.
+            count = 0
+            for offset in range(0, expected, 128):
+                page = await knowledge.list_chunks(
+                    document_id,
+                    offset=offset,
+                    limit=128,
+                )
+                count += len(page)
+            return count
+        except Exception:
+            logger.warning(
+                "Could not verify chunk count for %s after replacement",
                 document_id,
-                "ready",
-                chunk_count=chunk_count,
-                **status_options,
+                exc_info=True,
             )
+            return None
 
     @contextlib.asynccontextmanager
     async def _vector_write_lock(
@@ -986,6 +1067,8 @@ class IndexWorker:
         document_id: str,
         exc: BaseException,
         lease_token: str,
+        *,
+        chunk_count: int | None = None,
     ) -> bool:
         """Return whether the error write completed under the lease."""
         logger.exception(
@@ -1007,6 +1090,8 @@ class IndexWorker:
                 lease_ttl=self._lease_ttl,
             ):
                 return False
+            if chunk_count is not None:
+                status_options["chunk_count"] = chunk_count
             await self._storage.update_knowledge_document_status(
                 user_id,
                 knowledge_base_id,

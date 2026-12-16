@@ -1260,6 +1260,40 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             [],
         )
 
+    async def test_conditional_reindex_updates(self) -> None:
+        """A stale dispatch must not reset documents or finish a new one."""
+        kb = _kb_record("owner")
+        kb.data.reindex_pending = True
+        kb.data.reindex_id = "current"
+        await self.storage.upsert_knowledge_base("owner", kb)
+        doc = _kd_record("owner", kb.id)
+        doc.status = "ready"
+        await self.storage.upsert_knowledge_document("owner", doc)
+        reset = self.storage.reset_document_for_reindex
+        complete = self.storage.complete_reindex_batch
+        doc.status = "pending"
+        doc.data.reindex_id = "stale"
+        self.assertFalse(await reset("owner", doc))
+        self.assertFalse(await complete("owner", kb.id, "stale"))
+        self.assertFalse(await complete("other", kb.id, "current"))
+        doc.data.reindex_id = "current"
+        self.assertTrue(await reset("owner", doc))
+        self.assertEqual(
+            await self.storage.get_knowledge_document("owner", kb.id, doc.id),
+            doc,
+        )
+        self.assertTrue(await complete("owner", kb.id, "current"))
+        self.assertFalse(await complete("owner", kb.id, "current"))
+        self.assertFalse(await reset("owner", doc))
+        kb.data.reindex_pending = False
+        self.assertEqual(
+            (
+                await self.storage.get_knowledge_base("owner", kb.id),
+                await self.storage.list_pending_knowledge_base_reindexes(),
+            ),
+            (kb, []),
+        )
+
     async def test_pending_reindex_query_and_document_batch(self) -> None:
         """JSON batch markers survive SQL writes and status transitions."""
         kb = _kb_record("user-1")

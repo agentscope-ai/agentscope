@@ -961,7 +961,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 await asyncio.gather(*consumer._inflight)
         with patch.object(
             self._storage,
-            "upsert_knowledge_document",
+            "reset_document_for_reindex",
             side_effect=OSError("interrupted dispatch"),
         ):
             await self._configure_chunk_size(1)

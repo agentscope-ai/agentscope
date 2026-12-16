@@ -85,6 +85,40 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
             [dispatch, cleanup],
         )
 
+    async def test_conditional_completion_preserves_live_kb(self) -> None:
+        """An older batch cannot consume a new dispatch or extend its TTL."""
+        storage = make_storage()
+        self.addAsyncCleanup(storage._client.aclose)
+        storage.key_ttl = 60
+        kb = make_record("owner", "renamed")
+        kb.data.reindex_id = "current"
+        kb.data.reindex_pending = True
+        await storage.upsert_knowledge_base("owner", kb)
+        key = storage._key(
+            storage.key_config.knowledge_base,
+            user_id="owner",
+            knowledge_base_id=kb.id,
+        )
+        await storage._client.expire(key, 15)
+        complete = storage.complete_reindex_batch
+        self.assertFalse(await complete("other", kb.id, "current"))
+        self.assertFalse(await complete("owner", kb.id, "stale"))
+        self.assertEqual(
+            await storage.list_pending_knowledge_base_reindexes(),
+            [kb],
+        )
+        self.assertTrue(await complete("owner", kb.id, "current"))
+        self.assertFalse(await complete("owner", kb.id, "current"))
+        kb.data.reindex_pending = False
+        self.assertEqual(
+            (
+                await storage.get_knowledge_base("owner", kb.id),
+                await storage.list_pending_knowledge_base_reindexes(),
+            ),
+            (kb, []),
+        )
+        self.assertTrue(0 < await storage._client.ttl(key) <= 15)
+
     async def test_pending_reindex_index_tracks_record_state(self) -> None:
         """Batch intent is discoverable across owners and clears on delete."""
         storage = make_storage()

@@ -2224,6 +2224,67 @@ class AsyncSQLAlchemyStorage(StorageBase):
             )
         return [_to_record(r, KnowledgeBaseRecord) for r in rows]
 
+    async def reset_document_for_reindex(
+        self,
+        user_id: str,
+        record: KnowledgeDocumentRecord,
+    ) -> bool:
+        """Update a live document only while its batch is pending."""
+        batch = record.data.reindex_id
+        if record.user_id != user_id or not batch:
+            return False
+        record.updated_at = _utcnow()
+        row = _from_record(KnowledgeDocumentRow, record)
+        async with self._session() as session:
+            result = await session.execute(
+                sa.update(KnowledgeDocumentRow)
+                .where(
+                    KnowledgeDocumentRow.id == record.id,
+                    KnowledgeDocumentRow.user_id == user_id,
+                    KnowledgeDocumentRow.knowledge_base_id
+                    == record.knowledge_base_id,
+                    sa.exists().where(
+                        KnowledgeReindexRow.knowledge_base_id
+                        == record.knowledge_base_id,
+                        KnowledgeReindexRow.batch_id == batch,
+                        KnowledgeReindexRow.pending.is_(True),
+                    ),
+                )
+                .values(
+                    status=row.status,
+                    processing_node=row.processing_node,
+                    lease_expires_at=row.lease_expires_at,
+                    payload=row.payload,
+                    updated_at=row.updated_at,
+                ),
+            )
+            await session.commit()
+            return result.rowcount > 0
+
+    async def complete_reindex_batch(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        reindex_id: str,
+    ) -> bool:
+        """Only the owning KB's current batch can finish dispatch."""
+        async with self._session() as session:
+            result = await session.execute(
+                sa.update(KnowledgeReindexRow)
+                .where(
+                    KnowledgeReindexRow.knowledge_base_id == knowledge_base_id,
+                    KnowledgeReindexRow.batch_id == reindex_id,
+                    KnowledgeReindexRow.pending.is_(True),
+                    sa.exists().where(
+                        KnowledgeBaseRow.id == knowledge_base_id,
+                        KnowledgeBaseRow.user_id == user_id,
+                    ),
+                )
+                .values(pending=False),
+            )
+            await session.commit()
+            return result.rowcount > 0
+
     async def list_pending_knowledge_base_reindexes(
         self,
     ) -> list[KnowledgeBaseRecord]:

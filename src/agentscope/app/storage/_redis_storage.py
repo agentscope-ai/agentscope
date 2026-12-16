@@ -52,6 +52,18 @@ else:
     Redis = Any
 
 
+_RESET_REINDEX_DOCUMENT = """
+local raw = redis.call('GET', KEYS[2])
+if not raw or redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local batch = cjson.decode(raw)
+if not batch.reindex_pending or batch.reindex_id ~= ARGV[1] then
+    return 0
+end
+if redis.call('SET', KEYS[3], ARGV[2], 'XX', 'KEEPTTL') then return 1 end
+return 0
+"""
+
+
 # Old writers renew only the parent. Check its actual TTL atomically before
 # retiring dispatch state, and reschedule live keys without a global scan.
 _REAP_KB_SIDECARS = """
@@ -223,8 +235,9 @@ class RedisStorage(StorageBase):
                 Extra ``**kwargs`` (e.g. ``max_connections``) are forwarded to
                 the pool constructor only when the pool is created internally.
             key_ttl (`int | None`, optional):
-                Expire time in seconds for record keys. Refreshed on every
-                write (sliding TTL). If `None`, keys do not expire.
+                Expire time in seconds for record keys. Writes refresh the
+                TTL except for background reindex dispatch. If `None`, keys
+                do not expire.
             key_config (`RedisStorage.KeyConfig | None`, optional):
                 Key template configuration. Defaults to
                 ``RedisStorage.KeyConfig()``.
@@ -2379,6 +2392,62 @@ class RedisStorage(StorageBase):
             if record:
                 records.append(record)
         return records
+
+    async def reset_document_for_reindex(
+        self,
+        user_id: str,
+        record: KnowledgeDocumentRecord,
+    ) -> bool:
+        """Reset only an existing document of the current batch."""
+        batch = record.data.reindex_id
+        if record.user_id != user_id or not batch:
+            return False
+        kb = record.knowledge_base_id
+        key = self._key(
+            self.key_config.knowledge_base,
+            user_id=user_id,
+            knowledge_base_id=kb,
+        )
+        record.updated_at = datetime.now()
+        return bool(
+            await self._client.eval(
+                _RESET_REINDEX_DOCUMENT,
+                3,
+                key,
+                self._kb_dispatch_key(key),
+                self._document_key(user_id, kb, record.id),
+                batch,
+                record.for_storage().model_dump_json(),
+            ),
+        )
+
+    async def complete_reindex_batch(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        reindex_id: str,
+    ) -> bool:
+        """Complete the authoritative dispatch sidecar without renewing TTL."""
+        key = self._key(
+            self.key_config.knowledge_base,
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+        )
+        dispatch = self._kb_dispatch_key(key)
+        async with self._client.pipeline(transaction=True) as pipe:
+            await pipe.watch(key, dispatch)
+            raw, state = await pipe.mget(key, dispatch)
+            if not raw or not state:
+                return False
+            data = json.loads(state)
+            if not data["reindex_pending"] or data["reindex_id"] != reindex_id:
+                return False
+            data["reindex_pending"] = False
+            pipe.multi()
+            pipe.set(dispatch, json.dumps(data), xx=True)
+            pipe.srem(self.key_config.knowledge_base_reindex_index, key)
+            await pipe.execute()
+            return True
 
     async def list_pending_knowledge_base_reindexes(
         self,

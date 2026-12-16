@@ -572,17 +572,17 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
 
             await wait_for_chunks(1)
             storage = client.app.state.storage
-            upsert = storage.upsert_knowledge_document
+            reset = storage.reset_document_for_reindex
             writing, release = asyncio.Event(), asyncio.Event()
 
             async def pause_reset(*args: Any, **kwargs: Any) -> object:
                 writing.set()
                 await asyncio.wait_for(release.wait(), timeout=5)
-                return await upsert(*args, **kwargs)
+                return await reset(*args, **kwargs)
 
             with patch.object(
                 storage,
-                "upsert_knowledge_document",
+                "reset_document_for_reindex",
                 pause_reset,
             ):
                 try:

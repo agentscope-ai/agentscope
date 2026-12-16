@@ -172,9 +172,10 @@ async def resume_knowledge_base_reindex(
             document.lease_expires_at = None
             document.data.error = None
             document.data.reindex_id = batch
-            await finish_write(
-                storage.upsert_knowledge_document(record.user_id, document),
-            )
+            if not await finish_write(
+                storage.reset_document_for_reindex(record.user_id, document),
+            ):
+                continue
         if document.status == "pending":
             tasks.append((record.user_id, record.id, document.id, batch))
     if tasks:
@@ -183,6 +184,6 @@ async def resume_knowledge_base_reindex(
             tasks,
             queue=MessageBusKeys.reindex_tasks_queue(),
         )
-    record = record.model_copy(deep=True)
-    record.data.reindex_pending = False
-    await finish_write(storage.upsert_knowledge_base(record.user_id, record))
+    await finish_write(
+        storage.complete_reindex_batch(record.user_id, record.id, batch),
+    )

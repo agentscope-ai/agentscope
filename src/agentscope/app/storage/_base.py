@@ -1266,11 +1266,40 @@ class StorageBase(ABC):
 
     @property
     def supports_reindex_recovery(self) -> bool:
-        """Whether this backend can enumerate unfinished dispatches."""
+        """Whether this backend can safely resume a pending batch."""
         return (
             type(self).list_pending_knowledge_base_reindexes
             is not StorageBase.list_pending_knowledge_base_reindexes
+            and type(self).reset_document_for_reindex
+            is not StorageBase.reset_document_for_reindex
+            and type(self).complete_reindex_batch
+            is not StorageBase.complete_reindex_batch
         )
+
+    async def reset_document_for_reindex(
+        self,
+        user_id: str,
+        record: KnowledgeDocumentRecord,
+    ) -> bool:
+        """Save a pending reset under the KB lock without creating rows.
+
+        Return False if the document or its pending batch has disappeared.
+        Storage errors must propagate so the sweeper retries the batch.
+        """
+        raise NotImplementedError
+
+    async def complete_reindex_batch(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        reindex_id: str,
+    ) -> bool:
+        """Clear only the matching live batch's dispatch flag atomically.
+
+        Return False for a missing parent, stale or completed batch.
+        This completes dispatch, not the individual indexing tasks.
+        """
+        raise NotImplementedError
 
     async def list_pending_knowledge_base_reindexes(
         self,

@@ -518,6 +518,74 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ("ready", 2, ["abcd", "efgh"]),
         )
 
+    async def test_failed_rebuild_counts_visible_chunks(self) -> None:
+        """Publication failures must not leave the old pagination total."""
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        await self._configure_chunk_size(1)
+        store = self._manager._vector_store
+        insert = store.insert
+
+        async def fail(collection: str, records: list) -> None:
+            await insert(collection, records[:written])
+            raise RuntimeError("replacement failed")
+
+        for written in (0, 2, 4):
+            with self.subTest(written=written):
+                if written:
+                    await self._service.retry_document(*key)
+                with patch.object(store, "insert", fail):
+                    await worker.process(*key)
+                row = await self._storage.get_knowledge_document(*key)
+                chunks, total = await self._service.list_document_chunks(*key)
+                [view], _ = await self._service.list_knowledge_base_views(
+                    owner,
+                )
+                self.assertEqual(
+                    (
+                        row.status,
+                        row.data.chunk_count,
+                        len(chunks),
+                        total,
+                        view.chunk_count,
+                    ),
+                    ("error", written, written, written, written),
+                )
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_partial_rebuild_compacts_sparse_pages(self) -> None:
+        """A failed store may have retained only nonconsecutive chunks."""
+        async with QdrantStore(location=":memory:") as store:
+            self._manager._vector_store = store
+            owner, kb = self._kb_key
+            doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+            key = (owner, kb, doc.id)
+            worker = self.make_worker()
+            await worker.process(*key)
+            await self._configure_chunk_size(1)
+            insert = store.insert
+
+            async def fail(collection: str, records: list) -> None:
+                await insert(collection, records[1::2])
+                raise RuntimeError("partial write")
+
+            with patch.object(store, "insert", fail):
+                await worker.process(*key)
+            row = await self._storage.get_knowledge_document(*key)
+            self.assertEqual((row.status, row.data.chunk_count), ("error", 2))
+            pages = []
+            for number in (1, 2, 3):
+                chunks, total = await self._service.list_document_chunks(
+                    *key,
+                    page=number,
+                    page_size=1,
+                )
+                pages.append((total, [c.content.text for c in chunks]))
+            self.assertEqual(pages, [(2, ["efgh"]), (2, ["mnop"]), (2, [])])
+
     async def test_invalid_embedding_dimensions_preserve_old_chunks(
         self,
     ) -> None:
@@ -1508,28 +1576,82 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ],
         )
 
+    async def test_expired_parent_stays_absent_after_dispatch(self) -> None:
+        """The last enqueue must not extend or recreate its parent."""
+        self._storage.key_ttl = 60
+        owner, kb = self._kb_key
+        await self._store_document("doc", "ready")
+        key = self._storage._key(
+            self._storage.key_config.knowledge_base,
+            user_id=owner,
+            knowledge_base_id=kb,
+        )
+        publish = self._bus.publish
+
+        async def expire(*args: Any, **kwargs: Any) -> None:
+            await publish(*args, **kwargs)
+            await self._redis.expire(key, 0)
+
+        with patch.object(self._bus, "publish", expire):
+            await self._configure_chunk_size(8)
+        self.assertEqual(
+            (
+                await self._redis.ttl(key),
+                await self._storage.get_knowledge_base(owner, kb),
+                await self._storage.list_pending_knowledge_base_reindexes(),
+            ),
+            (-2, None, []),
+        )
+
+    async def test_reset_skips_document_expired_after_scan(self) -> None:
+        """A snapshot cannot reinsert a vanished document or queue it."""
+        self._storage.key_ttl = 60
+        await self._store_document("expired", "ready")
+        await self._store_document("live", "ready")
+        await self._service.update_knowledge_base(
+            *self._kb_key,
+            chunker_config=_token_config(8),
+        )
+        keys = [
+            self._storage._document_key(*self._kb_key, doc_id)
+            for doc_id in ("expired", "live")
+        ]
+        scan = self._storage.list_knowledge_documents
+
+        async def expire(*args: Any) -> list[KnowledgeDocumentRecord]:
+            documents = await scan(*args)
+            await self._redis.expire(keys[0], 0)
+            await self._redis.expire(keys[1], 15)
+            return documents
+
+        with patch.object(self._storage, "list_knowledge_documents", expire):
+            await self._sweeper._resume_reindexes()
+        self.assertEqual(await self._redis.ttl(keys[0]), -2)
+        self.assertTrue(0 < await self._redis.ttl(keys[1]) <= 15)
+        await self._assert_dispatched(["live"])
+
     async def test_sweeper_recovers_partial_batch_write(
         self,
     ) -> None:
         """An interrupted reset is durable before anything is enqueued."""
         await self._store_document("doc-a", "ready")
         await self._store_document("doc-b", "ready")
-        original_upsert = self._storage.upsert_knowledge_document
+        reset = self._storage.reset_document_for_reindex
         writes = 0
 
         async def fail_second_write(
             user_id: str,
             record: KnowledgeDocumentRecord,
-        ) -> KnowledgeDocumentRecord:
+        ) -> bool:
             nonlocal writes
             writes += 1
             if writes == 2:
                 raise RuntimeError("storage unavailable")
-            return await original_upsert(user_id, record)
+            return await reset(user_id, record)
 
         with patch.object(
             self._storage,
-            "upsert_knowledge_document",
+            "reset_document_for_reindex",
             new=fail_second_write,
         ):
             accepted = await self._service.update_knowledge_base(
@@ -1655,7 +1777,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             *self._kb_key,
             chunker_config=_token_config(8),
         )
-        for method in ("upsert_knowledge_document", "upsert_knowledge_base"):
+        for method in ("reset_document_for_reindex", "complete_reindex_batch"):
             with self.subTest(method=method):
                 await self._cancel_during_write(method)
         await self._service.delete_knowledge_base(*self._kb_key)
@@ -1694,20 +1816,10 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
     async def test_completed_batch_recovers_failed_final_commit(self) -> None:
         """A lost completion write does not redo already indexed work."""
         await self._store_document("doc-ready", "ready")
-        original_upsert = self._storage.upsert_knowledge_base
-
-        async def fail_completion(
-            user_id: str,
-            record: KnowledgeBaseRecord,
-        ) -> KnowledgeBaseRecord:
-            if not record.data.reindex_pending:
-                raise RuntimeError("completion write failed")
-            return await original_upsert(user_id, record)
-
         with patch.object(
             self._storage,
-            "upsert_knowledge_base",
-            new=fail_completion,
+            "complete_reindex_batch",
+            side_effect=RuntimeError("completion write failed"),
         ):
             accepted = await self._service.update_knowledge_base(
                 *self._kb_key,
