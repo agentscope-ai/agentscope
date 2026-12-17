@@ -2488,3 +2488,168 @@ class WordParserContentControlTest(IsolatedAsyncioTestCase):
             [(s.content.text, s.source, s.metadata) for s in wrapped],
             [(s.content.text, s.source, s.metadata) for s in plain],
         )
+
+
+class WordParserVisibleTextTest(  # pylint: disable=protected-access
+    IsolatedAsyncioTestCase,
+):
+    """Regression coverage for the ``visible_text_only`` option."""
+
+    @staticmethod
+    def _hidden_run(text: str, value: str | None = None) -> Any:
+        """Build a run carrying the hidden-text font effect."""
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        attribute = "" if value is None else f' w:val="{value}"'
+        return parse_xml(
+            f'<w:r {nsdecls("w")}><w:rPr><w:vanish{attribute}/></w:rPr>'
+            f'<w:t xml:space="preserve">{text}</w:t></w:r>',
+        )
+
+    @classmethod
+    def _document(cls) -> Any:
+        """Build a document with hidden text in every kind of container."""
+        import docx
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        document = docx.Document()
+        mixed = document.add_paragraph()
+        mixed._element.append(
+            parse_xml(
+                f'<w:r {nsdecls("w")}>'
+                '<w:t xml:space="preserve">before </w:t></w:r>',
+            ),
+        )
+        mixed._element.append(
+            cls._hidden_run("hidden-marker"),
+        )
+        mixed._element.append(
+            cls._hidden_run("shown-marker", "false"),
+        )
+        mixed._element.append(
+            parse_xml(f'<w:r {nsdecls("w")}><w:t> after</w:t></w:r>'),
+        )
+        document.add_paragraph("plain")
+        only_hidden = document.add_paragraph()
+        only_hidden._element.append(
+            cls._hidden_run("secret-marker"),
+        )
+        document.add_paragraph("tail")
+
+        table = document.add_table(rows=1, cols=2)
+        table.cell(0, 0).paragraphs[0]._element.append(
+            cls._hidden_run("cell-hidden-marker"),
+        )
+        table.cell(0, 0).paragraphs[0]._element.append(
+            parse_xml(f'<w:r {nsdecls("w")}><w:t>cell-visible</w:t></w:r>'),
+        )
+        table.cell(0, 1).paragraphs[0]._element.append(
+            cls._hidden_run("cell-only-hidden-marker"),
+        )
+        return document
+
+    async def test_default_indexes_hidden_text(self) -> None:
+        """Without the option, hidden text keeps its existing place."""
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await WordParser(
+                    include_image=False,
+                    table_format=table_format,
+                ).parse(_document_bytes(self._document()), "hidden.docx")
+                text = "\n".join(s.content.text for s in sections)
+                self.assertIn("before hidden-markershown-marker after", text)
+                self.assertIn("secret-marker", text)
+                self.assertIn("cell-hidden-markercell-visible", text)
+                self.assertIn("cell-only-hidden-marker", text)
+
+    async def test_visible_text_only_skips_hidden_text(self) -> None:
+        """Hidden runs vanish from paragraphs and table cells alike."""
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await WordParser(
+                    include_image=False,
+                    table_format=table_format,
+                    visible_text_only=True,
+                ).parse(_document_bytes(self._document()), "hidden.docx")
+                text = "\n".join(s.content.text for s in sections)
+                self.assertIn("before shown-marker after", text)
+                self.assertIn("cell-visible", text)
+                for marker in (
+                    "hidden-marker",
+                    "secret-marker",
+                    "cell-only-hidden-marker",
+                ):
+                    self.assertNotIn(marker, text)
+                self.assertNotIn("cell-hidden-marker", text)
+
+    async def test_hidden_only_paragraph_is_a_blank_line(self) -> None:
+        """A paragraph holding only hidden text renders as an empty line."""
+        sections = await WordParser(
+            include_image=False,
+            visible_text_only=True,
+        ).parse(_document_bytes(self._document()), "hidden.docx")
+
+        self.assertEqual(
+            sections[0].content.text.split("\n")[:3],
+            ["before shown-marker after", "plain", ""],
+        )
+
+    async def test_hidden_text_in_text_box_is_skipped(self) -> None:
+        """Both the modern box and its VML fallback drop hidden runs."""
+        template = _DOCX_TEXT_BOX_WITH_VML_FALLBACK.replace(
+            "<w:r><w:t>{inside}</w:t></w:r>",
+            "<w:r><w:rPr><w:vanish/></w:rPr>"
+            "<w:t>box-hidden-marker</w:t></w:r>"
+            "<w:r><w:t>{inside}</w:t></w:r>",
+        )
+        self.assertNotEqual(template, _DOCX_TEXT_BOX_WITH_VML_FALLBACK)
+
+        default_sections = await WordParser(include_image=False).parse(
+            _make_docx_with_text_box(template),
+            "box.docx",
+        )
+        visible_sections = await WordParser(
+            include_image=False,
+            visible_text_only=True,
+        ).parse(_make_docx_with_text_box(template), "box.docx")
+
+        self.assertEqual(
+            default_sections[0].content.text,
+            "Paragraph text\nbox-hidden-markerCallout\nAfter",
+        )
+        self.assertEqual(
+            visible_sections[0].content.text,
+            "Paragraph text\nCallout\nAfter",
+        )
+
+    async def test_vanish_value_mapping(self) -> None:
+        """Only an explicit off value keeps a ``w:vanish`` run visible."""
+        from agentscope.rag._parser._word import _is_hidden_run
+
+        for value, hidden in (
+            (None, True),
+            ("true", True),
+            ("1", True),
+            ("on", True),
+            ("TRUE", True),
+            ("", True),
+            ("false", False),
+            ("0", False),
+            ("off", False),
+            ("False", False),
+        ):
+            with self.subTest(value=value):
+                run = self._hidden_run("x", value)
+                self.assertEqual(_is_hidden_run(run), hidden)
+
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        plain = parse_xml(f'<w:r {nsdecls("w")}><w:t>x</w:t></w:r>')
+        styled = parse_xml(
+            f'<w:r {nsdecls("w")}><w:rPr><w:b/></w:rPr><w:t>x</w:t></w:r>',
+        )
+        self.assertFalse(_is_hidden_run(plain))
+        self.assertFalse(_is_hidden_run(styled))
