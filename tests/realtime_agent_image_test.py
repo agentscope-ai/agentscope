@@ -31,7 +31,7 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
         agent = RealtimeAgent("Friday", "test", model)
 
         async def frames() -> AsyncIterator[TransportFrame]:
-            yield ImageFrame(jpeg=b"unused")
+            yield ImageFrame(data=b"unused")
             yield AudioFrame(pcm=bytes(2))
 
         with self.assertRaises(NotImplementedError):
@@ -55,17 +55,21 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
 
             supports_image_input = True
 
-            async def push_image(self, jpeg: bytes) -> None:
-                self.calls.append(jpeg.decode())
-                if jpeg == b"first":
+            async def push_image(
+                self,
+                data: bytes,
+                media_type: str = "image/jpeg",
+            ) -> None:
+                self.calls.append(f"{media_type}:{data.decode()}")
+                if data == b"first":
                     await release.wait()
                 else:
                     finished.set()
 
         async def frames() -> AsyncIterator[TransportFrame]:
-            yield ImageFrame(jpeg=b"first")
-            yield ImageFrame(jpeg=b"old")
-            yield ImageFrame(jpeg=b"latest")
+            yield ImageFrame(data=b"first")
+            yield ImageFrame(data=b"old", media_type="image/png")
+            yield ImageFrame(data=b"latest", media_type="image/webp")
             yield AudioFrame(pcm=bytes(2))
             yield ControlFrame(type=ControlFrameType.INTERRUPT)
             release.set()
@@ -88,10 +92,10 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
             model.calls,
             [
                 "connect(session=1,td_off=False)",
-                "first",
+                "image/jpeg:first",
                 "push_audio",
                 "interrupt",
-                "latest",
+                "image/webp:latest",
                 "close",
             ],
         )
@@ -106,21 +110,25 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
 
             supports_image_input = True
 
-            async def push_image(self, jpeg: bytes) -> None:
-                self.calls.append(jpeg.decode())
-                if jpeg == b"first":
+            async def push_image(
+                self,
+                data: bytes,
+                media_type: str = "image/jpeg",
+            ) -> None:
+                self.calls.append(data.decode())
+                if data == b"first":
                     await release.wait()
                     failed.set()
                     raise ModelDisconnectedError("closed")
 
         async def frames() -> AsyncIterator[TransportFrame]:
-            yield ImageFrame(jpeg=b"first")
-            yield ImageFrame(jpeg=b"stale")
+            yield ImageFrame(data=b"first")
+            yield ImageFrame(data=b"stale")
             release.set()
             await failed.wait()
-            yield ImageFrame(jpeg=b"offline")
+            yield ImageFrame(data=b"offline")
             yield AudioFrame(pcm=bytes(2))
-            yield ImageFrame(jpeg=b"new")
+            yield ImageFrame(data=b"new")
 
         model = ImageModel([[], []])
         agent = RealtimeAgent("Friday", "test", model)

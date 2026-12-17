@@ -781,7 +781,10 @@ class RealtimeAgent:
                 continue
             frame, self._pending_image = self._pending_image, None
             try:
-                await self.model.push_image(frame.jpeg)
+                await self.model.push_image(
+                    frame.data,
+                    media_type=frame.media_type,
+                )
             except ModelDisconnectedError:
                 self._mark_disconnected()
                 return

@@ -923,8 +923,8 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         async def frames() -> AsyncIterator[TransportFrame]:
             yield AudioFrame(pcm=bytes(2))
             self.model._parse({"type": "input_audio_buffer.committed"})
-            yield ImageFrame(jpeg=self._jpeg())
-            yield ImageFrame(jpeg=latest)
+            yield ImageFrame(data=self._jpeg())
+            yield ImageFrame(data=latest)
             yield AudioFrame(pcm=bytes(2))
 
         transport = AsyncMock(spec=TransportBase)
@@ -963,6 +963,29 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.model.image_input_delay, 0)
 
+    async def test_only_jpeg_reaches_dashscope(self) -> None:
+        """Reject other media types before sending or using the interval."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        jpeg = self._jpeg()
+        for media_type in ("image/png", "image/webp"):
+            with self.subTest(media_type=media_type), self.assertRaisesRegex(
+                ValueError,
+                "image/jpeg",
+            ):
+                await self.model.push_image(jpeg, media_type=media_type)
+        await self.model.push_image(jpeg, media_type="image/jpeg")
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+
     async def test_audio_only_model(self) -> None:
         """Qwen Audio does not inherit Omni image capability."""
         model = DashScopeAudioRealtimeModel(
@@ -985,8 +1008,8 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         audio = AudioFrame(pcm=bytes(2))
 
         async def frames() -> AsyncIterator[TransportFrame]:
-            yield ImageFrame(jpeg=self._jpeg(16))
-            yield ImageFrame(jpeg=jpeg)
+            yield ImageFrame(data=self._jpeg(16))
+            yield ImageFrame(data=jpeg)
             yield audio
             yield audio
 
@@ -1025,13 +1048,13 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
 
         async def frames() -> AsyncIterator[TransportFrame]:
             yield AudioFrame(pcm=bytes(2))
-            yield ImageFrame(jpeg=first)
+            yield ImageFrame(data=first)
             clock.monotonic.return_value = 1.99
-            yield ImageFrame(jpeg=stale)
-            yield ImageFrame(jpeg=latest)
+            yield ImageFrame(data=stale)
+            yield ImageFrame(data=latest)
             clock.monotonic.return_value = 2.0
             await sent.wait()
-            yield ImageFrame(jpeg=stale)
+            yield ImageFrame(data=stale)
             await agent._on_model_event(me.SpeechEndedEvent(item_id="u"))
             self.assertIsNone(agent._pending_image)
 

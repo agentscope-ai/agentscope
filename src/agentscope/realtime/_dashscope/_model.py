@@ -245,25 +245,31 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             return None
         return max(0.0, self._next_image_at - time.monotonic())
 
-    async def push_image(self, jpeg: bytes) -> None:
-        """Append an eligible JPEG to the current audio buffer."""
+    async def push_image(
+        self,
+        data: bytes,
+        media_type: str = "image/jpeg",
+    ) -> None:
+        """Append a JPEG to the current audio buffer without transcoding."""
         if not self.supports_image_input:
             if "image/jpeg" in self.card.input_types:
                 raise ImportError(
                     "Install agentscope[realtime] for JPEG input.",
                 )
             raise NotImplementedError("This model accepts no images.")
+        if media_type != "image/jpeg":
+            raise ValueError("DashScope realtime requires image/jpeg.")
         if self._ws is None:
             raise ModelDisconnectedError("Not connected.")
         if self.image_input_delay != 0:
             raise ValueError("Wait for audio and the image input interval.")
-        if len(jpeg) > _MAX_JPEG_BYTES:
+        if len(data) > _MAX_JPEG_BYTES:
             raise ValueError("Base64 image exceeds 256 KiB.")
 
         from PIL import Image
 
         try:
-            with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
+            with Image.open(BytesIO(data), formats=["JPEG"]) as image:
                 short, long = sorted(image.size)
         except (OSError, Image.DecompressionBombError) as exc:
             raise ValueError("Invalid JPEG image.") from exc
@@ -273,7 +279,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         await self._send(
             {
                 "type": "input_image_buffer.append",
-                "image": base64.b64encode(jpeg).decode("ascii"),
+                "image": base64.b64encode(data).decode("ascii"),
             },
         )
 

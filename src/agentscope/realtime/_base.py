@@ -49,7 +49,7 @@ class RealtimeModelBase(ABC):
     """Whether a text turn can be injected mid-session."""
 
     supports_image_input: bool = False
-    """Whether this adapter and model accept JPEG snapshots."""
+    """Whether this adapter and model accept image snapshots."""
 
     supports_history_replay: bool = False
     """Whether completed messages can seed a newly opened session."""
@@ -211,8 +211,19 @@ class RealtimeModelBase(ABC):
         """Seconds until the next image, or None until audio arrives."""
         return 0.0
 
-    async def push_image(self, jpeg: bytes) -> None:
-        """Append JPEG bytes without committing a turn or seeking a reply."""
+    async def push_image(
+        self,
+        data: bytes,
+        media_type: str = "image/jpeg",
+    ) -> None:
+        """Append an image without committing a turn or seeking a reply.
+
+        Args:
+            data (`bytes`):
+                Image file bytes, without Base64 encoding.
+            media_type (`str`, optional):
+                MIME type of the image. Defaults to `image/jpeg`.
+        """
         raise NotImplementedError(
             f"{type(self).__name__} does not support image input.",
         )

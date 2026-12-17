@@ -19,8 +19,11 @@ class AudioFrame(BaseModel):
 class ImageFrame(BaseModel):
     """A replaceable snapshot accompanying live audio."""
 
-    jpeg: bytes
-    """JPEG file bytes, without Base64 encoding or a data URL prefix."""
+    data: bytes
+    """Image file bytes, without Base64 encoding or a data URL prefix."""
+
+    media_type: str = "image/jpeg"
+    """MIME type of the image. Supported formats depend on the adapter."""
 
 
 class ControlFrameType(StrEnum):
