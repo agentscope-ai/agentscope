@@ -520,7 +520,7 @@
 	},
 	"dialog-knowledge-base-edit": {
 		"title": "编辑知识库",
-		"description": "修改知识库的名称与描述。",
+		"description": "修改知识库信息与分块配置。",
 		"name": {
 			"label": "名称",
 			"placeholder": "我的知识库"
@@ -535,8 +535,15 @@
 		"chunker": {
 			"label": "分块策略"
 		},
+		"reindex": {
+			"title": "将重建知识库索引",
+			"description": "保存后会重建全部已有文档，可能产生新的 Embedding 调用费用。替换分块期间，搜索结果可能不完整。如果中途失败，搜索结果可能持续缺少该文档的部分或全部内容。可在文档列表中点击「重试」重新索引。",
+			"submit": "保存并重建索引"
+		},
 		"errors": {
-			"nameRequired": "请填写知识库名称。"
+			"nameRequired": "请填写知识库名称。",
+			"chunkerRequired": "请选择分块策略。",
+			"chunkerNotSaved": "服务器未保存本次分块设置。你编辑的内容仍保留在表单中。"
 		}
 	},
 	"dialog-knowledge-base-delete": {
@@ -586,6 +593,7 @@
 			"deleteConfirmTitle": "删除文档",
 			"deleteConfirmDescription": "确认删除 \"{{name}}\"？该操作将一并移除文档及其全部已索引分块，且不可撤销。",
 			"deleteError": "删除文档失败。",
+			"indexFailureHint": "搜索结果可能缺少该文档的部分或全部内容。有编辑权限的用户可点击「重试」重新索引。",
 			"dropHintIdle": "或拖拽文件到此处",
 			"unsupportedExtension": "\"{{name}}\" 已跳过——不支持该文件类型。",
 			"status": {
@@ -603,6 +611,7 @@
 				"cancel": "取消",
 				"dismiss": "关闭",
 				"remove": "删除",
+				"retry": "重试",
 				"clearFinished": "清除已完成"
 			},
 			"title": "文档"
@@ -629,6 +638,7 @@
 			"counts": "内容",
 			"countsValue": "{{documents}} 个文档 · {{chunks}} 个分块",
 			"status": "索引状态",
+			"preparingReindex": "正在准备重建文档索引",
 			"statusValue": "{{ready}} 就绪 · {{indexing}} 处理中 · {{failed}} 失败",
 			"createdAt": "创建时间"
 		},
@@ -730,6 +740,72 @@
 					"description": "相邻分块之间共享的近似 Token 数量。"
 				}
 			}
+		},
+		"markdown_header": {
+			"label": "Markdown 标题分块",
+			"params": {
+				"chunk_size": {
+					"label": "块大小",
+					"description": "每个分块的最大近似 Token 数量，包含标题路径。"
+				},
+				"overlap": {
+					"label": "重叠大小",
+					"description": "同一章节内相邻分块的正文重叠量，最多为块大小的 50%。"
+				},
+				"max_header_level": {
+					"label": "最大标题层级",
+					"description": "从一级标题切分到指定层级（1–6）。更深的标题保留在正文中。"
+				},
+				"include_headers": {
+					"label": "保留标题路径",
+					"description": "在每个分块的正文前添加标题路径。关闭后，标题路径仍保存在元数据中。"
+				}
+			}
+		},
+		"recursive_token": {
+			"label": "递归 Token 分块",
+			"params": {
+				"chunk_size": {
+					"label": "块大小",
+					"description": "每个分块的最大近似 Token 数量。"
+				},
+				"overlap": {
+					"label": "重叠大小",
+					"description": "相邻分块之间共享的近似 Token 数量，最多为块大小的 50%。"
+				},
+				"separators": {
+					"label": "分隔符优先级",
+					"description": "按从粗到细的顺序切分；换行符使用 \\n，字面量反斜杠使用 \\\\ 表示。"
+				}
+			}
+		}
+	},
+	"chunker-summary": {
+		"automaticFallback": "超长文本自动按字符切分。",
+		"enterSeparator": "输入分隔符",
+		"separators": "分隔符",
+		"count": "{{count}} 项",
+		"expand": "展开",
+		"collapse": "收起",
+		"priority": "按优先级从高到低排列",
+		"labels": {
+			"paragraph": "段落",
+			"newline": "换行",
+			"carriageReturn": "回车",
+			"tab": "制表符",
+			"periodSpace": "句点＋空格",
+			"exclamationSpace": "叹号＋空格",
+			"questionSpace": "问号＋空格",
+			"semicolonSpace": "分号＋空格",
+			"commaSpace": "逗号＋空格",
+			"space": "空格"
+		}
+	},
+	"schema-form": {
+		"array": {
+			"emptyString": "空字符串",
+			"add": "添加一项",
+			"remove": "删除第 {{index}} 项"
 		}
 	},
 	"dimension-select": {

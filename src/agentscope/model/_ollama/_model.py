@@ -117,7 +117,13 @@ class OllamaChatModel(ChatModelBase):
         self.formatter = formatter or OllamaChatFormatter()
         self.client_kwargs = client_kwargs or {}
 
-        import ollama
+        try:
+            import ollama
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "OllamaChatModel requires ollama. "
+                'Install it with: pip install "agentscope[model-ollama]"',
+            ) from error
 
         self.client: ollama.AsyncClient = ollama.AsyncClient(
             host=self.credential.host,

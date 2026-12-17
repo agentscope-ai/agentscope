@@ -7,6 +7,7 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import call, patch
 
+import anyio
 import mcp.types
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
@@ -483,6 +484,59 @@ class MCPClientConcurrentDiscoveryTest(IsolatedAsyncioTestCase):
         self.release.set()
         self.assertEqual(await self.client.list_raw_tools(), self.catalog)
         self.assertEqual(len(self.connections), 2)
+
+    async def test_anyio_cancellation_finishes_discovery_cleanup(self) -> None:
+        """Cancelling the last waiter must let the SDK finish closing."""
+        self.close_gate = asyncio.Event()
+        scope = anyio.CancelScope()
+
+        async def discover() -> None:
+            """Run discovery inside the caller's cancellation scope."""
+            with scope:
+                await self.client.list_raw_tools()
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(discover())
+            await self.started.wait()
+            scope.cancel()
+            await self.closing.wait()
+            self.close_gate.set()
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertEqual(self.closed, self.connections)
+
+    async def test_stalled_cleanup_allows_cancel_and_retry(self) -> None:
+        """A slow transport can still be unwinding when discovery retries."""
+        self.client.mcp_config.timeout = 0.1
+        release = asyncio.Event()
+
+        async def stalled() -> list[mcp.types.Tool]:
+            self.started.set()
+            # Model a transport that defers cancellation until it closes.
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            return []
+
+        with patch.object(MCPClient, "_fetch_tools", side_effect=stalled):
+            caller = await self._start()
+            await self.started.wait()
+            discovery = self.client._discovery_task
+            assert discovery is not None
+            caller.cancel()
+
+        try:
+            _, pending = await asyncio.wait((caller,), timeout=1)
+            self.assertEqual(pending, set())
+            self.assertTrue(caller.cancelled())
+            self.assertFalse(discovery.done())
+            self.release.set()
+            self.assertEqual(await self.client.list_raw_tools(), self.catalog)
+        finally:
+            release.set()
+            await asyncio.gather(discovery, return_exceptions=True)
 
     async def test_failed_discovery_reaches_all_callers_and_can_retry(
         self,

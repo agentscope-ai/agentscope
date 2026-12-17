@@ -460,6 +460,14 @@ class ScheduleWeekdayTest(TestCase):
             "1-5": [1, 2, 5, 6, 7, 8, 9, 12, 13, 14],
             "0-7/3": [3, 4, 7, 10, 11, 14],
             "mon-fri": [1, 2, 5, 6, 7, 8, 9, 12, 13, 14],
+            "MON": [5, 12],
+            "1/2": [2, 4, 5, 7, 9, 11, 12, 14],
+            "MON/2": [2, 4, 5, 7, 9, 11, 12, 14],
+            "1/3": [1, 4, 5, 8, 11, 12],
+            "MON/3": [1, 4, 5, 8, 11, 12],
+            "MON-FRI/2": [2, 5, 7, 9, 12, 14],
+            "MON-WED/2,fri": [2, 5, 7, 9, 12, 14],
+            "fri-sun/2": [2, 4, 9, 11],
         }
         for expression, days in expected_days.items():
             with self.subTest(expression=expression):
@@ -480,9 +488,11 @@ class ScheduleWeekdayTest(TestCase):
                     [datetime(2026, 1, day, 9, tzinfo=tz) for day in days],
                 )
 
-        record.data.cron_expression = "0 9 * * 8"
-        with self.assertRaises(ValueError):
-            SchedulerManager.validate_schedule(record)
+        for expression in ("8", "mon-fri/0", "mon-fri/", "sun-sat/2"):
+            with self.subTest(expression=expression):
+                record.data.cron_expression = f"0 9 * * {expression}"
+                with self.assertRaises(ValueError):
+                    SchedulerManager.validate_schedule(record)
 
 
 class ScheduleCalendarTest(TestCase):
@@ -502,6 +512,35 @@ class ScheduleCalendarTest(TestCase):
             previous = fire
             start = fire + timedelta(microseconds=1)
         return dates
+
+    def test_named_month_steps_keep_their_calendar(self) -> None:
+        """Match stepped month ranges within the active year."""
+        record = _record()
+        tz = ZoneInfo("UTC")
+        record.data.ended_at = datetime(2026, 12, 31, 23, tzinfo=tz)
+        for field, months in [
+            ("JAN-DEC/3", (1, 4, 7, 10)),
+            ("fEb-aUg/2,DEC", (2, 4, 6, 8, 12)),
+        ]:
+            with self.subTest(field=field):
+                record.data.cron_expression = f"0 9 1 {field} *"
+                self.assertEqual(
+                    self._fires(record, datetime(2026, 1, 1, tzinfo=tz), 13),
+                    [datetime(2026, m, 1, 9, tzinfo=tz) for m in months],
+                )
+
+    def test_named_month_and_weekday_steps(self) -> None:
+        """Apply both steps when the schedule crosses a month boundary."""
+        record = _record()
+        record.data.cron_expression = "0 9 * JAN-DEC/3 MON-FRI/2"
+        tz = ZoneInfo("UTC")
+        self.assertEqual(
+            self._fires(record, datetime(2026, 1, 28, tzinfo=tz), 4),
+            [
+                datetime(2026, month, day, 9, tzinfo=tz)
+                for month, day in [(1, 28), (1, 30), (4, 1), (4, 3)]
+            ],
+        )
 
     def test_month_day_and_weekday_are_alternatives(self) -> None:
         """A monthly-plus-weekly task must not skip months of executions."""
@@ -745,6 +784,34 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(storage.upserted, [])
+        self.assertEqual(scheduler.notified, [])
+
+    async def test_invalid_named_range_step_does_not_persist(self) -> None:
+        """Reject a malformed step before accepting the schedule."""
+        storage = _Storage()
+        scheduler = _Scheduler()
+        for expression in (
+            "0 9 1 JAN-DEC/0 *",
+            "0 9 1 JAN-DEC/no *",
+            "0 9 1 JAN-DEC/3junk *",
+            "0 9 1 JAN-DEC/ *",
+            "0 9 * * MON/0",
+            "0 9 * * MON/",
+            "0 9 * * MON-FRI/0",
+            "0 9 * * MON-FRI/",
+            "0 9 * * MON-FRI/+2",
+        ):
+            with self.subTest(expression=expression):
+                with self.assertRaises(HTTPException) as ctx:
+                    await create_schedule(
+                        _request(expression),
+                        user_id="user-1",
+                        storage=storage,
+                        access=_Access(),
+                        scheduler=scheduler,
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
         self.assertEqual(storage.upserted, [])
         self.assertEqual(scheduler.notified, [])
 

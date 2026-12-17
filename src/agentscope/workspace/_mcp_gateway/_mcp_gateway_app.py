@@ -267,6 +267,7 @@ def _build_app(
         request: Request,
         agent_id: str = "",
         session_id: str = "",
+        registration_id: str | None = None,
     ) -> Response:
         """Replace live headers without rebuilding the MCP client."""
         body = await request.json()
@@ -278,7 +279,7 @@ def _build_app(
             )
         try:
             async with state.lock:
-                client = _lookup(agent_id, session_id, name)
+                client = _lookup(agent_id, session_id, name, registration_id)
                 await client.set_runtime_headers(headers)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from .._tts_base import TTSModelBase
 from .._tts_model_card import TTSModelCard
 from .._tts_response import TTSResponse
-from ._endpoints import _dashscope_url
+from ...credential._dashscope_endpoints import _dashscope_url
 from ._cosyvoice_utils import (
     _BITS_PER_SAMPLE,
     _CHANNELS,
