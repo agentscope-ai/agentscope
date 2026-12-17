@@ -730,6 +730,73 @@
 					"description": "Number of approximate tokens shared between consecutive chunks."
 				}
 			}
+		},
+		"markdown_header": {
+			"label": "Markdown Header",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum approximate tokens per chunk, including the heading path."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Maximum overlap in approximate tokens within a chapter, up to half the chunk size."
+				},
+				"max_header_level": {
+					"label": "Maximum Heading Level",
+					"description": "Split at headings from level 1 through this level (1–6). Deeper headings stay in the body."
+				},
+				"include_headers": {
+					"label": "Include Heading Path",
+					"description": "Prepend headings to each chunk. The path stays in metadata even when this is off."
+				}
+			}
+		},
+		"recursive_token": {
+			"label": "Recursive Token",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum number of approximate tokens per chunk."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Number of approximate tokens shared between consecutive chunks, up to 50% of the chunk size."
+				},
+				"separators": {
+					"label": "Separator Priority",
+					"description": "Applied from coarse to fine; use \\n for newlines and \\\\ for a literal backslash."
+				}
+			}
+		}
+	},
+	"chunker-summary": {
+		"automaticFallback": "Oversized text is automatically split at character boundaries.",
+		"enterSeparator": "Enter separator",
+		"separators": "Separators",
+		"count_one": "{{count}} item",
+		"count_other": "{{count}} items",
+		"expand": "Expand",
+		"collapse": "Collapse",
+		"priority": "Listed from highest to lowest priority",
+		"labels": {
+			"paragraph": "Paragraph",
+			"newline": "Newline",
+			"carriageReturn": "Carriage return",
+			"tab": "Tab",
+			"periodSpace": "Period + space",
+			"exclamationSpace": "Exclamation + space",
+			"questionSpace": "Question + space",
+			"semicolonSpace": "Semicolon + space",
+			"commaSpace": "Comma + space",
+			"space": "Space"
+		}
+	},
+	"schema-form": {
+		"array": {
+			"emptyString": "Empty string",
+			"add": "Add item",
+			"remove": "Remove item {{index}}"
 		}
 	},
 	"dimension-select": {

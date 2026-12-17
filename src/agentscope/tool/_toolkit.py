@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The toolkit class for tool calls in AgentScope."""
 import asyncio
-import inspect
+import builtins
 from collections import OrderedDict
 from typing import (
     AsyncGenerator,
@@ -16,6 +16,7 @@ from jinja2 import Template
 from pydantic import (
     BaseModel,
     Field,
+    ValidationError,
     create_model,
 )
 
@@ -39,6 +40,24 @@ from ..message import (
 from ._tool_group import ToolGroup
 from .._logging import logger
 from ..state import AgentState
+
+
+def _describe_tool_error(error: Exception) -> str:
+    """Hide lazy item errors raised inside a tool or its output stream."""
+
+    def is_item_error(exc: BaseException) -> bool:
+        # Pydantic uses this title for deferred Iterable item validation.
+        return (
+            isinstance(exc, ValidationError)
+            and exc.title == "ValidatorIterator"
+        )
+
+    if is_item_error(error) or (
+        isinstance(error, builtins.BaseExceptionGroup)
+        and error.subgroup(is_item_error)
+    ):
+        return "Invalid iterable argument"
+    return _describe_exception(error)
 
 
 # pylint: disable=line-too-long
@@ -311,12 +330,8 @@ class Toolkit:
             ):
                 kwargs["_agent_state"] = state
 
-            if inspect.iscoroutinefunction(tool_func.__call__):
-                res = await tool_func(**kwargs)
-            else:
-                # When `tool_func.original_func` is Async generator function or
-                # Sync function
-                res = tool_func(**kwargs)
+            # pylint: disable-next=protected-access
+            res = await tool_func._call_from_json(kwargs)
 
             if isinstance(res, ToolChunk):
                 yield res
@@ -364,7 +379,7 @@ class Toolkit:
                 content=[
                     TextBlock(
                         type="text",
-                        text=_describe_exception(e),
+                        text=_describe_tool_error(e),
                     ),
                 ],
                 state=ToolResultState.ERROR,
