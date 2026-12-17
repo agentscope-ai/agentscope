@@ -156,6 +156,7 @@ class _SearchKnowledgeTool(ToolBase):
         rerank_candidate_k: int | None = None,
         rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
         existing_collections_only: bool = False,
+        merge_strategy: Literal["score", "rank"] = "score",
     ) -> None:
         """Initialize the search tool.
 
@@ -178,6 +179,11 @@ class _SearchKnowledgeTool(ToolBase):
                 The instruction part of the reranker prompt.
             existing_collections_only (`bool`):
                 Query hosted collections without creating them on read.
+            merge_strategy (`Literal["score", "rank"]`, defaults to \
+            ``"score"``):
+                How hits from multiple knowledge bases are merged before
+                the candidate cutoff. ``"score"`` sorts raw scores;
+                ``"rank"`` interleaves each base's ordered hits.
         """
         # ``ToolBase`` expects a list of *tool* middlewares; this tool
         # has none of its own (the owning ``RAGMiddleware`` is an
@@ -190,6 +196,7 @@ class _SearchKnowledgeTool(ToolBase):
         self._rerank_model = rerank_model
         self._rerank_candidate_k = rerank_candidate_k
         self._rerank_prompt = rerank_prompt
+        self._merge_strategy = merge_strategy
         self.description = self._build_description()
         self.input_schema = self._build_input_schema()
 
@@ -326,6 +333,7 @@ class _SearchKnowledgeTool(ToolBase):
                 rerank_candidate_k=self._rerank_candidate_k,
                 rerank_prompt=self._rerank_prompt,
                 existing_collections_only=self._existing_only,
+                merge_strategy=self._merge_strategy,
             )
         except Exception as e:  # pylint: disable=broad-except
             logger.exception("search_knowledge failed.")
@@ -355,6 +363,35 @@ class _SearchKnowledgeTool(ToolBase):
 # ---------------------------------------------------------------------
 
 
+def _merge_candidates(
+    per_kb: Sequence[Sequence["VectorSearchResult"]],
+    limit: int,
+    merge_strategy: Literal["score", "rank"] = "score",
+) -> list["VectorSearchResult"]:
+    """Merge per-knowledge-base hit lists using the configured order.
+
+    ``"score"`` keeps the raw-score sort in per-base order for ties.
+    ``"rank"`` emits rank 1 from every base in configured order, then rank 2,
+    and so on until ``limit`` is reached.  Hits from different bases remain
+    distinct and keep their original scores.
+    """
+    if limit <= 0:
+        return []
+    if merge_strategy == "rank":
+        merged: list["VectorSearchResult"] = []
+        depth = max((len(hits) for hits in per_kb), default=0)
+        for rank in range(depth):
+            for hits in per_kb:
+                if rank < len(hits):
+                    merged.append(hits[rank])
+                    if len(merged) >= limit:
+                        return merged
+        return merged
+    merged = [result for hits in per_kb for result in hits]
+    merged.sort(key=lambda result: result.score, reverse=True)
+    return merged[:limit]
+
+
 async def _search_across(
     knowledge_bases: Sequence["KnowledgeBase"],
     queries: Sequence[str | TextBlock | DataBlock],
@@ -364,6 +401,7 @@ async def _search_across(
     rerank_candidate_k: int | None = None,
     rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
     existing_collections_only: bool = False,
+    merge_strategy: Literal["score", "rank"] = "score",
 ) -> list["VectorSearchResult"]:
     """Search every knowledge base concurrently and merge the results.
 
@@ -384,10 +422,12 @@ async def _search_across(
 
     .. note::
         Scores from knowledge bases with different embedding models
-        are not strictly comparable; this merge sorts by raw score.
-        For mixed-embedding deployments where that matters, switch to
-        a rank-based fusion (e.g. RRF) — each per-KB
-        :meth:`KnowledgeBase.search` already returns ordered results.
+        are not strictly comparable; the default ``"score"`` merge
+        sorts by raw score.  For mixed-embedding deployments, set
+        ``merge_strategy="rank"`` to interleave each knowledge base's
+        ordered hits (first hit from each base in configured order,
+        then the second hit from each) while keeping their original
+        scores.
 
     Args:
         knowledge_bases (`list[KnowledgeBase]`):
@@ -406,6 +446,14 @@ async def _search_across(
             ``_MAX_CANDIDATE_K``.
         rerank_prompt (`str`, defaults to ``_DEFAULT_RERANK_PROMPT``):
             The instruction part of the reranker prompt.
+        merge_strategy (`Literal["score", "rank"]`, defaults to \
+        ``"score"``):
+            How per-knowledge-base hits are merged before the candidate
+            cutoff. ``"score"`` sorts raw scores; ``"rank"`` interleaves
+            each base's ordered hits in configured base order.  Equal
+            ranks keep the configured knowledge-base order regardless of
+            search completion order, and hits from different bases stay
+            distinct.
 
     Returns:
         `list[VectorSearchResult]`:
@@ -482,8 +530,7 @@ async def _search_across(
             exc_info=error,
         )
 
-    merged.sort(key=lambda r: r.score, reverse=True)
-    results = merged[:rerank_candidate_k]
+    results = _merge_candidates(successful, rerank_candidate_k, merge_strategy)
     if rerank_model is None or not results:
         return results
 
@@ -795,6 +842,18 @@ class RAGMiddleware(MiddlewareBase):
             ),
         )
 
+        merge_strategy: Literal["score", "rank"] = Field(
+            default="score",
+            title="Merge Strategy",
+            description=(
+                "How hits from multiple knowledge bases are merged before "
+                "the candidate cutoff. 'score' sorts raw similarity scores "
+                "(default); 'rank' interleaves the ordered hits from each "
+                "knowledge base so mixed embedding scores cannot crowd out "
+                "another base."
+            ),
+        )
+
         rerank_candidate_k: int | None = Field(
             default=None,
             ge=1,
@@ -964,6 +1023,7 @@ class RAGMiddleware(MiddlewareBase):
                     rerank_candidate_k=self._parameters.rerank_candidate_k,
                     rerank_prompt=self._parameters.rerank_prompt,
                     existing_collections_only=self._existing_only,
+                    merge_strategy=self._parameters.merge_strategy,
                 ),
             ]
         return []
@@ -1096,6 +1156,7 @@ class RAGMiddleware(MiddlewareBase):
                         ),
                         rerank_prompt=self._parameters.rerank_prompt,
                         existing_collections_only=self._existing_only,
+                        merge_strategy=self._parameters.merge_strategy,
                     )
                 except Exception:  # pylint: disable=broad-except
                     logger.exception(

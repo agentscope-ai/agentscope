@@ -170,6 +170,32 @@ class _StubKnowledgeBase:
         return self.results[:top_k]
 
 
+class _DelayedKnowledgeBase(_StubKnowledgeBase):
+    """Stub base that waits before returning so completion order differs."""
+
+    def __init__(
+        self,
+        results: list[VectorSearchResult],
+        delay: float,
+        name: str,
+    ) -> None:
+        super().__init__(results, name=name)
+        self.delay = delay
+
+    async def search(
+        self,
+        queries: list[str | TextBlock | DataBlock],
+        top_k: int = 5,
+        score_threshold: float | None = None,
+    ) -> list[VectorSearchResult]:
+        await asyncio.sleep(self.delay)
+        return await super().search(
+            queries,
+            top_k=top_k,
+            score_threshold=score_threshold,
+        )
+
+
 class _RecordingRerankModel(MockModel):
     """Mock chat model that records the rerank prompts it receives."""
 
@@ -1388,6 +1414,307 @@ class SearchAcrossRerankTest(IsolatedAsyncioTestCase):
             [result.document_id for result in results],
             ["doc-broad"],
         )
+
+
+class SearchAcrossMergeStrategyTest(IsolatedAsyncioTestCase):
+    """Opt-in per-base rank merging for mixed embedding deployments."""
+
+    async def test_default_score_merge_crowds_out_lower_scoring_base(
+        self,
+    ) -> None:
+        """The default strategy still sorts raw scores before reranking."""
+        reranker = _RecordingRerankModel(["c1"])
+        results = await _search_across(
+            [
+                _StubKnowledgeBase(
+                    [
+                        _make_result("A1", "A1", 0.98),
+                        _make_result("A2", "A2", 0.94),
+                    ],
+                    name="A",
+                ),
+                _StubKnowledgeBase(
+                    [
+                        _make_result("B1", "B1", 0.57),
+                        _make_result("B2", "B2", 0.54),
+                    ],
+                    name="B",
+                ),
+            ],
+            ["Where is Paris?"],
+            top_k=1,
+            score_threshold=None,
+            rerank_model=reranker,
+            rerank_candidate_k=2,
+        )
+
+        self.assertEqual([result.document_id for result in results], ["A1"])
+        prompt = reranker.structured_calls[0][0].get_text_content()
+        self.assertIn("A1.txt", prompt)
+        self.assertIn("A2.txt", prompt)
+        self.assertNotIn("B1.txt", prompt)
+
+    async def test_rank_merge_admits_top_hit_from_other_base(self) -> None:
+        """Rank mode sends each base's first hit to the reranker."""
+        reranker = _RecordingRerankModel(["c2"])
+        results = await _search_across(
+            [
+                _StubKnowledgeBase(
+                    [
+                        _make_result("A1", "A1", 0.98),
+                        _make_result("A2", "A2", 0.94),
+                    ],
+                    name="A",
+                ),
+                _StubKnowledgeBase(
+                    [
+                        _make_result("B1", "B1", 0.57),
+                        _make_result("B2", "B2", 0.54),
+                    ],
+                    name="B",
+                ),
+            ],
+            ["Where is Paris?"],
+            top_k=1,
+            score_threshold=None,
+            rerank_model=reranker,
+            rerank_candidate_k=2,
+            merge_strategy="rank",
+        )
+
+        self.assertEqual([result.document_id for result in results], ["B1"])
+        prompt = reranker.structured_calls[0][0].get_text_content()
+        self.assertLess(prompt.find("A1.txt"), prompt.find("B1.txt"))
+        self.assertNotIn("A2.txt", prompt)
+
+    async def test_rank_merge_interleaves_ranks_and_keeps_scores(self) -> None:
+        """Rank mode takes first hit from each base, then second hits."""
+        results = await _search_across(
+            [
+                _StubKnowledgeBase(
+                    [
+                        _make_result("A1", "A1", 0.98),
+                        _make_result("A2", "A2", 0.94),
+                    ],
+                    name="A",
+                ),
+                _StubKnowledgeBase(
+                    [
+                        _make_result("B1", "B1", 0.57),
+                        _make_result("B2", "B2", 0.54),
+                    ],
+                    name="B",
+                ),
+            ],
+            ["Where is Paris?"],
+            top_k=4,
+            score_threshold=None,
+            merge_strategy="rank",
+        )
+
+        self.assertEqual(
+            [result.document_id for result in results],
+            ["A1", "B1", "A2", "B2"],
+        )
+        self.assertEqual(
+            [result.score for result in results],
+            [0.98, 0.57, 0.94, 0.54],
+        )
+
+    async def test_rank_merge_keeps_order_despite_finish_order(
+        self,
+    ) -> None:
+        """Completion order cannot change equal-rank ordering."""
+        results = await _search_across(
+            [
+                _DelayedKnowledgeBase(
+                    [
+                        _make_result("A1", "A1", 0.9),
+                        _make_result("A2", "A2", 0.8),
+                    ],
+                    delay=0.03,
+                    name="A",
+                ),
+                _DelayedKnowledgeBase(
+                    [
+                        _make_result("B1", "B1", 0.9),
+                        _make_result("B2", "B2", 0.8),
+                    ],
+                    delay=0.0,
+                    name="B",
+                ),
+            ],
+            ["q"],
+            top_k=4,
+            score_threshold=None,
+            merge_strategy="rank",
+        )
+
+        self.assertEqual(
+            [result.document_id for result in results],
+            ["A1", "B1", "A2", "B2"],
+        )
+
+    async def test_rank_merge_single_base_preserves_search_order(self) -> None:
+        """A single base keeps the order returned by KnowledgeBase.search."""
+        results = await _search_across(
+            [
+                _StubKnowledgeBase(
+                    [
+                        _make_result("low", "low", 0.1),
+                        _make_result("high", "high", 0.99),
+                    ],
+                ),
+            ],
+            ["q"],
+            top_k=2,
+            score_threshold=None,
+            merge_strategy="rank",
+        )
+
+        self.assertEqual(
+            [result.document_id for result in results],
+            ["low", "high"],
+        )
+
+    async def test_rank_merge_keeps_same_document_hits_distinct_across_bases(
+        self,
+    ) -> None:
+        """Hits from different bases are not deduplicated by document id."""
+        a = _make_result("same", "shared", 0.9)
+        b = _make_result("same", "shared", 0.8)
+        results = await _search_across(
+            [
+                _StubKnowledgeBase([a], name="A"),
+                _StubKnowledgeBase([b], name="B"),
+            ],
+            ["q"],
+            top_k=2,
+            score_threshold=None,
+            merge_strategy="rank",
+        )
+
+        self.assertEqual(len(results), 2)
+        self.assertIsNot(results[0], results[1])
+        self.assertEqual([result.score for result in results], [0.9, 0.8])
+
+    async def test_rank_merge_rerank_failure_returns_rank_order(self) -> None:
+        """A failing reranker falls back to the linked candidate window."""
+        results = await _search_across(
+            [
+                _StubKnowledgeBase(
+                    [
+                        _make_result("A1", "A1", 0.98),
+                        _make_result("A2", "A2", 0.94),
+                    ],
+                    name="A",
+                ),
+                _StubKnowledgeBase(
+                    [
+                        _make_result("B1", "B1", 0.57),
+                        _make_result("B2", "B2", 0.54),
+                    ],
+                    name="B",
+                ),
+            ],
+            ["q"],
+            top_k=2,
+            score_threshold=None,
+            rerank_model=_RecordingRerankModel(error=RuntimeError("boom")),
+            rerank_candidate_k=2,
+            merge_strategy="rank",
+        )
+
+        self.assertEqual(
+            [result.document_id for result in results],
+            ["A1", "B1"],
+        )
+
+    async def test_parameters_expose_opt_in_merge_strategy(self) -> None:
+        """Parameters default to score, validate rank and expose the schema."""
+        self.assertEqual(RAGMiddleware.Parameters().merge_strategy, "score")
+        self.assertEqual(
+            RAGMiddleware.Parameters(merge_strategy="rank").merge_strategy,
+            "rank",
+        )
+        with self.assertRaises(ValueError):
+            RAGMiddleware.Parameters(merge_strategy="rrf")
+        schema = RAGMiddleware.Parameters.model_json_schema()
+        self.assertIn("merge_strategy", schema["properties"])
+
+    async def test_rank_merge_applies_to_static_and_agentic_modes(
+        self,
+    ) -> None:
+        """Both middleware paths pass merge_strategy to the shared merge."""
+
+        def bases() -> list[_StubKnowledgeBase]:
+            return [
+                _StubKnowledgeBase(
+                    [
+                        _make_result("A1", "A1", 0.98),
+                        _make_result("A2", "A2", 0.94),
+                    ],
+                    name="A",
+                ),
+                _StubKnowledgeBase(
+                    [
+                        _make_result("B1", "B1", 0.57),
+                        _make_result("B2", "B2", 0.54),
+                    ],
+                    name="B",
+                ),
+            ]
+
+        static = RAGMiddleware(
+            knowledge_bases=bases(),
+            parameters=RAGMiddleware.Parameters(
+                mode="static",
+                top_k=2,
+                merge_strategy="rank",
+                emit_hint_event=False,
+            ),
+        )
+        agent = _make_agent()
+        seen: list[dict] = []
+
+        async def reasoning_next(**_kwargs: Any) -> AsyncGenerator:
+            seen.extend(msg.model_dump() for msg in agent.state.context)
+            yield "reasoning-evt"
+
+        async def reply_next(**_kwargs: Any) -> AsyncGenerator:
+            async for evt in static.on_reasoning(
+                agent=agent,
+                input_kwargs={"tool_choice": None},
+                next_handler=reasoning_next,
+            ):
+                yield evt
+
+        await _drain(
+            static.on_reply(
+                agent=agent,
+                input_kwargs={
+                    "inputs": UserMsg(name="user", content="Where is Paris?"),
+                },
+                next_handler=reply_next,
+            ),
+        )
+        hint = seen[0]["content"][0]["hint"]
+        self.assertLess(hint.find("A1.txt"), hint.find("B1.txt"))
+        self.assertNotIn("A2.txt", hint)
+
+        agentic = RAGMiddleware(
+            knowledge_bases=bases(),
+            parameters=RAGMiddleware.Parameters(
+                mode="agentic",
+                top_k=2,
+                merge_strategy="rank",
+            ),
+        )
+        tool = (await agentic.list_tools())[0]
+        chunk = await tool(query="Where is Paris?")
+        text = chunk.model_dump()["content"][0]["text"]
+        self.assertLess(text.find("A1.txt"), text.find("B1.txt"))
+        self.assertNotIn("A2.txt", text)
 
 
 class SearchAcrossFailureIsolation(IsolatedAsyncioTestCase):
