@@ -197,10 +197,13 @@ class ExcelUploadTest(_UploadTestCase):
             "spreadsheetml.sheet"
         )
         xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+        iana_xlsm = "application/vnd.ms-excel.sheet.macroEnabled.12"
         parser = ExcelParser()
         for routes, extensions in (
             ({xls: parser, xlsx: parser}, [".xls", ".xlsx"]),
             ({xlsm: parser}, [".xlsm"]),
+            ({iana_xlsm: parser}, [".xlsm"]),
+            ({xlsx.upper(): parser}, [".xlsx"]),
             (
                 {xlsm: parser, "application/x-pdf": PDFParser()},
                 [".pdf", ".xlsm"],

@@ -261,14 +261,15 @@ async def list_supported_content_types(
     if isinstance(parsers, dict):
         media_types.update(parsers)
         for media_type, parser in parsers.items():
+            normalized_type = media_type.lower()
             if (
                 isinstance(parser, ExcelParser)
-                and media_type in EXCEL_MEDIA_TYPES.values()
+                and normalized_type in EXCEL_MEDIA_TYPES.values()
             ):
                 extensions.update(
                     ext
                     for ext in parser.supported_extensions()
-                    if EXCEL_MEDIA_TYPES.get(ext) == media_type
+                    if EXCEL_MEDIA_TYPES.get(ext) == normalized_type
                 )
             else:
                 extensions.update(parser.supported_extensions())
