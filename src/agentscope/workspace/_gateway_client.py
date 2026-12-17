@@ -336,6 +336,11 @@ class GatewayMCPClient(MCPClient):
             self._registration_id is not None and not self._is_connected
         )
 
+    @property
+    def requires_connection(self) -> bool:
+        """Whether this proxy must be registered on the gateway before use."""
+        return True
+
     async def connect(self) -> None:
         """Register this MCP on the gateway via ``POST /mcps``.
 

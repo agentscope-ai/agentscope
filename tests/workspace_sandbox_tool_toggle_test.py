@@ -84,6 +84,14 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
         )
         self.scope = {"agent_id": "agent", "session_id": "session"}
 
+    async def toggle(self, name: str) -> httpx.Response:
+        """Disable the requested MCP's read tool in the current session."""
+        return await self.host.patch(
+            f"/workspace/mcp/{name}/tools",
+            params=self.scope,
+            json={"tool_name": "read", "enabled": False},
+        )
+
 
 class _HeldLock:
     """Stand-in for a transport lock that another task keeps held.
@@ -103,14 +111,6 @@ class _HeldLock:
 
 class SandboxToolToggleTest(_SandboxGatewayTestCase):
     """Only loading the session's list may register a cold sandbox MCP."""
-
-    async def toggle(self, name: str) -> httpx.Response:
-        """Disable the requested MCP's read tool in the current session."""
-        return await self.host.patch(
-            f"/workspace/mcp/{name}/tools",
-            params=self.scope,
-            json={"tool_name": "read", "enabled": False},
-        )
 
     async def test_cold_patch_then_refresh_and_retry(self) -> None:
         """A cold PATCH has no gateway traffic; GET makes a retry possible."""
@@ -929,3 +929,129 @@ class SandboxCatalogRegistrationTest(_SandboxGatewayTestCase):
             (ok_res.status_code, live._runtime_headers),
             (204, {"Authorization": "Bearer fresh"}),
         )
+
+
+class SandboxClosedProxyReconnectTest(_SandboxGatewayTestCase):
+    """Closed gateway proxies must reject cached lookups and reconnect."""
+
+    async def test_closed_stateless_proxy_requires_refresh_and_reconnects(
+        self,
+    ) -> None:
+        """Closed stateless proxies fail cached lookup and re-register."""
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        self.assertEqual(
+            (proxy.is_connected, proxy.requires_connection),
+            (True, True),
+        )
+        old_tool = await proxy.get_tool("read")
+        await proxy.set_runtime_headers({"X-Token": "abc"})
+
+        await proxy.close(ignore_errors=False)
+        self.assertEqual(
+            (proxy.is_connected, proxy.registration_pending),
+            (False, False),
+        )
+        self.assertIs(
+            self.workspace._mcp_instances[
+                (self.scope["agent_id"], self.scope["session_id"])
+            ]["files"],
+            proxy,
+        )
+
+        self.calls.clear()
+        cold = await self.toggle("files")
+        self.assertEqual((cold.status_code, self.calls), (503, []))
+        self.assertIn("Refresh the MCP list and retry.", cold.json()["detail"])
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Refresh the MCP list and retry.",
+        ):
+            await self.workspace.get_mcp_client(
+                "files",
+                **self.scope,
+                connect_if_missing=False,
+            )
+
+        listed = await self.host.get(
+            "/workspace/mcp",
+            params={**self.scope, "include_disabled": "true"},
+        )
+        (row,) = listed.json()
+        live = self.gateway_state.clients[
+            (self.scope["agent_id"], self.scope["session_id"])
+        ]["files"]
+        self.assertEqual(
+            (
+                listed.status_code,
+                row["is_healthy"],
+                row["error"],
+                [tool["raw_name"] for tool in row["tools"]],
+                proxy.is_connected,
+                self.calls.count(("POST", "/mcps")),
+                proxy._runtime_headers,
+                live._runtime_headers,
+            ),
+            (
+                200,
+                True,
+                None,
+                ["read"],
+                True,
+                1,
+                {"X-Token": "abc"},
+                {"X-Token": "abc"},
+            ),
+        )
+        with self.assertRaisesRegex(RuntimeError, "registration"):
+            await old_tool()
+        self.assertEqual((await self.toggle("files")).status_code, 204)
+
+    async def test_closed_stateless_proxy_reconnects_via_list_and_get_client(
+        self,
+    ) -> None:
+        """``list_mcps`` and ``get_mcp_client`` revive closed proxies."""
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        await proxy.close(ignore_errors=False)
+
+        self.assertEqual(await self.workspace.list_mcps(**self.scope), [proxy])
+        self.assertTrue(proxy.is_connected)
+        self.assertEqual(
+            [tool.name for tool in await proxy.list_raw_tools()],
+            ["read"],
+        )
+
+        await proxy.close(ignore_errors=False)
+        reconnected = await self.workspace.get_mcp_client(
+            "files",
+            **self.scope,
+        )
+        self.assertIs(reconnected, proxy)
+        self.assertTrue(proxy.is_connected)
+
+    async def test_closed_stateful_proxy_requires_refresh_and_reconnects(
+        self,
+    ) -> None:
+        """Closed stateful proxies fail cached lookup and reconnect."""
+        self.workspace.default_mcps[0].is_stateful = True
+        with patch.object(MCPClient, "connect", AsyncMock()):
+            (proxy,) = await self.workspace.list_mcps(**self.scope)
+            await proxy.close(ignore_errors=False)
+
+            self.calls.clear()
+            cold = await self.toggle("files")
+            self.assertEqual((cold.status_code, self.calls), (503, []))
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Refresh the MCP list and retry.",
+            ):
+                await self.workspace.get_mcp_client(
+                    "files",
+                    **self.scope,
+                    connect_if_missing=False,
+                )
+
+            self.assertEqual(
+                await self.workspace.list_mcps(**self.scope),
+                [proxy],
+            )
+            self.assertTrue(proxy.is_connected)

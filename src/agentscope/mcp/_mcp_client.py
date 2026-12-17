@@ -183,6 +183,11 @@ class MCPClient(BaseModel):
         return False
 
     @property
+    def requires_connection(self) -> bool:
+        """Whether this client must be connected before use."""
+        return self.is_stateful
+
+    @property
     def is_connected(self) -> bool:
         """Whether the client is currently connected.
 
