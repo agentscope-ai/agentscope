@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from agentscope.agent import RealtimeAgent
 from agentscope.credential import DashScopeCredential
+from agentscope.event import TextBlockDeltaEvent
 from agentscope.realtime import (
     AudioFrame,
     DashScopeAudioRealtimeModel,
@@ -1136,19 +1137,71 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
                 ],
             )
 
+    async def test_unscoped_error_preserves_late_transcript(self) -> None:
+        """A late transcript belongs to the original audio and image turn."""
+        vad = Mock(spec=VADBase)
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            first = agent._user_turn
+            assert first is not None
+            await self.model.push_image(self._jpeg())
+            end = asyncio.create_task(
+                agent._forward_audio(bytes(2), SpeechTransition.ENDED),
+            )
+            self.addCleanup(end.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            with self.assertLogs("as", level="ERROR") as logs:
+                self.socket.incoming.put_nowait(
+                    '{"type":"error","error":{"param":null,'
+                    '"code":"E1","message":"bad"}}',
+                )
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                await asyncio.wait_for(end, 1)
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                second = agent._user_turn
+                assert second is not None
+                self.socket.incoming.put_nowait(
+                    '{"type":"conversation.item.input_audio_transcription.'
+                    'completed","item_id":"u1","transcript":"first"}',
+                )
+                while True:
+                    queued = await asyncio.wait_for(agent._out.get(), 1)
+                    event = queued.event
+                    if isinstance(event, TextBlockDeltaEvent):
+                        break
+            self.assertIn("E1: bad", logs.output[0])
+            self.assertEqual(
+                (event.reply_id, event.delta, list(agent._pending_user_turns)),
+                (first.reply_id, "first", [second.reply_id]),
+            )
+            self.assertEqual(
+                [
+                    (msg.id, msg.get_text_content())
+                    for msg in agent.state.context
+                ],
+                [(first.reply_id, "first")],
+            )
+
     async def test_unscoped_error_does_not_settle_commit(self) -> None:
-        """Report an unscoped error while waiting for the real ack."""
+        """An earlier image cannot protect a later audio-only commit."""
         await self.model.connect("test", turn_detection_disabled=True)
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(self._jpeg())
+        error = {"type": "error", "error": {"code": "E1", "message": "bad"}}
+        expected = me.ModelErrorEvent(code="E1", message="bad")
+        self.assertEqual(self.model._parse(error), expected)
+        self.model._parse({"type": "input_audio_buffer.committed"})
         await self.model.push_audio(bytes(2))
         task = asyncio.create_task(self.model.commit_turn())
         self.addCleanup(task.cancel)
         await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
-        self.socket.incoming.put_nowait(
-            '{"type":"error","error":{"code":"E1","message":"bad"}}',
-        )
+        self.socket.incoming.put_nowait(json.dumps(error))
         self.assertEqual(
             await asyncio.wait_for(anext(self.model.events()), 1),
-            me.ModelErrorEvent(code="E1", message="bad"),
+            expected,
         )
         self.assertFalse(task.done())
         self.socket.incoming.put_nowait(

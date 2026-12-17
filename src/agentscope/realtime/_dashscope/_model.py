@@ -121,6 +121,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_ready = asyncio.Event()
         self._session_setup_error: Exception | None = None
         self._buffer_has_audio = False
+        self._buffer_has_image = False
         self._next_image_at = 0.0
         self._commit: asyncio.Future[None] | None = None
         self._item_id = ""
@@ -284,6 +285,9 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 "image": base64.b64encode(data).decode("ascii"),
             },
         )
+        # Server VAD may have committed the buffer during the send.
+        if self._buffer_has_audio:
+            self._buffer_has_image = True
 
     async def push_text(self, text: str) -> None:
         """Unsupported: the API accepts audio and images only."""
@@ -342,6 +346,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     def _reset_input(self) -> None:
         """Forget audio readiness and release any pending commit."""
         self._buffer_has_audio = False
+        self._buffer_has_image = False
         self._next_image_at = 0.0
         if self._commit is not None and not self._commit.done():
             self._commit.set_exception(
@@ -416,6 +421,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         except ConnectionClosed as exc:
             self._ws = None
             self._buffer_has_audio = False
+            self._buffer_has_image = False
             raise ModelDisconnectedError(str(exc.rcvd or exc)) from exc
 
     async def _read(
@@ -458,6 +464,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Route errors by their parameter, independent of arrival order."""
         message = error.get("message", "")
         param = error.get("param")
+        preserve_input = False
         if not self._session_ready.is_set():
             self._fail_session_setup(
                 f"DashScope session setup failed: {message}",
@@ -470,13 +477,18 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             # A model error would also discard the user's audio turn.
             logger.warning("DashScope rejected an image: %s", message)
             return None
-        elif (
-            param == "input_audio_buffer.commit"
-            and self._commit is not None
-            and not self._commit.done()
-        ):
-            self._commit.set_exception(ModelDisconnectedError(message))
-        return me.ModelErrorEvent(code=error.get("code", ""), message=message)
+        elif self._commit is not None and not self._commit.done():
+            if param == "input_audio_buffer.commit":
+                self._commit.set_exception(ModelDisconnectedError(message))
+            elif param in (None, "") and self._buffer_has_image:
+                # An unscoped error may reject just the image. The audio
+                # commit and its transcript can still succeed.
+                preserve_input = True
+        return me.ModelErrorEvent(
+            code=error.get("code", ""),
+            message=message,
+            preserve_input=preserve_input,
+        )
 
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict) -> me.ModelEvent | None:
@@ -488,6 +500,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             case "input_audio_buffer.committed":
                 # Server VAD also commits without a local commit waiter.
                 self._buffer_has_audio = False
+                self._buffer_has_image = False
                 if self._commit is not None and not self._commit.done():
                     self._commit.set_result(None)
                 return None
