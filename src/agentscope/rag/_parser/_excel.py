@@ -8,7 +8,8 @@ section (in Markdown or JSON format); embedded images (when enabled)
 are emitted as their own :class:`DataBlock` sections.
 
 Supported options: ``include_sheet_names``, ``include_cell_coordinates``,
-``include_image``, ``separate_sheet``, ``table_format``.  Chunking is
+``include_image``, ``separate_sheet``, ``table_format``,
+``visible_sheets_only``, ``visible_cells_only``.  Chunking is
 **not** done here — long text stays intact inside a section and is split
 downstream by a :class:`~agentscope.rag.ChunkerBase`.
 """
@@ -312,6 +313,55 @@ def _sheet_is_visible(excel_file: Any, sheet_name: str) -> bool:
     return True
 
 
+def _hidden_rows_and_columns(
+    worksheet: Any = None,
+    xls_sheet: Any = None,
+) -> tuple[set[int], set[int]]:
+    """Collect the hidden rows and columns of a worksheet.
+
+    Excel stores hidden rows and columns as worksheet dimension
+    attributes: openpyxl exposes them through ``row_dimensions`` /
+    ``column_dimensions`` (where one column dimension may span a
+    range of columns), and xlrd through ``rowinfo_map`` /
+    ``colinfo_map``. Both sources are optional; whatever is not
+    available contributes no hidden positions, so content is never
+    dropped by accident.
+
+    Args:
+        worksheet (`Any`, defaults to ``None``):
+            An openpyxl worksheet, or ``None``.
+        xls_sheet (`Any`, defaults to ``None``):
+            An xlrd sheet opened with ``formatting_info=True``, or
+            ``None``.
+
+    Returns:
+        `tuple[set[int], set[int]]`:
+            Zero-based hidden row positions and hidden column
+            positions.
+    """
+    rows: set[int] = set()
+    columns: set[int] = set()
+    if worksheet is not None:
+        for key, dimension in getattr(worksheet, "row_dimensions", {}).items():
+            if not getattr(dimension, "hidden", False):
+                continue
+            first = getattr(dimension, "min", None) or key
+            last = getattr(dimension, "max", None) or key
+            rows.update(range(int(first) - 1, int(last)))
+        for dimension in getattr(worksheet, "column_dimensions", {}).values():
+            if not getattr(dimension, "hidden", False):
+                continue
+            columns.update(range(dimension.min - 1, dimension.max))
+    if xls_sheet is not None:
+        for key, info in getattr(xls_sheet, "rowinfo_map", {}).items():
+            if getattr(info, "hidden", False):
+                rows.add(int(key))
+        for key, info in getattr(xls_sheet, "colinfo_map", {}).items():
+            if getattr(info, "hidden", False):
+                columns.add(int(key))
+    return rows, columns
+
+
 class ExcelParser(ParserBase):
     """Parser for Excel ``.xlsx``, ``.xlsm`` and ``.xls`` files.
 
@@ -327,7 +377,9 @@ class ExcelParser(ParserBase):
 
     When ``visible_sheets_only=True`` hidden and very hidden
     worksheets are skipped, so only the sheets a reader sees in the
-    workbook are indexed.
+    workbook are indexed. When ``visible_cells_only=True`` hidden rows
+    and hidden columns are skipped as well; cell coordinates then keep
+    referring to their original worksheet positions.
 
     .. note:: The table content can be extracted in Markdown or JSON format.
 
@@ -362,6 +414,7 @@ class ExcelParser(ParserBase):
         separate_sheet: bool = False,
         table_format: Literal["markdown", "json"] = "markdown",
         visible_sheets_only: bool = False,
+        visible_cells_only: bool = False,
     ) -> None:
         """Initialize the Excel parser.
 
@@ -383,6 +436,11 @@ class ExcelParser(ParserBase):
             visible_sheets_only (`bool`, defaults to ``False``):
                 If ``True``, skip hidden and very hidden worksheets
                 instead of indexing every worksheet.
+            visible_cells_only (`bool`, defaults to ``False``):
+                If ``True``, skip hidden rows and hidden columns of
+                every worksheet instead of indexing every cell. Cell
+                coordinates still refer to the original worksheet
+                positions.
 
         Raises:
             `ValueError`: If ``table_format`` is not ``"markdown"``
@@ -399,6 +457,7 @@ class ExcelParser(ParserBase):
         self.separate_sheet = separate_sheet
         self.table_format = table_format
         self.visible_sheets_only = visible_sheets_only
+        self.visible_cells_only = visible_cells_only
 
     async def parse(
         self,
@@ -418,7 +477,8 @@ class ExcelParser(ParserBase):
         Returns:
             `list[Section]`:
                 Sections in sheet order; hidden worksheets are
-                skipped when ``visible_sheets_only=True``.  When
+                skipped when ``visible_sheets_only=True`` and hidden
+                rows / columns when ``visible_cells_only=True``.  When
                 ``separate_sheet=True``,
                 text sections carry ``{"sheet": "<name>"}`` metadata
                 and image sections add
@@ -453,15 +513,17 @@ class ExcelParser(ParserBase):
             ) from e
 
         workbook = None
+        xls_book = None
         try:
-            if (
+            reuse_read_only_book = (
                 self.include_image
                 and self.visible_sheets_only
                 and excel_file.engine == "openpyxl"
-            ):
+            )
+            if reuse_read_only_book and not self.visible_cells_only:
                 # A second, eager load would read hidden drawings too.
                 workbook = excel_file.book
-            elif self.include_image:
+            elif self.include_image or self.visible_cells_only:
                 try:
                     from openpyxl import load_workbook
 
@@ -471,10 +533,31 @@ class ExcelParser(ParserBase):
                         workbook = load_workbook(io.BytesIO(file))
                 except ImportError:
                     logger.warning(
-                        "openpyxl not available, image extraction disabled.",
+                        "openpyxl not available, image extraction and "
+                        "hidden row / column detection are disabled.",
                     )
                 except Exception as e:
                     logger.warning("Failed to load workbook for images: %s", e)
+                    if reuse_read_only_book:
+                        # The read-only workbook has no row or column
+                        # dimensions, so hidden rows and columns are kept.
+                        workbook = excel_file.book
+            if (
+                self.visible_cells_only
+                and getattr(excel_file, "engine", None) == "xlrd"
+            ):
+                try:
+                    import xlrd
+
+                    xls_book = xlrd.open_workbook(
+                        file_contents=file,
+                        formatting_info=True,
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning(
+                        "Failed to read hidden rows and columns: %s",
+                        e,
+                    )
 
             sections: list[Section] = []
 
@@ -489,6 +572,7 @@ class ExcelParser(ParserBase):
                     sheet_name,
                     filename,
                     workbook,
+                    xls_book,
                 )
                 sections.extend(sheet_sections)
 
@@ -511,6 +595,7 @@ class ExcelParser(ParserBase):
         sheet_name: str,
         filename: str,
         workbook: Any = None,
+        xls_book: Any = None,
     ) -> list[Section]:
         """Parse a single sheet and return its sections."""
         import pandas as pd
@@ -545,12 +630,47 @@ class ExcelParser(ParserBase):
                     sheet_name,
                     e,
                 )
-            table_data = _extract_table_data(df)
+            row_positions = [int(index) for index in df.index]
+            column_positions = [int(label) for label in df.columns]
+            if self.visible_cells_only:
+                worksheet = None
+                if workbook is not None:
+                    worksheet = workbook[sheet_name]
+                xls_sheet = None
+                if xls_book is not None:
+                    xls_sheet = xls_book.sheet_by_name(sheet_name)
+                rows, columns = _hidden_rows_and_columns(
+                    worksheet,
+                    xls_sheet,
+                )
+                if rows or columns:
+                    df = df.drop(
+                        index=sorted(rows),
+                        columns=sorted(columns),
+                        errors="ignore",
+                    )
+                    row_positions = [int(index) for index in df.index]
+                    column_positions = [int(label) for label in df.columns]
+
+            if df.empty:
+                table_data = []
+            else:
+                table_data = _extract_table_data(df)
 
             if self.table_format == "markdown":
-                table_text = self._table_to_markdown(table_data, sheet_name)
+                table_text = self._table_to_markdown(
+                    table_data,
+                    sheet_name,
+                    row_positions,
+                    column_positions,
+                )
             else:
-                table_text = self._table_to_json(table_data, sheet_name)
+                table_text = self._table_to_json(
+                    table_data,
+                    sheet_name,
+                    row_positions,
+                    column_positions,
+                )
 
             if table_text:
                 sheet_sections.append(
@@ -634,9 +754,17 @@ class ExcelParser(ParserBase):
         self,
         table_data: list[list[str]],
         sheet_name: str,
+        row_positions: list[int] | None = None,
+        column_positions: list[int] | None = None,
     ) -> str:
         """Render table data as Markdown with optional sheet header and
-        cell coordinates."""
+        cell coordinates.
+
+        ``row_positions`` / ``column_positions`` map each rendered row /
+        column to its zero-based position in the worksheet, so that cell
+        coordinates stay correct after hidden rows or columns were
+        dropped. They default to the rendered positions.
+        """
         if not table_data or not table_data[0]:
             return ""
 
@@ -646,11 +774,18 @@ class ExcelParser(ParserBase):
             lines.append(f"Sheet: {sheet_name}")
 
         num_cols = len(table_data[0])
+        if row_positions is None:
+            row_positions = list(range(len(table_data)))
+        if column_positions is None:
+            column_positions = list(range(num_cols))
 
         def _fmt(cell: str, row_idx: int, col_idx: int) -> str:
             escaped = _format_markdown_table_cell(cell.strip())
             if self.include_cell_coordinates:
-                coord = f"{_get_excel_column_name(col_idx)}{row_idx + 1}"
+                coord = (
+                    f"{_get_excel_column_name(column_positions[col_idx])}"
+                    f"{row_positions[row_idx] + 1}"
+                )
                 return f"[{coord}] {escaped}"
             return escaped
 
@@ -669,10 +804,24 @@ class ExcelParser(ParserBase):
         self,
         table_data: list[list[str]],
         sheet_name: str,
+        row_positions: list[int] | None = None,
+        column_positions: list[int] | None = None,
     ) -> str:
         """Render table data as JSON with optional sheet header and cell
-        coordinates."""
+        coordinates.
+
+        ``row_positions`` / ``column_positions`` map each rendered row /
+        column to its zero-based position in the worksheet, so that cell
+        coordinates stay correct after hidden rows or columns were
+        dropped. They default to the rendered positions.
+        """
         parts: list[str] = []
+        if row_positions is None:
+            row_positions = list(range(len(table_data)))
+        if column_positions is None:
+            column_positions = list(
+                range(max((len(r) for r in table_data), default=0)),
+            )
 
         if self.include_sheet_names:
             parts.append(f"Sheet: {sheet_name}")
@@ -684,7 +833,8 @@ class ExcelParser(ParserBase):
         for ri, row in enumerate(table_data):
             if self.include_cell_coordinates:
                 row_dict = {
-                    f"{_get_excel_column_name(ci)}{ri + 1}": cell
+                    f"{_get_excel_column_name(column_positions[ci])}"
+                    f"{row_positions[ri] + 1}": cell
                     for ci, cell in enumerate(row)
                 }
                 parts.append(json.dumps(row_dict, ensure_ascii=False))
