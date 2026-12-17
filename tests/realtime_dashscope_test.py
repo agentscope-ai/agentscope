@@ -963,6 +963,26 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.model.image_input_delay, 0)
 
+    async def test_truncated_jpeg_does_not_delay_next_image(self) -> None:
+        """A readable header alone is insufficient to send a JPEG."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        jpeg = self._jpeg()
+        with self.assertRaisesRegex(ValueError, "Invalid JPEG"):
+            await self.model.push_image(jpeg[:-2])
+        self.assertEqual(self.model.image_input_delay, 0)
+        await self.model.push_image(jpeg)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+
     async def test_only_jpeg_reaches_dashscope(self) -> None:
         """Reject other media types before sending or using the interval."""
         await self.model.connect("test")

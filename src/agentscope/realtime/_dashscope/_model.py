@@ -271,10 +271,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         try:
             with Image.open(BytesIO(data), formats=["JPEG"]) as image:
                 short, long = sorted(image.size)
+                if short > 1080 or long > 1920:
+                    raise ValueError("Image exceeds 1080p.")
+                # A truncated JPEG can still have a valid header.
+                image.load()
         except (OSError, Image.DecompressionBombError) as exc:
             raise ValueError("Invalid JPEG image.") from exc
-        if short > 1080 or long > 1920:
-            raise ValueError("Image exceeds 1080p.")
         self._next_image_at = time.monotonic() + _IMAGE_INTERVAL_S
         await self._send(
             {
