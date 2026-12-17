@@ -11,6 +11,7 @@ own agent, which is what keeps the conversations independent. Run with::
 """
 import argparse
 import asyncio
+import base64
 import os
 
 import uvicorn
@@ -34,8 +35,40 @@ from starlette.applications import Starlette
 from agentscope.agent import Agent
 from agentscope.credential import DashScopeCredential
 from agentscope.event import TextBlockDeltaEvent
-from agentscope.message import UserMsg
+from agentscope.message import Base64Source, DataBlock, Msg, TextBlock, UserMsg
 from agentscope.model import DashScopeChatModel
+
+
+_INLINE_IMAGE_TYPES = {"image/jpeg", "image/png"}
+
+
+def _user_message(context: RequestContext) -> Msg:
+    """Convert text and inline image parts into one AgentScope message."""
+    message = context.message
+    blocks: list[TextBlock | DataBlock] = []
+    if message is not None:
+        for part in message.parts:
+            kind = part.WhichOneof("content")
+            if kind == "text" and part.text:
+                blocks.append(TextBlock(text=part.text))
+            elif kind == "raw" and part.raw:
+                media_type = part.media_type.lower()
+                if media_type in _INLINE_IMAGE_TYPES:
+                    blocks.append(
+                        DataBlock(
+                            name=part.filename or None,
+                            source=Base64Source(
+                                data=base64.b64encode(part.raw).decode(
+                                    "ascii",
+                                ),
+                                media_type=media_type,
+                            ),
+                        ),
+                    )
+
+    if any(isinstance(block, DataBlock) for block in blocks):
+        return UserMsg(name="user", content=blocks)
+    return UserMsg(name="user", content=context.get_user_input())
 
 
 class AgentScopeExecutor(AgentExecutor):
@@ -87,9 +120,7 @@ class AgentScopeExecutor(AgentExecutor):
         # held back one step so the last one can be marked as such.
         artifact_id = f"{context.task_id}-reply"
         pending, started = None, False
-        async for event in agent.reply_stream(
-            UserMsg(name="user", content=context.get_user_input()),
-        ):
+        async for event in agent.reply_stream(_user_message(context)):
             if not isinstance(event, TextBlockDeltaEvent):
                 continue
             if pending is not None:
@@ -128,6 +159,14 @@ class AgentScopeExecutor(AgentExecutor):
 
 def create_app(base_url: str, model: str, api_key: str) -> Starlette:
     """Build the A2A 1.0 application serving the agent."""
+    model_input_types = next(
+        (
+            candidate.input_types
+            for candidate in DashScopeChatModel.list_models()
+            if candidate.name == model
+        ),
+        [],
+    )
     card = AgentCard(
         name="Friday",
         description="An AgentScope assistant exposed over A2A 1.0.",
@@ -140,7 +179,14 @@ def create_app(base_url: str, model: str, api_key: str) -> Starlette:
             ),
         ],
         capabilities=AgentCapabilities(streaming=True),
-        default_input_modes=["text/plain"],
+        default_input_modes=[
+            "text/plain",
+            *(
+                mime
+                for mime in model_input_types
+                if mime in _INLINE_IMAGE_TYPES
+            ),
+        ],
         default_output_modes=["text/plain"],
         skills=[
             AgentSkill(
