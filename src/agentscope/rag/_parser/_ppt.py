@@ -15,8 +15,8 @@ long text stays intact inside a section and is split downstream by a
 """
 import base64
 import io
-from collections.abc import Callable
-from typing import Any, Literal
+from collections.abc import Callable, Iterator
+from typing import Any, Literal, NamedTuple
 
 from ..._logging import logger
 from ...message import Base64Source, DataBlock, TextBlock
@@ -37,37 +37,50 @@ _SHAPE_TAGS = frozenset(
 )
 
 
+class _ShapeContent(NamedTuple):
+    """Inline text or a standalone section, pending branch selection."""
+
+    value: str | Section
+    title_only: bool = False
+
+
 def _read_shapes(
     shapes: Any,
     parent: Any,
-    read_leaf: Callable[[Any], bool],
-) -> bool:
-    """Read shapes in document order and report whether any content was added.
+    read_leaf: Callable[[Any], _ShapeContent | None],
+) -> Iterator[_ShapeContent]:
+    """Yield shapes in document order after choosing alternate content.
 
     python-pptx skips shapes wrapped in ``mc:AlternateContent``, such as a
-    text box holding an equation. Visit each branch until one adds content.
+    text box holding an equation. Prefer the first readable branch, keeping
+    a title-only chart as a last resort if the alternatives are empty.
     """
-    added_content = False
     for element in parent.iterchildren():
         if element.tag == _MC_NS + "AlternateContent":
             branches = element.iterchildren(
                 _MC_NS + "Choice",
                 _MC_NS + "Fallback",
             )
+            titles: list[_ShapeContent] = []
             for branch in branches:
-                if _read_shapes(shapes, branch, read_leaf):
-                    added_content = True
+                items = list(_read_shapes(shapes, branch, read_leaf))
+                if any(not item.title_only for item in items):
+                    yield from items
                     break
+                if not titles:
+                    titles = items
+            else:
+                yield from titles
         elif element.tag in _SHAPE_TAGS:
             # pylint: disable-next=protected-access
             shape = shapes._shape_factory(element)
             if hasattr(shape, "shapes"):
                 children = shape.shapes
-                if _read_shapes(children, children.element, read_leaf):
-                    added_content = True
-            elif read_leaf(shape):
-                added_content = True
-    return added_content
+                yield from _read_shapes(children, children.element, read_leaf)
+            else:
+                item = read_leaf(shape)
+                if item is not None:
+                    yield item
 
 
 def _normalise_breaks(text: str) -> str:
@@ -228,29 +241,49 @@ def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
     return rows
 
 
-def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
-    """Align category levels and numeric series by their saved point index."""
+def _chart_categories(plot: Any) -> tuple[int, list[dict[int, str]]]:
+    """Read shared category labels without combining unrelated ranges."""
     from pptx.oxml.ns import qn
 
+    count = 0
+    levels: list[dict[int, str]] = []
+    reference = ""
+    # python-pptx only checks the first series, which may lack a cache.
+    # pylint: disable-next=protected-access
+    for cat in plot._element.xpath("./c:ser/c:cat"):
+        formula = cat.xpath("string(./*/c:f)").strip()
+        if reference and formula != reference:
+            continue
+        reference = formula
+        for declared in cat.iter(qn("c:ptCount")):
+            count = max(count, int(declared.get("val")))
+        if next(cat.iter(qn("c:pt")), None) is None:
+            continue
+        # OOXML orders levels from the leaf up to the root.
+        nodes = list(cat.iter(qn("c:lvl"))) or [cat]
+        if not levels:
+            levels = [{} for _ in nodes]
+        if len(nodes) != len(levels):
+            continue
+        for level, labels in zip(reversed(nodes), levels):
+            for point in level.iter(qn("c:pt")):
+                index = int(point.get("idx"))
+                count = max(count, index + 1)
+                if not labels.get(index, "").strip():
+                    labels[index] = point.findtext(qn("c:v")) or ""
+        if not reference:
+            # Inline labels have no range to match against another series.
+            break
+    return count, levels
+
+
+def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
+    """Align category levels and numeric series by their saved point index."""
     series = list(plot.series)
     if not series:
         return []
     count, columns = _chart_columns([(item, "val") for item in series])
-
-    # python-pptx treats categories without a ptCount as an empty sequence.
-    # OOXML stores hierarchical labels from the leaf up to the root.
-    cat = plot._element.cat  # pylint: disable=protected-access
-    levels: list[dict[int, str]] = []
-    if cat is not None:
-        for declared in cat.iter(qn("c:ptCount")):
-            count = max(count, int(declared.get("val")))
-        for level in reversed(list(cat.iter(qn("c:lvl"))) or [cat]):
-            labels = {}
-            for point in level.iter(qn("c:pt")):
-                index = int(point.get("idx"))
-                count = max(count, index + 1)
-                labels[index] = point.findtext(qn("c:v")) or ""
-            levels.append(labels)
+    category_count, levels = _chart_categories(plot)
 
     # A synthetic header must not suppress an AlternateContent fallback.
     if not any(columns) and not any(
@@ -266,7 +299,7 @@ def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
     )
     rows = [header + [_series_name(item) for item in series]]
     parents = [""] * len(levels)
-    for index in range(count):
+    for index in range(max(category_count, count)):
         # Parents span rows until the next group. A missing leaf stays blank.
         new_group = False
         for depth, level in enumerate(levels):
@@ -279,7 +312,7 @@ def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
     return rows
 
 
-def _extract_chart_text(chart: Any, table_format: str) -> str:
+def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
     """Render a native chart's title and cached data as text.
 
     Each plot uses its own categories and series, including in combination
@@ -295,8 +328,7 @@ def _extract_chart_text(chart: Any, table_format: str) -> str:
             The table rendering format, ``"markdown"`` or ``"json"``.
 
     Returns:
-        `str`:
-            The chart title and rendered tables, or an empty string.
+        tuple: Rendered text and whether only a title was extracted.
     """
     from pptx.chart.plot import BubblePlot, XyPlot
 
@@ -319,6 +351,7 @@ def _extract_chart_text(chart: Any, table_format: str) -> str:
         _table_to_markdown if table_format == "markdown" else _table_to_json
     )
     plots = chart.plots
+    has_table = False
     # Iteration would construct an unsupported plot before entering the try.
     # pylint: disable-next=consider-using-enumerate
     for index in range(len(plots)):
@@ -333,9 +366,10 @@ def _extract_chart_text(chart: Any, table_format: str) -> str:
                 rows = _extract_category_chart_rows(plot)
             if len(rows) > 1:
                 blocks.append(render(rows))
+                has_table = True
         except (ValueError, NotImplementedError) as exc:
             logger.warning("Skipping chart plot %d: %s", index, exc)
-    return "\n".join(blocks)
+    return "\n".join(blocks), bool(blocks) and not has_table
 
 
 class PPTParser(ParserBase):
@@ -533,16 +567,15 @@ class PPTParser(ParserBase):
             )
             text_buffer.clear()
 
-        def read_leaf(shape: Any) -> bool:
-            """Return True when the shape adds content to the slide."""
-            # 1. Pictures — flush running text, emit a DataBlock section.
+        def read_leaf(shape: Any) -> _ShapeContent | None:
+            """Extract a shape without committing it to the slide yet."""
+            # 1. Pictures always occupy a standalone section.
             if self.include_image:
                 image_data = _extract_image_data(shape)
                 if image_data is not None:
                     image_bytes, media_type = image_data
-                    flush_text()
                     data = base64.b64encode(image_bytes).decode("utf-8")
-                    slide_sections.append(
+                    return _ShapeContent(
                         Section(
                             content=DataBlock(
                                 source=Base64Source(
@@ -558,14 +591,14 @@ class PPTParser(ParserBase):
                             },
                         ),
                     )
-                    return True
 
-            # 2. Tables and charts — optionally flush around them.
+            # 2. Tables and charts may be inline or standalone.
             has_chart = getattr(shape, "has_chart", False)
             if has_chart or getattr(shape, "has_table", False):
+                title_only = False
                 try:
                     if has_chart:
-                        rendered = _extract_chart_text(
+                        rendered, title_only = _extract_chart_text(
                             shape.chart,
                             self.table_format,
                         )
@@ -586,21 +619,19 @@ class PPTParser(ParserBase):
                         slide_no,
                         e,
                     )
-                    return False
+                    return None
                 if not rendered:
-                    return False
-                if self.separate_table:
-                    flush_text()
-                    slide_sections.append(
-                        Section(
-                            content=TextBlock(text=rendered),
-                            source=filename,
-                            metadata={"slide": slide_no},
-                        ),
-                    )
-                else:
-                    text_buffer.append(rendered)
-                return True
+                    return None
+                if not self.separate_table:
+                    return _ShapeContent(rendered, title_only)
+                return _ShapeContent(
+                    Section(
+                        content=TextBlock(text=rendered),
+                        source=filename,
+                        metadata={"slide": slide_no},
+                    ),
+                    title_only,
+                )
 
             # 3. Text frames.
             if getattr(shape, "has_text_frame", False):
@@ -616,13 +647,18 @@ class PPTParser(ParserBase):
                         slide_no,
                         e,
                     )
-                    return False
+                    return None
                 if parts:
-                    text_buffer.append("\n".join(parts))
-                    return True
-            return False
+                    return _ShapeContent("\n".join(parts))
+            return None
 
-        _read_shapes(slide.shapes, slide.shapes.element, read_leaf)
+        shapes = slide.shapes
+        for item in _read_shapes(shapes, shapes.element, read_leaf):
+            if isinstance(item.value, Section):
+                flush_text()
+                slide_sections.append(item.value)
+            else:
+                text_buffer.append(item.value)
 
         flush_text()
         # Decorate real text only: wrappers are not indexable slide content.

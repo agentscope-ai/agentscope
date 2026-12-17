@@ -1601,6 +1601,95 @@ class PPTChartTest(IsolatedAsyncioTestCase):
                     "<slide index=1>\nQ1 revenue 10\n</slide>",
                 )
 
+    async def test_title_only_chart_prefers_readable_fallback(self) -> None:
+        """A discarded chart must not leave a title or split adjacent text."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2"]
+        data.add_series("Sales", (10, 20))
+        deck = self._deck(XL_CHART_TYPE.PIE, data)
+        table = (
+            "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
+            "| Q1 | 10.0 |\n| Q2 | 20.0 |\n"
+        )
+        for supported, fallback_text, expected in (
+            (False, "Q1: 10; Q2: 20", ["Before\nQ1: 10; Q2: 20\nAfter"]),
+            (False, "", ["Before", "Quarterly revenue", "After"]),
+            (True, "Fallback copy", ["Before", table, "After"]),
+        ):
+            with self.subTest(supported=supported, fallback=fallback_text):
+                presentation = Presentation(io.BytesIO(deck))
+                shapes = presentation.slides[0].shapes
+                frame = shapes[1]
+                if not supported:
+                    # pylint: disable-next=protected-access
+                    root = frame.chart.part._element
+                    root.xpath(".//c:pieChart")[0].tag = qn("c:pie3DChart")
+                fallback = shapes.add_textbox(0, 0, 100000, 100000)
+                fallback.text = fallback_text
+                mc = (
+                    "{http://schemas.openxmlformats.org/"
+                    "markup-compatibility/2006}"
+                )
+                alt = etree.Element(mc + "AlternateContent")
+                frame.element.addprevious(alt)
+                choice = etree.SubElement(alt, mc + "Choice", Requires="p")
+                choice.append(frame.element)
+                backup = etree.SubElement(alt, mc + "Fallback")
+                backup.append(fallback.element)
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser(
+                    separate_table=True,
+                    slide_prefix=None,
+                    slide_suffix=None,
+                ).parse(buffer.getvalue(), "choice.pptx")
+                await self._assert_output(sections, "choice.pptx", *expected)
+
+    async def test_shared_categories_from_later_series(self) -> None:
+        """Fill gaps by index without overwriting labels or mixing ranges."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2"]
+        data.add_series("Sales", (10, 20))
+        data.add_series("Cost", (4, 8))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        for case in ("no cat", "no cache", "missing point", "other range"):
+            with self.subTest(case=case):
+                presentation = Presentation(io.BytesIO(deck))
+                chart = presentation.slides[0].shapes[0].chart
+                root = chart.part._element  # pylint: disable=protected-access
+                first, second = root.xpath(".//c:ser/c:cat")
+                if case == "no cat":
+                    remove = first
+                elif case == "no cache":
+                    remove = first.xpath(".//c:strCache")[0]
+                else:
+                    remove = first.xpath(".//c:pt[@idx='1']")[0]
+                    second.xpath(".//c:pt/c:v")[0].text = "Conflict"
+                remove.getparent().remove(remove)
+                if case == "other range":
+                    second.xpath(".//c:f")[0].text = "Sheet1!$D$2:$D$3"
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser().parse(
+                    buffer.getvalue(),
+                    "shared.pptx",
+                )
+                label = "" if case == "other range" else "Q2"
+                await self._assert_output(
+                    sections,
+                    "shared.pptx",
+                    "<slide index=1>\nQuarterly revenue\n"
+                    "| Category | Sales | Cost |\n"
+                    "| --- | --- | --- |\n"
+                    "| Q1 | 10.0 | 4.0 |\n"
+                    f"| {label} | 20.0 | 8.0 |\n\n</slide>",
+                )
+
     async def test_category_points_without_counts(self) -> None:
         """Keep indexed points, error cells and a literal series title."""
         from lxml import etree
