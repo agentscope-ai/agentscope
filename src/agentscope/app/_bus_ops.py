@@ -269,6 +269,7 @@ async def enqueue_run_trigger(
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
     client_builtin_tools: list[ClientBuiltinToolName] | None = None,
     signal: bool = True,
+    session_generation: str | None = None,
 ) -> None:
     """Enqueue a typed run trigger and optionally signal dispatchers.
 
@@ -317,6 +318,8 @@ async def enqueue_run_trigger(
             Whether to publish the shared wakeup signal after pushing.
             Recovery sweeps pass ``False`` to batch many durable triggers
             behind one signal.
+        session_generation:
+            Original session generation for an inbox wake, if known.
     """
     payload: dict[str, object] = {
         "user_id": user_id,
@@ -325,6 +328,8 @@ async def enqueue_run_trigger(
         "kind": kind,
         "input": inputs.model_dump(mode="json") if inputs else None,
     }
+    if session_generation is not None:
+        payload["session_generation"] = session_generation
     if client_builtin_tools:
         payload["client_builtin_tools"] = client_builtin_tools
     if client_external_tools:
@@ -1742,6 +1747,7 @@ async def deliver_to_inbox(
     session_id: str,
     agent_id: str,
     payload: dict,
+    session_generation: str | None = None,
 ) -> None:
     """Push a payload to a session inbox and wake the session if no run
     is currently consuming it.
@@ -1758,6 +1764,8 @@ async def deliver_to_inbox(
         payload (`dict`):
             JSON-serialisable payload, normally a serialised
             :class:`~agentscope.message.HintBlock`.
+        session_generation:
+            Bind the wake to the session that produced this payload.
     """
     async with bus.acquire_lock(
         MessageBusKeys.inbox_lock(session_id),
@@ -1775,6 +1783,7 @@ async def deliver_to_inbox(
             user_id=user_id,
             session_id=session_id,
             agent_id=agent_id,
+            session_generation=session_generation,
         )
 
 
@@ -1862,6 +1871,7 @@ async def abandon_inbox_consumer(
     user_id: str,
     session_id: str,
     agent_id: str,
+    session_generation: str | None = None,
 ) -> None:
     """Give up the consumer registration without having drained the
     inbox, waking the session when payloads are still queued.
@@ -1880,6 +1890,8 @@ async def abandon_inbox_consumer(
             The session being abandoned.
         agent_id (`str`):
             The agent that owns the session.
+        session_generation:
+            Generation of the run handing back the inbox.
     """
     pending = await has_pending_inbox_or_release(bus, session_id)
     if not pending:
@@ -1894,6 +1906,7 @@ async def abandon_inbox_consumer(
         user_id=user_id,
         session_id=session_id,
         agent_id=agent_id,
+        session_generation=session_generation,
     )
 
 
