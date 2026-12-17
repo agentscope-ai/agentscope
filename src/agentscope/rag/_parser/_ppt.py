@@ -108,6 +108,12 @@ def _normalise_breaks(text: str) -> str:
 def _extract_table_rows(table: Any, *, strip_cells: bool) -> list[list[str]]:
     """Read a python-pptx table into a 2-D ``list[list[str]]``.
 
+    Covered cells of a merged region emit ``""`` rather than their text.
+    PowerPoint can retain text in covered grid cells that is never shown
+    on the slide, so skipping them avoids indexing hidden content while
+    keeping each row aligned with the header columns.  The merge-origin
+    cell is read like any other cell.
+
     Args:
         table (`Any`):
             The python-pptx ``Table`` object.
@@ -123,6 +129,9 @@ def _extract_table_rows(table: Any, *, strip_cells: bool) -> list[list[str]]:
     for row in table.rows:
         cells: list[str] = []
         for cell in row.cells:
+            if cell.is_spanned:
+                cells.append("")
+                continue
             text = cell.text.strip() if strip_cells else cell.text
             cells.append(_normalise_breaks(text))
         rows.append(cells)
@@ -368,6 +377,8 @@ class PPTParser(ParserBase):
     - **Text** shapes and **table** shapes contribute to one running
       text section.  When ``separate_table=True`` a table closes the
       running section and starts a new one of its own.
+      Blank paragraphs within a text frame are preserved between non-empty
+      paragraphs, but ignored at the start and end of the frame.
     - **Charts** (such as column, bar, line, and pie charts)
       contribute their title, category labels, series names and cached
       numeric values as tables, using ``table_format`` and
@@ -625,11 +636,10 @@ class PPTParser(ParserBase):
             # 3. Text frames.
             if getattr(shape, "has_text_frame", False):
                 try:
-                    parts = [
+                    text = "\n".join(
                         _normalise_breaks(para.text).strip()
                         for para in shape.text_frame.paragraphs
-                        if para.text.strip()
-                    ]
+                    ).strip("\n")
                 except Exception as e:  # pylint: disable=broad-except
                     logger.warning(
                         "Failed to extract text from shape in slide %d: %s",
@@ -637,8 +647,8 @@ class PPTParser(ParserBase):
                         e,
                     )
                     return None
-                if parts:
-                    return _ShapeContent("\n".join(parts))
+                if text:
+                    return _ShapeContent(text)
             return None
 
         shapes = slide.shapes
