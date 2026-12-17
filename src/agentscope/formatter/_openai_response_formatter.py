@@ -66,7 +66,7 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
         if base_result is None:
             return None
 
-        if base_result["type"] == "input_audio":
+        if base_result.get("type") == "input_audio":
             # Responses requires a data URL instead of a nested payload.
             audio = base_result["input_audio"]
             mime = "audio/mpeg" if audio["format"] == "mp3" else "audio/wav"
