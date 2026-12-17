@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 import sqlalchemy as sa
 
-from .._base import StorageBase
+from .._base import DocumentUpload, StorageBase
 from .._model._knowledge_base import KnowledgeBaseCleanup
 from .._model._message_window import MessageWindow
 from .._model._session import _origin_kwargs
@@ -174,6 +174,17 @@ class AsyncSQLAlchemyStorage(StorageBase):
         self._auto_migrate = auto_migrate
         self._external_engine: "AsyncEngine | None" = engine
         self._engine_kwargs = engine_kwargs or {}
+        # An external engine can commit on execute, before Session.commit.
+        options = self._engine_kwargs
+        isolation = options.get("execution_options", {}).get(
+            "isolation_level",
+            options.get("isolation_level"),
+        )
+        self._may_autocommit = (
+            engine is not None
+            or str(isolation).upper() == "AUTOCOMMIT"
+            or bool(options.get("connect_args", {}).get("autocommit"))
+        )
 
         # Populated in __aenter__; None until the context is entered.
         self._engine: "AsyncEngine | None" = None
@@ -409,7 +420,16 @@ class AsyncSQLAlchemyStorage(StorageBase):
         update_cols = ("updated_at", "payload") + indexed
         update_cols += tuple(extra or ())
 
+        upload = (
+            DocumentUpload.preparing(record)
+            if row_cls is KnowledgeDocumentRow
+            else None
+        )
         async with self._session() as sess:
+            if upload is not None and self._may_autocommit:
+                await sess.connection()
+                upload.mark_dispatched()
+                upload = None
             await sess.execute(
                 self._upsert_stmt(row_cls, values, ["id"], update_cols),
             )
@@ -424,6 +444,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         ),
                     )
                 ).one()
+            if upload is not None:
+                upload.mark_dispatched()
             await sess.commit()
         return record
 
@@ -2634,6 +2656,13 @@ class AsyncSQLAlchemyStorage(StorageBase):
             )
             await sess.commit()
             return result.rowcount > 0
+
+    @staticmethod
+    def knowledge_document_lease_expired(deadline: datetime) -> bool:
+        """SQL lease deadlines use naive UTC even on non-UTC hosts."""
+        if deadline.tzinfo is None:
+            return deadline <= _utcnow()
+        return deadline <= datetime.now(timezone.utc)
 
     async def acquire_knowledge_document_lease(
         self,

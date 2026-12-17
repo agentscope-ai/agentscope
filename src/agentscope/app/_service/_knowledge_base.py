@@ -41,6 +41,7 @@ from ..rag.knowledge_base_manager import (
     KnowledgeBaseNotFoundError,
 )
 from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
+from ..storage._base import DocumentUpload
 from ..storage._model._knowledge_base import KnowledgeBaseCleanup
 from ..storage import (
     ChunkerConfig,
@@ -806,7 +807,7 @@ class KnowledgeBaseService:
                 pending_since=datetime.now(timezone.utc),
             ),
         )
-        write_started = False
+        upload = DocumentUpload(record)
         try:
             async with self._bus.acquire_lock(
                 MessageBusKeys.knowledge_base_mutation_lock(
@@ -829,14 +830,11 @@ class KnowledgeBaseService:
                 ):
                     # Recovery must not reset uploads made during dispatch.
                     record.data.reindex_id = batch
-                write_started = True
-                stored = await finish_write(
-                    self._storage.upsert_knowledge_document(owner_id, record),
-                )
+                stored = await finish_write(upload.persist(self._storage))
                 await self._dispatch_for_indexing(stored, first_upload=True)
         except (Exception, asyncio.CancelledError):
             # Once dispatched, a lost reply can precede the remote commit.
-            if not write_started:
+            if not upload.keep_blob:
                 await self._delete_blob_quietly(blob_uri)
             raise
         return stored
@@ -1138,8 +1136,7 @@ class KnowledgeBaseService:
     ) -> tuple[list[Chunk], int]:
         """List one page of a document's chunks in ``chunk_index`` order.
 
-        Return currently readable chunks and the last successful chunk
-        count. An in-place rebuild can temporarily change page contents.
+        Retry once if a replacement publishes during the vector read.
 
         Args:
             user_id (`str`):
@@ -1161,7 +1158,8 @@ class KnowledgeBaseService:
         Raises:
             `HTTPException`:
                 ``404`` if the knowledge base or document is not
-                visible to the caller; ``501`` if the configured
+                visible to the caller; ``409`` if no stable page is
+                available; ``501`` if the configured
                 vector store does not implement chunk listing.
         """
         document = await self.get_document(
@@ -1170,29 +1168,49 @@ class KnowledgeBaseService:
             document_id,
         )
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        try:
-            chunks = await knowledge.read_existing(
-                knowledge.list_chunks(
-                    document_id,
-                    offset=(page - 1) * page_size,
-                    limit=page_size,
-                ),
-            )
-        except NotImplementedError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail=(
-                    "The configured vector store does not support "
-                    "chunk listing."
-                ),
-            ) from exc
-        if not chunks:
-            document = await self.get_document(
-                user_id,
+        offset = (page - 1) * page_size
+        for _ in range(2):
+            if document.data.needs_reconciliation:
+                break
+            revision = document.data.index_revision
+            try:
+                chunks = await knowledge.read_existing(
+                    knowledge.list_chunks(
+                        document_id,
+                        offset=offset,
+                        limit=page_size,
+                    ),
+                )
+            except NotImplementedError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                    detail=(
+                        "The configured vector store does not support "
+                        "chunk listing."
+                    ),
+                ) from exc
+            current = await self._storage.get_knowledge_document(
+                document.user_id,
                 knowledge_base_id,
                 document_id,
             )
-        return chunks, document.data.chunk_count
+            if current is None:
+                raise HTTPException(
+                    status.HTTP_404_NOT_FOUND,
+                    detail=f"Document {document_id} not found.",
+                )
+            if (
+                not current.data.needs_reconciliation
+                and revision == current.data.index_revision
+                and document.data.reindex_id == current.data.reindex_id
+                and document.data.chunk_count == current.data.chunk_count
+            ):
+                return chunks, current.data.chunk_count
+            document = current
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Document chunks are changing. Retry the request.",
+        )
 
     async def stream_document_content(
         self,
@@ -1336,21 +1354,30 @@ class KnowledgeBaseService:
                     status.HTTP_409_CONFLICT,
                     detail="Vector write in progress. Retry DELETE.",
                 )
-        # The worker persists ready after its last vector write completes.
+        # Both deletion paths have drained the document locks and hold
+        # the KB lock, so a new writer cannot enter during this check.
         active = {
-            doc.processing_node: doc.id
+            doc.processing_node: doc
             for doc in documents
-            if doc.processing_node is not None and doc.status != "ready"
+            if doc.processing_node is not None
         }
-        if active:
-            writers = await self._bus.registry_get_many(
-                MessageBusKeys.knowledge_vector_writes(owner_id, kb_id),
-                list(active),
-            )
-            if any(
-                writer == document_id
-                for writer, document_id in zip(writers, active.values())
+        if not active:
+            return
+        namespace = MessageBusKeys.knowledge_vector_writes(owner_id, kb_id)
+        writers = await self._bus.registry_get_many(namespace, list(active))
+        for (token, doc), writer in zip(active.items(), writers):
+            if writer != doc.id:
+                continue
+            deadline = doc.lease_expires_at
+            if deadline is not None and (
+                self._storage.knowledge_document_lease_expired(deadline)
             ):
+                await self._bus.registry_del_if(
+                    namespace,
+                    token,
+                    expected=doc.id,
+                )
+            elif doc.status != "ready":
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,
                     detail="Vector write in progress. Retry DELETE.",

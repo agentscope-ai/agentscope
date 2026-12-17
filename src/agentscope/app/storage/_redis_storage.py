@@ -14,7 +14,7 @@ from typing import Any, Iterator, TYPE_CHECKING, Self
 
 from pydantic import BaseModel
 
-from ._base import StorageBase
+from ._base import DocumentUpload, StorageBase
 from ._model._knowledge_base import KnowledgeBaseCleanup
 from ._model._message_window import MessageWindow
 from ._model._session import _origin_kwargs
@@ -2652,6 +2652,7 @@ class RedisStorage(StorageBase):
             record.knowledge_base_id,
             record.id,
         )
+        upload = DocumentUpload.preparing(record)
         existing_raw = await self._client.get(key)
         if existing_raw:
             existing = KnowledgeDocumentRecord.model_validate_json(
@@ -2672,6 +2673,8 @@ class RedisStorage(StorageBase):
                 self.key_config.knowledge_document_global_index,
                 self._document_global_token(user_id, kb, record.id),
             )
+            if upload is not None:
+                upload.mark_dispatched()
             await pipe.execute()
         return record
 

@@ -425,7 +425,8 @@ class DocumentChunkBrowsingTest(_KnowledgeBaseDetailTestBase):
                     params={"page": 1, "page_size": 2},
                     headers=headers,
                 )
-            self.assertEqual((one.await_count, many.await_count), (1, 0))
+            # One document read on each side of the vector query.
+            self.assertEqual((one.await_count, many.await_count), (2, 0))
             self.assertEqual(first.status_code, 200)
             body = first.json()
             self.assertEqual(body["total"], 5)

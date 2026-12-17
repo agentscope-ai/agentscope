@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Self
 
@@ -44,6 +45,46 @@ _cleanup_lookup: ContextVar[str | None] = ContextVar(
     "knowledge_cleanup_lookup",
     default=None,
 )
+
+
+_pending_upload: ContextVar["DocumentUpload | None"] = ContextVar(
+    "pending_document_upload",
+    default=None,
+)
+
+
+@dataclass
+class DocumentUpload:
+    """Track a single registration across cancellation and lost replies."""
+
+    record: KnowledgeDocumentRecord
+    keep_blob: bool = False
+
+    async def persist(self, storage: "StorageBase") -> KnowledgeDocumentRecord:
+        """Assume unknown adapters can commit as soon as they are called."""
+        self.keep_blob = True
+        token = _pending_upload.set(self)
+        try:
+            return await storage.upsert_knowledge_document(
+                self.record.user_id,
+                self.record,
+            )
+        finally:
+            _pending_upload.reset(token)
+
+    @staticmethod
+    def preparing(record: KnowledgeDocumentRecord) -> "DocumentUpload | None":
+        """Allow cleanup until the backend reaches its commit boundary."""
+        upload = _pending_upload.get()
+        if upload is not None and upload.record is record:
+            upload.keep_blob = False
+            return upload
+        return None
+
+    def mark_dispatched(self) -> None:
+        """No subsequent failure or retry can disprove this commit."""
+        self.keep_blob = True
+        _pending_upload.set(None)
 
 
 class StorageBase(ABC):
@@ -1621,6 +1662,11 @@ class StorageBase(ABC):
         instantiable without silently providing a non-atomic implementation.
         """
         raise NotImplementedError("Atomic document retry is not supported")
+
+    @staticmethod
+    def knowledge_document_lease_expired(deadline: datetime) -> bool:
+        """Compare a decoded lease with the backend's local clock."""
+        return deadline <= datetime.now(deadline.tzinfo)
 
     @abstractmethod
     async def acquire_knowledge_document_lease(

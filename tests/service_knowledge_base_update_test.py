@@ -57,6 +57,7 @@ from agentscope.rag import (
 
 if find_spec("sqlalchemy"):
     from agentscope.app.storage import AsyncSQLAlchemyStorage
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def _token_config(size: int, *, overlap: int = 0) -> ChunkerConfig:
@@ -785,6 +786,76 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             self.assertEqual(error.exception.status_code, 404)
             self.assertFalse(await store.has_collection(reader.collection))
 
+    async def test_chunk_page_retries_across_rebuild(self) -> None:
+        """A completed replacement changes both the page and its total."""
+        owner, kb = self._kb_key
+        await self._configure_chunk_size(10)
+        doc = await self._upload_text(kb, "race.txt", b"abcd" * 100)
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        store = self._manager._vector_store
+        read = store.list_chunks
+
+        async def swap(*args: Any, **kwargs: Any) -> list:
+            if pages.await_count == 1:
+                await self._configure_chunk_size(1)
+                await worker.process(*key)
+            return await read(*args, **kwargs)
+
+        with patch.object(store, "list_chunks", side_effect=swap) as pages:
+            chunks, total = await self._service.list_document_chunks(
+                *key,
+                page_size=20,
+            )
+        self.assertEqual((len(chunks), total, pages.await_count), (20, 100, 2))
+
+    async def test_chunk_page_rejects_unconfirmed_vectors(self) -> None:
+        """Do not publish the old total during a destructive replacement."""
+        async with self._paused_reindex("insert") as doc:
+            key = (*self._kb_key, doc.id)
+            with self.assertRaises(HTTPException) as conflict:
+                await self._service.list_document_chunks(*key)
+            self.assertEqual(conflict.exception.status_code, 409)
+        chunks, total = await self._service.list_document_chunks(*key)
+        self.assertEqual((len(chunks), total), (1, 1))
+
+    async def test_chunk_page_limits_retries_on_equal_counts(self) -> None:
+        """The same batch and count can span multiple failed attempts."""
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "race.txt", b"abcdefgh")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        await self._configure_chunk_size(1)
+        store = self._manager._vector_store
+        read = store.list_chunks
+        insert = store.insert
+
+        async def partial_insert(collection: str, records: list) -> None:
+            await insert(collection, records[:1])
+            raise RuntimeError("interrupted")
+
+        async def retry(*args: Any, **kwargs: Any) -> list:
+            page = await read(*args, **kwargs)
+            await self._service.retry_document(*key)
+            await worker.process(*key)
+            return page
+
+        with patch.object(store, "insert", partial_insert):
+            await worker.process(*key)
+            with patch.object(
+                store,
+                "list_chunks",
+                side_effect=retry,
+            ) as pages:
+                with self.assertRaises(HTTPException) as conflict:
+                    await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (conflict.exception.status_code, pages.await_count),
+                (409, 2),
+            )
+
     async def test_hosted_reads_racing_kb_delete_cannot_create_collection(
         self,
     ) -> None:
@@ -1379,6 +1450,73 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 else:
                     await self._service.delete_document(owner, kb, doc.id)
                 await self._assert_race_document_deleted(doc)
+
+    async def test_expired_failed_writer_allows_delete(self) -> None:
+        """A crash after error publication must not require a source file."""
+        owner, kb = self._kb_key
+        namespace = MessageBusKeys.knowledge_vector_writes(owner, kb)
+        async with _make_bus(self._redis) as bus:
+            with (
+                patch.object(self, "_bus", bus),
+                patch.object(self._service, "_bus", bus),
+                patch.object(
+                    self,
+                    "_sweeper",
+                    IndexSweeper(self._storage, bus),
+                ),
+            ):
+                for delete_kb in (False, True):
+                    with self.subTest(delete_kb=delete_kb):
+                        doc = await self._upload_text(kb, "race.txt", b"abcd")
+                        key = (owner, kb, doc.id)
+                        worker = self.make_worker()
+                        await worker.process(*key)
+                        await self._configure_chunk_size(2 if delete_kb else 1)
+                        with (
+                            patch.object(bus, "registry_del"),
+                            patch.object(
+                                self._storage,
+                                "release_knowledge_document_lease",
+                            ),
+                            patch.object(
+                                self._manager._vector_store,
+                                "insert",
+                                side_effect=RuntimeError("write failed"),
+                            ),
+                        ):
+                            await worker.process(*key)
+                        row = await self._storage.get_knowledge_document(*key)
+                        token = row.processing_node
+                        self.assertEqual(row.status, "error")
+                        self.assertEqual(
+                            await bus.registry_get(namespace, token),
+                            doc.id,
+                        )
+                        await self._service._blob_store.delete(
+                            row.data.blob_uri,
+                        )
+                        with self.assertRaises(HTTPException) as conflict:
+                            await self._service.delete_document(*key)
+                        self.assertEqual(conflict.exception.status_code, 409)
+                        row.lease_expires_at = datetime.now() - timedelta(
+                            seconds=1,
+                        )
+                        await self._storage.upsert_knowledge_document(
+                            owner,
+                            row,
+                        )
+                        await self._sweeper._sweep_once()
+                        if delete_kb:
+                            await self._service.delete_knowledge_base(
+                                owner,
+                                kb,
+                            )
+                        else:
+                            await self._service.delete_document(*key)
+                        self.assertIsNone(
+                            await bus.registry_get(namespace, token),
+                        )
+                        await self._assert_race_document_deleted(doc)
 
     async def test_lost_document_lock_cannot_delete_during_vector_write(
         self,
@@ -2153,6 +2291,84 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await self._service._blob_store.exists(blob_uris[0]),
             False,
         )
+
+    async def test_redis_failure_before_transaction_cleans_blob(self) -> None:
+        """A failed initial GET cannot have sent the document write."""
+        owner, kb = self._kb_key
+        upsert = self._storage.upsert_knowledge_document
+
+        async def fail_read(
+            user: str,
+            record: KnowledgeDocumentRecord,
+        ) -> None:
+            with patch.object(self._redis, "get", side_effect=ConnectionError):
+                await upsert(user, record)
+
+        with patch.object(
+            self._storage,
+            "upsert_knowledge_document",
+            side_effect=fail_read,
+        ) as write:
+            with self.assertRaises(ConnectionError):
+                await self._upload_text(kb, "x", b"abc")
+        _, record = write.await_args.args
+        self.assertEqual(
+            (
+                await self._storage.get_knowledge_document(
+                    owner,
+                    kb,
+                    record.id,
+                ),
+                await self._service._blob_store.exists(record.data.blob_uri),
+            ),
+            (None, False),
+        )
+
+    @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
+    async def test_sql_upload_commit_boundary(self) -> None:
+        """Clean a rollback but keep the source after a lost commit reply."""
+        owner, kb = self._kb_key
+        parent = await self._storage.get_knowledge_base(owner, kb)
+        for method, options, committed in (
+            ("execute", {}, False),
+            ("commit", {}, True),
+            ("execute", {"isolation_level": "AUTOCOMMIT"}, True),
+        ):
+            async with AsyncSQLAlchemyStorage(
+                "sqlite+aiosqlite:///:memory:",
+                engine_kwargs=options,
+            ) as sql:
+                await sql.upsert_knowledge_base(owner, parent)
+                original = getattr(AsyncSession, method)
+
+                async def fail(
+                    *args: Any,
+                    operation: Any = original,
+                    **kwargs: Any,
+                ) -> None:
+                    await operation(*args, **kwargs)
+                    raise ConnectionError("write failed")
+
+                with (
+                    patch.object(self._service, "_storage", sql),
+                    patch.object(
+                        sql,
+                        "upsert_knowledge_document",
+                        wraps=sql.upsert_knowledge_document,
+                    ) as write,
+                    patch.object(AsyncSession, method, fail),
+                    self.assertRaises(ConnectionError),
+                ):
+                    await self._upload_text(kb, "x", b"abc")
+                _, doc = write.await_args.args
+                row = await sql.get_knowledge_document(owner, kb, doc.id)
+                exists = await self._service._blob_store.exists(
+                    doc.data.blob_uri,
+                )
+                self.assertEqual(
+                    (row is not None, exists),
+                    (committed, committed),
+                )
 
     async def test_unknown_upload_commit_keeps_source(self) -> None:
         """A negative read cannot disprove a delayed remote commit."""

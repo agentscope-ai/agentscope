@@ -118,6 +118,9 @@ class KnowledgeDocumentData(BaseModel):
     needs_reconciliation: bool = False
     """A replacement may have changed vectors since the last known count."""
 
+    index_revision: int = 0
+    """Advance on publication, including retries within the same batch."""
+
     first_upload: bool = False
     """Set only at registration and consumed before the first vector write."""
 
@@ -220,6 +223,8 @@ class KnowledgeDocumentRecord(_RecordBase):
                 if chunk_count is None:
                     return False
                 self.data.needs_reconciliation = False
+        if status in {"ready", "error"} and chunk_count is not None:
+            self.data.index_revision += 1
         self.data.first_upload = False
         self.status = status
         if error is not None:
