@@ -278,6 +278,33 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
                     },
                 )
 
+    async def test_excel_alias_advertises_and_indexes_xlsx(self) -> None:
+        """Keep Excel files selectable alongside PDF for a MIME alias."""
+        alias = "application/x-custom-excel"
+        self._app.state.knowledge_parsers = {
+            alias: ExcelParser(),
+            "application/pdf": PDFParser(),
+        }
+        payload = _make_xlsx_simple({"Sales": [["Region"], ["North"]]})
+        with TestClient(self._app, headers=self._headers) as client:
+            response = client.get("/knowledge_bases/supported_content_types")
+            self.assertEqual(response.status_code, 200, response.text)
+            doc = await self._upload_and_wait(
+                client,
+                self._kb_id,
+                "sales.xlsx",
+                payload,
+                alias,
+            )
+            self.assertEqual(doc.data.content_type, alias)
+            self.assertEqual(
+                response.json(),
+                {
+                    "media_types": ["application/pdf", alias],
+                    "extensions": [".pdf", ".xls", ".xlsm", ".xlsx"],
+                },
+            )
+
     async def test_upload_indexes_xlsm_workbooks(self) -> None:
         """Advertise and index XLSM regardless of the OS MIME table."""
         xlsx = _make_xlsx_simple(

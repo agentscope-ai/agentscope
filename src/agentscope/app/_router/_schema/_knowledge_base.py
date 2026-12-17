@@ -275,8 +275,9 @@ class KbMiddlewareParametersSchemaResponse(BaseModel):
 class ListSupportedContentTypesResponse(BaseModel):
     """Response body advertising the parser-supported upload types.
 
-    Explicit routing tables restrict the advertised media types and
-    Excel extensions. The front-end uses this to populate
+    Standard Excel media types select individual workbook extensions.
+    Custom aliases retain all extensions declared by the parser.
+    The front-end uses this to populate
     ``<input accept>`` and to reject unsupported drops on the client
     before the file leaves the browser.
     """
