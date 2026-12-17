@@ -4,6 +4,7 @@ message and frame parsing. Nothing here opens a connection."""
 # pylint: disable=protected-access
 import asyncio
 import base64
+import json
 import unittest
 from itertools import product
 from types import SimpleNamespace
@@ -233,27 +234,6 @@ class GeminiThinkingTest(unittest.TestCase):
                     model._setup("be nice", TOOLS, "handle"),
                     expected,
                 )
-
-    def test_unified_live_modes(self) -> None:
-        """Unified models use fast turns until reasoning is requested."""
-        for name in ("gemini-4-live", "gemini-live-1"):
-            for level in (None, "high"):
-                with self.subTest(model=name, level=level):
-                    model = GeminiRealtimeModel(
-                        name,
-                        CRED,
-                        parameters=GeminiRealtimeModel.Parameters(
-                            thinking_level=level,
-                        ),
-                    )
-                    reference = GeminiRealtimeModel(
-                        THINKING_MODEL if level else MODEL,
-                        CRED,
-                        parameters=model.parameters,
-                    )
-                    expected = reference._setup("", TOOLS, "")
-                    expected["setup"]["model"] = f"models/{name}"
-                    self.assertEqual(model._setup("", TOOLS, ""), expected)
 
     def test_thinking_capability_comes_from_card(self) -> None:
         """Aliases and hidden UI parameters do not change protocol mode."""
@@ -1412,13 +1392,82 @@ class GeminiSendTest(IsolatedAsyncioTestCase):
 class GeminiDisconnectTest(IsolatedAsyncioTestCase):
     """A closed WebSocket surfaces as ModelDisconnectedError."""
 
+    async def test_unified_live_reconnect(self) -> None:
+        """Aliases and built-in names select a mode per connection."""
+        for original in ("gemini-4-live", "gemini-live-1"):
+            card = GeminiRealtimeModel(original, CRED).card
+            for name in (original, "custom-live-alias"):
+                model = GeminiRealtimeModel(
+                    name,
+                    CRED,
+                    model_card=card.model_copy(update={"name": name}),
+                )
+                self.addAsyncCleanup(model.close)
+                for level in ("high", None):
+                    with self.subTest(card=original, name=name, level=level):
+                        model.parameters.thinking_level = level
+                        await self._check_live_session(model, level)
+
+    async def _check_live_session(
+        self,
+        model: GeminiRealtimeModel,
+        level: str | None,
+    ) -> None:
+        """Change the next session's level while opening the socket."""
+        socket = AsyncMock()
+
+        async def connect(url: str) -> AsyncMock:
+            self.assertIn(".v1beta.", url)
+            model.parameters.thinking_level = None if level else "high"
+            return socket
+
+        async def acknowledge() -> None:
+            model._ready.set()
+            await asyncio.Event().wait()
+
+        with patch("websockets.connect", connect), patch.object(
+            model,
+            "_read",
+            acknowledge,
+        ):
+            await model.connect("", TOOLS)
+        setup = json.loads(socket.send.await_args.args[0])["setup"]
+        declaration = setup["tools"][0]["functionDeclarations"][0]
+        turn = model._parse(
+            {
+                "serverContent": {
+                    "modelTurn": {"parts": [{"text": "Hi"}]},
+                    "turnComplete": True,
+                },
+            },
+        )
+        idle = model._parse({"serverContent": {"interactionStatus": "IDLE"}})
+        self.assertEqual(
+            (
+                setup["model"],
+                setup["generationConfig"].get("thinkingConfig"),
+                declaration.get("behavior"),
+                [type(e).__name__ for e in turn + idle],
+                len(idle),
+            ),
+            (
+                f"models/{model.model}",
+                {"thinkingLevel": "HIGH"} if level else None,
+                "NON_BLOCKING" if level else None,
+                [
+                    "ResponseCreatedEvent",
+                    "TranscriptDeltaEvent",
+                    "ResponseDoneEvent",
+                ],
+                1 if level else 0,
+            ),
+        )
+
     async def test_thinking_endpoint_and_reconnect(self) -> None:
         """Only legacy extended thinking requires the alpha endpoint."""
         for name, version in (
             (THINKING_MODEL, "v1alpha"),
             ("custom-thinking-alias", "v1alpha"),
-            ("gemini-4-live", "v1beta"),
-            ("gemini-live-1", "v1beta"),
             (MODEL, "v1beta"),
         ):
             with self.subTest(model=name):

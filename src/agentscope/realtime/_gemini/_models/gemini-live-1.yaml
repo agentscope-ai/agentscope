@@ -16,5 +16,6 @@ input_sample_rate: 16000
 output_sample_rate: 24000
 supports_tools: true
 supports_extended_thinking: true
+uses_unified_live: true
 # https://aistudio.google.com/docs/live-api/session-management
 max_session_duration_s: 900
