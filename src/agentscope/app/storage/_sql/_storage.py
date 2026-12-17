@@ -20,6 +20,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
+from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -1322,6 +1323,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
         new_id_kwargs = {"id": session_id} if session_id else {}
         record = SessionRecord(
+            generation=uuid4().hex,
             user_id=user_id,
             agent_id=agent_id,
             config=config,

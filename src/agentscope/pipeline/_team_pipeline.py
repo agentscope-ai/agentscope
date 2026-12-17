@@ -274,11 +274,12 @@ class TeamPipeline:
                 ):
                     assignments.extend(evt.tool_calls)
                     continue
-                yield evt
                 if isinstance(evt, ReplyEndEvent) and self.reset_members:
+                    # Clients may close the stream at ReplyEndEvent.
                     for member in self.members.values():
                         member.agent.state.context.clear()
                         member.agent.state.summary = ""
+                yield evt
 
             if not assignments:
                 return

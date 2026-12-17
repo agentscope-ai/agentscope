@@ -12,6 +12,7 @@ from itertools import islice
 from random import uniform
 from time import monotonic
 from typing import Any, Iterator, TYPE_CHECKING, Self
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -950,6 +951,7 @@ class RedisStorage(StorageBase):
         # stateful-mode session) lands at the expected key.
         new_id_kwargs = {"id": session_id} if session_id else {}
         record = SessionRecord(
+            generation=uuid4().hex,
             user_id=user_id,
             agent_id=agent_id,
             config=config,

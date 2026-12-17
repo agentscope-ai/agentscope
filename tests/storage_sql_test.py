@@ -440,6 +440,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertEqual(updated.id, session.id)
         self.assertEqual(updated.config.name, "renamed")
         self.assertEqual(updated.created_at, session.created_at)
+        self.assertNotEqual(session.generation, "legacy")
+        self.assertEqual(updated.generation, session.generation)
 
         # State-only update
         from agentscope.state import AgentState
@@ -477,6 +479,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             session.id,
         )
         self.assertEqual(fetched.team_id, "team-9")
+        self.assertEqual(fetched.generation, session.generation)
 
     async def test_tied_sessions_list_in_a_total_order(self) -> None:
         """Sessions sharing a ``created_at`` still come back in one order.
@@ -2260,6 +2263,7 @@ class SessionOriginLegacyTest(IsolatedAsyncioTestCase):
             SessionRecord,
         )
         self.assertEqual(record.origin, ScheduleOrigin(schedule_id="sch-1"))
+        self.assertEqual(record.generation, "legacy")
 
     async def test_legacy_channel_row_keeps_its_ids(self) -> None:
         """Channel ids were in the payload already, flat rather than nested."""
