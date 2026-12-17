@@ -18,7 +18,10 @@ from rag_parser_test_support.fixtures import (
 )
 from utils import AnyString
 
-from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app._service._index_worker import (
+    IndexWorker,
+    _sanitise_error,
+)
 from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.storage import KnowledgeDocumentData
 from agentscope.rag import (
@@ -493,6 +496,10 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
             [c.content.text for c in manager.knowledge.inserted_chunks],
             [text[:2048], text[1848:]],
         )
+
+    def test_error_without_message_uses_class_once(self) -> None:
+        """Empty exception messages should not duplicate the class name."""
+        self.assertEqual(_sanitise_error(TimeoutError()), "TimeoutError")
 
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""
