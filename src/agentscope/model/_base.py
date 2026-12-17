@@ -130,7 +130,8 @@ class ChatModelBase:
             max_retries (`int`, defaults to `3`):
                 The maximum number of retries for API calls. Only exceptions
                 listed in ``_get_retryable_exceptions()`` count against this
-                budget; other exceptions are raised immediately.
+                budget; other exceptions are raised immediately. Must be
+                non-negative; zero still permits the initial API call.
             retry_delay (`float`, defaults to `1.0`):
                 Seconds to sleep between retry attempts.
             context_size (`int`, defaults to `32768`):
@@ -154,6 +155,11 @@ class ChatModelBase:
         even before the first chunk. This boundary depends on when the error
         occurs, not just whether ``stream`` is enabled.
         """
+        if max_retries < 0:
+            raise ValueError(
+                f"max_retries must be non-negative, got {max_retries}.",
+            )
+
         self.credential = credential
         self.model = model
         self.parameters = parameters

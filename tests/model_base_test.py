@@ -123,6 +123,63 @@ def _expected(
     }
 
 
+class ChatModelRetryConfigTest(IsolatedAsyncioTestCase):
+    """Validate retry budgets without contacting a provider."""
+
+    def test_negative_max_retries_is_rejected(self) -> None:
+        """Reject invalid retry budgets before a model can be called."""
+        for value in (-1, -10):
+            with self.subTest(max_retries=value):
+                with self.assertRaisesRegex(ValueError, "max_retries"):
+                    MockModel(max_retries=value)
+
+    async def test_zero_retries_performs_initial_attempt(self) -> None:
+        """Disabling retries must still permit the initial API request."""
+        model = MockModel(max_retries=0)
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="ok")], is_last=True)],
+        )
+
+        result = await model(messages=[UserMsg("user", "hello")])
+
+        self.assertIsInstance(result, ChatResponse)
+        self.assertEqual(result.content[0].text, "ok")
+        self.assertEqual(model.cnt, 1)
+
+    async def test_retryable_failure_respects_zero_and_one_retry(self) -> None:
+        """A zero budget propagates failure; one retry allows recovery."""
+        for retries in (0, 1):
+            with self.subTest(max_retries=retries):
+                model = MockModel(max_retries=retries)
+                model.retry_delay = 0
+                model.set_responses(
+                    [
+                        RuntimeError("retryable provider failure"),
+                        ChatResponse(
+                            content=[TextBlock(text="recovered")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                with patch.object(
+                    model,
+                    "_get_retryable_exceptions",
+                    return_value=(RuntimeError,),
+                ):
+                    if retries == 0:
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            "retryable provider failure",
+                        ):
+                            await model(messages=[UserMsg("user", "hello")])
+                    else:
+                        result = await model(
+                            messages=[UserMsg("user", "hello")],
+                        )
+                        self.assertEqual(result.content[0].text, "recovered")
+                self.assertEqual(model.cnt, retries + 1)
+
+
 class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
     """Test ``ChatModelBase.__call__`` end-to-end with a ``MockModel``.
 
