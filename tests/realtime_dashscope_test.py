@@ -15,7 +15,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from agentscope.agent import RealtimeAgent
 from agentscope.credential import DashScopeCredential
-from agentscope.event import TextBlockDeltaEvent
+from agentscope.event import (
+    ReplyEndEvent,
+    ReplyStartEvent,
+    TextBlockDeltaEvent,
+)
 from agentscope.realtime import (
     AudioFrame,
     DashScopeAudioRealtimeModel,
@@ -1185,6 +1189,69 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
                 [(first.reply_id, "first")],
             )
 
+    async def test_unscoped_error_before_server_commit(self) -> None:
+        """An error before speech stops must not end and reopen the turn."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await agent._on_model_event(me.SpeechStartedEvent(item_id="u1"))
+            await self.model.push_audio(bytes(2))
+            await self.model.push_image(self._jpeg())
+            frames: list[dict] = [
+                {"type": "error", "error": {"param": None}},
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+                {"type": "input_audio_buffer.committed", "item_id": "u1"},
+                {
+                    "type": TRANSCRIPTION_DONE,
+                    "item_id": "u1",
+                    "transcript": "first",
+                },
+            ]
+            with self.assertLogs("as", level="ERROR"):
+                for frame in frames:
+                    event = self.model._parse(frame)
+                    if event is not None:
+                        await agent._on_model_event(event)
+
+            events: list[tuple] = []
+            while not agent._out.empty():
+                output = agent._out.get_nowait().event
+                if isinstance(output, ReplyStartEvent):
+                    events.append(("start", output.reply_id))
+                elif isinstance(output, TextBlockDeltaEvent):
+                    events.append(("text", output.reply_id, output.delta))
+                elif isinstance(output, ReplyEndEvent):
+                    events.append(("end", output.reply_id))
+            self.assertEqual(
+                events,
+                [("start", "u1"), ("text", "u1", "first"), ("end", "u1")],
+            )
+
+    async def test_server_commit_during_image_send(self) -> None:
+        """A delayed image send cannot affect the next audio buffer."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        error = {"type": "error", "error": {"message": "bad"}}
+        send = self.socket.send
+        errors = []
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            if json.loads(payload)["type"] == "input_image_buffer.append":
+                errors.append(self.model._parse(error))
+                self.model._parse({"type": "input_audio_buffer.committed"})
+                await self.model.push_audio(bytes(2))
+
+        with patch.object(self.socket, "send", capture):
+            await self.model.push_image(self._jpeg())
+        errors.append(self.model._parse(error))
+        self.assertEqual(
+            errors,
+            [
+                me.ModelErrorEvent(message="bad", preserve_input=True),
+                me.ModelErrorEvent(message="bad"),
+            ],
+        )
+
     async def test_unscoped_error_does_not_settle_commit(self) -> None:
         """An earlier image cannot protect a later audio-only commit."""
         await self.model.connect("test", turn_detection_disabled=True)
@@ -1192,7 +1259,10 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         await self.model.push_image(self._jpeg())
         error = {"type": "error", "error": {"code": "E1", "message": "bad"}}
         expected = me.ModelErrorEvent(code="E1", message="bad")
-        self.assertEqual(self.model._parse(error), expected)
+        self.assertEqual(
+            self.model._parse(error),
+            me.ModelErrorEvent(code="E1", message="bad", preserve_input=True),
+        )
         self.model._parse({"type": "input_audio_buffer.committed"})
         await self.model.push_audio(bytes(2))
         task = asyncio.create_task(self.model.commit_turn())

@@ -279,15 +279,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         except (OSError, Image.DecompressionBombError) as exc:
             raise ValueError("Invalid JPEG image.") from exc
         self._next_image_at = time.monotonic() + _IMAGE_INTERVAL_S
+        # The reader can receive an error or a VAD commit during send.
+        self._buffer_has_image = True
         await self._send(
             {
                 "type": "input_image_buffer.append",
                 "image": base64.b64encode(data).decode("ascii"),
             },
         )
-        # Server VAD may have committed the buffer during the send.
-        if self._buffer_has_audio:
-            self._buffer_has_image = True
 
     async def push_text(self, text: str) -> None:
         """Unsupported: the API accepts audio and images only."""
@@ -464,7 +463,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Route errors by their parameter, independent of arrival order."""
         message = error.get("message", "")
         param = error.get("param")
-        preserve_input = False
         if not self._session_ready.is_set():
             self._fail_session_setup(
                 f"DashScope session setup failed: {message}",
@@ -477,17 +475,17 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             # A model error would also discard the user's audio turn.
             logger.warning("DashScope rejected an image: %s", message)
             return None
-        elif self._commit is not None and not self._commit.done():
-            if param == "input_audio_buffer.commit":
-                self._commit.set_exception(ModelDisconnectedError(message))
-            elif param in (None, "") and self._buffer_has_image:
-                # An unscoped error may reject just the image. The audio
-                # commit and its transcript can still succeed.
-                preserve_input = True
+        elif (
+            param == "input_audio_buffer.commit"
+            and self._commit is not None
+            and not self._commit.done()
+        ):
+            self._commit.set_exception(ModelDisconnectedError(message))
+        # An unscoped error may reject just the image, even before commit.
         return me.ModelErrorEvent(
             code=error.get("code", ""),
             message=message,
-            preserve_input=preserve_input,
+            preserve_input=self._buffer_has_image and param in (None, ""),
         )
 
     # pylint: disable=too-many-return-statements
