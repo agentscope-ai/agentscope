@@ -11,6 +11,10 @@ input_types:
   - image/gif
   - image/webp
   - application/pdf
+  # https://developers.openai.com/api/docs/guides/audio-understanding
+  - audio/wav
+  - audio/mpeg
+  - audio/mp3
 
 output_types:
   - text/plain
