@@ -5,7 +5,6 @@ import json
 import os
 import warnings
 import zipfile
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -13,6 +12,7 @@ from unittest.mock import patch
 from rag_parser_test_support.fixtures import (
     _PNG_PIXEL,
     _PNG_PIXEL_B64,
+    _make_xls_native_values,
     _make_xlsx_simple,
 )
 from utils import AnyString
@@ -66,12 +66,11 @@ class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
 
     async def test_binary_xls_preserves_native_cell_values(self) -> None:
         """Both sheets contain BIFF error cells, blanks and mixed 0/1/bools."""
-        fixture = Path(__file__).with_name("fixtures") / "native-values.xls"
         sections = await ExcelParser(
             table_format="json",
             separate_sheet=True,
             include_sheet_names=False,
-        ).parse(fixture.read_bytes(), fixture.name)
+        ).parse(_make_xls_native_values(), "native-values.xls")
         self.assertEqual(len(sections), 2)
         for section, leading_values in zip(
             sections,
