@@ -158,5 +158,5 @@ class ModelErrorEvent(ModelEvent):
     response: ResponseDoneEvent | None = None
     """The terminal response when the error is scoped to one reply."""
 
-    preserve_input: bool = False
-    """Whether pending user turns can still receive their transcripts."""
+    recoverable: bool = False
+    """Whether input and the active reply can continue after this error."""

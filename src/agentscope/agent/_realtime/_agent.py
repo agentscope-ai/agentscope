@@ -1109,9 +1109,10 @@ class RealtimeAgent:
                     event.code,
                     event.message,
                 )
+                if event.recoverable:
+                    return
                 async with self._barge_lock:
-                    if not event.preserve_input:
-                        self._reset_user_turns()
+                    self._reset_user_turns()
                     self._finish_reply(ReplyFinishedReason.ERROR)
 
             case me.SessionEndedEvent():

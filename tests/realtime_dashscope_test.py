@@ -39,8 +39,10 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    Usage,
     UserMsg,
 )
+from agentscope.types import ReplyFinishedReason
 
 CRED = DashScopeCredential(api_key="sk-x")
 WORKSPACE_HOST = "https://llm-workspace.cn-beijing.maas.aliyuncs.com"
@@ -1226,6 +1228,68 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
                 [("start", "u1"), ("text", "u1", "first"), ("end", "u1")],
             )
 
+    async def test_unscoped_error_preserves_streaming_reply(self) -> None:
+        """Deliver both sides of an image error under one assistant reply."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        transport = AsyncMock(spec=TransportBase)
+        async with agent:
+            agent._transport = transport
+            await self.model.push_audio(bytes(2))
+            await self.model.push_image(self._jpeg())
+            frames: list[dict] = [
+                {"type": "response.created", "response": {"id": "r1"}},
+                {"type": "response.audio.delta", "delta": "AQA="},
+                {"type": "response.audio_transcript.delta", "delta": "A"},
+                {"type": "error", "error": {"param": None, "code": "E1"}},
+                {"type": "response.audio.delta", "delta": "AgA="},
+                {"type": "response.audio_transcript.delta", "delta": "B"},
+                {
+                    "type": "response.done",
+                    "response": {
+                        "id": "r1",
+                        "usage": {"input_tokens": 5, "output_tokens": 9},
+                    },
+                },
+            ]
+            with self.assertLogs("as", level="ERROR"):
+                for frame in frames:
+                    event = self.model._parse(frame)
+                    assert event is not None
+                    await agent._on_model_event(event)
+            self.assertEqual(
+                transport.send_audio.await_args_list,
+                [call(b"\x01\x00", "r1"), call(b"\x02\x00", "r1")],
+            )
+            self.assertEqual(
+                [
+                    (msg.id, msg.get_text_content(), msg.usage)
+                    for msg in agent.state.context
+                ],
+                [("r1", "AB", Usage(input_tokens=5, output_tokens=9))],
+            )
+            ends = []
+            while not agent._out.empty():
+                output = agent._out.get_nowait().event
+                if isinstance(output, ReplyEndEvent):
+                    ends.append((output.reply_id, output.finished_reason))
+            self.assertEqual(ends, [("r1", ReplyFinishedReason.COMPLETED)])
+
+    async def test_unscoped_error_keeps_pending_tools(self) -> None:
+        """A pending tool survives until the response actually finishes."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await self.model.push_audio(bytes(2))
+            await self.model.push_image(self._jpeg())
+            tool = ToolCallBlock(id="c1", name="lookup", input="{}")
+            await agent._on_model_event(
+                me.ToolCallEvent(item_id="r1", tool_call=tool),
+            )
+            error = self.model._parse_error({"message": "bad"})
+            assert error is not None
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertEqual(agent._pending_tools, {"c1": tool})
+
     async def test_server_commit_during_image_send(self) -> None:
         """A delayed image send cannot affect the next audio buffer."""
         await self.model.connect("test")
@@ -1247,7 +1311,7 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             errors,
             [
-                me.ModelErrorEvent(message="bad", preserve_input=True),
+                me.ModelErrorEvent(message="bad", recoverable=True),
                 me.ModelErrorEvent(message="bad"),
             ],
         )
@@ -1261,7 +1325,7 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         expected = me.ModelErrorEvent(code="E1", message="bad")
         self.assertEqual(
             self.model._parse(error),
-            me.ModelErrorEvent(code="E1", message="bad", preserve_input=True),
+            me.ModelErrorEvent(code="E1", message="bad", recoverable=True),
         )
         self.model._parse({"type": "input_audio_buffer.committed"})
         await self.model.push_audio(bytes(2))

@@ -485,7 +485,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         return me.ModelErrorEvent(
             code=error.get("code", ""),
             message=message,
-            preserve_input=self._buffer_has_image and param in (None, ""),
+            recoverable=self._buffer_has_image and param in (None, ""),
         )
 
     # pylint: disable=too-many-return-statements
