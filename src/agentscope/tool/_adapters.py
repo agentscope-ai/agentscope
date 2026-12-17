@@ -413,6 +413,11 @@ class MCPTool(ToolBase):
         self.mcp_name = mcp_name
         self.stream_progress = stream_progress
         self._check_enabled = check_enabled
+        # Only the owner of a live HTTP session can guard header updates.
+        self._session_guard: Callable[
+            [float | None],
+            AbstractAsyncContextManager[float | None],
+        ] | None = None
 
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
         # mcp_name is validated in MCPClient.model_post_init;
@@ -568,13 +573,23 @@ class MCPTool(ToolBase):
                     ),
                 )
 
+        # Freeze the stateless transport before scheduling the SDK task.
+        # Persistent HTTP sessions instead share a mutable header map.
+        transport = self._client_gen() if self._client_gen else None
+        name = self._tool.name
+
         async def _invoke() -> mcp.types.CallToolResult:
             async with AsyncExitStack() as stack:
                 client = self._session
-                if self._client_gen:
-                    client = await stack.enter_async_context(
-                        self._client_gen(),
+                timeout: float | None = self._timeout
+                if self._session_guard is not None:
+                    timeout = await stack.enter_async_context(
+                        self._session_guard(timeout),
                     )
+                    if self._check_enabled is not None:
+                        self._check_enabled()
+                if transport is not None:
+                    client = await stack.enter_async_context(transport)
                     if isinstance(client, tuple):
                         warnings.warn(
                             "MCPTool client_gen yielding transport tuples "
@@ -588,9 +603,9 @@ class MCPTool(ToolBase):
                         )
                         await client.initialize()
                 return await client.call_tool(
-                    self._tool.name,
+                    name,
                     arguments=kwargs,
-                    read_timeout_seconds=self._timeout,
+                    read_timeout_seconds=timeout,
                     progress_callback=_on_progress,
                 )
 

@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import uvicorn
@@ -15,10 +15,27 @@ from fastapi import FastAPI
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.types import ListToolsResult, Tool
+from utils import MockModel
 
+from agentscope.agent import Agent
 from agentscope.app._router import _workspace as routes
+from agentscope.event import (
+    ConfirmResult,
+    ModelCallStartEvent,
+    RequireUserConfirmEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    UserConfirmResultEvent,
+)
 from agentscope.mcp import HttpMCPConfig, MCPClient
-from agentscope.tool import MCPTool
+from agentscope.message import (
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+    UserMsg,
+)
+from agentscope.model import ChatResponse
+from agentscope.tool import MCPTool, Toolkit
 from agentscope.workspace import LocalWorkspace
 
 
@@ -44,6 +61,7 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         self.callers: list[asyncio.Task[Any]] = []
         self.clients: list[MCPClient] = []
         self.tool_requests: list[str] = []
+        self.call_tenants: list[str] = []
         self.delays: dict[str, float] = {}
         mcp = MCPServer("header-catalogue", middleware=[self._catalogue])
 
@@ -116,6 +134,8 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         if context.method in self.delays:
             await asyncio.sleep(self.delays[context.method])
         result = None
+        if context.method == "tools/call":
+            self.call_tenants.append(tenant)
         if context.method == "tools/list":
             self.tool_requests.append(tenant)
             result = ListToolsResult(
@@ -405,6 +425,193 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.tool_requests), requests)
                 # Verify the retained headers on the wire, as well as cache.
                 self._assert_catalogue(await client.list_raw_tools(), "B")
+
+    async def test_restored_static_headers_after_override(self) -> None:
+        """Clearing an equivalent override can change a later request."""
+        for refresh in (True, False):
+            with self.subTest(refresh=refresh):
+                await self._check_restored_headers(refresh)
+
+    async def _check_restored_headers(self, refresh: bool) -> None:
+        self.tool_requests.clear()
+        client = await self._client()
+        config = client.mcp_config
+        assert isinstance(config, HttpMCPConfig)
+        await client.set_runtime_headers({"X-Tenant": "B"})
+        agent = Agent(
+            "test",
+            "test",
+            MockModel(context_size=100000),
+            toolkit=Toolkit(mcps=[client]),
+        )
+        response = ChatResponse(content=[TextBlock(text="ok")], is_last=True)
+        with patch.object(agent, "_call_model", return_value=response) as call:
+            async for event in agent.reply_stream(UserMsg("user", "hello")):
+                if not isinstance(event, ModelCallStartEvent):
+                    continue
+                self.assertEqual(self.tool_requests, ["B"])
+                initial = client.tool_catalog_version
+                tool = await client.get_tool("shared")
+                config.headers = {"X-Tenant": "B"}
+                if refresh:
+                    await client.list_tools()
+                else:
+                    # Open another transport without publishing a catalog.
+                    await tool(query_B="test")
+                before_clear = client.tool_catalog_version
+                await client.set_runtime_headers({})
+                self.assertEqual(client.tool_catalog_version, before_clear)
+                config.headers = {"X-Tenant": "A"}
+                cached = client.cached_tool_summaries()
+                changed = initial != client.tool_catalog_version
+                requests = list(self.tool_requests)
+
+        functions = [t["function"] for t in call.await_args.kwargs["tools"]]
+        self.assertEqual(
+            (
+                [f["name"] for f in functions],
+                functions[1]["parameters"],
+                cached,
+                changed,
+                self.tool_requests,
+            ),
+            (
+                [
+                    "mcp__header_catalogue__only_A",
+                    "mcp__header_catalogue__shared",
+                ],
+                _expected_schema("A"),
+                None,
+                True,
+                [*requests, "A"],
+            ),
+        )
+
+    async def test_static_header_order(self) -> None:
+        """Preserve duplicate value order while ignoring unrelated order."""
+        client = await self._client()
+        config = client.mcp_config
+        assert isinstance(config, HttpMCPConfig)
+        config.headers = {"X-Tenant": "A", "other": "1", "x-tenant": "B"}
+        self._assert_tool(await client.get_tool("shared"), "A")
+        initial = client.tool_catalog_version
+        config.headers = {"other": "1", "X-Tenant": "A", "x-tenant": "B"}
+        self.assertEqual(client.tool_catalog_version, initial)
+        self._assert_tool(await client.get_tool("shared"), "A")
+        config.headers = {"other": "1", "x-tenant": "B", "X-Tenant": "A"}
+        self.assertNotEqual(client.tool_catalog_version, initial)
+        self._assert_tool(await client.get_tool("shared"), "B")
+        self.assertEqual(self.tool_requests, ["A", "B"])
+
+    async def test_closed_transport_does_not_supply_static_headers(
+        self,
+    ) -> None:
+        """Compare overrides against the next stateless request."""
+        client = await self._client()
+        await client.list_tools()
+        config = client.mcp_config
+        assert isinstance(config, HttpMCPConfig)
+        config.headers = {"X-Tenant": "B"}
+        initial = client.tool_catalog_version
+        await client.set_runtime_headers({"x-tenant": "B"})
+        self.assertEqual(client.tool_catalog_version, initial)
+        self._assert_tool(await client.get_tool("shared"), "B")
+        self.assertEqual(self.tool_requests, ["A", "B"])
+
+    async def test_rotation_after_confirmation(self) -> None:
+        """Rotate between the final dispatch check and the SDK task."""
+        for stateful in (False, True):
+            with self.subTest(stateful=stateful):
+                self.call_tenants.clear()
+                client = await self._client(stateful)
+                model = MockModel(context_size=100000)
+                call = ToolCallBlock(
+                    id="shared",
+                    name=client.get_model_tool_name("shared"),
+                    input='{"query_A":"approved"}',
+                )
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="ok")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    "test",
+                    "test",
+                    model,
+                    toolkit=Toolkit(mcps=[client]),
+                )
+                prompts = [
+                    event
+                    async for event in agent.reply_stream(
+                        UserMsg("user", "run"),
+                    )
+                    if isinstance(event, RequireUserConfirmEvent)
+                ]
+                approval = UserConfirmResultEvent(
+                    reply_id=agent.state.reply_id,
+                    confirm_results=[
+                        ConfirmResult(
+                            confirmed=True,
+                            tool_call=prompts[0].tool_calls[0],
+                        ),
+                    ],
+                )
+                states = []
+                async for event in agent.reply_stream(approval):
+                    if isinstance(event, ToolResultStartEvent):
+                        rotation = self._start(
+                            client.set_runtime_headers({"X-Tenant": "B"}),
+                        )
+                    if isinstance(event, ToolResultEndEvent):
+                        states.append(event.state)
+                await rotation
+                self.assertIn(
+                    (self.call_tenants, states),
+                    [
+                        (["A"], [ToolResultState.SUCCESS]),
+                        ([], [ToolResultState.ERROR]),
+                    ],
+                )
+                self._assert_tool(await client.get_tool("shared"), "B")
+
+    async def test_stateless_call_keeps_headers_during_handshake(self) -> None:
+        """A new override must not modify an already selected transport."""
+        client = await self._client()
+        tool = await client.get_tool("shared")
+        started, release = self._gate("server/discover")
+        invocation = self._start(tool(query_A="approved"))
+        await asyncio.wait_for(started.wait(), 5)
+        await client.set_runtime_headers({"X-Tenant": "B"})
+        release.set()
+        await invocation
+        self.assertEqual(self.call_tenants, ["A"])
+        self._assert_tool(await client.get_tool("shared"), "B")
+
+    async def test_rotation_waits_for_stateful_dispatch(self) -> None:
+        """Overlap same-tenant requests and drain both before rotating."""
+        client = await self._client(stateful=True)
+        tool = await client.get_tool("shared")
+        started, release = self._gate("tools/call")
+        invocation = self._start(tool(query_A="approved"))
+        await asyncio.wait_for(started.wait(), 5)
+        entered, finish = self._gate("tools/call")
+        second = self._start(tool(query_A="also approved"))
+        await asyncio.wait_for(entered.wait(), 3)
+        rotation = self._start(client.set_runtime_headers({"X-Tenant": "B"}))
+        release.set()
+        await asyncio.wait_for(invocation, 5)
+        self.assertFalse(rotation.done())
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(second, rotation), 5)
+        refreshed = await client.get_tool("shared")
+        self._assert_tool(refreshed, "B")
+        await refreshed(query_B="new tenant")
+        self.assertEqual(self.call_tenants, ["A", "A", "B"])
 
     async def test_rotation_fences_shared_stateless_discovery(self) -> None:
         """An old response cannot populate the new header's shared cache."""

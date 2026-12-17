@@ -156,7 +156,8 @@ class MCPClient(BaseModel):
     `list_tools` function."""
 
     execution_timeout: float | None = None
-    """The execution timeout in seconds for calling the tools from this MCP."""
+    """SDK read timeout in seconds. For stateful Streamable HTTP, time
+    waiting for a header update is deducted from this budget."""
 
     stream_progress: bool = Field(
         default=False,
@@ -199,6 +200,9 @@ class MCPClient(BaseModel):
     _http_client: httpx2.AsyncClient | None = PrivateAttr(default=None)
     _static_headers: httpx2.Headers | None = PrivateAttr(default=None)
     _runtime_headers: dict[str, str] = PrivateAttr(default_factory=dict)
+    _header_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+    _active_calls: int = PrivateAttr(default=0)
+    _calls_drained: asyncio.Event = PrivateAttr(default_factory=asyncio.Event)
 
     @property
     def _is_builtin_client(self) -> bool:
@@ -537,6 +541,31 @@ class MCPClient(BaseModel):
         client._runtime_headers = self._runtime_headers.copy()
         return client
 
+    @asynccontextmanager
+    async def _session_call(
+        self,
+        timeout: float | None,
+    ) -> AsyncGenerator[float | None, None]:
+        """Share a stable header map until the SDK finishes the call."""
+        # Readers hold the lock only for admission. A queued writer takes
+        # precedence over later readers while it waits for earlier calls.
+        async with asyncio.timeout(timeout) as budget:
+            async with self._header_lock:
+                self._active_calls += 1
+                self._calls_drained.clear()
+        try:
+            deadline = budget.when()
+            if deadline is not None:
+                timeout = deadline - asyncio.get_running_loop().time()
+                if timeout <= 0:
+                    raise TimeoutError("Timed out waiting for MCP headers.")
+            yield timeout
+        finally:
+            # No await here: even a cancelled call must release the writer.
+            self._active_calls -= 1
+            if not self._active_calls:
+                self._calls_drained.set()
+
     async def set_runtime_headers(
         self,
         headers: dict[str, str],
@@ -594,6 +623,22 @@ class MCPClient(BaseModel):
                     f"Runtime header {name!r} is owned by the HTTP layer.",
                 )
 
+        # A stateful SDK call can issue requests on another task and retry
+        # them. Do not replace its shared headers until it has completed.
+        replacement = dict(headers)
+        async with self._header_update():
+            self._replace_runtime_headers(replacement)
+
+    @asynccontextmanager
+    async def _header_update(self) -> AsyncGenerator[None, None]:
+        """Admit no new calls until existing readers drain and PUT ends."""
+        async with self._header_lock:
+            if self._active_calls:
+                await self._calls_drained.wait()
+            yield
+
+    def _replace_runtime_headers(self, headers: dict[str, str]) -> None:
+        """Apply a validated replacement to the current session."""
         static_headers = (
             self._static_headers
             if self._static_headers is not None
@@ -603,14 +648,9 @@ class MCPClient(BaseModel):
         previous.update(self._runtime_headers)
         merged = httpx2.Headers(static_headers)
         merged.update(headers)
-        # Names are normalized by Headers. Sort only by name so duplicate
-        # values keep their wire order (Headers.__eq__ sorts those too).
-        changed = sorted(
-            previous.multi_items(),
-            key=lambda item: item[0],
-        ) != sorted(merged.multi_items(), key=lambda item: item[0])
+        changed = _header_items(previous) != _header_items(merged)
 
-        self._runtime_headers = dict(headers)
+        self._runtime_headers = headers
         if self._http_client is not None:
             self._http_client.headers = merged
         if changed:
@@ -1153,6 +1193,9 @@ class MCPClient(BaseModel):
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
             )
+            if isinstance(self.mcp_config, HttpMCPConfig) and not self._is_sse:
+                # pylint: disable-next=protected-access
+                wrapper._session_guard = self._session_call
         # pylint: disable-next=protected-access
         wrapper._mcp_client = self
         return wrapper

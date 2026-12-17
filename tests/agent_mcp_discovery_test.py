@@ -6,6 +6,7 @@ import gc
 import json
 import weakref
 from collections.abc import AsyncGenerator, Callable
+from typing import Literal
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -1335,6 +1336,207 @@ class MCPRememberedPermissionTest(_MCPEditCase):
             ],
             [PermissionBehavior.ALLOW, PermissionBehavior.ASK],
         )
+
+
+class MCPStatefulDispatchTest(_MCPEditCase):
+    """Verify the final dispatch check after the HTTP lock is acquired."""
+
+    async def _session_tool(self, *, sse: bool = False) -> ToolBase:
+        self.client.is_stateful = True
+        if sse:
+            self.client.mcp_config.url = "http://mcp.invalid/sse"
+        await self.client.connect()
+        self.addAsyncCleanup(self.client.close)
+        self.sdk.call_tool.return_value = mcp.types.CallToolResult(content=[])
+        return await self.client.get_tool("echo")
+
+    async def test_parallel_session_calls(self) -> None:
+        """A pending update fences new calls and drains all current calls."""
+        waiting = self._watch_wait()
+        tool = await self._session_tool()
+        entered = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+
+        async def invoke(
+            *_args: object,
+            arguments: dict,
+            **_kwargs: object,
+        ) -> object:
+            index = arguments["index"]
+            entered[index].set()
+            await release[index].wait()
+            return self.sdk.call_tool.return_value
+
+        self.sdk.call_tool.side_effect = invoke
+        calls = [asyncio.create_task(tool(index=i)) for i in range(2)]
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(e.wait() for e in entered)),
+                2,
+            )
+            update = asyncio.create_task(
+                self.client.set_runtime_headers({"X-Tenant": "B"}),
+            )
+            await asyncio.sleep(0)
+            queued = asyncio.create_task(tool(index=0))
+            await asyncio.wait_for(waiting.wait(), 1)
+            release[0].set()
+            await calls[0]
+            self.assertFalse(update.done())
+            self.assertFalse(queued.done())
+        finally:
+            for event in release:
+                event.set()
+            await asyncio.gather(*calls)
+        await asyncio.wait_for(update, 2)
+        with self.assertRaisesRegex(RuntimeError, "identity changed"):
+            await queued
+        self.assertEqual(self.sdk.call_tool.await_count, 2)
+
+    async def test_sse_has_no_header_wait(self) -> None:
+        """SSE has no mutable HTTP headers to protect."""
+        tool = await self._session_tool(sse=True)
+        async with self.client._header_lock:
+            await asyncio.wait_for(tool(), 1)
+        self.sdk.call_tool.assert_awaited_once()
+
+    async def test_header_wait_timeout(self) -> None:
+        """A queued tool that times out must never enter the SDK."""
+        self.client.execution_timeout = 0.02
+        tool = await self._session_tool()
+        async with self.client._header_lock:
+            task = asyncio.create_task(tool())
+            done, _ = await asyncio.wait([task], timeout=1)
+        result = await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(done, {task})
+        self.assertIsInstance(result[0], TimeoutError)
+        self.sdk.call_tool.assert_not_awaited()
+        await asyncio.wait_for(self.client.set_runtime_headers({}), 1)
+
+    async def test_session_wait_reduces_sdk_timeout(self) -> None:
+        """A successful admission passes the remaining budget to the SDK."""
+        waiting = self._watch_wait()
+        self.client.execution_timeout = 5
+        tool = await self._session_tool()
+        async with self.client._header_lock:
+            task = asyncio.create_task(tool())
+            await asyncio.wait_for(waiting.wait(), 1)
+            await asyncio.sleep(0.03)
+        await task
+        remaining = self.sdk.call_tool.await_args.kwargs[
+            "read_timeout_seconds"
+        ]
+        self.assertGreater(remaining, 0)
+        self.assertLess(remaining, 4.99)
+
+    async def test_cancellation_releases_session(self) -> None:
+        """Cancelled writers and readers cannot strand an HTTP session."""
+        waiting = self._watch_wait()
+        tool = await self._session_tool()
+        started = asyncio.Event()
+
+        async def block(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        self.sdk.call_tool.side_effect = block
+        active = asyncio.create_task(tool())
+        await asyncio.wait_for(started.wait(), 1)
+        update = asyncio.create_task(
+            self.client.set_runtime_headers({"X-Tenant": "B"}),
+        )
+        await asyncio.sleep(0)
+        queued = asyncio.create_task(tool())
+        await asyncio.wait_for(waiting.wait(), 1)
+        for task in (queued, update, active):
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(self.client._runtime_headers, {})
+        self.sdk.call_tool.side_effect = None
+        await asyncio.wait_for(tool(), 1)
+        await asyncio.wait_for(
+            self.client.set_runtime_headers({"X-Tenant": "B"}),
+            1,
+        )
+        self.assertEqual(self.sdk.call_tool.await_count, 2)
+
+    async def test_stateful_wait_rechecks_permissions(self) -> None:
+        """A read-only hint can be revoked while the HTTP session is busy."""
+        await self._queued_edit("hint")
+
+    async def test_stateful_wait_rechecks_trust(self) -> None:
+        """Revoking trust invalidates a queued read-only call."""
+        await self._queued_edit("trust")
+
+    async def test_stateful_wait_rechecks_visibility(self) -> None:
+        """Disabling a single tool cancels an already queued call."""
+        await self._queued_edit("disabled")
+
+    async def test_stateful_wait_rechecks_invalidation(self) -> None:
+        """A list-changed notification invalidates an outstanding call."""
+        await self._queued_edit("invalidated")
+
+    async def test_stateful_wait_accepts_same_definition(self) -> None:
+        """An identical refresh needs no further discovery."""
+        await self._queued_edit("same")
+
+    def _watch_wait(self) -> asyncio.Event:
+        waiting = asyncio.Event()
+
+        class SessionLock(asyncio.Lock):
+            """Signal when the SDK task has actually queued for the lock."""
+
+            async def acquire(self) -> Literal[True]:
+                if self.locked():
+                    waiting.set()
+                return await super().acquire()
+
+        self.client._header_lock = SessionLock()
+        return waiting
+
+    async def _queued_edit(self, change: str) -> None:
+        waiting = self._watch_wait()
+        self.client.is_stateful = True
+        await self.client.connect()
+        self.addAsyncCleanup(self.client.close)
+        executed = await self._prepare_edit(True)
+
+        async def reply() -> list:
+            return [
+                event.state
+                async for event in self.agent.reply_stream(self.message)
+                if isinstance(event, ToolResultEndEvent)
+            ]
+
+        async with self.client._header_lock:
+            task = asyncio.create_task(reply())
+            await asyncio.wait_for(waiting.wait(), 3)
+            if change == "trust":
+                self.client.trust_annotations = False
+            elif change == "disabled":
+                self.client.disable_tools = ["edit"]
+            elif change == "invalidated":
+                self.client._invalidate_tool_list()
+            else:
+                edit = self._edit(True)
+                edit.annotations = mcp.types.ToolAnnotations(
+                    read_only_hint=change == "same",
+                )
+                self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                    tools=[edit],
+                )
+                await self.client.list_tools()
+            count = self.sdk.list_tools.await_count
+        states = await task
+        self.assertEqual(
+            (executed, self.sdk.call_tool.await_count, states),
+            ([], 1, [ToolResultState.SUCCESS])
+            if change == "same"
+            else ([], 0, [ToolResultState.ERROR]),
+        )
+        # Only the next reasoning step may refresh the catalog.
+        self.assertEqual(self.sdk.list_tools.await_count, count + 1)
 
 
 class MCPDuplicateNameTest(_MCPEditCase):

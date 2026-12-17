@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import uuid
+from contextlib import nullcontext
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import quote, urlencode
@@ -94,6 +95,8 @@ class GatewayMCPTool(ToolBase):
 
     is_mcp: bool = True
     is_state_injected: bool = False
+    _expected_identity: str | None = None
+    _expected_definition: str | None = None
 
     def __init__(
         self,
@@ -200,8 +203,6 @@ class GatewayMCPTool(ToolBase):
         an expired registration, or a missing chunk in a successful
         response raises :class:`RuntimeError`.
         """
-        if self._check_enabled is not None:
-            self._check_enabled()
         name = self._tool.name
         path = f"/mcps/{self.mcp_name}/tools"
         payload: dict[str, Any] = {"arguments": kwargs}
@@ -214,12 +215,28 @@ class GatewayMCPTool(ToolBase):
         params = {"agent_id": self._agent_id, "session_id": self._session_id}
         if self._registration_id is not None:
             params["registration_id"] = self._registration_id
-        status, body = await self._gateway.exec_request(
-            "POST",
-            path,
-            params=params,
-            body=payload,
+        # Legacy calls share the current headers. execution_timeout bounds
+        # admission during a PUT. The relay keeps its own request timeout.
+        if self._expected_identity is not None:
+            payload["expected_identity"] = self._expected_identity
+        if self._expected_definition is not None:
+            payload["expected_definition"] = self._expected_definition
+        owner = self._mcp_client
+        # pylint: disable-next=protected-access
+        guard = (
+            owner._session_call(owner.execution_timeout)
+            if owner is not None and self._expected_identity is None
+            else nullcontext()
         )
+        async with guard:
+            if self._check_enabled is not None:
+                self._check_enabled()
+            status, body = await self._gateway.exec_request(
+                "POST",
+                path,
+                params=params,
+                body=payload,
+            )
         if status >= 400:
             detail = _safe_detail(status, body)
             if status == 405 and "tool" in payload:
@@ -270,6 +287,8 @@ class GatewayMCPClient(MCPClient):
     )
     _registration_generation: int = PrivateAttr(default=0)
     _catalog_publications: int = PrivateAttr(default=0)
+    _remote_identity: str | None = PrivateAttr(default=None)
+    _remote_definitions: dict[str, str] = PrivateAttr(default_factory=dict)
     _registered_filters: tuple[
         list[str] | None,
         list[str] | None,
@@ -335,6 +354,11 @@ class GatewayMCPClient(MCPClient):
     def _is_builtin_client(self) -> bool:
         """The gateway wraps the registered catalog without yielding."""
         return type(self) is GatewayMCPClient
+
+    @property
+    def _confirmation_identity(self) -> str:
+        """A listed proxy may not know the sandbox's runtime overrides."""
+        return self._remote_identity or super()._confirmation_identity
 
     @property
     def tool_catalog_version(self) -> tuple[tuple, int] | None:
@@ -526,13 +550,28 @@ class GatewayMCPClient(MCPClient):
         request_headers = (
             dict(headers) if isinstance(headers, dict) else headers
         )
+        registration = self._registration_generation
+        async with self._header_update():
+            self._require_registration(registration)
+            await self._put_runtime_headers(request_headers)
+            self._require_registration(registration)
+            self._runtime_headers = request_headers
+            self._runtime_headers_generation += 1
+            self._cached_tools = None
+
+    async def _put_runtime_headers(
+        self,
+        request_headers: dict[str, str],
+    ) -> None:
+        """Keep legacy tool calls out of the PUT acknowledgement window."""
+        assert self._gateway is not None
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         status, body = await self._gateway.exec_request(
             "PUT",
             f"/mcps/{self.name}/runtime-headers",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
+            params=params,
             body={"headers": request_headers},
         )
         if status == 404:
@@ -551,9 +590,6 @@ class GatewayMCPClient(MCPClient):
                 f"gateway failed to update runtime headers for "
                 f"MCP {self.name!r}: {_safe_detail(status, body)}",
             )
-        self._runtime_headers = dict(request_headers)
-        self._runtime_headers_generation += 1
-        self._cached_tools = None
 
     # ── tool discovery ────────────────────────────────────────────
 
@@ -621,6 +657,7 @@ class GatewayMCPClient(MCPClient):
         params = {"agent_id": self._agent_id, "session_id": self._session_id}
         if self._registration_id is not None:
             params["registration_id"] = self._registration_id
+            params["include_identity"] = "true"
         route = "tool-catalog" if require_catalog else "tools"
         if include_disabled:
             params["include_disabled"] = "true"
@@ -664,8 +701,31 @@ class GatewayMCPClient(MCPClient):
             if generation != self._runtime_headers_generation:
                 continue
             data = json.loads(body)
+            identity = None
+            definitions = {}
+            if isinstance(data, dict):
+                identity = data["request_identity"]
+                if "tool_identities" in data:
+                    definitions = data["tool_identities"]
+                    if not isinstance(definitions, dict) or any(
+                        not isinstance(definitions.get(t["name"]), str)
+                        or not definitions[t["name"]]
+                        for t in data["tools"]
+                    ):
+                        raise RuntimeError(
+                            "Incomplete gateway tool identities.",
+                        )
+                data = data["tools"]
             raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
+            revision = self._catalog_revision
             self._publish_tools(raw_tools)
+            if (
+                identity != self._remote_identity
+                or definitions != self._remote_definitions
+            ) and revision == self._catalog_revision:
+                self._catalog_revision += 1
+            self._remote_identity = identity
+            self._remote_definitions = definitions
             self._catalog_publications += 1
             self._cached_tools_filtered = (
                 not require_catalog
@@ -731,14 +791,20 @@ class GatewayMCPClient(MCPClient):
         generation = self._registration_generation
         headers = self._runtime_headers_generation
 
-        version = self._dispatch_version(tool)
+        def current_version() -> tuple:
+            return self._dispatch_version(
+                tool,
+                self._remote_definitions.get(tool.name),
+            )
+
+        version = current_version()
 
         def check_registration() -> None:
             self._require_registration(generation)
             self._require_enabled()
             if headers != self._runtime_headers_generation:
                 raise RuntimeError("Gateway headers changed. Refresh tools.")
-            if self._dispatch_version(tool) != version:
+            if current_version() != version:
                 raise RuntimeError("Gateway tool changed. Refresh tools.")
 
         wrapper = GatewayMCPTool(
@@ -753,6 +819,10 @@ class GatewayMCPClient(MCPClient):
         )
         # pylint: disable-next=protected-access
         wrapper._mcp_client = self
+        # pylint: disable-next=protected-access
+        wrapper._expected_identity = self._remote_identity
+        # pylint: disable-next=protected-access
+        wrapper._expected_definition = self._remote_definitions.get(tool.name)
         return wrapper
 
 

@@ -44,6 +44,129 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
     """Check the name and arguments received by the upstream SDK."""
 
+    async def _shared_proxies(self) -> tuple:
+        """Connect two hosts to one live gateway registration."""
+        client = MCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://example.invalid/mcp"),
+        )
+        state = _State()
+        state.clients[("", "")] = {"files": client}
+        state.registration_ids[("", "", "files")] = "registered"
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=_build_app(state)),
+                base_url="http://gateway",
+            ),
+        )
+
+        async def relay(method: str, path: str, **kwargs: dict) -> tuple:
+            body = kwargs.pop("body", None)
+            response = await http.request(method, path, json=body, **kwargs)
+            return response.status_code, response.content
+
+        sdk = AsyncMock()
+        sdk.__aenter__.return_value = sdk
+        sdk.list_tools.return_value = mcp.types.ListToolsResult(
+            tools=[
+                mcp.types.Tool(name=name, input_schema={})
+                for name in ("read", "read/file")
+            ],
+        )
+        sdk.call_tool.return_value = mcp.types.CallToolResult(content=[])
+        self.enterContext(
+            patch.object(MCPClient, "_get_client_gen", return_value=sdk),
+        )
+        proxy = GatewayMCPClient.model_validate(client.model_dump())
+        proxy.attach(
+            Mock(exec_request=relay),
+            connected=True,
+            registration_id="registered",
+        )
+        tools = await proxy.list_tools()
+        other = GatewayMCPClient.model_validate(client.model_dump())
+        other.attach(
+            Mock(exec_request=relay),
+            connected=True,
+            registration_id="registered",
+        )
+        return state, sdk, proxy, other, tools
+
+    async def test_gateway_reordering_preserves_handles(self) -> None:
+        """Both gateway peers ignore an order-only catalog refresh."""
+        state, sdk, proxy, _, tools = await self._shared_proxies()
+        server = state.clients[("", "")]["files"]
+        versions = server.tool_catalog_version, proxy.tool_catalog_version
+        sdk.list_tools.return_value.tools.reverse()
+        refreshed = await proxy.list_tools()
+        self.assertEqual(
+            [t.name for t in refreshed],
+            [t.name for t in reversed(tools)],
+        )
+        self.assertEqual(
+            (server.tool_catalog_version, proxy.tool_catalog_version),
+            versions,
+        )
+        self.assertTrue((await tools[0]()).is_last)
+        sdk.call_tool.assert_awaited_once()
+
+    async def test_gateway_checks_definition_from_listing(self) -> None:
+        """Both routes reject stale targets but allow unrelated changes."""
+        _, sdk, proxy, other, tools = await self._shared_proxies()
+        sdk.list_tools.return_value = mcp.types.ListToolsResult(
+            tools=[
+                mcp.types.Tool(
+                    name="read",
+                    input_schema={},
+                    annotations=mcp.types.ToolAnnotations(read_only_hint=True),
+                ),
+                mcp.types.Tool(name="read/file", input_schema={}),
+            ],
+        )
+        await other.list_tools()
+        changed, unchanged = [await tool() for tool in tools]
+        self.assertEqual(changed.state, ToolResultState.ERROR)
+        self.assertIn("HTTP 409", changed.content[0].text)
+        self.assertTrue(unchanged.is_last)
+        sdk.call_tool.assert_awaited_once()
+        self.assertEqual(sdk.call_tool.await_args.args, ("read/file",))
+        await proxy.list_all_raw_tools()
+        self.assertTrue((await tools[1]()).is_last)
+        targets = [await proxy.get_tool(n) for n in ("read", "read/file")]
+        sdk.list_tools.return_value = mcp.types.ListToolsResult(
+            tools=[
+                mcp.types.Tool(name="read", input_schema={}),
+                mcp.types.Tool(name="read/file", input_schema={"const": 1}),
+            ],
+        )
+        await other.list_tools()
+        for tool in targets:
+            rejected = await tool()
+            self.assertEqual(rejected.state, ToolResultState.ERROR)
+            self.assertIn("HTTP 409", rejected.content[0].text)
+        self.assertEqual(
+            (sdk.list_tools.await_count, sdk.call_tool.await_count),
+            (4, 2),
+        )
+
+    async def test_gateway_checks_identity_from_listing(self) -> None:
+        """A second proxy can change headers without notifying the first."""
+        state, sdk, proxy, other, tools = await self._shared_proxies()
+        await other.set_runtime_headers({"X-Tenant": "B"})
+        self.assertEqual(
+            [(await tool()).state for tool in tools],
+            [ToolResultState.ERROR] * 2,
+        )
+        sdk.call_tool.assert_not_awaited()
+        await proxy.list_all_raw_tools()
+        refreshed = await proxy.get_tool("read")
+        self.assertTrue((await refreshed()).is_last)
+        sdk.call_tool.assert_awaited_once()
+        state.registration_ids[("", "", "files")] = "replacement"
+        with self.assertRaisesRegex(RuntimeError, "409"):
+            await other.set_runtime_headers({"X-Tenant": "C"})
+
     async def test_reusing_proxy_does_not_revive_old_tool(self) -> None:
         """A handle survives a failed close and expires on deregistration."""
         request = AsyncMock(
@@ -166,7 +289,10 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             body = kwargs.pop("body", None)
             response = await http.request(method, path, json=body, **kwargs)
             if method == "GET":
-                sizes.append(len(response.json()))
+                data = response.json()
+                sizes.append(
+                    len(data["tools"] if isinstance(data, dict) else data),
+                )
             return response.status_code, response.content
 
         proxy = GatewayMCPClient(
