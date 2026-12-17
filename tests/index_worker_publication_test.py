@@ -1149,10 +1149,16 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             queue = MessageBusKeys.index_tasks_queue()
             await self._bus.queue_drain(queue)
             worker._renew_interval = timedelta(milliseconds=5)
+            heartbeat = worker._heartbeat
             insert = store.insert
             renew = self._storage.renew_knowledge_document_lease
             started, release = asyncio.Event(), asyncio.Event()
             interrupted = asyncio.Event()
+
+            async def heartbeat_during_insert(*args: str) -> None:
+                # Avoid racing the pre-write lease check with a 5 ms heartbeat.
+                await started.wait()
+                await heartbeat(*args)
 
             async def slow_insert(collection: str, records: list) -> None:
                 started.set()
@@ -1168,6 +1174,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 return False
 
             with (
+                patch.object(worker, "_heartbeat", heartbeat_during_insert),
                 patch.object(store, "insert", slow_insert),
                 patch.object(
                     self._storage,
