@@ -67,7 +67,8 @@ from .._service import (
 )
 from .._service._knowledge_base import chunker_parameter_schema
 from ...middleware import RAGMiddleware
-from ...rag import ChunkerBase, ParserBase
+from ...rag import ChunkerBase, ExcelParser, ParserBase
+from ...rag._parser._excel import EXCEL_MEDIA_TYPES
 
 
 knowledge_base_router = APIRouter(
@@ -234,8 +235,7 @@ async def list_supported_content_types(
         get_knowledge_parsers,
     ),
 ) -> ListSupportedContentTypesResponse:
-    """Advertise the union of media types and filename extensions every
-    registered parser accepts.
+    """Advertise upload types enabled by the parser registry.
 
     Used by the front-end to populate the document picker's ``accept``
     attribute and to reject drag-dropped files whose extension lies
@@ -256,12 +256,27 @@ async def list_supported_content_types(
             Deduplicated, sorted unions of ``media_types`` and
             ``extensions``.
     """
-    parser_iter = parsers.values() if isinstance(parsers, dict) else parsers
     media_types: set[str] = set()
     extensions: set[str] = set()
-    for parser in parser_iter:
-        media_types.update(parser.supported_media_types)
-        extensions.update(parser.supported_extensions())
+    if isinstance(parsers, dict):
+        for media_type, parser in parsers.items():
+            is_excel = isinstance(parser, ExcelParser)
+            # The worker lowercases upload types but uses dict keys as-is.
+            if is_excel and media_type != media_type.lower():
+                continue
+            media_types.add(media_type)
+            if is_excel and media_type in EXCEL_MEDIA_TYPES.values():
+                extensions.update(
+                    ext
+                    for ext in parser.supported_extensions()
+                    if EXCEL_MEDIA_TYPES.get(ext) == media_type
+                )
+            else:
+                extensions.update(parser.supported_extensions())
+    else:
+        for parser in parsers:
+            media_types.update(parser.supported_media_types)
+            extensions.update(parser.supported_extensions())
     return ListSupportedContentTypesResponse(
         media_types=sorted(media_types),
         extensions=sorted(extensions),

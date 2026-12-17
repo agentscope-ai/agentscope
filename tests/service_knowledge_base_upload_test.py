@@ -20,6 +20,7 @@ import io
 from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -32,6 +33,7 @@ from knowledge_base_test_support import (
     _make_storage,
     make_bus as _make_bus,
 )
+from rag_parser_test_support.fixtures import _make_xlsx_simple
 
 from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
@@ -49,7 +51,9 @@ from agentscope.app.storage import (
 from agentscope.rag import (
     ApproxTokenChunker,
     DocumentSummary,
+    ExcelParser,
     MarkdownHeaderChunker,
+    PDFParser,
     RecursiveTokenChunker,
     VectorSearchResult,
 )
@@ -93,8 +97,8 @@ class _FakeVectorStore(FakeVectorStore):
         return list(summaries.values())
 
 
-class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
-    """End-to-end wiring of the upload pipeline through TestClient."""
+class _UploadTestCase(KnowledgeBaseAppTestCase):
+    """Share the upload client and worker polling helpers."""
 
     _headers = {"X-User-ID": "user-1"}
     _recursive_params: dict[str, Any] = {
@@ -125,14 +129,27 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         kb_id: str,
         filename: str,
         payload: bytes,
-        media_type: str = "text/plain",
+        media_type: str | None = "text/plain",
     ) -> KnowledgeDocumentRecord:
-        """Upload text and wait for the embedded worker to finish."""
+        """Upload a document and wait for the embedded worker to finish."""
         url = f"/knowledge_bases/{kb_id}/documents"
-        resp = client.post(
-            url,
-            files={"file": (filename, payload, media_type)},
-        )
+        if media_type is None:
+            # HTTPX guesses a part type when files= receives None.
+            resp = client.post(
+                url,
+                headers={"Content-Type": "multipart/form-data; boundary=kb"},
+                content=(
+                    b'--kb\r\nContent-Disposition: form-data; name="file"; '
+                    + f'filename="{filename}"\r\n\r\n'.encode()
+                    + payload
+                    + b"\r\n--kb--\r\n"
+                ),
+            )
+        else:
+            resp = client.post(
+                url,
+                files={"file": (filename, payload, media_type)},
+            )
         self.assertEqual(resp.status_code, 201, resp.text)
         body = resp.json()
         self.assertEqual(body["filename"], filename)
@@ -167,6 +184,153 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         self.assertIsNotNone(document)
         self.assertEqual((document.id, document.status), (doc_id, "ready"))
         return document
+
+
+class ExcelUploadTest(_UploadTestCase):
+    """Check advertised workbook types and indexing through TestClient."""
+
+    def test_explicit_excel_routes_limit_advertised_types(self) -> None:
+        """Only offer workbook formats enabled in the routing table."""
+        xls = "application/vnd.ms-excel"
+        xlsx = (
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        )
+        xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+        iana_xlsm = "application/vnd.ms-excel.sheet.macroEnabled.12"
+        parser = ExcelParser()
+        for routes, media_types, extensions in (
+            ({xls: parser, xlsx: parser}, [xls, xlsx], [".xls", ".xlsx"]),
+            ({xlsm: parser}, [xlsm], [".xlsm"]),
+            ({iana_xlsm: parser}, [], []),
+            ({xlsx.upper(): parser}, [], []),
+            ({iana_xlsm: parser, xlsm: parser}, [xlsm], [".xlsm"]),
+            (
+                {xlsm: parser, "application/x-pdf": PDFParser()},
+                [xlsm, "application/x-pdf"],
+                [".pdf", ".xlsm"],
+            ),
+            (
+                {iana_xlsm: parser, "application/pdf": PDFParser()},
+                ["application/pdf"],
+                [".pdf"],
+            ),
+        ):
+            with self.subTest(routes=routes):
+                self._app.state.knowledge_parsers = routes
+                with TestClient(self._app, headers=self._headers) as client:
+                    response = client.get(
+                        "/knowledge_bases/supported_content_types",
+                    )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(
+                    response.json(),
+                    {"media_types": media_types, "extensions": extensions},
+                )
+
+    async def test_excel_alias_advertises_and_indexes_xlsx(self) -> None:
+        """Keep Excel files selectable alongside PDF for a MIME alias."""
+        alias = "application/x-custom-excel"
+        self._app.state.knowledge_parsers = {
+            alias: ExcelParser(),
+            "application/pdf": PDFParser(),
+        }
+        payload = _make_xlsx_simple({"Sales": [["Region"], ["North"]]})
+        with TestClient(self._app, headers=self._headers) as client:
+            response = client.get("/knowledge_bases/supported_content_types")
+            self.assertEqual(response.status_code, 200, response.text)
+            doc = await self._upload_and_wait(
+                client,
+                self._kb_id,
+                "sales.xlsx",
+                payload,
+                alias,
+            )
+            self.assertEqual(doc.data.content_type, alias)
+            self.assertEqual(
+                response.json(),
+                {
+                    "media_types": ["application/pdf", alias],
+                    "extensions": [".pdf", ".xls", ".xlsm", ".xlsx"],
+                },
+            )
+
+    @staticmethod
+    def _make_xlsm() -> bytes:
+        """Build a macro-free XLSM workbook for upload tests."""
+        xlsx = _make_xlsx_simple(
+            {"Sales": [["Account", "Amount"], ["Quarterly revenue", "42"]]},
+        )
+        xlsm = io.BytesIO()
+        # Change the workbook subtype without embedding a macro.
+        with (
+            ZipFile(io.BytesIO(xlsx)) as original,
+            ZipFile(xlsm, "w", compression=ZIP_DEFLATED) as updated,
+        ):
+            for name in original.namelist():
+                entry = original.read(name)
+                if name == "[Content_Types].xml":
+                    entry = entry.replace(
+                        b"application/vnd.openxmlformats-officedocument."
+                        b"spreadsheetml.sheet.main+xml",
+                        b"application/vnd.ms-excel.sheet."
+                        b"macroEnabled.main+xml",
+                    )
+                updated.writestr(name, entry)
+        return xlsm.getvalue()
+
+    async def test_lowercase_xlsm_route_indexes_iana_upload(self) -> None:
+        """A lowercase route accepts the mixed-case IANA upload type."""
+        mime_type = "application/vnd.ms-excel.sheet.macroEnabled.12"
+        self._app.state.knowledge_parsers = {mime_type.lower(): ExcelParser()}
+        with TestClient(self._app, headers=self._headers) as client:
+            doc = await self._upload_and_wait(
+                client,
+                self._kb_id,
+                "sales.xlsm",
+                self._make_xlsm(),
+                mime_type,
+            )
+            self.assertEqual(doc.data.content_type, mime_type)
+            self.assertGreater(doc.data.chunk_count, 0)
+
+    async def test_upload_indexes_xlsm_workbooks(self) -> None:
+        """Advertise and index XLSM regardless of the OS MIME table."""
+        xlsm = self._make_xlsm()
+        mime_type = "application/vnd.ms-excel.sheet.macroEnabled.12"
+        base = f"/knowledge_bases/{self._kb_id}/documents"
+        self._app.state.knowledge_parsers = [ExcelParser()]
+        with (
+            patch("mimetypes.guess_type", return_value=(None, None)),
+            TestClient(self._app, headers=self._headers) as client,
+        ):
+            supported = client.get("/knowledge_bases/supported_content_types")
+            self.assertEqual(supported.status_code, 200, supported.text)
+            self.assertIn(".xlsm", supported.json()["extensions"])
+            self.assertIn(mime_type.lower(), supported.json()["media_types"])
+            for content_type in (mime_type, "application/octet-stream", None):
+                with self.subTest(content_type=content_type):
+                    doc = await self._upload_and_wait(
+                        client,
+                        self._kb_id,
+                        "sales.XLSM",
+                        xlsm,
+                        content_type,
+                    )
+                    self.assertEqual(doc.data.content_type, content_type)
+                    response = client.get(f"{base}/{doc.id}/chunks")
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertTrue(
+                        any(
+                            "Quarterly revenue" in chunk["content"]["text"]
+                            for chunk in response.json()["chunks"]
+                        ),
+                        response.text,
+                    )
+
+
+class KnowledgeBaseUploadFlowTest(_UploadTestCase):
+    """End-to-end wiring of the upload pipeline through TestClient."""
 
     async def test_upload_drives_document_to_ready(self) -> None:
         """Check indexing and cleanup of the record, vectors and blob."""

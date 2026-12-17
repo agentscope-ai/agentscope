@@ -207,8 +207,21 @@ def create_app(
             ones for overlapping types, with a warning); pass a
             **dict** ``media_type → parser`` for explicit routing
             (one parser bound to multiple types, type aliases, ...).
+            Use lowercase keys. The worker lowercases the upload's
+            Content-Type before lookup but keeps dict keys unchanged.
             Defaults to ``[TextParser()]`` when
             ``knowledge_base_manager`` is set.
+
+            To accept only XLSM workbooks, including uploads labeled
+            ``application/vnd.ms-excel.sheet.macroEnabled.12``, use:
+
+            .. code-block:: python
+
+                from agentscope.rag import ExcelParser
+
+                xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+                knowledge_parsers = {xlsm: ExcelParser()}
+
         knowledge_chunkers (`list[Type[ChunkerBase]] | None`, optional):
             The chunker classes users can choose from when creating a
             knowledge base. The selected type and parameters are stored

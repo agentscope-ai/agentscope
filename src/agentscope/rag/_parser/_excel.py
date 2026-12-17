@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Excel (.xlsx / .xls) file parser.
+"""Excel (.xlsx / .xlsm / .xls) file parser.
 
 Reads an Excel workbook sheet-by-sheet and emits :class:`Section`
 objects.  Each sheet's tabular content is rendered as a single text
@@ -22,6 +22,14 @@ from ...message import Base64Source, DataBlock, TextBlock
 from .._document import Section
 from ._base import ParserBase
 from ._utils import _format_markdown_table_cell, _guess_image_media_type
+
+EXCEL_MEDIA_TYPES = {
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".xls": "application/vnd.ms-excel",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroenabled.12",
+}
 
 
 def _get_excel_column_name(col_index: int) -> str:
@@ -305,12 +313,13 @@ def _sheet_is_visible(excel_file: Any, sheet_name: str) -> bool:
 
 
 class ExcelParser(ParserBase):
-    """Parser for Excel ``.xlsx`` / ``.xls`` files.
+    """Parser for Excel ``.xlsx``, ``.xlsm`` and ``.xls`` files.
 
     Each sheet is scanned for tabular data and (optionally) images.
     Tables are rendered as Markdown pipe-tables or JSON arrays; images
     are emitted as standalone :class:`DataBlock` sections, including on
     sheets without cell values. Header-only tables are preserved.
+    Workbook macros are not executed.
 
     When ``separate_sheet=True`` each sheet becomes a batch of
     sections that never intermix with other sheets, making it possible
@@ -338,15 +347,12 @@ class ExcelParser(ParserBase):
             {"A2": "Alice", "B2": "25", "C2": "New York"}
     """
 
-    supported_media_types: list[str] = [
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.ms-excel",
-    ]
+    supported_media_types: list[str] = list(EXCEL_MEDIA_TYPES.values())
 
     @classmethod
     def supported_extensions(cls) -> list[str]:
-        """Return ``[".xlsx", ".xls"]``."""
-        return [".xls", ".xlsx"]
+        """Return the supported Excel file extensions."""
+        return sorted(EXCEL_MEDIA_TYPES)
 
     def __init__(
         self,
