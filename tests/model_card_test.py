@@ -23,6 +23,7 @@ from agentscope.model import (
     ModelCard,
     OpenAIChatModel,
     OpenAIResponseModel,
+    VolcengineChatModel,
     XAIChatModel,
     ZhipuChatModel,
 )
@@ -385,6 +386,31 @@ class ModelCardTest(TestCase):
                 cards["deepseek-v4.1-flash"].input_types,
             ),
         )
+
+    def test_reasoning_effort_card_overrides(self) -> None:
+        """Adapters accept max while older cards retain their own levels."""
+        for adapter, name, levels in (
+            (
+                OpenAIChatModel,
+                "gpt-6.1-sol",
+                ["none", "minimal", "low", "medium", "high", "xhigh"],
+            ),
+            (
+                VolcengineChatModel,
+                "doubao-seed-2-1-lite-260915",
+                ["minimal", "low", "medium", "high"],
+            ),
+        ):
+            with self.subTest(model=name):
+                schema = adapter.Parameters.model_json_schema()
+                card = next(c for c in adapter.list_models() if c.name == name)
+                self.assertEqual(
+                    [
+                        s["properties"]["reasoning_effort"]["anyOf"][0]["enum"]
+                        for s in (schema, card.parameter_schema)
+                    ],
+                    [[*levels, "max"], levels],
+                )
 
     def test_gpt_6_3_capabilities(self) -> None:
         """Both APIs accept max effort, but only Responses takes audio."""

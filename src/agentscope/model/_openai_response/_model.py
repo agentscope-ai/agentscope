@@ -291,10 +291,6 @@ class OpenAIResponseModel(ChatModelBase):
             raise_on_refusal=raise_on_refusal,
         )
         self.formatter = formatter or OpenAIResponseFormatter()
-        if formatter is None and model == "gpt-6.3-astra":
-            self.formatter.input_types.extend(
-                ["audio/wav", "audio/mpeg", "audio/mp3"],
-            )
         self.client_kwargs = client_kwargs or {}
 
         import openai

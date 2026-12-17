@@ -284,6 +284,28 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(model.client.close)
         return model
 
+    async def test_responses_audio_follows_model_card(self) -> None:
+        """Narrow the formatter's audio inputs to the selected model."""
+        for name, expected in (
+            ("gpt-6.2-astra", []),
+            ("gpt-6.3-astra", ["audio/wav", "audio/mpeg", "audio/mp3"]),
+        ):
+            with self.subTest(model=name):
+                model = await self._build_model(
+                    {},
+                    model_name=name,
+                    credential_type="openai_credential",
+                    model_class=OpenAIResponseModel.type,
+                )
+                self.assertEqual(
+                    [
+                        t
+                        for t in model.formatter.input_types
+                        if t.startswith("audio/")
+                    ],
+                    expected,
+                )
+
     async def test_explicit_model_class_uses_its_card_defaults(self) -> None:
         """Card defaults belong to the selected adapter, not the legacy one."""
         card = ModelCard(

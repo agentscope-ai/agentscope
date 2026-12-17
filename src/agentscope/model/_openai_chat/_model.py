@@ -7,7 +7,6 @@ from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from pydantic import BaseModel, Field
-from pydantic.json_schema import SkipJsonSchema
 
 from ..._utils._audio import (
     _build_streaming_wav_header,
@@ -69,9 +68,7 @@ class OpenAIChatModel(ChatModelBase):
         )
 
         reasoning_effort: (
-            Literal["none", "minimal", "low", "medium", "high", "xhigh"]
-            # Only cards that explicitly support max should advertise it.
-            | SkipJsonSchema[Literal["max"]]
+            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
             | None
         ) = Field(
             default=None,
