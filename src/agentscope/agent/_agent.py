@@ -115,7 +115,7 @@ from ..tool import (
     ToolResponse,
     FunctionTool,
 )
-from ..tool._toolkit import _ListingContext, _MCPListings
+from ..tool._toolkit import _BoundToolCall, _ListingContext, _MCPListings
 from ..permission import (
     PermissionBehavior,
     PermissionEngine,
@@ -2173,10 +2173,12 @@ class Agent:
                         tool_call.name = confirmation.tool_call.name
                         tool_call.input = confirmation.tool_call.input
 
-                        # Update the permission rule if accepted
-                        if confirmation.rules:
-                            for rule in confirmation.rules:
-                                self._engine.add_rule(rule)
+                        # Stage rules until this call's target and arguments
+                        # have been verified against the restored state.
+                        # pylint: disable-next=protected-access
+                        tool_call._pending_rules = deepcopy(
+                            confirmation.rules or [],
+                        )
 
                     else:
                         # Update the state to deny and handling
@@ -2548,6 +2550,7 @@ class Agent:
         tool_call: ToolCallBlock,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Run permission checking through the middleware onion.
 
@@ -2563,6 +2566,8 @@ class Agent:
                 The resolved tool instance.
             tool_input (`dict[str, Any]`):
                 The parsed and schema-validated tool input.
+            target_identity (`str | None`):
+                Approval scope of the original registration.
 
         Returns:
             `PermissionDecision`:
@@ -2574,6 +2579,7 @@ class Agent:
                 tool_call,
                 tool,
                 tool_input,
+                target_identity,
             )
 
         # Copy so middleware cannot mutate what the agent consumes later.
@@ -2592,6 +2598,7 @@ class Agent:
                     tool_call,
                     tool,
                     tool_input,
+                    target_identity,
                 )
 
             mw = self._check_permission_middlewares[index]
@@ -2620,6 +2627,7 @@ class Agent:
         tool_call: ToolCallBlock,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Core permission resolution, wrapped by ``on_check_permission``.
 
@@ -2632,7 +2640,46 @@ class Agent:
                 behavior=PermissionBehavior.ALLOW,
                 message="Already allowed by user confirmation.",
             )
-        return await self._engine.check_permission(tool, tool_input)
+        if target_identity is None:
+            return await self._engine.check_permission(tool, tool_input)
+        return await self._engine.check_permission(
+            tool,
+            tool_input,
+            target_identity,
+        )
+
+    @staticmethod
+    def _parse_tool_input(
+        tool_call: ToolCallBlock,
+        tool: ToolBase,
+    ) -> dict[str, Any]:
+        """Apply the same repair and validation before and after middleware."""
+        parsed_input = _json_loads_with_repair(
+            tool_call.input,
+            tool.input_schema,
+        )
+
+        try:
+            jsonschema.validate(parsed_input, tool.input_schema)
+            if isinstance(tool, AskUser):
+                # JSON Schema omits the model's uniqueness validators.
+                AskUserParams.model_validate(parsed_input)
+        except jsonschema.ValidationError as e:
+            raise AgentOrientedException(
+                f"Input validation failed for tool '{tool_call.name}': "
+                f"{e.message} (at {e.json_path})",
+            ) from e
+        except ValidationError as e:
+            raise AgentOrientedException(
+                f"Input validation failed for tool '{tool_call.name}': "
+                f"{e}",
+            ) from e
+        except Exception as e:
+            raise AgentOrientedException(
+                f"Input schema evaluation failed for tool "
+                f"'{tool_call.name}': {e}",
+            ) from e
+        return parsed_input
 
     async def _execute_tool_call(
         self,
@@ -2686,41 +2733,25 @@ class Agent:
         #  - if failed, directly return the error message to the agent
         #  - if success, continue to permission checking and tool execution
         # ===================================================================
+        # pylint: disable-next=protected-access
+        pending_rules, tool_call._pending_rules = tool_call._pending_rules, []
         try:
             # Check if the tool is available
-            tool = await self.toolkit.check_tool_available(
-                tool_call.name,
+            # pylint: disable-next=protected-access
+            bound = await self.toolkit._bind_tool_call(
+                tool_call,
                 self.state.tool_context.activated_groups,
             )
+            tool = bound.target
+            if (
+                tool_call.state == ToolCallState.ALLOWED
+                and tool_call.confirmation_target != bound.confirmation_key()
+            ):
+                raise AgentOrientedException(
+                    "Tool changed while awaiting user confirmation.",
+                )
 
-            # Try to parse the input with the tool schema
-            parsed_input = _json_loads_with_repair(
-                tool_call.input,
-                tool.input_schema,
-            )
-
-            # Validate the parsed input with the tool schema
-            # TODO: Maybe some logic to mix the validation error in runtime
-            try:
-                jsonschema.validate(parsed_input, tool.input_schema)
-                if isinstance(tool, AskUser):
-                    # JSON Schema omits the model's uniqueness validators.
-                    AskUserParams.model_validate(parsed_input)
-            except jsonschema.ValidationError as e:
-                raise AgentOrientedException(
-                    f"Input validation failed for tool '{tool_call.name}': "
-                    f"{e.message} (at {e.json_path})",
-                ) from e
-            except ValidationError as e:
-                raise AgentOrientedException(
-                    f"Input validation failed for tool '{tool_call.name}': "
-                    f"{e}",
-                ) from e
-            except Exception as e:
-                raise AgentOrientedException(
-                    f"Input schema evaluation failed for tool "
-                    f"'{tool_call.name}': {e}",
-                ) from e
+            parsed_input = self._parse_tool_input(tool_call, tool)
 
         # The exceptions that
         #  - cannot found tool
@@ -2743,6 +2774,7 @@ class Agent:
             tool_call,
             tool,
             parsed_input,
+            bound.confirmation_key(),
         )
 
         # ===================================================================
@@ -2754,6 +2786,15 @@ class Agent:
             PermissionBehavior.ASK,
             PermissionBehavior.PASSTHROUGH,
         ]:
+            if bound.verified_target() is None:
+                async for evt in self._handle_error_tool_call(
+                    tool_call,
+                    "Tool changed during permission checking.",
+                    state=ToolResultState.ERROR,
+                ):
+                    yield evt
+                return
+
             # Batch de-duplication (concurrent batches only): if an earlier
             # confirmation in this same batch already suggested an allow rule
             # that matches this invocation, do not surface a second prompt.
@@ -2768,7 +2809,10 @@ class Agent:
             )
             if kept_rules is not None and not is_safety_ask:
                 for rule in kept_rules:
-                    if rule.tool_name != tool.name:
+                    if (
+                        rule.tool_name != tool.name
+                        or rule.target_identity != bound.confirmation_key()
+                    ):
                         continue
                     if await _execute_async_or_sync_func(
                         tool.match_rule,
@@ -2792,6 +2836,7 @@ class Agent:
             )
 
             tool_call.suggested_rules = decision.suggested_rules or []
+            tool_call.confirmation_target = bound.confirmation_key()
             yield RequireUserConfirmEvent(
                 reply_id=self.state.reply_id,
                 tool_calls=[tool_call],
@@ -2812,6 +2857,11 @@ class Agent:
         # Case 3: Allowed by the permission system, execute the tool call and
         #  yield the events
         if decision.behavior == PermissionBehavior.ALLOW:
+            # Local concurrent siblings may rely on a confirmed rule before
+            # the first execution finishes. MCP calls run sequentially.
+            if pending_rules and not bound.is_remote:
+                self._engine.add_confirmed_rules(tool, pending_rules)
+                pending_rules = []
             self._update_tool_call_state(
                 tool_call.id,
                 ToolCallState.ALLOWED,
@@ -2847,9 +2897,21 @@ class Agent:
             # ================================================================
             # Step 4: Delegate raw execution to _acting (middleware hook point)
             # ================================================================
-            async for chunk in self._acting(tool_call):
+            bound.state = ToolCallState.ALLOWED
+            async for chunk in self._acting(bound):
                 # The ToolResponse is the last and completed tool result here
                 if isinstance(chunk, ToolResponse):
+                    if (
+                        pending_rules
+                        and chunk.state == ToolResultState.SUCCESS
+                        and bound.verified_target() is not None
+                    ):
+                        self._engine.add_confirmed_rules(
+                            tool,
+                            pending_rules,
+                            bound.confirmation_key(),
+                        )
+                        pending_rules = []
                     tool_result_block = ToolResultBlock(
                         id=tool_call.id,
                         name=tool_call.name,
@@ -2978,12 +3040,42 @@ class Agent:
             async for item in self._acting_impl(tool_call):
                 yield item
         else:
+            bound = (
+                tool_call if isinstance(tool_call, _BoundToolCall) else None
+            )
+            if bound is not None:
+                # Middleware can copy or replace the input block. Keep live
+                # transports in this closure and rebind at the dispatch edge.
+                tool_call = ToolCallBlock.model_construct(**vars(bound))
 
             async def execute_chain(
                 index: int = 0,
                 tool_call: ToolCallBlock = tool_call,
             ) -> AsyncGenerator:
                 if index >= len(self._acting_middlewares):
+                    if bound is not None:
+                        if tool_call.input != bound.input:
+                            try:
+                                self._parse_tool_input(
+                                    tool_call,
+                                    bound.target,
+                                )
+                            except AgentOrientedException as exc:
+                                error = ToolChunk(
+                                    content=[TextBlock(text=exc.message)],
+                                    state=ToolResultState.ERROR,
+                                )
+                                yield error
+                                yield ToolResponse(id=bound.id).append_chunk(
+                                    error,
+                                )
+                                return
+                        tool_call = bound.model_copy(
+                            update={
+                                "input": tool_call.input,
+                                "name": tool_call.name,
+                            },
+                        )
                     async for item in self._acting_impl(tool_call):
                         yield item
                 else:
@@ -3817,6 +3909,8 @@ class Agent:
         for block in last_msg.get_content_blocks():
             if isinstance(block, ToolCallBlock) and block.id == tool_call_id:
                 block.state = state
+                if state == ToolCallState.FINISHED:
+                    block.confirmation_target = None
                 break
 
     def _save_to_context(

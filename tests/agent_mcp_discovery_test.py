@@ -5,28 +5,40 @@ import asyncio
 import gc
 import json
 import weakref
+from collections.abc import AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, call, patch
 
+import httpx
 import mcp.types
 from utils import MockModel
 
-from agentscope.agent import Agent, ContextConfig
+from agentscope.agent import Agent, ContextConfig, RealtimeAgent
 from agentscope.event import (
+    ConfirmResult,
     ModelCallStartEvent,
+    RequireUserConfirmEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    UserConfirmResultEvent,
 )
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.message import (
     TextBlock,
     ToolCallBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.model import ChatResponse
 from agentscope.permission import (
+    PermissionBehavior,
     PermissionMode,
+    PermissionRule,
 )
+from agentscope.state import AgentState
 from agentscope.tool import (
     FunctionTool,
+    MCPTool,
     RegisteredTool,
     Toolkit,
     ToolGroup,
@@ -34,6 +46,10 @@ from agentscope.tool import (
     ToolChunk,
 )
 from agentscope.workspace._gateway_client import GatewayMCPClient
+from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
+    _build_app,
+    _State,
+)
 
 
 def _listing(name: str) -> mcp.types.ListToolsResult:
@@ -671,6 +687,1121 @@ class MCPListingLifetimeTest(_MCPDiscoveryCase):
         with patch.object(self.model, "count_tokens", count_tokens):
             await self.agent.reply(self.message)
         self.assertEqual(self.sdk.list_tools.await_count, 2)
+
+
+class _MCPEditCase(_MCPDiscoveryCase):
+    """Prepare MCP and local implementations sharing one public name."""
+
+    @staticmethod
+    def _edit(read_only: bool) -> mcp.types.Tool:
+        """Return conflicting schema and permission definitions for edit."""
+        return mcp.types.Tool(
+            name="edit",
+            description="preview" if read_only else "write",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer" if read_only else "string"},
+                },
+            },
+            annotations=mcp.types.ToolAnnotations(read_only_hint=read_only),
+        )
+
+    async def _prepare_edit(self, read_only: bool) -> list[str]:
+        executed: list[str] = []
+
+        async def local() -> ToolChunk:
+            """A local tool requiring confirmation."""
+            executed.append("local")
+            return ToolChunk(content=[])
+
+        name = self.client.get_model_tool_name("edit")
+        await self.toolkit.add_tool(FunctionTool(local, name=name))
+        self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+            tools=[self._edit(read_only)],
+        )
+        self.sdk.call_tool.return_value = mcp.types.CallToolResult(content=[])
+        self.model.mock_chat_responses[0] = ChatResponse(
+            content=[ToolCallBlock(id="edit", name=name, input="{}")],
+            is_last=True,
+        )
+        return executed
+
+
+class _LoggingToolkit(Toolkit):
+    """Delegate through the existing public availability hook."""
+
+    async def check_tool_available(
+        self,
+        tool_name: str,
+        activated_groups: list[str],
+    ) -> ToolBase:
+        tool = await super().check_tool_available(tool_name, activated_groups)
+        await asyncio.sleep(0)
+        return tool
+
+
+class MCPCustomDispatchTest(_MCPEditCase):
+    """Check custom listings through authorization and actual dispatch."""
+
+    async def test_availability_hook_delegates_through_gather(self) -> None:
+        """Delegated tasks can resolve local tools and remote adapters."""
+
+        class ParallelToolkit(Toolkit):
+            """Run the base lookup alongside another check."""
+
+            async def check_tool_available(
+                self,
+                tool_name: str,
+                activated_groups: list[str],
+            ) -> ToolBase:
+                tool, _ = await asyncio.gather(
+                    super().check_tool_available(tool_name, activated_groups),
+                    asyncio.sleep(0),
+                )
+                return tool
+
+        await self._check_availability_hook(ParallelToolkit)
+
+    async def test_availability_hook_rechecks_same_registration(self) -> None:
+        """Repeated observations of one registration are unambiguous."""
+
+        class RecheckingToolkit(Toolkit):
+            """Check availability twice before returning a tool."""
+
+            async def check_tool_available(
+                self,
+                tool_name: str,
+                activated_groups: list[str],
+            ) -> ToolBase:
+                lookup = super().check_tool_available
+                await lookup(tool_name, activated_groups)
+                return await lookup(tool_name, activated_groups)
+
+        await self._check_availability_hook(RecheckingToolkit)
+
+    async def _check_availability_hook(
+        self,
+        toolkit_type: type[Toolkit],
+    ) -> None:
+        calls = []
+
+        async def echo() -> ToolChunk:
+            """Record actual execution."""
+            calls.append("echo")
+            return ToolChunk(content=[])
+
+        shared = FunctionTool(echo, is_read_only=True)
+
+        class AdapterClient(MCPClient):
+            """Expose either a shared or a fresh function adapter."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                if source == "shared":
+                    return [shared]
+                if source == "fresh":
+                    return [FunctionTool(echo, is_read_only=True)]
+                return []
+
+        client = AdapterClient.model_validate(self.client.model_dump())
+        for source in ("local", "empty", "shared", "fresh"):
+            with self.subTest(source=source):
+                calls.clear()
+                toolkit = toolkit_type(
+                    tools=[shared] if source in ("local", "empty") else [],
+                    mcps=[] if source == "local" else [client],
+                )
+                self.model.cnt = 0
+                self.model.mock_chat_responses[0] = ChatResponse(
+                    content=[ToolCallBlock(id="1", name="echo", input="{}")],
+                    is_last=True,
+                )
+                agent = Agent("test", "test", self.model, toolkit=toolkit)
+                states = [
+                    event.state
+                    async for event in agent.reply_stream(self.message)
+                    if isinstance(event, ToolResultEndEvent)
+                ]
+                self.assertEqual(
+                    (states, calls),
+                    ([ToolResultState.SUCCESS], ["echo"]),
+                )
+
+    async def test_rechecks_reject_changed_registration(self) -> None:
+        """Sharing an adapter does not make distinct origins equivalent."""
+        calls = []
+
+        async def echo() -> ToolChunk:
+            """Record any unexpected dispatch."""
+            calls.append("echo")
+            return ToolChunk(content=[])
+
+        shared = FunctionTool(echo, is_read_only=True)
+
+        class SharedClient(MCPClient):
+            """Share one instance across multiple registrations."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [shared]
+
+        class SwitchingToolkit(Toolkit):
+            """Change provenance or authorization between two lookups."""
+
+            async def check_tool_available(
+                self,
+                tool_name: str,
+                activated_groups: list[str],
+            ) -> ToolBase:
+                lookup = super().check_tool_available
+                await lookup(tool_name, activated_groups)
+                clients = self.tool_groups[0].mcps
+                if change == "source":
+                    clients[0] = SharedClient.model_validate(
+                        clients[0].model_dump(),
+                    )
+                elif change == "version":
+                    await clients[0].set_runtime_headers({"X-Tenant": "B"})
+                else:
+                    shared.input_schema["properties"]["x"] = {
+                        "type": "integer",
+                    }
+                return await lookup(tool_name, activated_groups)
+
+        for change in ("source", "version", "definition"):
+            with self.subTest(change=change):
+                self.toolkit = SwitchingToolkit(mcps=[self.client])
+                self.agent = Agent(
+                    "test",
+                    "test",
+                    self.model,
+                    toolkit=self.toolkit,
+                )
+                self.model.cnt = 0
+                states = await self._custom_calls(SharedClient, "echo", 1)
+                self.assertEqual(
+                    (states, calls),
+                    ([ToolResultState.ERROR], []),
+                )
+
+    async def test_late_delegate_cannot_capture_registration(self) -> None:
+        """A child outliving its hook must no longer bind registrations."""
+
+        async def echo() -> ToolChunk:
+            """Return an empty response."""
+            return ToolChunk(content=[])
+
+        tool = FunctionTool(echo)
+        release = asyncio.Event()
+        children = []
+
+        class BackgroundToolkit(Toolkit):
+            """Schedule another base lookup after this hook returns."""
+
+            async def check_tool_available(
+                self,
+                tool_name: str,
+                activated_groups: list[str],
+            ) -> ToolBase:
+                lookup = super().check_tool_available
+
+                async def later() -> ToolBase:
+                    await release.wait()
+                    return await lookup(tool_name, activated_groups)
+
+                children.append(asyncio.create_task(later()))
+                if cancel:
+                    raise asyncio.CancelledError
+                return await lookup(tool_name, activated_groups)
+
+        toolkit = BackgroundToolkit(tools=[tool])
+        block = ToolCallBlock(id="1", name="echo", input="{}")
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                release.clear()
+                try:
+                    if cancel:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await toolkit._bind_tool_call(block, [])
+                    else:
+                        await toolkit._bind_tool_call(block, [])
+                finally:
+                    release.set()
+                with patch.object(tool, "_authorization_definition") as bind:
+                    self.assertIs(await children.pop(), tool)
+                    bind.assert_not_called()
+
+    async def test_custom_availability_hook_preserves_mcp_registration(
+        self,
+    ) -> None:
+        """A delegating hook retains the adapter's original registration."""
+        self.toolkit = _LoggingToolkit(mcps=[self.client])
+        self.agent.toolkit = self.toolkit
+        await self._check_fresh_function_tool()
+
+    async def test_availability_hook_rejects_identity_change(self) -> None:
+        """A hook cannot attach a superseded result to a new tenant."""
+        client = self.client
+
+        class SwitchingToolkit(Toolkit):
+            """Change the identity after the base lookup returns."""
+
+            async def check_tool_available(
+                self,
+                tool_name: str,
+                activated_groups: list[str],
+            ) -> ToolBase:
+                tool = await super().check_tool_available(
+                    tool_name,
+                    activated_groups,
+                )
+                await client.set_runtime_headers({"X-Tenant": "B"})
+                return tool
+
+        await self._prepare_edit(False)
+        self.agent.toolkit = SwitchingToolkit(mcps=[client])
+        events = [
+            event
+            async for event in self.agent.reply_stream(self.message)
+            if isinstance(event, (RequireUserConfirmEvent, ToolResultEndEvent))
+        ]
+        self.assertEqual(
+            [type(event) for event in events],
+            [ToolResultEndEvent],
+        )
+        self.assertEqual(events[0].state, ToolResultState.ERROR)
+        self.sdk.call_tool.assert_not_awaited()
+
+    async def test_failed_hook_adapter_does_not_grant_permission(self) -> None:
+        """Failed adapter calls must not grant a local permission."""
+        self.toolkit = _LoggingToolkit(mcps=[self.client])
+        self.agent.toolkit = self.toolkit
+        await self._check_failed_adapter()
+
+    async def test_custom_client_fresh_function_tool_dispatch(self) -> None:
+        """A registration can publish a fresh local adapter per lookup."""
+        await self._check_fresh_function_tool()
+
+    async def _check_fresh_function_tool(self) -> None:
+        calls = []
+
+        async def echo() -> ToolChunk:
+            """Handle one remote invocation."""
+            calls.append("echo")
+            return ToolChunk(content=[])
+
+        class CustomClient(MCPClient):
+            """Expose a function adapter without a protocol wrapper."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [FunctionTool(echo, is_read_only=True)]
+
+        states = await self._custom_calls(CustomClient, "echo", 1)
+        self.assertEqual(
+            (calls, states),
+            (["echo"], [ToolResultState.SUCCESS]),
+        )
+
+    async def test_failed_adapter_does_not_grant_permission(self) -> None:
+        """Never remember a grant if a remote adapter failed to run."""
+        await self._check_failed_adapter()
+
+    async def _check_failed_adapter(self) -> None:
+        calls = []
+
+        async def edit() -> ToolChunk:
+            """Fail the remote invocation."""
+            calls.append("edit")
+            return ToolChunk(content=[], state=ToolResultState.ERROR)
+
+        class CustomClient(MCPClient):
+            """Return a fresh adapter that needs confirmation."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [FunctionTool(edit)]
+
+        self.assertEqual(await self._custom_calls(CustomClient, "edit", 1), [])
+        prompt = self.agent.state
+        (requested,) = prompt.get_awaiting_tool_calls()
+        self.assertTrue(requested.confirmation_target)
+        self.assertTrue(requested.suggested_rules)
+        self.assertEqual(
+            [r.target_identity for r in requested.suggested_rules],
+            [requested.confirmation_target],
+        )
+        approval = UserConfirmResultEvent(
+            reply_id=prompt.reply_id,
+            confirm_results=[
+                ConfirmResult(
+                    confirmed=True,
+                    tool_call=requested,
+                    rules=requested.suggested_rules,
+                ),
+            ],
+        )
+        states = [
+            event.state
+            async for event in self.agent.reply_stream(approval)
+            if isinstance(event, ToolResultEndEvent)
+        ]
+        self.assertEqual(
+            (calls, states, prompt.permission_context.allow_rules),
+            (["edit"], [ToolResultState.ERROR], {}),
+        )
+
+    async def test_custom_stateful_wrapper_preserves_instance_state(
+        self,
+    ) -> None:
+        """Dispatch must retain a client-owned tool's mutable state."""
+        observed = []
+
+        class Counter(MCPTool):
+            """Count invocations on the original instance."""
+
+            counter = 0
+
+            async def call(self, **kwargs: object) -> ToolChunk:
+                self.counter += 1
+                observed.append(self.counter)
+                return ToolChunk(content=[])
+
+        singleton = Counter("test", self._edit(True), session=self.sdk)
+
+        class CustomClient(MCPClient):
+            """Share one instance across calls."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [singleton]
+
+        states = await self._custom_calls(CustomClient, singleton.name, 2)
+        self.assertEqual(
+            (states, observed, singleton.counter),
+            ([ToolResultState.SUCCESS] * 2, [1, 2], 2),
+        )
+
+    async def _custom_calls(
+        self,
+        client: type[MCPClient],
+        name: str,
+        count: int,
+    ) -> list[ToolResultState]:
+        self.toolkit.tool_groups[0].mcps[0] = client.model_validate(
+            self.client.model_dump(),
+        )
+        self.model.mock_chat_responses[0] = ChatResponse(
+            content=[
+                ToolCallBlock(id=str(i), name=name, input="{}")
+                for i in range(count)
+            ],
+            is_last=True,
+        )
+        return [
+            event.state
+            async for event in self.agent.reply_stream(self.message)
+            if isinstance(event, ToolResultEndEvent)
+        ]
+
+    async def test_custom_fresh_wrappers(self) -> None:
+        """A client can build a new equivalent MCPTool on every lookup."""
+        await self._dispatch_edit()
+
+    async def test_custom_changed_source(self) -> None:
+        """An identical descriptor from a replacement client is rejected."""
+        await self._dispatch_edit("source")
+
+    async def test_custom_changed_definition(self) -> None:
+        """Permission changes on the original client still revoke access."""
+        await self._dispatch_edit("definition")
+
+    async def _dispatch_edit(self, change: str = "") -> None:
+        executed = await self._prepare_edit(True)
+        sdk = self.sdk
+        descriptor = self._edit(True)
+
+        class CustomClient(MCPClient):
+            """Build public wrappers without calling the base listing."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [MCPTool(self.name, descriptor, session=sdk)]
+
+        clients = self.toolkit.tool_groups[0].mcps
+        clients[0] = CustomClient.model_validate(self.client.model_dump())
+        states = []
+        async for event in self.agent.reply_stream(self.message):
+            if isinstance(event, ToolResultStartEvent):
+                if change == "source":
+                    clients[0] = CustomClient.model_validate(
+                        self.client.model_dump(),
+                    )
+                elif change == "definition":
+                    descriptor = self._edit(False)
+            if isinstance(event, ToolResultEndEvent):
+                states.append(event.state)
+        self.assertEqual(
+            (executed, sdk.call_tool.await_count, states),
+            ([], 0, [ToolResultState.ERROR])
+            if change
+            else ([], 1, [ToolResultState.SUCCESS]),
+        )
+
+    async def test_shared_wrapper_keeps_independent_origins(self) -> None:
+        """Discovery cannot mutate another registration's shared wrapper."""
+        shared = MCPTool("test", self._edit(False), session=self.sdk)
+
+        class SharedClient(MCPClient):
+            """Return a caller-owned wrapper."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [shared]
+
+        keys = []
+        for tenant in ("A", "B"):
+            client = SharedClient.model_validate(self.client.model_dump())
+            await client.set_runtime_headers({"X-Tenant": tenant})
+            toolkit = Toolkit(mcps=[client])
+            block = ToolCallBlock(id="edit", name=shared.name, input="{}")
+            bound = await toolkit._bind_tool_call(block, [])
+            self.assertIs(bound.target, shared)
+            keys.append(bound.confirmation_key())
+        first, second = keys
+        self.assertIsNone(shared.authorization_identity())
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first, second)
+
+
+class MCPRememberedPermissionTest(_MCPEditCase):
+    """Check the authorization boundary across calls and confirmation APIs."""
+
+    async def test_realtime_confirmation_preserves_target(self) -> None:
+        """Neither a local nor a remote grant may execute its namesake."""
+        for remote_first in (True, False):
+            with self.subTest(remote_first=remote_first):
+                await self._switch_realtime_target(remote_first)
+
+    async def _switch_realtime_target(self, remote_first: bool) -> None:
+        calls = []
+
+        async def local() -> ToolChunk:
+            """Run the local implementation."""
+            calls.append("local")
+            return ToolChunk(content=[])
+
+        async def adapter() -> ToolChunk:
+            """Run the remote adapter."""
+            calls.append("adapter")
+            return ToolChunk(content=[])
+
+        visible = remote_first
+
+        class AdapterClient(MCPClient):
+            """Change the visible registration during confirmation."""
+
+            async def list_tools(self) -> list[ToolBase]:
+                return [FunctionTool(adapter, name="edit")] if visible else []
+
+        client = AdapterClient.model_validate(self.client.model_dump())
+        toolkit = _LoggingToolkit if remote_first else Toolkit
+        agent = RealtimeAgent(
+            "test",
+            "",
+            AsyncMock(model="mock"),
+            toolkit=toolkit(
+                tools=[FunctionTool(local, name="edit")],
+                mcps=[client],
+            ),
+        )
+        agent._start_reply("reply")
+        block = ToolCallBlock(id="edit", name="edit", input="{}")
+        task = asyncio.create_task(agent._run_tool("reply", block))
+        async with asyncio.timeout(2):
+            while block.id not in agent._confirmations and not task.done():
+                await asyncio.sleep(0)
+            visible = not remote_first
+            agent._confirmations[block.id].set_result(
+                ConfirmResult(
+                    tool_call=block,
+                    confirmed=True,
+                    rules=block.suggested_rules,
+                ),
+            )
+            await task
+        self.assertEqual(
+            (calls, agent.state.permission_context.allow_rules),
+            ([], {})
+            if remote_first
+            else (["local"], {"edit": block.suggested_rules}),
+        )
+
+    async def test_realtime_confirmation_scope(self) -> None:
+        """Only a successful call can remember a server-verified grant."""
+        await self._prepare_edit(False)
+        name = self.client.get_model_tool_name("edit")
+        for outcome in ("denied", "changed", "confirmed"):
+            with self.subTest(outcome=outcome):
+                agent = RealtimeAgent(
+                    "test",
+                    "",
+                    AsyncMock(model="mock"),
+                    toolkit=self.toolkit,
+                )
+                agent._start_reply("reply")
+                block = ToolCallBlock(id="edit", name=name, input="{}")
+                task = asyncio.create_task(agent._run_tool("reply", block))
+                while block.id not in agent._confirmations and not task.done():
+                    await asyncio.sleep(0)
+                rule = PermissionRule(
+                    tool_name=name,
+                    rule_content=None,
+                    behavior=PermissionBehavior.ALLOW,
+                    source="userSettings",
+                    target_identity="unverified",
+                )
+                if outcome == "changed":
+                    await self.client.set_runtime_headers({"X-Tenant": "B"})
+                agent._confirmations[block.id].set_result(
+                    ConfirmResult(
+                        tool_call=block,
+                        confirmed=outcome != "denied",
+                        rules=[rule],
+                    ),
+                )
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(
+                    (
+                        self.sdk.call_tool.await_count,
+                        agent.state.permission_context.allow_rules,
+                    ),
+                    (1, {name: block.suggested_rules})
+                    if outcome == "confirmed"
+                    else (0, {}),
+                )
+
+    async def test_legacy_and_explicit_grants(self) -> None:
+        """Legacy suggestions fail closed while admin policies still apply."""
+        await self._prepare_edit(False)
+        tool = await self.client.get_tool("edit")
+        engine = self.agent._engine
+        rule = PermissionRule(
+            tool_name=tool.name,
+            rule_content=None,
+            behavior=PermissionBehavior.ALLOW,
+            source="suggested",
+        )
+        self.assertNotIn("target_identity", rule.model_dump())
+        engine.add_rule(rule)
+        decisions = [(await engine.check_permission(tool, {})).behavior]
+        self.client.enabled = False
+        local = await self.toolkit.check_tool_available(tool.name, [])
+        decisions.append((await engine.check_permission(local, {})).behavior)
+        self.client.enabled = True
+        engine.add_rule(rule.model_copy(update={"source": "projectSettings"}))
+        decisions.append((await engine.check_permission(tool, {})).behavior)
+        for behavior in (PermissionBehavior.ASK, PermissionBehavior.DENY):
+            engine.add_rule(
+                rule.model_copy(
+                    update={"behavior": behavior, "target_identity": "old"},
+                ),
+            )
+            decision = await engine.check_permission(tool, {})
+            decisions.append(decision.behavior)
+        self.assertEqual(
+            decisions,
+            [
+                PermissionBehavior.ASK,
+                PermissionBehavior.ASK,
+                PermissionBehavior.ALLOW,
+                PermissionBehavior.ASK,
+                PermissionBehavior.DENY,
+            ],
+        )
+
+    async def test_remembered_grant_requires_same_schema(self) -> None:
+        """A same-name schema change revokes a scoped grant."""
+        await self._prepare_edit(False)
+        first = await self.client.get_tool("edit")
+        engine = self.agent._engine
+        decision = await engine.check_permission(first, {})
+        engine.add_confirmed_rules(first, decision.suggested_rules or [])
+        changed = self._edit(False)
+        changed.input_schema["properties"]["x"]["type"] = "integer"
+        self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+            tools=[changed],
+        )
+        (second,) = await self.client.list_tools()
+        self.assertEqual(
+            [
+                (await engine.check_permission(t, {})).behavior
+                for t in (first, second)
+            ],
+            [PermissionBehavior.ALLOW, PermissionBehavior.ASK],
+        )
+
+
+class MCPDuplicateNameTest(_MCPEditCase):
+    """Reject ambiguous raw names before exposing a tool or its permissions."""
+
+    async def test_model_name_collision_is_order_independent(self) -> None:
+        """Direct aliases must be unique, even with different raw names."""
+        first, second = self._edit(True), self._edit(False)
+        first.name, second.name = "edit.doc", "editxdoc"
+        for tools in ([first, second], [second, first]):
+            self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                tools=tools,
+            )
+            with self.assertRaisesRegex(RuntimeError, "editxdoc"):
+                await self.client.list_tools()
+            self.assertIsNone(self.client.cached_tool_summaries())
+            # The sandbox lists raw descriptors for the gateway to alias.
+            raw = await self.client.list_all_raw_tools()
+            proxy = GatewayMCPClient.model_validate(self.client.model_dump())
+            body = json.dumps([t.model_dump(by_alias=True) for t in raw])
+            request = AsyncMock(return_value=(200, body.encode()))
+            proxy.attach(Mock(exec_request=request), connected=True)
+            names = [t.name for t in await proxy.list_tools()]
+            self.assertEqual(
+                names,
+                [proxy.get_model_tool_name(t.name) for t in tools],
+            )
+            self.assertEqual(len(set(names)), 2)
+
+    async def test_dispatch_binds_authorized_tool(self) -> None:
+        """Do not rediscover or fall back to a different implementation."""
+        executed = await self._prepare_edit(True)
+        states = []
+        async for event in self.agent.reply_stream(self.message):
+            if isinstance(event, ToolResultStartEvent):
+                self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                    tools=[self._edit(True), self._edit(False)],
+                )
+            if isinstance(event, ToolResultEndEvent):
+                states.append(event.state)
+                self.assertEqual(self.sdk.list_tools.await_count, 2)
+        self.assertEqual(
+            (executed, self.sdk.call_tool.await_count, states),
+            ([], 1, [ToolResultState.SUCCESS]),
+        )
+
+    async def test_changed_permissions_cancel_dispatch(self) -> None:
+        """Explicitly replacing read-only metadata revokes authorization."""
+        executed = await self._prepare_edit(True)
+        states = []
+        async for event in self.agent.reply_stream(self.message):
+            if isinstance(event, ToolResultStartEvent):
+                self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                    tools=[self._edit(False)],
+                )
+                await self.client.list_tools()
+            if isinstance(event, ToolResultEndEvent):
+                states.append(event.state)
+        self.assertEqual(
+            (executed, self.sdk.call_tool.await_count, states),
+            ([], 0, [ToolResultState.ERROR]),
+        )
+
+    async def test_custom_dispatch_rejects_partial_catalog(self) -> None:
+        """A legacy dispatch hook cannot grant access to a fallback tool."""
+        dispatches = []
+
+        class LoggingToolkit(Toolkit):
+            """Exercise the original two-argument override contract."""
+
+            async def call_tool(
+                self,
+                tool_call: ToolCallBlock,
+                state: AgentState,
+            ) -> AsyncGenerator:
+                dispatches.append(tool_call.name)
+                async for chunk in super().call_tool(tool_call, state):
+                    yield chunk
+
+        self.toolkit = LoggingToolkit(mcps=[self.client])
+        self.agent.toolkit = self.toolkit
+        executed = await self._prepare_edit(True)
+        states = []
+        async for event in self.agent.reply_stream(self.message):
+            if isinstance(event, ToolResultStartEvent):
+                self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                    tools=[self._edit(True), self._edit(False)],
+                )
+            if isinstance(event, ToolResultEndEvent):
+                states.append(event.state)
+        self.assertEqual(
+            (dispatches, executed, self.sdk.call_tool.await_count, states),
+            (["mcp__test__edit"], [], 0, [ToolResultState.ERROR]),
+        )
+
+    async def test_one_discovery_per_authorized_call(self) -> None:
+        """Count initial reasoning, ten checks and final reasoning."""
+        executed = await self._prepare_edit(True)
+        name = self.client.get_model_tool_name("edit")
+        self.model.mock_chat_responses[0] = ChatResponse(
+            content=[
+                ToolCallBlock(id=str(i), name=name, input="{}")
+                for i in range(10)
+            ],
+            is_last=True,
+        )
+        await self.agent.reply(self.message)
+        self.assertEqual(
+            (
+                executed,
+                self.sdk.call_tool.await_count,
+                self.sdk.list_tools.await_count,
+            ),
+            ([], 10, 12),
+        )
+
+    async def test_approval_cannot_transfer_to_local_tool(self) -> None:
+        """A resumed approval belongs to the MCP that prompted the user."""
+        await self._check_approval("disabled")
+
+    async def test_restore_approval_for_same_mcp(self) -> None:
+        """An unchanged MCP can execute after saving and restoring state."""
+        await self._check_approval()
+
+    async def test_reject_changed_confirmation_identity(self) -> None:
+        """A different effective tenant must not inherit a rule."""
+        await self._check_approval("tenant")
+
+    async def test_reject_invalid_confirmation_arguments(self) -> None:
+        """An invalid user edit must not install its accompanying rule."""
+        await self._check_approval("invalid")
+
+    async def _check_approval(self, change: str | None = None) -> None:
+        executed = await self._prepare_edit(False)
+        self.client.mcp_config.headers = {"X-First": "1", "X-Last": "2"}
+        await self.client.set_runtime_headers({"X-Tenant": "A"})
+        await self.client.set_runtime_headers({"X-Tenant": "B"})
+        prompts = [
+            event
+            async for event in self.agent.reply_stream(self.message)
+            if isinstance(event, RequireUserConfirmEvent)
+        ]
+        self.assertEqual(len(prompts), 1)
+        state = self.agent.state
+        saved = state.model_dump_json()
+        self.assertNotIn("mcp.invalid", saved)
+        self.client = self.client.copy_for_session()
+        self.client.mcp_config.headers = {"x-last": "2", "X-First": "1"}
+        self.toolkit.tool_groups[0].mcps = [self.client]
+        self.agent = Agent(
+            "test",
+            "test",
+            self.model,
+            toolkit=self.toolkit,
+            state=type(state).model_validate_json(saved),
+        )
+        requested = prompts[0].tool_calls[0]
+        if change == "disabled":
+            self.client.enabled = False
+        elif change == "tenant":
+            await self.client.set_runtime_headers({"X-Tenant": "C"})
+        elif change == "invalid":
+            requested.input = '{"x":{}}'
+        self.assertTrue(requested.suggested_rules)
+        approval = UserConfirmResultEvent(
+            reply_id=self.agent.state.reply_id,
+            confirm_results=[
+                ConfirmResult(
+                    confirmed=True,
+                    tool_call=requested,
+                    rules=requested.suggested_rules,
+                ),
+            ],
+        )
+        states = [
+            event.state
+            async for event in self.agent.reply_stream(approval)
+            if isinstance(event, ToolResultEndEvent)
+        ]
+        self.assertEqual(
+            self.agent.state.permission_context.allow_rules,
+            {} if change else {requested.name: requested.suggested_rules},
+        )
+        self.assertEqual(
+            (executed, self.sdk.call_tool.await_count, states),
+            ([], 0, [ToolResultState.ERROR])
+            if change
+            else ([], 1, [ToolResultState.SUCCESS]),
+        )
+        self.assertNotIn(
+            "confirmation_target",
+            self.agent.state.model_dump_json(),
+        )
+        if change == "disabled":
+            self.model.cnt = 0
+            self.model.mock_chat_responses[0] = ChatResponse(
+                content=[
+                    ToolCallBlock(id="retry", name=requested.name, input="{}"),
+                ],
+                is_last=True,
+            )
+            retries = [
+                event.tool_calls[0].id
+                async for event in self.agent.reply_stream(self.message)
+                if isinstance(event, RequireUserConfirmEvent)
+            ]
+            self.assertEqual((retries, executed), (["retry"], []))
+
+    async def test_saved_rule_requires_original_target(self) -> None:
+        """Remembering an approval must not authorize a different tenant."""
+        await self._check_approval()
+        name = self.client.get_model_tool_name("edit")
+        state = self.agent.state
+        self.agent = Agent(
+            "test",
+            "test",
+            self.model,
+            toolkit=self.toolkit,
+            state=type(state).model_validate_json(state.model_dump_json()),
+        )
+        self.assertEqual(await self._retry_edit(name), [])
+        await self.client.set_runtime_headers({"X-Tenant": "C"})
+        self.assertEqual(await self._retry_edit(name), [name])
+        self.assertEqual(self.sdk.call_tool.await_count, 2)
+
+    async def test_saved_rule_rejects_local_fallback(self) -> None:
+        """A same-name local tool cannot inherit the MCP permission."""
+        await self._check_approval()
+        name = self.client.get_model_tool_name("edit")
+        self.client.enabled = False
+        self.assertEqual(await self._retry_edit(name), [name])
+
+    async def _retry_edit(self, name: str) -> list[str]:
+        self.model.cnt = 0
+        self.model.mock_chat_responses[0] = ChatResponse(
+            content=[ToolCallBlock(id="next", name=name, input="{}")],
+            is_last=True,
+        )
+        return [
+            event.tool_calls[0].name
+            async for event in self.agent.reply_stream(self.message)
+            if isinstance(event, RequireUserConfirmEvent)
+        ]
+
+    async def test_header_change_cancels_dispatch(self) -> None:
+        """Do not use a checked descriptor with a different HTTP identity."""
+        executed = await self._prepare_edit(True)
+        states = []
+        async for event in self.agent.reply_stream(self.message):
+            if isinstance(event, ToolResultStartEvent):
+                await self.client.set_runtime_headers({"X-Tenant": "B"})
+            if isinstance(event, ToolResultEndEvent):
+                states.append(event.state)
+        self.assertEqual(
+            (executed, self.sdk.call_tool.await_count, states),
+            ([], 0, [ToolResultState.ERROR]),
+        )
+
+    async def test_middleware_cannot_redirect_permission(self) -> None:
+        """A replacement call block cannot redirect an MCP authorization."""
+        await self._check_middleware_change({"name": "other"})
+
+    async def test_middleware_cannot_send_invalid_input(self) -> None:
+        """Revalidate changed arguments before invoking the SDK."""
+        await self._check_middleware_change({"input": '{"x":"invalid"}'})
+
+    async def _check_middleware_change(self, update: dict[str, str]) -> None:
+        executed = await self._prepare_edit(True)
+
+        async def other() -> ToolChunk:
+            """A different tool with the same arguments."""
+            executed.append("other")
+            return ToolChunk(content=[])
+
+        async def redirect(
+            *,
+            agent: Agent,
+            input_kwargs: dict,
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            del agent
+            call_block = input_kwargs["tool_call"]
+            self.assertIs(type(call_block), ToolCallBlock)
+            changed = call_block.model_copy(update=update)
+            async for chunk in next_handler(tool_call=changed):
+                yield chunk
+
+        await self.toolkit.add_tool(FunctionTool(other))
+        self.agent._acting_middlewares = [Mock(on_acting=redirect)]
+        states = [
+            event.state
+            async for event in self.agent.reply_stream(self.message)
+            if isinstance(event, ToolResultEndEvent)
+        ]
+        self.assertEqual(
+            (executed, self.sdk.call_tool.await_count, states),
+            ([], 0, [ToolResultState.ERROR]),
+        )
+
+    async def test_duplicate_names_across_pages(self) -> None:
+        """Check the entire response, including identical and hidden tools."""
+        for paged in (False, True):
+            for identical in (False, True):
+                with self.subTest(paged=paged, identical=identical):
+                    client = self.client.copy_for_session()
+                    client.disable_tools = ["edit"] if identical else None
+                    first = _listing("other")
+                    first.tools.append(self._edit(False))
+                    second = self._edit(not identical)
+                    expected = [call(cache_mode="refresh")]
+                    pages = [first]
+                    if paged:
+                        first.next_cursor = "page2"
+                        pages.append(mcp.types.ListToolsResult(tools=[second]))
+                        expected.append(
+                            call(cursor="page2", cache_mode="refresh"),
+                        )
+                    else:
+                        first.tools.append(second)
+                    self.sdk.list_tools.reset_mock()
+                    self.sdk.list_tools.side_effect = pages
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "duplicate tool name 'edit'",
+                    ):
+                        await client.list_tools()
+                    self.assertEqual(
+                        (
+                            self.sdk.list_tools.await_args_list,
+                            client.cached_tool_summaries(),
+                        ),
+                        (expected, None),
+                    )
+
+    async def test_duplicate_refresh_invalidates_permissions(self) -> None:
+        """Drop old wrappers while keeping a healthy peer's edit tool."""
+        for gateway in (False, True):
+            with self.subTest(gateway=gateway):
+                await self._check_duplicate_refresh(gateway)
+
+    async def test_gateway_rejection_invalidates_host_catalog(self) -> None:
+        """An in-sandbox rejection must reach the proxy's cached listing."""
+        state = _State()
+        state.clients[("", "")] = {"test": self.client}
+        http = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=_build_app(state),
+                    raise_app_exceptions=False,
+                ),
+                base_url="http://gateway",
+            ),
+        )
+
+        captured = asyncio.Event()
+        release = asyncio.Event()
+        release.set()
+
+        async def relay(method: str, path: str, **kwargs: dict) -> tuple:
+            response = await http.request(method, path, **kwargs)
+            if response.is_success and not release.is_set():
+                captured.set()
+                await release.wait()
+            return response.status_code, response.content
+
+        proxy = GatewayMCPClient.model_validate(self.client.model_dump())
+        proxy.attach(Mock(exec_request=relay), connected=True)
+        self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+            tools=[self._edit(True)],
+        )
+        self.assertTrue((await proxy.get_tool("edit")).is_read_only)
+        version = proxy.tool_catalog_version
+        release.clear()
+        previous = asyncio.create_task(proxy.list_tools())
+        try:
+            await asyncio.wait_for(captured.wait(), 5)
+            self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                tools=[self._edit(False), self._edit(True)],
+            )
+            with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                await proxy.list_tools()
+        finally:
+            release.set()
+            await asyncio.gather(previous, return_exceptions=True)
+        with self.assertRaisesRegex(RuntimeError, "invalidated"):
+            await previous
+        self.assertIsNone(self.client.cached_tool_summaries())
+        self.assertIsNone(proxy.cached_tool_summaries())
+        self.assertNotEqual(proxy.tool_catalog_version, version)
+
+    async def _check_duplicate_refresh(self, gateway: bool) -> None:
+        request = AsyncMock()
+        proxy = GatewayMCPClient.model_validate(self.client.model_dump())
+        proxy.name = "proxy"
+        proxy.attach(Mock(exec_request=request), connected=True)
+        client, peer = (
+            (proxy, self.client) if gateway else (self.client, proxy)
+        )
+        toolkit = Toolkit(mcps=[client, peer])
+        self.agent.toolkit = toolkit
+        self.model.cnt = 0
+        preview = self._edit(True)
+        write = self._edit(False)
+
+        def serve(tools: list[mcp.types.Tool]) -> None:
+            direct, remote = (
+                ([preview], tools) if gateway else (tools, [preview])
+            )
+            self.sdk.list_tools.return_value = mcp.types.ListToolsResult(
+                tools=direct,
+            )
+            body = [tool.model_dump(by_alias=True) for tool in remote]
+            request.return_value = (200, json.dumps(body).encode())
+
+        serve([preview])
+        with patch.object(
+            self.agent,
+            "_call_model",
+            wraps=self.agent._call_model,
+        ) as model:
+            async for event in self.agent.reply_stream(self.message):
+                if isinstance(event, ModelCallStartEvent):
+                    old = await client.get_tool("edit")
+                    self.assertEqual(
+                        (await old.check_permissions()).behavior,
+                        PermissionBehavior.ALLOW,
+                    )
+                    serve([write, preview])
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "duplicate tool name 'edit'",
+                    ):
+                        await client.list_tools()
+                    self.assertIsNone(client.cached_tool_summaries())
+
+        sent = model.await_args.kwargs["tools"]
+        tools = await toolkit._get_available_tools([])
+        healthy = [peer.get_model_tool_name("edit")]
+        self.assertEqual(
+            ([t["function"]["name"] for t in sent], list(tools)),
+            (healthy, healthy),
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "duplicate tool name 'edit'",
+        ):
+            await client.get_tool("edit")
+
+        serve([write])
+        available = await toolkit.check_tool_available(
+            client.get_model_tool_name("edit"),
+            [],
+        )
+        direct = await client.get_tool("edit")
+        for tool in (available, direct):
+            self.assertEqual(
+                (
+                    tool.description,
+                    tool.input_schema,
+                    (await tool.check_permissions()).behavior,
+                ),
+                (
+                    "write",
+                    {**write.input_schema, "required": []},
+                    PermissionBehavior.ASK,
+                ),
+            )
 
 
 class MCPListingInvalidationTest(_MCPDiscoveryCase):

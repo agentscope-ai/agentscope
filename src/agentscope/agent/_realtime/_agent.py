@@ -2512,16 +2512,23 @@ class RealtimeAgent:
         self._emit(ToolCallEndEvent(reply_id=reply_id, tool_call_id=call.id))
 
         try:
-            tool = await self.toolkit.check_tool_available(
-                call.name,
+            # pylint: disable-next=protected-access
+            bound = await self.toolkit._bind_tool_call(
+                call,
                 self.state.tool_context.activated_groups,
             )
+            tool = bound.target
             tool_input = _json_loads_with_repair(call.input, tool.input_schema)
         except Exception as exc:  # noqa: BLE001
             await self._report_tool(reply_id, call, str(exc))
             return
 
-        decision = await self._engine.check_permission(tool, tool_input)
+        confirmation = None
+        decision = await self._engine.check_permission(
+            tool,
+            tool_input,
+            bound.confirmation_key(),
+        )
         if self._closing or self._reply_id != reply_id:
             await self._report_tool(
                 reply_id,
@@ -2538,7 +2545,7 @@ class RealtimeAgent:
             PermissionBehavior.ASK,
             PermissionBehavior.PASSTHROUGH,
         ):
-            confirmed = await self._ask_user(reply_id, call, decision)
+            confirmation = await self._ask_user(reply_id, call, decision)
             if self._closing:
                 await self._report_tool(
                     reply_id,
@@ -2547,7 +2554,7 @@ class RealtimeAgent:
                     state=ToolResultState.INTERRUPTED,
                 )
                 return
-            if not confirmed:
+            if confirmation is None:
                 await self._report_tool(
                     reply_id,
                     call,
@@ -2577,7 +2584,8 @@ class RealtimeAgent:
         streamed = False
         result_state = ToolResultState.SUCCESS
         try:
-            async for chunk in self.toolkit.call_tool(call, self.state):
+            bound.state = ToolCallState.ALLOWED
+            async for chunk in self.toolkit.call_tool(bound, self.state):
                 texts = [
                     b.text for b in chunk.content if isinstance(b, TextBlock)
                 ]
@@ -2586,6 +2594,16 @@ class RealtimeAgent:
                     # only, so this alone is what the provider receives.
                     parts = texts
                     result_state = chunk.state
+                    if (
+                        confirmation is not None
+                        and result_state == ToolResultState.SUCCESS
+                        and bound.verified_target() is not None
+                    ):
+                        self._engine.add_confirmed_rules(
+                            tool,
+                            confirmation.rules or [],
+                            bound.confirmation_key(),
+                        )
                     if not streamed:
                         for text in texts:
                             self._emit_tool_delta(reply_id, call.id, text)
@@ -2623,7 +2641,7 @@ class RealtimeAgent:
         reply_id: str,
         call: ToolCallBlock,
         decision: Any,
-    ) -> bool:
+    ) -> ConfirmResult | None:
         """Ask the user to confirm *call* and wait for the answer."""
         call.suggested_rules = decision.suggested_rules or []
         call.state = ToolCallState.ASKING
@@ -2638,21 +2656,19 @@ class RealtimeAgent:
         try:
             result = await asyncio.wait_for(future, timeout=300)
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            return False
+            return None
         finally:
             self._confirmations.pop(call.id, None)
             self._confirmation_replies.pop(call.id, None)
 
         if self._closing or self._reply_id != reply_id:
-            return False
-        for rule in result.rules or []:
-            self._engine.add_rule(rule)
+            return None
         call.state = (
             ToolCallState.ALLOWED
             if result.confirmed
             else ToolCallState.FINISHED
         )
-        return result.confirmed
+        return result.model_copy(deep=True) if result.confirmed else None
 
     async def _report_tool(
         self,

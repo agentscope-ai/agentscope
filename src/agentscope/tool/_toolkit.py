@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import (
     AsyncGenerator,
+    Callable,
     Type,
     Generator,
     Iterator,
@@ -20,6 +21,7 @@ from jinja2 import Template
 from pydantic import (
     BaseModel,
     Field,
+    PrivateAttr,
     ValidationError,
     create_model,
 )
@@ -31,6 +33,7 @@ from ..skill import SkillLoaderBase, Skill
 from ._types import RegisteredTool
 from .._utils._common import _describe_exception, _json_loads_with_repair
 from ..exception import (
+    AgentOrientedException,
     DeveloperOrientedException,
     ToolNotFoundError,
     ToolGroupInactiveError,
@@ -79,6 +82,121 @@ class _ListingContext:
 
 
 _schema_listings = _ListingContext("_schema_listings")
+
+
+# Delegated checks may run in child tasks. Only the enclosing hook owns
+# the callback, so a background task cannot retain its registration data.
+_capture_registration: ContextVar[
+    ref[Callable[["Toolkit", RegisteredTool], None]] | None
+] = ContextVar("_capture_registration", default=None)
+
+
+class _BoundToolCall(ToolCallBlock):
+    """Carry an execution target through acting without putting it in state."""
+
+    # pylint: disable=protected-access
+    _target: ToolBase = PrivateAttr()
+    _client: MCPClient | None = PrivateAttr()
+    _version: tuple | None = PrivateAttr()
+    _definition: str = PrivateAttr()
+
+    @classmethod
+    def bind(
+        cls,
+        call: ToolCallBlock,
+        entry: RegisteredTool,
+    ) -> "_BoundToolCall":
+        """Capture the selected wrapper before permission checks can yield."""
+        tool = entry.tool
+        client = entry.mcp_client or tool._mcp_client
+        return cls.model_construct(
+            **vars(call),
+            _target=tool,
+            _client=client,
+            _version=cls._current_version(client),
+            _definition=tool._authorization_definition(),
+        )
+
+    @staticmethod
+    def _current_version(client: MCPClient | None) -> tuple | None:
+        if client is None:
+            return None
+        try:
+            version = client.tool_catalog_version
+        except Exception as exc:
+            raise AgentOrientedException(
+                "MCP registration could not be verified.",
+            ) from exc
+        if version is None:
+            version = client._discovery_scope, client._catalog_revision
+        return version, client.trust_annotations
+
+    def confirmation_key(self) -> str | None:
+        """Identify the exact definition that was presented for approval."""
+        return self._target.authorization_identity(
+            self._definition,
+            client=self._client,
+        )
+
+    @property
+    def target(self) -> ToolBase:
+        """Expose the approved instance to permission checks."""
+        return self._target
+
+    @property
+    def is_remote(self) -> bool:
+        """Include local adapters registered by a remote client."""
+        return self._client is not None or self._target.is_mcp
+
+    def verified_target(
+        self,
+        entry: RegisteredTool | None = None,
+    ) -> ToolBase | None:
+        """Use a refreshed lookup only to verify the original target."""
+        client = self._client
+        tool = self._target
+        if entry is not None:
+            tool = entry.tool
+            if (entry.mcp_client or tool._mcp_client) is not client:
+                return None
+        try:
+            current = self._current_version(client)
+        except AgentOrientedException:
+            return None
+        if (
+            self.name != tool.name
+            or current != self._version
+            or self._target._authorization_definition() != self._definition
+        ):
+            return None
+        if tool is not self._target:
+            if (
+                client is None
+                or tool._authorization_definition() != self._definition
+            ):
+                return None
+        return self._target
+
+    def registered_target(
+        self,
+        toolkit: "Toolkit",
+        groups: list[str],
+    ) -> ToolBase | None:
+        """Reuse only built-in listings with a live active registration."""
+        if type(toolkit) is not Toolkit:
+            return None
+        client = self._client
+        if client is not None and not client._is_builtin_client:
+            return None
+        for group in toolkit.tool_groups:
+            if group.name != "basic" and group.name not in groups:
+                continue
+            if client is None:
+                if any(tool is self._target for tool in group.tools):
+                    return self._target
+            elif any(owner is client for owner in group.mcps):
+                return self._target
+        return None
 
 
 class _MCPListings:
@@ -362,11 +480,30 @@ class Toolkit:
         tool_response = ToolResponse(id=tool_call.id)
 
         # Check
-        available_tools = await self._get_available_tools(
-            state.tool_context.activated_groups,
-        )
+        groups = state.tool_context.activated_groups
+        bound = tool_call if isinstance(tool_call, _BoundToolCall) else None
+        target = bound.registered_target(self, groups) if bound else None
+        entry = None
+        if target is None:
+            available_tools = await self._get_available_tools(groups)
+            entry = available_tools.get(tool_call.name)
+            target = entry.tool if entry else None
 
-        if tool_call.name not in available_tools:
+        if bound is not None:
+            if target is not None:
+                target = bound.verified_target(entry)
+            if target is None:
+                chunk = ToolChunk(
+                    content=[
+                        TextBlock(text="Tool changed after authorization."),
+                    ],
+                    state=ToolResultState.ERROR,
+                )
+                yield chunk
+                yield tool_response.append_chunk(chunk)
+                return
+
+        if target is None:
             all_tools = await self._get_available_tools(
                 groups=[_.name for _ in self.tool_groups],
             )
@@ -406,7 +543,7 @@ class Toolkit:
             return
 
         # Obtain the tool function
-        tool_func = available_tools[tool_call.name].tool
+        tool_func = target
 
         # Async function
         try:
@@ -657,8 +794,12 @@ class Toolkit:
         active_groups = [
             group for group in self.tool_groups if group.name in groups_filter
         ]
-        tools_by_group = {
-            group.name: list(group.tools) for group in active_groups
+        tools_by_group: dict[str, list[RegisteredTool]] = {
+            group.name: [
+                RegisteredTool(tool=tool, group=group.name)
+                for tool in group.tools
+            ]
+            for group in active_groups
         }
         # Resolve sharing before starting any tasks. A failed version read
         # must not be treated as an opt-out from caching.
@@ -683,7 +824,7 @@ class Toolkit:
                     else:
                         shared[key] = (group.name, client)
                     pending[key] = (group.name, client)
-                registrations.append((group.name, key))
+                registrations.append((group.name, key, client))
 
         results: dict[object, list[ToolBase] | None] = {}
         for attempt in range(2):
@@ -738,15 +879,23 @@ class Toolkit:
                         )
 
         # Merge in registration order for precedence and prompt caching.
-        for group_name, key in registrations:
+        for group_name, key, client in registrations:
             tools = results[key]
             if tools is None:
                 continue
             if key not in shared or shared[key][1].enabled:
-                tools_by_group[group_name].extend(tools)
+                tools_by_group[group_name].extend(
+                    RegisteredTool(
+                        tool=tool,
+                        group=group_name,
+                        mcp_client=client,
+                    )
+                    for tool in tools
+                )
 
         for group_name, tools in tools_by_group.items():
-            for tool in tools:
+            for entry in tools:
+                tool = entry.tool
                 if tool.name in available_tools:
                     logger.warning(
                         "Duplicate tool name '%s' found in group '%s', "
@@ -754,10 +903,7 @@ class Toolkit:
                         tool.name,
                         group_name,
                     )
-                available_tools[tool.name] = RegisteredTool(
-                    tool=tool,
-                    group=group_name,
-                )
+                available_tools[tool.name] = entry
 
         return available_tools
 
@@ -828,7 +974,63 @@ class Toolkit:
                 f"exist.",
             )
 
-        return tools[tool_name].tool
+        entry = tools[tool_name]
+        scope = _capture_registration.get()
+        capture = scope() if scope is not None else None
+        if capture is not None:
+            capture(self, entry)
+        return entry.tool
+
+    async def _bind_tool_call(
+        self,
+        call: ToolCallBlock,
+        groups: list[str],
+    ) -> _BoundToolCall:
+        """Run the public hook once and retain its exact registration."""
+        captured: list[tuple[str, MCPClient | None, _BoundToolCall]] = []
+        active = True
+
+        def capture(owner: Toolkit, entry: RegisteredTool) -> None:
+            if active and owner is self and entry.tool.name == call.name:
+                bound = _BoundToolCall.bind(call, entry)
+                captured.append((entry.group, entry.mcp_client, bound))
+
+        token = _capture_registration.set(ref(capture))
+        try:
+            tool = await self.check_tool_available(call.name, groups)
+        finally:
+            # A child task may still have its own copy of the context.
+            active = False
+            _capture_registration.reset(token)
+
+        matches = [item for item in captured if item[2].target is tool]
+        if matches:
+            group, source, bound = matches[0]
+            # Every observation must still match the live definition and
+            # version. Two clients can return the very same tool instance.
+            if all(
+                name == group
+                and client is source
+                and candidate.verified_target() is tool
+                for name, client, candidate in matches
+            ):
+                return bound
+
+        # A non-delegating hook supplies no registration. Never infer a
+        # local grant when a remote adapter could own this name.
+        if not captured and (
+            # pylint: disable-next=protected-access
+            tool._mcp_client is not None
+            or not any(
+                group.mcps
+                for group in self.tool_groups
+                if group.name == "basic" or group.name in groups
+            )
+        ):
+            return _BoundToolCall.bind(call, RegisteredTool(tool=tool))
+        raise AgentOrientedException(
+            "Tool registration changed during availability check.",
+        )
 
     def _concurrent_tool_names(self, groups: list[str]) -> set[str]:
         """Prove local concurrency without consulting a changing catalog."""

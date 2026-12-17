@@ -269,6 +269,7 @@ class GatewayMCPClient(MCPClient):
         default=None,
     )
     _registration_generation: int = PrivateAttr(default=0)
+    _catalog_publications: int = PrivateAttr(default=0)
     _registered_filters: tuple[
         list[str] | None,
         list[str] | None,
@@ -626,6 +627,7 @@ class GatewayMCPClient(MCPClient):
         catalog_generation = self._tool_list_generation
         for _ in range(2):
             generation = self._runtime_headers_generation
+            publications = self._catalog_publications
             status, body = await self._gateway.exec_request(
                 "GET",
                 f"/mcps/{self.name}/{route}",
@@ -637,6 +639,14 @@ class GatewayMCPClient(MCPClient):
                     f"MCP {self.name!r} catalog invalidated during discovery.",
                 )
             if status >= 400:
+                # A sandbox duplicate can surface as 500. Protect a newer
+                # publication even when its digest and headers are unchanged.
+                if (
+                    status == 500
+                    and generation == self._runtime_headers_generation
+                    and publications == self._catalog_publications
+                ):
+                    self._invalidate_tool_list()
                 detail = _safe_detail(status, body)
                 if require_catalog and detail == "HTTP 404: Not Found":
                     raise GatewayCatalogUnavailableError(
@@ -656,6 +666,7 @@ class GatewayMCPClient(MCPClient):
             data = json.loads(body)
             raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
             self._publish_tools(raw_tools)
+            self._catalog_publications += 1
             self._cached_tools_filtered = (
                 not require_catalog
                 and not include_disabled
@@ -718,12 +729,19 @@ class GatewayMCPClient(MCPClient):
         """
         assert self._gateway is not None
         generation = self._registration_generation
+        headers = self._runtime_headers_generation
+
+        version = self._dispatch_version(tool)
 
         def check_registration() -> None:
             self._require_registration(generation)
             self._require_enabled()
+            if headers != self._runtime_headers_generation:
+                raise RuntimeError("Gateway headers changed. Refresh tools.")
+            if self._dispatch_version(tool) != version:
+                raise RuntimeError("Gateway tool changed. Refresh tools.")
 
-        return GatewayMCPTool(
+        wrapper = GatewayMCPTool(
             mcp_name=self.name,
             tool=tool,
             gateway=self._gateway,
@@ -733,6 +751,9 @@ class GatewayMCPClient(MCPClient):
             check_enabled=check_registration,
             registration_id=self._registration_id,
         )
+        # pylint: disable-next=protected-access
+        wrapper._mcp_client = self
+        return wrapper
 
 
 # ── workspace-side facade ──────────────────────────────────────────

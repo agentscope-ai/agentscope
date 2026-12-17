@@ -243,6 +243,17 @@ class MCPClient(BaseModel):
         return _http_digest(config.url, httpx2.Headers(config.headers))
 
     @property
+    def _confirmation_identity(self) -> str:
+        """Identify the effective destination across client reconstruction."""
+        config = self.mcp_config
+        if isinstance(config, HttpMCPConfig):
+            headers = httpx2.Headers(config.headers)
+            headers.update(self._runtime_headers)
+            return _http_digest(config.url, headers).hex()
+        data = json.dumps(config.model_dump(mode="json"), sort_keys=True)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    @property
     def _request_scope(self) -> tuple:
         """Identify the configuration used to issue a discovery request."""
         static = self._http_identity
@@ -286,6 +297,18 @@ class MCPClient(BaseModel):
         request_scope: tuple | None = None,
     ) -> None:
         """Publish the catalog and the identity used to retrieve it."""
+        # Duplicate names can disagree on schemas and permission hints.
+        # Invalidate earlier wrappers before rejecting the entire catalog.
+        seen: set[str] = set()
+        for tool in tools:
+            if tool.name in seen:
+                self._invalidate_tool_list()
+                raise RuntimeError(
+                    f"MCP {self.name!r} returned duplicate tool name "
+                    f"{tool.name!r}.",
+                )
+            seen.add(tool.name)
+
         # Raw listings share mutable descriptors. Compare against the last
         # publication, preserving JSON types even when True == 1 in Python.
         # Canonicalize only the digest, preserving the server's list order.
@@ -1001,7 +1024,25 @@ class MCPClient(BaseModel):
             RuntimeError: If not connected (for stateful connections).
         """
         raw_tools = await self.list_raw_tools()
-        return [await self.get_tool(_.name) for _ in raw_tools]
+        tools: list[ToolBase]
+        if type(self) is MCPClient:
+            # Wrap this validated response directly. Looking up each name
+            # again would rehash the request identity for every tool.
+            tools = [self._wrap_direct_tool(tool) for tool in raw_tools]
+        else:
+            tools = [await self.get_tool(raw.name) for raw in raw_tools]
+        # Check the exposed namespace here. A sandbox forwards raw names
+        # to the gateway, which applies a different aliasing scheme.
+        names: set[str] = set()
+        for tool in tools:
+            if tool.name in names:
+                self._invalidate_tool_list()
+                raise RuntimeError(
+                    f"MCP {self.name!r} returned conflicting tools for "
+                    f"model name {tool.name!r}.",
+                )
+            names.add(tool.name)
+        return tools
 
     async def get_tool(
         self,
@@ -1025,9 +1066,6 @@ class MCPClient(BaseModel):
             ValueError: If the tool is not found.
             RuntimeError: If not connected (for stateful connections).
         """
-        # Avoid circular import by importing here
-        from ..tool import MCPTool
-
         self._require_enabled()
         tools = self._current_catalog()
         if tools is None:
@@ -1041,15 +1079,64 @@ class MCPClient(BaseModel):
             raise ValueError(
                 f"Tool {name!r} not found in MCP server {self.name!r}",
             )
+        return self._wrap_direct_tool(target_tool)
+
+    def _dispatch_version(
+        self,
+        tool: mcp.types.Tool,
+        definition: str | None = None,
+    ) -> tuple:
+        """Track authorization changes while a call waits for a session."""
+        return (
+            self.name,
+            self._tool_list_generation,
+            definition or self._catalog_revision,
+            self.trust_annotations,
+            tool.name,
+            self.is_tool_selected(tool.name),
+            tool.annotations.read_only_hint if tool.annotations else None,
+        )
+
+    def _wrap_direct_tool(self, target_tool: mcp.types.Tool) -> MCPTool:
+        """Bind a validated descriptor to the direct MCP transport."""
+        # Avoid circular import by importing here
+        from ..tool import MCPTool
+
+        # Tool middleware may yield after Toolkit checked the wrapper.
+        # Keep the identity that actually produced this descriptor.
+        scope = self._catalog_request_scope
+        version = self._dispatch_version(target_tool)
+        session = self._client
+
+        def check_identity() -> None:
+            self._require_enabled()
+            if (
+                session is not self._client
+                or version != self._dispatch_version(target_tool)
+            ):
+                raise RuntimeError("MCP tool changed. Refresh tools.")
+            if scope is None:
+                return
+            stateful, generation, static, effective = scope
+            current = self._request_scope
+            # A runtime override can mask a static edit. Only a persistent
+            # connection also depends on its original handshake headers.
+            if (
+                stateful != self.is_stateful
+                or generation != self._runtime_headers_generation
+                or (stateful and static != current[2])
+                or effective != current[3]
+            ):
+                raise RuntimeError("MCP identity changed. Refresh tools.")
 
         # Create MCPTool based on stateful/stateless
         if not self.is_stateful:
             # Stateless: pass client generator
-            return MCPTool(
+            wrapper = MCPTool(
                 mcp_name=self.name,
                 tool=target_tool,
                 client_gen=self._get_client_gen,
-                check_enabled=self._require_enabled,
+                check_enabled=check_identity,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
@@ -1057,15 +1144,18 @@ class MCPClient(BaseModel):
         else:
             # Stateful: pass session
             self._validate_connection()
-            return MCPTool(
+            wrapper = MCPTool(
                 mcp_name=self.name,
                 tool=target_tool,
                 session=self._client,
-                check_enabled=self._require_enabled,
+                check_enabled=check_identity,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
             )
+        # pylint: disable-next=protected-access
+        wrapper._mcp_client = self
+        return wrapper
 
     def _validate_connection(self) -> None:
         """Validate connection state for stateful connections.
