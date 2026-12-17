@@ -85,6 +85,22 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
         self.scope = {"agent_id": "agent", "session_id": "session"}
 
 
+class _HeldLock:
+    """Stand-in for a transport lock that another task keeps held.
+
+    A route that must not wait for the lock fails the moment it tries to
+    take it, so the test needs no wall-clock budget to tell "bypassed the
+    lock" from "blocked on it".
+    """
+
+    async def __aenter__(self) -> None:
+        """Reject every acquisition: a held lock is never granted."""
+        raise AssertionError("route waited for the transport lock")
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Release nothing; entering always raises first."""
+
+
 class SandboxToolToggleTest(_SandboxGatewayTestCase):
     """Only loading the session's list may register a cold sandbox MCP."""
 
@@ -333,23 +349,17 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
 
     async def test_first_open_can_pause_while_lookup_is_locked(self) -> None:
         """Declarations and pause both bypass the transport lock."""
-        async with self.workspace._mcp_lock:
+        with patch.object(self.workspace, "_mcp_lock", _HeldLock()):
             params = {
                 **self.scope,
                 "include_disabled": True,
                 "declarations_only": True,
             }
-            listed = await asyncio.wait_for(
-                self.host.get("/workspace/mcp", params=params),
-                1,
-            )
-            paused = await asyncio.wait_for(
-                self.host.patch(
-                    "/workspace/mcp/files",
-                    params=self.scope,
-                    json={"enabled": False},
-                ),
-                1,
+            listed = await self.host.get("/workspace/mcp", params=params)
+            paused = await self.host.patch(
+                "/workspace/mcp/files",
+                params=self.scope,
+                json={"enabled": False},
             )
             after = await self.host.get("/workspace/mcp", params=params)
         (row,) = listed.json()
