@@ -1082,8 +1082,63 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_image_error_preserves_audio_turn(self) -> None:
+        """A delayed image rejection cannot cancel a valid audio commit."""
+        vad = Mock(spec=VADBase)
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            turn = agent._user_turn
+            self.assertIsNotNone(turn)
+            await self.model.push_image(self._jpeg())
+            end = asyncio.create_task(
+                agent._forward_audio(bytes(2), SpeechTransition.ENDED),
+            )
+            self.addCleanup(end.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            self.socket.incoming.put_nowait(
+                '{"type":"error","error":{"param":"image","message":"bad"}}',
+            )
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(end, 1)
+            self.assertFalse(self.socket.closed)
+            self.assertIs(agent._user_turn, turn)
+            self.assertEqual(
+                [frame["type"] for frame in self._sent()],
+                [
+                    "input_audio_buffer.append",
+                    "input_image_buffer.append",
+                    "input_audio_buffer.commit",
+                    "response.create",
+                    "input_audio_buffer.append",
+                ],
+            )
+
+    async def test_unscoped_error_does_not_settle_commit(self) -> None:
+        """Report an unscoped error while waiting for the real ack."""
+        await self.model.connect("test", turn_detection_disabled=True)
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.commit_turn())
+        self.addCleanup(task.cancel)
+        await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+        self.socket.incoming.put_nowait(
+            '{"type":"error","error":{"code":"E1","message":"bad"}}',
+        )
+        self.assertEqual(
+            await asyncio.wait_for(anext(self.model.events()), 1),
+            me.ModelErrorEvent(code="E1", message="bad"),
+        )
+        self.assertFalse(task.done())
+        self.socket.incoming.put_nowait(
+            '{"type":"input_audio_buffer.committed"}',
+        )
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.socket.closed)
+
     async def test_commit_failure(self) -> None:
-        """An error or close wakes a commit waiter without a response."""
+        """A commit rejection or close wakes the waiter without a reply."""
         for reason in ("error", "close", "timeout"):
             with self.subTest(reason=reason):
                 self.socket = _OpenSocket()
@@ -1098,7 +1153,8 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
                     await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
                     if reason == "error":
                         self.socket.incoming.put_nowait(
-                            '{"type":"error","error":{"message":"bad"}}',
+                            '{"type":"error","error":{"message":"bad",'
+                            '"param":"input_audio_buffer.commit"}}',
                         )
                     elif reason == "close":
                         await self.model.close()

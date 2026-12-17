@@ -452,6 +452,30 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_setup_error = ModelDisconnectedError(message)
         self._session_ready.set()
 
+    def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
+        """Route errors by their parameter, independent of arrival order."""
+        message = error.get("message", "")
+        param = error.get("param")
+        if not self._session_ready.is_set():
+            self._fail_session_setup(
+                f"DashScope session setup failed: {message}",
+            )
+        elif (
+            self.supports_image_input
+            and isinstance(param, str)
+            and param.partition(".")[0] in ("image", "input_image_buffer")
+        ):
+            # A model error would also discard the user's audio turn.
+            logger.warning("DashScope rejected an image: %s", message)
+            return None
+        elif (
+            param == "input_audio_buffer.commit"
+            and self._commit is not None
+            and not self._commit.done()
+        ):
+            self._commit.set_exception(ModelDisconnectedError(message))
+        return me.ModelErrorEvent(code=error.get("code", ""), message=message)
+
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict) -> me.ModelEvent | None:
         """Translate one server frame into a model event."""
@@ -563,19 +587,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 )
 
             case "error":
-                err = data.get("error", {})
-                message = err.get("message", "")
-                if self._commit is not None and not self._commit.done():
-                    self._commit.set_exception(ModelDisconnectedError(message))
-                if not self._session_ready.is_set():
-                    self._session_setup_error = ModelDisconnectedError(
-                        f"DashScope session setup failed: {message}",
-                    )
-                    self._session_ready.set()
-                return me.ModelErrorEvent(
-                    code=err.get("code", ""),
-                    message=message,
-                )
+                return self._parse_error(data.get("error", {}))
 
             case _:
                 logger.debug("DashScopeRealtimeModel: ignoring %s", kind)
