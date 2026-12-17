@@ -108,6 +108,12 @@ def _normalise_breaks(text: str) -> str:
 def _extract_table_rows(table: Any, *, strip_cells: bool) -> list[list[str]]:
     """Read a python-pptx table into a 2-D ``list[list[str]]``.
 
+    Covered cells of a merged region emit ``""`` rather than their text.
+    PowerPoint can retain text in covered grid cells that is never shown
+    on the slide, so skipping them avoids indexing hidden content while
+    keeping each row aligned with the header columns.  The merge-origin
+    cell is read like any other cell.
+
     Args:
         table (`Any`):
             The python-pptx ``Table`` object.
@@ -123,6 +129,9 @@ def _extract_table_rows(table: Any, *, strip_cells: bool) -> list[list[str]]:
     for row in table.rows:
         cells: list[str] = []
         for cell in row.cells:
+            if cell.is_spanned:
+                cells.append("")
+                continue
             text = cell.text.strip() if strip_cells else cell.text
             cells.append(_normalise_breaks(text))
         rows.append(cells)
