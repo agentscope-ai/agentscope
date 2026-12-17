@@ -54,10 +54,91 @@ def _is_deleted_row(element: Any) -> bool:
     return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
 
 
+_REMOVED_TAGS = {_W_NS + "del", _W_NS + "moveFrom"}
+
+
+class _NoteReader:
+    """Read footnotes and endnotes from their own document parts.
+
+    Word keeps notes out of the document body: the body only holds a
+    ``w:footnoteReference`` / ``w:endnoteReference`` run child, and the
+    note text lives in ``word/footnotes.xml`` / ``word/endnotes.xml``.
+    Instances map every reference id to its note so that each note can be
+    indexed right after the paragraph that references it.
+    """
+
+    _KINDS = (("footnote", "FOOTNOTES"), ("endnote", "ENDNOTES"))
+
+    def __init__(self, doc: Any) -> None:
+        """Collect the notes of *doc*; a missing part is fine."""
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT
+        from docx.oxml import parse_xml
+
+        self._notes: dict[tuple[str, str], Any] = {}
+        self._reference_tags: dict[str, str] = {}
+        for kind, rel_attr in self._KINDS:
+            self._reference_tags[_W_NS + kind + "Reference"] = kind
+            try:
+                part = doc.part.part_related_by(getattr(RT, rel_attr))
+                root = parse_xml(part.blob)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning("Failed to read the %ss part: %s", kind, e)
+                continue
+            for note in root.findall(_W_NS + kind):
+                if note.get(_W_NS + "type"):
+                    # The separator and continuation separator are layout
+                    # elements, not notes.
+                    continue
+                self._notes[(kind, note.get(_W_NS + "id"))] = note
+
+    def lines(self, para: Any) -> list[str]:
+        """Return the notes referenced by *para*, in reference order.
+
+        Args:
+            para (`Any`):
+                The ``w:p`` element whose references are read.
+
+        Returns:
+            `list[str]`:
+                One ``"[footnote 1] text"``-style line per reference.
+        """
+        from docx.text.paragraph import Paragraph
+
+        lines: list[str] = []
+        for reference in para.iter():
+            kind = self._reference_tags.get(reference.tag)
+            if kind is None:
+                continue
+            if any(
+                ancestor.tag in _REMOVED_TAGS
+                for ancestor in reference.iterancestors()
+            ):
+                # A reference inside a tracked deletion or move-away is
+                # not part of the rendered document.
+                continue
+            note_id = reference.get(_W_NS + "id")
+            note = self._notes.get((kind, note_id))
+            if note is None:
+                continue
+            texts = [
+                text
+                for block in note.iter(_W_NS + "p")
+                if (
+                    text := _extract_text_from_paragraph(
+                        Paragraph(block, None),
+                    )
+                )
+            ]
+            if texts:
+                lines.append(f"[{kind} {note_id}] " + "\n".join(texts))
+        return lines
+
+
 def _extract_text_from_paragraph(
     para: DocxParagraph,
     *,
     preserve_whitespace: bool = False,
+    notes: _NoteReader | None = None,
 ) -> str:
     """Extract text from a paragraph, including any text box anchored to it.
 
@@ -70,7 +151,9 @@ def _extract_text_from_paragraph(
     supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
     both the paragraph and its text boxes. Paragraph boundaries and interior
-    blank paragraphs within each text box are retained.
+    blank paragraphs within each text box are retained. With ``notes``
+    every footnote and endnote referenced by the paragraph is appended as
+    its own ``[footnote 1] text``-style line, after the text boxes.
 
     Args:
         para (`DocxParagraph`):
@@ -78,6 +161,9 @@ def _extract_text_from_paragraph(
         preserve_whitespace (`bool`):
             Keep leading and trailing whitespace in table cell text and
             its text boxes, including blocks made up only of whitespace.
+        notes (`_NoteReader | None`, defaults to ``None``):
+            The document's notes; when given, referenced notes are
+            appended to the paragraph.
 
     Returns:
         `str`:
@@ -186,9 +272,11 @@ def _extract_text_from_paragraph(
         )
     if not preserve_whitespace:
         blocks = [block.strip() for block in blocks]
-        if not any(blocks):
+        if not any(blocks) and notes is None:
             # Separator-only extraction must not hide other non-w:t content.
             return para.text.strip()
+    if notes is not None:
+        blocks.extend(notes.lines(root))
     return "\n".join(block for block in blocks if block)
 
 
@@ -242,7 +330,10 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
     return True
 
 
-def _extract_table_data(table: DocxTable) -> list[list[str]]:
+def _extract_table_data(
+    table: DocxTable,
+    notes: _NoteReader | None = None,
+) -> list[list[str]]:
     """Extract table data from a python-docx Table, preserving line breaks
     and run-level tabs within cells.
 
@@ -296,6 +387,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                     para_text = _extract_text_from_paragraph(
                         Paragraph(p_elem, table),
                         preserve_whitespace=True,
+                        notes=notes,
                     )
                     if para_text:
                         paragraphs.append(para_text)
@@ -342,6 +434,10 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                         ):
                             text_parts.append("\n")
                 para_text = "".join(text_parts)
+                if notes is not None:
+                    para_text = "\n".join(
+                        [para_text, *notes.lines(p_elem)],
+                    )
                 if para_text:
                     paragraphs.append(para_text)
             row_data.append("\n".join(paragraphs))
@@ -508,6 +604,9 @@ class WordParser(ParserBase):
       as standalone text sections.
     - **Images** emit standalone :class:`Section` instances holding a
       :class:`DataBlock` with the base64-encoded image bytes.
+
+    Footnotes and endnotes are indexed right after the paragraph that
+    references them; pass ``include_footnotes=False`` to skip them.
     """
 
     supported_media_types: list[str] = [
@@ -525,6 +624,7 @@ class WordParser(ParserBase):
         include_image: bool = True,
         separate_table: bool = False,
         table_format: Literal["markdown", "json"] = "markdown",
+        include_footnotes: bool = True,
     ) -> None:
         """Initialize the Word parser.
 
@@ -543,6 +643,12 @@ class WordParser(ParserBase):
                 as ``<br>``; ``"json"`` emits a JSON array prefixed with
                 a ``<system-info>`` marker and preserves extracted cell
                 strings without Markdown rendering.
+            include_footnotes (`bool`, defaults to ``True``):
+                When ``True``, footnotes and endnotes are indexed as
+                their own ``[footnote 1] text``-style lines right after
+                the paragraph that references them, so the note stays
+                with its context. Set to ``False`` to index the body
+                text only.
 
         Raises:
             `ValueError`: If ``table_format`` is not one of
@@ -556,6 +662,7 @@ class WordParser(ParserBase):
         self.include_image = include_image
         self.separate_table = separate_table
         self.table_format = table_format
+        self.include_footnotes = include_footnotes
 
     async def parse(
         self,
@@ -605,6 +712,7 @@ class WordParser(ParserBase):
                 f"Failed to parse {filename!r} as DOCX: {e}",
             ) from e
 
+        notes = _NoteReader(doc) if self.include_footnotes else None
         sections: list[Section] = []
         text_buffer: list[str] = []
 
@@ -626,7 +734,7 @@ class WordParser(ParserBase):
             if isinstance(element, CT_P):
                 para = Paragraph(element, doc)
 
-                text = _extract_text_from_paragraph(para)
+                text = _extract_text_from_paragraph(para, notes=notes)
                 if text:
                     text_buffer.append(text)
                 elif text_buffer and _is_blank_paragraph(para):
@@ -651,7 +759,10 @@ class WordParser(ParserBase):
                         )
 
             elif isinstance(element, CT_Tbl):
-                table_data = _extract_table_data(Table(element, doc))
+                table_data = _extract_table_data(
+                    Table(element, doc),
+                    notes=notes,
+                )
                 render_table = (
                     _table_to_markdown
                     if self.table_format == "markdown"

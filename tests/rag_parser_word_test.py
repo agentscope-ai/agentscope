@@ -2488,3 +2488,233 @@ class WordParserContentControlTest(IsolatedAsyncioTestCase):
             [(s.content.text, s.source, s.metadata) for s in wrapped],
             [(s.content.text, s.source, s.metadata) for s in plain],
         )
+
+
+def _paragraph_element(paragraph: Any) -> Any:
+    """Return the ``w:p`` element behind a python-docx paragraph."""
+    # pylint: disable-next=protected-access
+    return paragraph._element
+
+
+def _make_docx_with_notes() -> bytes:
+    """Build a DOCX with footnotes and endnotes referenced from a paragraph,
+    a tracked deletion and a table cell."""
+    from docx import Document as DocxDocument
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    content_types = {
+        "footnote": (
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.footnotes+xml"
+        ),
+        "endnote": (
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.endnotes+xml"
+        ),
+    }
+    doc = DocxDocument()
+    for kind, content_type in content_types.items():
+        notes_xml = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f"<w:{kind}s {nsdecls('w')}>"
+            f'<w:{kind} w:type="separator" w:id="-1"><w:p><w:r>'
+            "<w:separator/></w:r></w:p>"
+            f"</w:{kind}>"
+            f'<w:{kind} w:type="continuationSeparator" w:id="0">'
+            "<w:p><w:r><w:continuationSeparator/></w:r></w:p>"
+            f"</w:{kind}>"
+            f'<w:{kind} w:id="1"><w:p><w:r><w:{kind}Ref/></w:r>'
+            f'<w:r><w:t xml:space="preserve"> {kind.upper()}-ONE</w:t></w:r>'
+            "</w:p>"
+            f"<w:p><w:r><w:t>second paragraph</w:t></w:r></w:p>"
+            f"</w:{kind}>"
+            f'<w:{kind} w:id="2"><w:p><w:r><w:t>deleted note</w:t></w:r>'
+            "</w:p>"
+            f"</w:{kind}>"
+            f'<w:{kind} w:id="3"><w:p><w:r><w:t>cell note</w:t></w:r></w:p>'
+            f"</w:{kind}>"
+            f"</w:{kind}s>"
+        ).encode("utf-8")
+        part = Part(
+            PackURI(f"/word/{kind}s.xml"),
+            content_type,
+            notes_xml,
+            doc.part.package,
+        )
+        doc.part.relate_to(part, getattr(RT, kind.upper() + "S"))
+
+    paragraph = doc.add_paragraph()
+    ns = nsdecls("w")
+    for xml in (
+        f"<w:r {ns}><w:t>Sentence one</w:t></w:r>",
+        f'<w:r {ns}><w:footnoteReference w:id="1"/></w:r>',
+        f'<w:r {ns}><w:t xml:space="preserve"> continues</w:t></w:r>',
+        f'<w:r {ns}><w:endnoteReference w:id="1"/></w:r>',
+        f"<w:r {ns}><w:t>.</w:t></w:r>",
+        f'<w:del {ns} w:id="9" w:author="Test" '
+        'w:date="2020-01-01T00:00:00Z"><w:r>'
+        '<w:footnoteReference w:id="2"/></w:r></w:del>',
+        f'<w:r {ns}><w:footnoteReference w:id="99"/></w:r>',
+    ):
+        element = paragraph._element  # pylint: disable=protected-access
+        element.append(parse_xml(xml))
+    doc.add_paragraph("Sentence two")
+    table = doc.add_table(rows=1, cols=1)
+    cell_paragraph = _paragraph_element(table.cell(0, 0).paragraphs[0])
+    cell_paragraph.append(
+        parse_xml(f'<w:r {nsdecls("w")}><w:t>Cell</w:t></w:r>'),
+    )
+    cell_paragraph.append(
+        parse_xml(
+            f'<w:r {nsdecls("w")}><w:footnoteReference w:id="3"/></w:r>',
+        ),
+    )
+    return _document_bytes(doc)
+
+
+def _make_docx_with_note_in_table_text_box() -> bytes:
+    """Build a DOCX whose table cell holds a text box with a footnote."""
+    from docx import Document as DocxDocument
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    doc = DocxDocument()
+    notes_xml = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>"
+        f"<w:footnotes {nsdecls('w')}>"
+        '<w:footnote w:type="separator" w:id="-1"><w:p><w:r>'
+        "<w:separator/></w:r></w:p></w:footnote>"
+        '<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
+        "<w:r><w:t>text box note</w:t></w:r></w:p></w:footnote>"
+        "</w:footnotes>"
+    ).encode("utf-8")
+    doc.part.relate_to(
+        Part(
+            PackURI("/word/footnotes.xml"),
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.footnotes+xml",
+            notes_xml,
+            doc.part.package,
+        ),
+        RT.FOOTNOTES,
+    )
+    doc.add_paragraph("Body.")
+    table = doc.add_table(rows=1, cols=1)
+    _paragraph_element(table.cell(0, 0).paragraphs[0]).append(
+        parse_xml(
+            f'<w:r {nsdecls("w")}><mc:AlternateContent '
+            'xmlns:mc="http://schemas.openxmlformats.org/'
+            'markup-compatibility/2006" '
+            'xmlns:wps="http://schemas.microsoft.com/office/word/'
+            '2010/wordprocessingShape">'
+            '<mc:Choice Requires="wps"><w:drawing><wp:inline '
+            'xmlns:wp="http://schemas.openxmlformats.org/'
+            'drawingml/2006/wordprocessingDrawing">'
+            '<a:graphic xmlns:a="http://schemas.openxmlformats.org/'
+            'drawingml/2006/main">'
+            "<a:graphicData "
+            'uri="http://schemas.microsoft.com/office/word/'
+            '2010/wordprocessingShape">'
+            "<wps:wsp><wps:txbx><w:txbxContent><w:p>"
+            "<w:r><w:t>Box</w:t></w:r>"
+            '<w:r><w:footnoteReference w:id="1"/></w:r>'
+            "</w:p></w:txbxContent></wps:txbx></wps:wsp>"
+            "</a:graphicData></a:graphic></wp:inline></w:drawing>"
+            "</mc:Choice></mc:AlternateContent></w:r>",
+        ),
+    )
+    return _document_bytes(doc)
+
+
+class WordParserNotesTest(IsolatedAsyncioTestCase):
+    """Footnotes and endnotes are indexed after their referencing paragraph."""
+
+    async def test_notes_follow_their_reference(self) -> None:
+        """Footnotes and endnotes are placed after the paragraph that
+        references them, in reference order, skipping tracked deletions and
+        references whose note is missing."""
+        sections = await WordParser(include_image=False).parse(
+            _make_docx_with_notes(),
+            "notes.docx",
+        )
+        self.assertEqual(
+            [s.content.text for s in sections],
+            [
+                "Sentence one continues.\n"
+                "[footnote 1] FOOTNOTE-ONE\n"
+                "second paragraph\n"
+                "[endnote 1] ENDNOTE-ONE\n"
+                "second paragraph\n"
+                "Sentence two\n"
+                "| Cell<br>[footnote 3] cell note |\n"
+                "| --- |\n",
+            ],
+        )
+
+    async def test_include_footnotes_false_keeps_the_body_only(self) -> None:
+        """``include_footnotes=False`` yields exactly the previous output."""
+        sections = await WordParser(
+            include_image=False,
+            include_footnotes=False,
+        ).parse(_make_docx_with_notes(), "notes.docx")
+        self.assertEqual(
+            [s.content.text for s in sections],
+            [
+                "Sentence one continues.\n"
+                "Sentence two\n"
+                "| Cell |\n"
+                "| --- |\n",
+            ],
+        )
+
+    async def test_notes_in_separate_tables(self) -> None:
+        """Notes referenced from a table cell stay with their cell when the
+        table is emitted as a standalone section."""
+        sections = await WordParser(
+            include_image=False,
+            separate_table=True,
+        ).parse(_make_docx_with_notes(), "notes.docx")
+        self.assertEqual(len(sections), 2)
+        self.assertEqual(
+            sections[1].content.text,
+            "| Cell<br>[footnote 3] cell note |\n| --- |\n",
+        )
+
+    async def test_note_in_table_text_box(self) -> None:
+        """A note referenced inside a table cell text box is indexed too."""
+        sections = await WordParser(include_image=False).parse(
+            _make_docx_with_note_in_table_text_box(),
+            "notes.docx",
+        )
+        self.assertEqual(
+            sections[0].content.text,
+            "Body.\n| Box<br>[footnote 1] text box note |\n| --- |\n",
+        )
+
+    async def test_documents_without_notes_are_unaffected(self) -> None:
+        """A document without note parts parses identically with the option
+        on or off."""
+        data = _make_docx_simple(["First.", "Second."])
+        with_notes = await WordParser(include_image=False).parse(
+            data,
+            "p.docx",
+        )
+        without = await WordParser(
+            include_image=False,
+            include_footnotes=False,
+        ).parse(data, "p.docx")
+        self.assertEqual(
+            [s.content.text for s in with_notes],
+            ["First.\nSecond."],
+        )
+        self.assertEqual(
+            [s.content.text for s in with_notes],
+            [s.content.text for s in without],
+        )
