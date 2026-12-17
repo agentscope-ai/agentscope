@@ -32,7 +32,7 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
         description=(
             "The supported input types. "
             'Defaults to ``["text/plain", "image/*", "application/pdf"]``. '
-            "Audio is not supported by the Responses API."
+            "Audio input is opt-in for compatible models."
         ),
     )
 
@@ -47,9 +47,7 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
 
         * ``image_url`` → ``input_image``
         * ``file`` → ``input_file``
-        * ``input_audio`` → skipped (the Responses API does not support
-          audio input yet; use Chat Completions API instead). See
-          https://developers.openai.com/api/docs/guides/audio
+        * ``input_audio`` → inline audio data URL for compatible models.
 
         For image blocks, ``DataBlock`` extra fields are merged into the
         ``input_image`` item itself (for example ``detail``), because the
@@ -65,23 +63,18 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
                 A dictionary in the Responses API format, or ``None`` when the
                 block type is unsupported.
         """
-        # Intercept audio blocks before the generic formatter rejects them
-        # with a less helpful "Unsupported media type" warning. The Responses
-        # API does not support audio input yet; use Chat Completions API with
-        # an audio-capable model instead.
-        # https://developers.openai.com/api/docs/guides/audio
-        media_type = getattr(block.source, "media_type", "") or ""
-        if media_type.split("/", 1)[0].lower() == "audio":
-            logger.warning(
-                "Audio input is not supported by the OpenAI Responses API. "
-                "Use OpenAIChatModel with an audio-capable model instead. "
-                "This audio block will be skipped.",
-            )
-            return None
-
         base_result = await self._format_openai_data_block(block)
         if base_result is None:
             return None
+
+        if base_result["type"] == "input_audio":
+            # Responses requires a data URL instead of a nested payload.
+            audio = base_result["input_audio"]
+            mime = "audio/mpeg" if audio["format"] == "mp3" else "audio/wav"
+            return {
+                "type": "input_audio",
+                "audio_url": f"data:{mime};base64,{audio['data']}",
+            }
 
         if base_result.get("type") == "image_url":
             result = {

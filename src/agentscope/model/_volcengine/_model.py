@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
@@ -57,14 +58,16 @@ class VolcengineChatModel(ChatModelBase):
         )
 
         reasoning_effort: (
-            Literal["minimal", "low", "medium", "high"] | None
+            Literal["minimal", "low", "medium", "high"]
+            # Only cards that explicitly support max should advertise it.
+            | SkipJsonSchema[Literal["max"]]
+            | None
         ) = Field(
             default=None,
             title="Reasoning Effort",
             description=(
                 "Controls the depth of reasoning in thinking mode. "
-                "Supported values are minimal, low, medium, and high. "
-                "The minimal level disables reasoning."
+                "Available levels and their meanings depend on the model."
             ),
         )
 

@@ -189,7 +189,7 @@ class GeminiThinkingTest(unittest.TestCase):
     """Extended Thinking configuration and interaction boundaries."""
 
     def test_setup_and_model_discovery(self) -> None:
-        """Only the new model exposes reasoning and non-blocking tools."""
+        """Only reasoning-capable models expose thinking levels."""
         cards = CRED.list_realtime_models()
         self.assertEqual(
             {
@@ -202,6 +202,8 @@ class GeminiThinkingTest(unittest.TestCase):
                 MODEL: False,
                 "gemini-3.8-live": False,
                 THINKING_MODEL: True,
+                "gemini-4-live": True,
+                "gemini-live-1": True,
             },
         )
         for level in (None, "low", "medium", "high"):
@@ -231,6 +233,27 @@ class GeminiThinkingTest(unittest.TestCase):
                     model._setup("be nice", TOOLS, "handle"),
                     expected,
                 )
+
+    def test_unified_live_modes(self) -> None:
+        """Unified models use fast turns until reasoning is requested."""
+        for name in ("gemini-4-live", "gemini-live-1"):
+            for level in (None, "high"):
+                with self.subTest(model=name, level=level):
+                    model = GeminiRealtimeModel(
+                        name,
+                        CRED,
+                        parameters=GeminiRealtimeModel.Parameters(
+                            thinking_level=level,
+                        ),
+                    )
+                    reference = GeminiRealtimeModel(
+                        THINKING_MODEL if level else MODEL,
+                        CRED,
+                        parameters=model.parameters,
+                    )
+                    expected = reference._setup("", TOOLS, "")
+                    expected["setup"]["model"] = f"models/{name}"
+                    self.assertEqual(model._setup("", TOOLS, ""), expected)
 
     def test_thinking_capability_comes_from_card(self) -> None:
         """Aliases and hidden UI parameters do not change protocol mode."""
@@ -314,7 +337,7 @@ class GeminiThinkingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             GeminiRealtimeModel.Parameters(thinking_level="minimal")
         for card in GeminiRealtimeModel.list_models():
-            if card.name == THINKING_MODEL:
+            if card.supports_extended_thinking:
                 continue
             with self.subTest(model=card.name):
                 with self.assertRaisesRegex(ValueError, "requires"):
@@ -1390,18 +1413,27 @@ class GeminiDisconnectTest(IsolatedAsyncioTestCase):
     """A closed WebSocket surfaces as ModelDisconnectedError."""
 
     async def test_thinking_endpoint_and_reconnect(self) -> None:
-        """Thinking uses alpha; ordinary Live retains its beta endpoint."""
+        """Only legacy extended thinking requires the alpha endpoint."""
         for name, version in (
             (THINKING_MODEL, "v1alpha"),
             ("custom-thinking-alias", "v1alpha"),
+            ("gemini-4-live", "v1beta"),
+            ("gemini-live-1", "v1beta"),
             (MODEL, "v1beta"),
         ):
             with self.subTest(model=name):
-                original = THINKING_MODEL if version == "v1alpha" else MODEL
+                original = THINKING_MODEL if name != MODEL else MODEL
                 card = GeminiRealtimeModel(original, CRED).card.model_copy(
                     update={"name": name},
                 )
-                model = GeminiRealtimeModel(name, CRED, model_card=card)
+                model = GeminiRealtimeModel(
+                    name,
+                    CRED,
+                    model_card=card,
+                    parameters=GeminiRealtimeModel.Parameters(
+                        thinking_level="high" if name != MODEL else None,
+                    ),
+                )
                 socket = AsyncMock()
 
                 async def acknowledge(

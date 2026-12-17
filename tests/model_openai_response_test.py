@@ -357,6 +357,39 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_astra_audio_input(self) -> None:
+        """Use the Responses audio data URL with the default formatter."""
+        model = OpenAIResponseModel(
+            credential=OpenAICredential(api_key="test"),
+            model="gpt-6.3-astra",
+            stream=False,
+        )
+        model.client = self.mock_client
+        api = AsyncMock(return_value=_mock_completion(text="Hi"))
+        self.mock_client.responses.create = api
+        audio = DataBlock(
+            source=Base64Source(data="YQ==", media_type="audio/wav"),
+        )
+        await model([UserMsg(name="user", content=[audio])])
+        self.assertEqual(
+            api.call_args.kwargs,
+            {
+                "model": "gpt-6.3-astra",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "audio_url": "data:audio/wav;base64,YQ==",
+                            },
+                        ],
+                    },
+                ],
+                "stream": False,
+            },
+        )
+
     async def test_terra_reasoning_effort(self) -> None:
         """Forward every Terra effort level, including max, to Responses."""
         self.model.model = "gpt-6.1-terra"

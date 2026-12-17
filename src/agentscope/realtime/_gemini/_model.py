@@ -104,11 +104,17 @@ class GeminiRealtimeModel(RealtimeModelBase):
         """
         super().__init__(model, credential, parameters, model_card)
         self.parameters: GeminiRealtimeModel.Parameters
-        self._extended_thinking = self.card.supports_extended_thinking
-        if self.parameters.thinking_level and not self._extended_thinking:
+        level = self.parameters.thinking_level
+        if level and not self.card.supports_extended_thinking:
             raise ValueError(
                 "thinking_level requires Gemini Live Extended Thinking.",
             )
+        # Unified Live defaults to turnComplete. Only explicit reasoning
+        # levels use interactionStatus and non-blocking tools on v1beta.
+        self._unified_live = model in {"gemini-4-live", "gemini-live-1"}
+        self._extended_thinking = self.card.supports_extended_thinking and (
+            not self._unified_live or level is not None
+        )
         self.resumption_handle = ""
         """The latest handle the server offered. Not used on reconnect:
         the agent carries the transcript in the instructions instead."""
@@ -157,7 +163,7 @@ class GeminiRealtimeModel(RealtimeModelBase):
         credential: GeminiCredential = self.credential  # type: ignore
         url = (
             _LIVE_URL.replace("v1beta", "v1alpha")
-            if self._extended_thinking
+            if self._extended_thinking and not self._unified_live
             else _LIVE_URL
         )
         self._ws = await websockets.connect(

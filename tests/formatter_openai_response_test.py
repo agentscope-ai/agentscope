@@ -295,17 +295,22 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
         res = await fmt.format([])
         self.assertListEqual([], res)
 
-    async def test_audio_is_skipped_regardless_of_mime_case(self) -> None:
-        """Both Responses formatters keep the text and skip the audio."""
+    async def test_audio_requires_opt_in(self) -> None:
+        """Send inline audio only when the model accepts it."""
         text = TextBlock(text="Keep this text.")
         for formatter_cls in (
             OpenAIResponseFormatter,
             OpenAIResponseMultiAgentFormatter,
         ):
-            fmt = formatter_cls(input_types=["text/plain", "audio/wav"])
+            fmt = formatter_cls()
             text_msg = UserMsg(name="user", content=[text])
             expected = await fmt.format([text_msg])
-            for media_type in ("audio/wav", "AUDIO/WAV"):
+            for media_type, mime in (
+                ("audio/wav", "audio/wav"),
+                ("AUDIO/WAV", "audio/wav"),
+                ("audio/mp3", "audio/mpeg"),
+                ("audio/mpeg", "audio/mpeg"),
+            ):
                 with self.subTest(formatter=formatter_cls, mime=media_type):
                     audio = DataBlock(
                         source=Base64Source(
@@ -315,6 +320,17 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
                     )
                     msg = UserMsg(name="user", content=[text, audio])
                     self.assertEqual(await fmt.format([msg]), expected)
+                    enabled = formatter_cls(
+                        input_types=["text/plain", media_type.lower()],
+                    )
+                    with_audio = await enabled.format([text_msg])
+                    with_audio[0]["content"].append(
+                        {
+                            "type": "input_audio",
+                            "audio_url": f"data:{mime};base64,YQ==",
+                        },
+                    )
+                    self.assertEqual(await enabled.format([msg]), with_audio)
 
     async def test_chat_formatter_base64_image(self) -> None:
         """Base64-encoded image becomes an input_image item with data URI."""
