@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import uuid
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import quote, urlencode
 
@@ -147,7 +148,7 @@ class GatewayMCPTool(ToolBase):
             self._legacy_restriction_name = original
         self.description = tool.description or ""
 
-        schema = dict(tool.input_schema) if tool.input_schema else {}
+        schema = deepcopy(tool.input_schema) if tool.input_schema else {}
         schema.setdefault("type", "object")
         schema.setdefault("properties", {})
         schema.setdefault("required", [])
@@ -328,6 +329,19 @@ class GatewayMCPClient(MCPClient):
                 spec["enable_tools"],
                 spec["disable_tools"],
             )
+
+    @property
+    def _is_builtin_client(self) -> bool:
+        """The gateway wraps the registered catalog without yielding."""
+        return type(self) is GatewayMCPClient
+
+    @property
+    def tool_catalog_version(self) -> tuple[tuple, int] | None:
+        """Invalidate snapshots when the gateway registration changes."""
+        if not self._is_builtin_client:
+            return None
+        scope = (*self._discovery_scope, self._registration_generation)
+        return scope, self._catalog_revision
 
     @property
     def registration_pending(self) -> bool:
@@ -609,6 +623,7 @@ class GatewayMCPClient(MCPClient):
         route = "tool-catalog" if require_catalog else "tools"
         if include_disabled:
             params["include_disabled"] = "true"
+        catalog_generation = self._tool_list_generation
         for _ in range(2):
             generation = self._runtime_headers_generation
             status, body = await self._gateway.exec_request(
@@ -617,6 +632,10 @@ class GatewayMCPClient(MCPClient):
                 params=params,
             )
             self._require_registration(registration)
+            if catalog_generation != self._tool_list_generation:
+                raise RuntimeError(
+                    f"MCP {self.name!r} catalog invalidated during discovery.",
+                )
             if status >= 400:
                 detail = _safe_detail(status, body)
                 if require_catalog and detail == "HTTP 404: Not Found":
@@ -636,7 +655,7 @@ class GatewayMCPClient(MCPClient):
                 continue
             data = json.loads(body)
             raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
-            self._cached_tools = raw_tools
+            self._publish_tools(raw_tools)
             self._cached_tools_filtered = (
                 not require_catalog
                 and not include_disabled

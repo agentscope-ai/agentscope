@@ -5,6 +5,7 @@ import inspect
 import json
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from copy import deepcopy
 from typing import Callable, Any, AsyncGenerator, Generator, get_args
 
 import anyio
@@ -433,7 +434,7 @@ class MCPTool(ToolBase):
         # etc.) rather than only copying "properties" and "required",
         # which would silently drop any nested type definitions that the
         # LLM needs to resolve $ref pointers.
-        _schema = dict(tool.input_schema) if tool.input_schema else {}
+        _schema = deepcopy(tool.input_schema) if tool.input_schema else {}
         _schema.setdefault("type", "object")
         _schema.setdefault("properties", {})
         _schema.setdefault("required", [])

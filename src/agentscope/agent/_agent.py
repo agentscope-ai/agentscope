@@ -18,6 +18,7 @@ from typing import (
     Any,
     AsyncGenerator,
     Iterator,
+    Literal,
     Sequence,
     List,
     TYPE_CHECKING,
@@ -114,6 +115,7 @@ from ..tool import (
     ToolResponse,
     FunctionTool,
 )
+from ..tool._toolkit import _ListingContext, _MCPListings
 from ..permission import (
     PermissionBehavior,
     PermissionEngine,
@@ -126,6 +128,7 @@ from ..workspace import Offloader, WorkspaceBase
 # The name of the tool that the agent uses to compress its own context
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
+_reasoning_mcps = _ListingContext("_reasoning_mcps")
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
@@ -1275,31 +1278,24 @@ class Agent:
                         if hint:
                             self.state.append_context(self.name, [hint])
 
-                        # Compressed the memory if needed before reasoning
-                        await self.compress_context()
-
-                        # Inject runtime state if needed before reasoning
-                        async for evt in self._inject_runtime_state():
-                            yield evt
-
-                        # Perform reasoning
                         interrupted = False
-                        async for evt in self._reasoning(
-                            tool_choice=tool_choice,
-                        ):
-                            if isinstance(evt, Msg):
-                                # Candidate final message; ``_next_action``
-                                # decides whether it ends the reply
-                                final_msg = evt
-                                continue
+                        async with aclosing(
+                            self._reasoning_step(tool_choice),
+                        ) as step:
+                            async for evt in step:
+                                if isinstance(evt, Msg):
+                                    # The next action decides whether
+                                    # this message ends the reply.
+                                    final_msg = evt
+                                    continue
 
-                            if isinstance(evt, ModelCallEndEvent):
-                                interrupted = (
-                                    evt.finished_reason
-                                    == FinishedReason.INTERRUPTED
-                                )
+                                if isinstance(evt, ModelCallEndEvent):
+                                    interrupted = (
+                                        evt.finished_reason
+                                        == FinishedReason.INTERRUPTED
+                                    )
 
-                            yield evt
+                                yield evt
 
                         if interrupted:
                             # Handled by the CancelledError branch below
@@ -1739,6 +1735,29 @@ class Agent:
                     source=hint_block.source,
                     hint=hint_block.hint,
                 )
+
+    async def _reasoning_step(
+        self,
+        tool_choice: ToolChoice | None,
+    ) -> AsyncGenerator[AgentEvent | Msg, None]:
+        """Share MCP listings across token estimates and one reasoning step."""
+        listings = _MCPListings()
+
+        with _reasoning_mcps.bind(self, listings):
+            await self.compress_context()
+        for stream in (
+            self._inject_runtime_state(),
+            self._reasoning(tool_choice=tool_choice),
+        ):
+            async with aclosing(stream):
+                while True:
+                    # Never leave the binding in the consumer's context
+                    # while suspended or reset a token in another task.
+                    with _reasoning_mcps.bind(self, listings):
+                        event = await anext(stream, None)
+                    if event is None:
+                        break
+                    yield event
 
     async def _reasoning(
         self,
@@ -2293,33 +2312,32 @@ class Agent:
 
         # Batch the tool calls according to whether they can be executed
         # concurrently or not
+        if not tool_calls:
+            return []
         batches: list[_ToolCallBatch] = []
+        # A custom get_tool may resolve names outside the registered groups.
+        lookup = self.toolkit.get_tool
+        if getattr(lookup, "__func__", None) is not Toolkit.get_tool:
+            # Preserve per-call hooks even if they repeat discovery. Their
+            # results cannot establish the safety of the dispatch target.
+            for tool_call in tool_calls:
+                await lookup(tool_call.name)
+            return [_ToolCallBatch(type="sequential", tool_calls=tool_calls)]
+        # Only local tools outside every active MCP namespace can run
+        # concurrently. Discovering remote tools cannot prove more here.
+        # pylint: disable-next=protected-access
+        concurrent = self.toolkit._concurrent_tool_names(
+            self.state.tool_context.activated_groups,
+        )
         for tool_call in tool_calls:
-            tool = await self.toolkit.get_tool(tool_call.name)
-
-            # Treat unregistered or unavailable tools as concurrent tools since
-            # it will not generate side effects and be blocked with acting
-            if tool is None or tool.is_concurrency_safe:
-                if len(batches) == 0 or batches[-1].type != "concurrent":
-                    batches.append(
-                        _ToolCallBatch(
-                            type="concurrent",
-                            tool_calls=[tool_call],
-                        ),
-                    )
-                else:
-                    batches[-1].tool_calls.append(tool_call)
-            else:
-                if len(batches) == 0 or batches[-1].type != "sequential":
-                    batches.append(
-                        _ToolCallBatch(
-                            type="sequential",
-                            tool_calls=[tool_call],
-                        ),
-                    )
-                else:
-                    batches[-1].tool_calls.append(tool_call)
-
+            if tool_call.name == self.toolkit.builtin_meta_tool.tool.name:
+                concurrent.clear()
+            kind: Literal["concurrent", "sequential"] = (
+                "concurrent" if tool_call.name in concurrent else "sequential"
+            )
+            if not batches or batches[-1].type != kind:
+                batches.append(_ToolCallBatch(type=kind, tool_calls=[]))
+            batches[-1].tool_calls.append(tool_call)
         return batches
 
     async def _execute_sequential_tool_calls(
@@ -3574,16 +3592,20 @@ class Agent:
 
         # Equip the compression tool, whose registration is kept across
         # replies so that its schema is stable for prompt caching
-        if self.context_config.compression_tool_enabled and (
-            await self.toolkit.get_tool(_COMPRESSION_TOOL_NAME)
-            is not self._compression_tool
+        if self.context_config.compression_tool_enabled and not any(
+            tool is self._compression_tool
+            for group in self.toolkit.tool_groups
+            if group.name == "basic"
+            for tool in group.tools
         ):
             await self.toolkit.add_tool(self._compression_tool)
 
-        # Get the tools schemas
-        tools = await self.toolkit.get_tool_schemas(
-            self.state.tool_context.activated_groups,
-        )
+        groups = self.state.tool_context.activated_groups
+        listings = _reasoning_mcps.get(self)
+        if listings is not None:
+            tools = await listings.schemas(self.toolkit, groups)
+        else:
+            tools = await self.toolkit.get_tool_schemas(groups)
 
         return {
             "messages": messages,
