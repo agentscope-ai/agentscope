@@ -2423,11 +2423,13 @@ class Agent:
         Raises:
             `asyncio.CancelledError`:
                 Re-raised after cancelling workers and draining queued events
-                when the caller task is cancelled.
+                when the caller task is cancelled. Also raised if a cancelled
+                worker leaves its tool call unfinished and no ordinary worker
+                exception takes precedence.
             `ExceptionGroup`:
                 Raised after all tool calls finish when one or more of them
-                raised an exception. Each individual exception is included in
-                the group.
+                raised an ordinary exception. Each individual exception is
+                included in the group.
         """
         # A sentinel object that signals all worker tasks have finished and
         # all events have already been put into the queue.
@@ -2502,6 +2504,19 @@ class Agent:
                 "One or more tool calls raised an exception",
                 exceptions,
             )
+
+        # A worker can be cancelled during middleware cleanup after its
+        # result was saved. Only unfinished calls are at risk of replay.
+        cancelled_ids = {
+            call.id
+            for call, result in zip(tool_calls, results, strict=True)
+            if isinstance(result, asyncio.CancelledError)
+        }
+        if cancelled_ids and any(
+            call.id in cancelled_ids
+            for call in self.state.get_unfinished_tool_calls(self.name)
+        ):
+            raise asyncio.CancelledError()
 
     async def _into_queue(
         self,
