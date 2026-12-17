@@ -898,6 +898,69 @@ class WordParserTest(IsolatedAsyncioTestCase):
                         ],
                     )
 
+    async def test_table_cell_keeps_interior_blank_paragraphs(self) -> None:
+        """A missing price must not shift the next price up a line."""
+        from docx import Document
+
+        doc = Document()
+        table = doc.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "Size"
+        table.cell(0, 1).text = "Price"
+        sizes, prices = table.rows[1].cells
+        sizes.text = "Small\nMedium\nLarge"
+        prices.text = "$5"
+        prices.add_paragraph()
+        prices.add_paragraph("$9")
+        prices.add_paragraph()
+        content = _document_bytes(doc)
+        expected = {
+            "markdown": "| Size | Price |\n| --- | --- |\n"
+            "| Small<br>Medium<br>Large | $5<br><br>$9 |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Size", "Price"], '
+            '["Small\\nMedium\\nLarge", "$5\\n\\n$9"]]',
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
+                sections = await WordParser(table_format=fmt).parse(
+                    content,
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(text),
+                )
+
+    async def test_empty_nested_table_does_not_add_blank_lines(self) -> None:
+        """A nested table is a boundary even if all rows were deleted."""
+        from docx import Document
+
+        expected = {
+            "markdown": "| Before<br>After |\n| --- |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Before\\nAfter"]]',
+        }
+        for deleted in (False, True):
+            doc = Document()
+            cell = doc.add_table(rows=1, cols=1).cell(0, 0)
+            cell.text = "Before"
+            nested = cell.add_table(rows=1, cols=1)
+            if deleted:
+                nested.cell(0, 0).text = "Hidden"
+                _mark_row_deleted(nested.rows[0], 1)
+            cell.add_paragraph("After")
+            content = _document_bytes(doc)
+            for fmt, text in expected.items():
+                with self.subTest(deleted=deleted, table_format=fmt):
+                    sections = await WordParser(table_format=fmt).parse(
+                        content,
+                        "demo.docx",
+                    )
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        _expected_word_sections(text),
+                    )
+
     async def test_nested_table_text_is_kept(self) -> None:
         """Text inside a table nested in another cell must survive parsing."""
         docx_bytes = _make_docx_with_nested_table()
