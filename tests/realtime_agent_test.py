@@ -55,6 +55,7 @@ from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
     PermissionDecision,
+    PermissionRule,
 )
 from agentscope.state import AgentState
 from agentscope.tool import ToolBase, ToolChunk, ToolResponse, Toolkit
@@ -545,6 +546,31 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
                     if event.reply_id not in user_turns:
                         summary.append(("reply_end", event.finished_reason))
         return summary
+
+    async def test_backend_first_audio_precedes_transport_send(self) -> None:
+        """Both sends must see the timestamp of the first chunk."""
+        agent = RealtimeAgent("Friday", "be brief", ScriptedModel([[]]))
+        agent._transport = FakeTransport(frames=0)
+        audio = me.AudioDeltaEvent(
+            item_id="r1",
+            pcm=PCM_100MS,
+            sample_rate=24000,
+        )
+        seen: list[float | None] = []
+
+        async def send_audio(*_args: object) -> None:
+            seen.append(agent.last_turn_metrics.backend_first_audio_at)
+
+        with (
+            patch("agentscope.agent._realtime._agent.time") as clock,
+            patch.object(agent._transport, "send_audio", send_audio),
+        ):
+            for now in (1.0, 2.0):
+                clock.monotonic.return_value = now
+                await agent._on_model_event(audio)
+
+        self.assertEqual(seen, [1.0, 1.0])
+        self.assertEqual(agent.last_turn_metrics.backend_first_audio_at, 1.0)
 
     async def test_barge_in_keeps_generated_text(self) -> None:
         """A barge-in keeps generated text and closes the active reply."""
@@ -2214,6 +2240,93 @@ def _tool_script(name: str) -> list[me.ModelEvent]:
 class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
     """Tool calls: permission, execution, result delivery."""
 
+    async def _pending_confirmation(self, agent: RealtimeAgent) -> None:
+        """Wait until the first tool call is parked on its confirmation."""
+        while "c1" not in agent._confirmations:
+            await asyncio.sleep(0)
+
+    async def test_close_interrupts_tools_and_skips_queued_calls(self) -> None:
+        """Close during execution or confirmation stops the whole batch."""
+        for asking, block_second in product((False, True), repeat=2):
+            with self.subTest(asking=asking, block_second=block_second):
+                first = AskTool() if asking else BlockingTool()
+                second = BlockingTool()
+                second.name = "queued"
+                if not block_second:
+                    second.release.set()
+                model = ScriptedModel([])
+                agent = RealtimeAgent(
+                    "Friday",
+                    "",
+                    model,
+                    toolkit=Toolkit(tools=[first, second]),
+                )
+                script = _tool_script(first.name)
+                script.insert(
+                    -1,
+                    me.ToolCallEvent(
+                        item_id="r1",
+                        tool_call=ToolCallBlock(
+                            id="c2",
+                            name=second.name,
+                            input='{"q": "y"}',
+                        ),
+                    ),
+                )
+                for event in script:
+                    await agent._on_model_event(event)
+                if isinstance(first, AskTool):
+                    await asyncio.wait_for(
+                        self._pending_confirmation(agent),
+                        timeout=1,
+                    )
+                else:
+                    await asyncio.wait_for(first.started.wait(), 1)
+                try:
+                    await asyncio.wait_for(agent.close(), 1)
+                finally:
+                    second.release.set()
+                self.assertFalse(second.started.is_set())
+                self.assertEqual(model.calls, ["close"])
+                self.assertEqual(
+                    [
+                        (block.id, block.state)
+                        for msg in agent.state.context
+                        for block in msg.content
+                        if isinstance(block, ToolResultBlock)
+                    ],
+                    [("c1", "interrupted"), ("c2", "interrupted")],
+                )
+
+    async def test_close_discards_resolved_confirmation_rules(self) -> None:
+        """A confirmation delivered during teardown cannot install rules."""
+        tool = AskTool()
+        model = ScriptedModel([])
+        agent = RealtimeAgent("Friday", "", model, toolkit=Toolkit([tool]))
+        script = _tool_script(tool.name)
+        for event in script:
+            await agent._on_model_event(event)
+        await asyncio.wait_for(self._pending_confirmation(agent), 1)
+        rule = PermissionRule(
+            tool_name=tool.name,
+            rule_content="*",
+            behavior=PermissionBehavior.ALLOW,
+            source="user",
+        )
+        agent._closing = True
+        agent._confirmations["c1"].set_result(
+            ConfirmResult(
+                tool_call=script[1].tool_call,
+                confirmed=True,
+                rules=[rule],
+            ),
+        )
+        # Let the tool task consume the answer before close cancels tasks.
+        await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+        await agent.close()
+        self.assertEqual(agent._engine.context.allow_rules, {})
+        self.assertEqual(model.calls, ["close"])
+
     async def _run_tool_scenario(
         self,
         tool: ToolBase,
@@ -2724,7 +2837,13 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
 
     async def test_tool_result_precedes_followup(self) -> None:
         """Early IDLE cannot close the reply before a result's continuation."""
-        for delivery in ("after_send", "during_send", "silent", "interrupted"):
+        for delivery in (
+            "after_send",
+            "during_send",
+            "close_during_send",
+            "silent",
+            "interrupted",
+        ):
             with self.subTest(delivery=delivery):
                 model = GeminiRealtimeModel(
                     "gemini-3.8-live-extended-thinking",
@@ -2751,14 +2870,18 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
                 if delivery not in ("silent", "interrupted"):
                     final_content["outputTranscription"] = {"text": "Sunny."}
                 final_frame = {"serverContent": final_content}
+                final_received = asyncio.Event()
+                release_send = asyncio.Event()
 
                 async def send_result(
                     _payload: dict,
                     mode: str = delivery,
                     deliver: Any = feed,
+                    received: asyncio.Event = final_received,
+                    release: asyncio.Event = release_send,
                 ) -> None:
                     """Allow provider completion before send returns."""
-                    if mode == "during_send":
+                    if mode in ("during_send", "close_during_send"):
                         await deliver(
                             {
                                 "serverContent": {
@@ -2767,6 +2890,9 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
                                 },
                             },
                         )
+                        if mode == "close_during_send":
+                            received.set()
+                            await release.wait()
 
                 model._send = AsyncMock(side_effect=send_result)
                 await feed(
@@ -2800,8 +2926,13 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
                         agent._connected = True
                         await agent.interrupt()
                     tool.release.set()
-                    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
-                    if delivery != "during_send":
+                    if delivery == "close_during_send":
+                        await asyncio.wait_for(final_received.wait(), 1)
+                        await asyncio.wait_for(agent.close(), 1)
+                        self.assertEqual(agent._reply_id, "")
+                    else:
+                        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+                    if delivery not in ("during_send", "close_during_send"):
                         self.assertEqual(
                             agent._reply_id,
                             "" if delivery == "interrupted" else reply_id,
@@ -2852,6 +2983,7 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
                         (False, set()),
                     )
                 finally:
+                    release_send.set()
                     tool.release.set()
                     await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -4300,6 +4432,31 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
                     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _spoken_tool_script() -> list[me.ModelEvent]:
+    """Speak a short preamble, then call the streaming tool."""
+    return [
+        me.ResponseCreatedEvent(item_id="r1"),
+        me.TranscriptDeltaEvent(
+            item_id="r1",
+            delta="Let me check.",
+        ),
+        me.AudioDeltaEvent(
+            item_id="r1",
+            pcm=PCM_100MS,
+            sample_rate=24000,
+        ),
+        me.ToolCallEvent(
+            item_id="r1",
+            tool_call=ToolCallBlock(
+                id="c1",
+                name="stream_tool",
+                input='{"q": "x"}',
+            ),
+        ),
+        me.ResponseDoneEvent(item_id="r1"),
+    ]
+
+
 class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
     """The complete event stream of a turn that calls a tool and then
     answers with speech, asserted as one structure."""
@@ -4526,25 +4683,7 @@ class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
                         item_id="u1",
                         text="What is the weather?",
                     ),
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
+                    *_spoken_tool_script(),
                     "WAIT",
                     me.ResponseCreatedEvent(item_id="r2"),
                     me.TranscriptDeltaEvent(
@@ -4630,25 +4769,7 @@ class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
         model = ScriptedModel(
             [
                 [
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
+                    *_spoken_tool_script(),
                     "WAIT",
                     me.ResponseCreatedEvent(item_id="r2"),
                     me.TranscriptDeltaEvent(
@@ -4724,31 +4845,7 @@ class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
     async def test_barge_in_while_tool_runs_clears_first_audio(self) -> None:
         """A reply waiting on a tool still clears its queued audio."""
         tool = BlockingTool()
-        model = ScriptedModel(
-            [
-                [
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
-                ],
-            ],
-        )
+        model = ScriptedModel([_spoken_tool_script()])
         agent = RealtimeAgent(
             "Friday",
             "be brief",

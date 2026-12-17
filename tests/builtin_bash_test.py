@@ -118,6 +118,37 @@ class _PosixSandboxBackend(BackendBase):
 class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
     """Test analysis reuse over the lifetime of a permission check."""
 
+    async def test_pager_search_permissions(self) -> None:
+        """Only ordinary searches take the read-only permission path."""
+        bash = Bash(backend=_PosixSandboxBackend())
+        context = PermissionContext(mode=PermissionMode.EXPLORE)
+        engine = PermissionEngine(context)
+        for command, expected in (
+            ("ag -G --pager needle", PermissionBehavior.ALLOW),
+            ("ag -F needle", PermissionBehavior.ALLOW),
+            ("ack --ignore-case needle", PermissionBehavior.ALLOW),
+            ("ack --nopager needle", PermissionBehavior.ALLOW),
+            ("ack needle", PermissionBehavior.ALLOW),
+            ("ack 'two words'", PermissionBehavior.ALLOW),
+            ("ag --pager=cat needle", PermissionBehavior.PASSTHROUGH),
+            ("ack --pager cat needle", PermissionBehavior.PASSTHROUGH),
+        ):
+            with self.subTest(command=command):
+                tool_input = {"command": command}
+                decision = await bash.check_permissions(tool_input, context)
+                read_only = await bash.check_read_only(tool_input)
+                explore = await engine.check_permission(bash, tool_input)
+                self.assertEqual(
+                    (read_only, decision.behavior),
+                    (expected == PermissionBehavior.ALLOW, expected),
+                )
+                self.assertEqual(
+                    explore.behavior,
+                    PermissionBehavior.ALLOW
+                    if expected == PermissionBehavior.ALLOW
+                    else PermissionBehavior.DENY,
+                )
+
     async def test_transfer_analysis_once_per_subcommand(self) -> None:
         """Share operand analysis within each individual permission check."""
         context = PermissionContext(mode=PermissionMode.ACCEPT_EDITS)
@@ -522,6 +553,36 @@ class BashEffectiveCwdTest(IsolatedAsyncioTestCase):
 
 class BashShellSelectionTest(IsolatedAsyncioTestCase):
     """The shell wrapper must follow the backend OS, not the host OS."""
+
+    async def test_windows_search_permissions(self) -> None:
+        """Only simple cmd search arguments qualify for automatic approval."""
+        backend = _PosixSandboxBackend()
+        backend.os_name = "nt"
+        bash = Bash(backend=backend)
+        context = PermissionContext()
+        for command, expected in (
+            (r"ag -i needle C:\docs", PermissionBehavior.ALLOW),
+            ("ack\tneedle", PermissionBehavior.ALLOW),
+            ("ag -F needle", PermissionBehavior.ALLOW),
+            ("ack --ignore-case --nopager needle", PermissionBehavior.ALLOW),
+            ("ag -G --pager needle", PermissionBehavior.ALLOW),
+            ("ack --pager cat needle", PermissionBehavior.PASSTHROUGH),
+            ("ack 'two words'", PermissionBehavior.PASSTHROUGH),
+            ('ag "two words"', PermissionBehavior.PASSTHROUGH),
+            ("ag %USERNAME%", PermissionBehavior.PASSTHROUGH),
+            ("ag !QUERY!", PermissionBehavior.PASSTHROUGH),
+            ("ack one^two", PermissionBehavior.PASSTHROUGH),
+            ("ag needle # note", PermissionBehavior.PASSTHROUGH),
+            ("echo one && ack two", PermissionBehavior.PASSTHROUGH),
+        ):
+            with self.subTest(command=command):
+                tool_input = {"command": command}
+                read_only = await bash.check_read_only(tool_input)
+                decision = await bash.check_permissions(tool_input, context)
+                self.assertEqual(
+                    (read_only, decision.behavior),
+                    (expected == PermissionBehavior.ALLOW, expected),
+                )
 
     async def test_path_quoting_uses_backend_os(self) -> None:
         """Preserve cmd paths and POSIX escapes across opposite host OSes."""
