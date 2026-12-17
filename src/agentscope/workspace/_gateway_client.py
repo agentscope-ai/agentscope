@@ -274,7 +274,9 @@ class GatewayMCPClient(MCPClient):
         list[str] | None,
     ] | None = PrivateAttr(default=None)
     _cached_tools_scope: Literal[
-        "complete", "filtered", "unverified"
+        "complete",
+        "filtered",
+        "unverified",
     ] | None = PrivateAttr(default=None)
 
     def model_post_init(self, __context: Any) -> None:
