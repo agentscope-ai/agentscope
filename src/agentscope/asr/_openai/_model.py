@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from ...credential import OpenAICredential
 from ...message import TextBlock
+from ...types import JSONSerializableObject
 from .._asr_base import ASRModelBase
 from .._asr_response import ASRResponse
 
@@ -54,7 +55,11 @@ class OpenAIASRModel(ASRModelBase):
         filename: str = "audio.wav",
         **kwargs: Any,
     ) -> ASRResponse:
-        """Transcribe in-memory audio, using ``filename`` for its format."""
+        """Transcribe in-memory audio, using ``filename`` for its format.
+
+        The response metadata includes the OpenAI request ID and usage
+        when available.
+        """
         if not audio:
             raise ValueError("audio must not be empty")
         if not filename:
@@ -69,4 +74,18 @@ class OpenAIASRModel(ASRModelBase):
         }
         result = await self.client.audio.transcriptions.create(**api_kwargs)
         text = result if isinstance(result, str) else result.text
-        return ASRResponse(content=TextBlock(text=text))
+
+        metadata: dict[str, JSONSerializableObject] = {}
+        request_id = getattr(result, "_request_id", None)
+        if isinstance(request_id, str) and request_id:
+            metadata["request_id"] = request_id
+        usage = getattr(result, "usage", None)
+        if isinstance(usage, BaseModel):
+            metadata["usage"] = usage.model_dump(
+                mode="json",
+                exclude_none=True,
+            )
+        return ASRResponse(
+            content=TextBlock(text=text),
+            metadata=metadata or None,
+        )
