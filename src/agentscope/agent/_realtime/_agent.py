@@ -77,6 +77,7 @@ if TYPE_CHECKING:
 
 # Audio buffered while the model is being reconnected: 10 s at 100 ms chunks.
 _BACKLOG_FRAMES = 100
+_IMAGE_DRAIN_TIMEOUT_S = 0.05
 _HISTORY_MAX_MESSAGES = 100
 _HISTORY_MAX_TEXT_CHARS = 32_000
 _LIVE_SEGMENT_MAX_TEXT_CHARS = 4_000
@@ -649,6 +650,7 @@ class RealtimeAgent:
         """
         match inputs:
             case UserInterruptEvent():
+                self._discard_images()
                 await self._barge_in()
 
             case UserConfirmResultEvent():
@@ -751,11 +753,9 @@ class RealtimeAgent:
                     await self._on_control(frame)
                 if self._pending_image is not None:
                     await self._start_image_upload()
+            await self._wait_for_image_upload()
         finally:
-            task = self._image_task
             self._discard_images()
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
 
     async def _start_image_upload(self) -> None:
         """Start one sender once the provider can accept images."""
@@ -792,6 +792,20 @@ class RealtimeAgent:
                 logger.warning("RealtimeAgent: dropped image (%s)", exc)
             except Exception:  # noqa: BLE001
                 logger.exception("RealtimeAgent: image upload failed")
+
+    async def _wait_for_image_upload(self) -> None:
+        """Give an active upload a short grace period at a clean boundary."""
+        task = self._image_task
+        if task is None or task.done():
+            return
+        # A paced sender still has a queued frame. Never wait for its timer.
+        if (
+            self._pending_image is not None
+            and self.model.image_input_delay != 0
+        ):
+            return
+        self._pending_image = None
+        await asyncio.wait({task}, timeout=_IMAGE_DRAIN_TIMEOUT_S)
 
     def _discard_images(self) -> None:
         """Prevent queued frames crossing a turn or connection boundary."""
@@ -848,6 +862,7 @@ class RealtimeAgent:
                 self._end_user_turn()
             now = time.monotonic()
             self._metrics.user_speech_end_at = now
+            await self._wait_for_image_upload()
             self._discard_images()
             await self.model.commit_turn()
             self._metrics.turn_committed_at = time.monotonic()

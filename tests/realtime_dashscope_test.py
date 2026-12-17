@@ -5,6 +5,7 @@ and frame parsing. Nothing here opens a connection."""
 import asyncio
 import base64
 import json
+import threading
 import unittest
 from importlib.util import find_spec
 from io import BytesIO
@@ -22,6 +23,8 @@ from agentscope.event import (
 )
 from agentscope.realtime import (
     AudioFrame,
+    ControlFrame,
+    ControlFrameType,
     DashScopeAudioRealtimeModel,
     DashScopeRealtimeModel,
     ImageFrame,
@@ -884,7 +887,7 @@ class DashScopeParseTest(unittest.TestCase):
 
 
 @unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
-class DashScopeImagesTest(IsolatedAsyncioTestCase):
+class _DashScopeImageCase(IsolatedAsyncioTestCase):
     """Exercise the image and audio protocol on an in-memory socket."""
 
     async def asyncSetUp(self) -> None:
@@ -910,6 +913,162 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
 
     def _sent(self) -> list[dict]:
         return [json.loads(s) for s in self.socket.sent[1:]]
+
+
+class DashScopeValidationTest(_DashScopeImageCase):
+    """Pause one JPEG in the worker without relying on decode speed."""
+
+    def _block_validation(
+        self,
+        jpeg: bytes,
+    ) -> tuple[asyncio.Event, threading.Event]:
+        loop = asyncio.get_running_loop()
+        owner = threading.current_thread()
+        started = asyncio.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def validate(data: bytes) -> None:
+            if data == jpeg:
+                self.assertIsNot(threading.current_thread(), owner)
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError("JPEG validation was not released.")
+
+        self.enterContext(
+            patch(
+                "agentscope.realtime._dashscope._model._validate_jpeg",
+                validate,
+            ),
+        )
+        return started, release
+
+    async def test_audio_and_interrupt_during_validation(self) -> None:
+        """Audio and stop proceed while the worker is blocked."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=jpeg)
+            await started.wait()
+            yield AudioFrame(pcm=bytes(2))
+            yield ControlFrame(type=ControlFrameType.INTERRUPT)
+            self.assertIsNone(agent._image_task)
+            release.set()
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
+        )
+
+    async def test_slow_validation_does_not_hold_manual_commit(self) -> None:
+        """Commit audio when the deadline expires with a blocked worker."""
+        vad = Mock(spec=VADBase)
+        vad.push.side_effect = [
+            SpeechTransition.STARTED,
+            SpeechTransition.ENDED,
+        ]
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=jpeg)
+            await started.wait()
+            yield AudioFrame(pcm=bytes(2))
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            task = asyncio.create_task(agent._pump_uplink(transport))
+            self.addCleanup(task.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            release.set()
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "input_audio_buffer.commit"},
+                {"type": "response.create"},
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+            ],
+        )
+
+    async def test_validation_cannot_cross_buffer_boundary(self) -> None:
+        """New audio cannot authorize a snapshot from the old buffer."""
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.push_image(jpeg))
+        await asyncio.wait_for(started.wait(), 1)
+        self.model._parse({"type": "input_audio_buffer.committed"})
+        await self.model.push_audio(bytes(2))
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
+        )
+        self.assertEqual(self.model.image_input_delay, 0)
+
+    async def test_validation_cannot_cross_reconnect(self) -> None:
+        """Discard a decoded frame even if the new socket has audio."""
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.push_image(jpeg))
+        await asyncio.wait_for(started.wait(), 1)
+        self.socket = _OpenSocket()
+        self.connect.return_value = self.socket
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}],
+        )
+
+    async def test_concurrent_validation_respects_pacing(self) -> None:
+        """Only one frame can consume the available send interval."""
+        slow, fast = self._jpeg(), self._jpeg(16)
+        started, release = self._block_validation(slow)
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.push_image(slow))
+        await asyncio.wait_for(started.wait(), 1)
+        with patch("agentscope.realtime._dashscope._model.time") as clock:
+            clock.monotonic.return_value = 1.0
+            await self.model.push_image(fast)
+            release.set()
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(fast).decode("ascii"),
+                },
+            ],
+        )
+
+
+class DashScopeImagesTest(_DashScopeImageCase):
+    """Exercise the image and audio protocol on an in-memory socket."""
 
     async def test_server_vad_and_reconnect(self) -> None:
         """No client commit, no image before audio, no stale readiness."""
@@ -1123,12 +1282,14 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
         """Coalesce images while paced and drop leftovers on speech end."""
         agent = RealtimeAgent("Friday", "test", self.model)
         first, latest = self._jpeg(), self._jpeg(16)
+        first_sent = asyncio.Event()
         sent = asyncio.Event()
         stale = self._jpeg(32)
 
         async def frames() -> AsyncIterator[TransportFrame]:
             yield AudioFrame(pcm=bytes(2))
             yield ImageFrame(data=first)
+            await first_sent.wait()
             clock.monotonic.return_value = 1.99
             yield ImageFrame(data=stale)
             yield ImageFrame(data=latest)
@@ -1140,7 +1301,10 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
 
         async def capture(payload: str) -> None:
             self.socket.sent.append(payload)
-            if json.loads(payload).get("image") == encoded[-1]:
+            image = json.loads(payload).get("image")
+            if image == encoded[0]:
+                first_sent.set()
+            elif image == encoded[-1]:
                 sent.set()
 
         encoded = [base64.b64encode(j).decode() for j in (first, latest)]

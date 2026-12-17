@@ -48,10 +48,10 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
     async def test_slow_images_leave_audio_and_controls_live(self) -> None:
         """Only the newest queued image survives a blocked upload."""
         release = asyncio.Event()
-        finished = asyncio.Event()
+        latest_started = asyncio.Event()
 
         class ImageModel(ScriptedModel):
-            """Hold the first upload until the control frame arrives."""
+            """Hold the first upload until audio arrives, then await stop."""
 
             supports_image_input = True
 
@@ -64,16 +64,17 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
                 if data == b"first":
                     await release.wait()
                 else:
-                    finished.set()
+                    latest_started.set()
+                    await asyncio.Event().wait()
 
         async def frames() -> AsyncIterator[TransportFrame]:
             yield ImageFrame(data=b"first")
             yield ImageFrame(data=b"old", media_type="image/png")
             yield ImageFrame(data=b"latest", media_type="image/webp")
             yield AudioFrame(pcm=bytes(2))
-            yield ControlFrame(type=ControlFrameType.INTERRUPT)
             release.set()
-            await finished.wait()
+            await latest_started.wait()
+            yield ControlFrame(type=ControlFrameType.INTERRUPT)
 
         model = ImageModel([[]])
         agent = RealtimeAgent("Friday", "test", model)
@@ -94,10 +95,43 @@ class RealtimeAgentImageTest(RealtimeAgentTestCase):
                 "connect(session=1,td_off=False)",
                 "image/jpeg:first",
                 "push_audio",
-                "interrupt",
                 "image/webp:latest",
+                "interrupt",
                 "close",
             ],
+        )
+
+    async def test_transport_end_skips_rate_limit_wait(self) -> None:
+        """Only an active upload gets time to finish at transport end."""
+
+        class PacedModel(ScriptedModel):
+            """Keep the pending frame in the rate limit wait."""
+
+            supports_image_input = True
+
+            @property
+            def image_input_delay(self) -> float:
+                return 60.0
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield ImageFrame(data=b"paced")
+
+        model = PacedModel([[]])
+        agent = RealtimeAgent("Friday", "test", model)
+        transport = FakeTransport(0)
+        with (
+            patch.object(transport, "incoming", frames),
+            patch(
+                "agentscope.agent._realtime._agent._IMAGE_DRAIN_TIMEOUT_S",
+                60.0,
+            ),
+        ):
+            async with agent:
+                await asyncio.wait_for(agent._pump_uplink(transport), 1)
+                self.assertIsNone(agent._image_task)
+        self.assertEqual(
+            model.calls,
+            ["connect(session=1,td_off=False)", "close"],
         )
 
     async def test_image_disconnect_drops_queued_frames(self) -> None:

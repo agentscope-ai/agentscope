@@ -25,6 +25,21 @@ _IMAGE_INTERVAL_S = 1.0
 _REALTIME_PATH = "/api-ws/v1/realtime"
 
 
+def _validate_jpeg(data: bytes) -> None:
+    """Check dimensions before decoding the full image in a worker."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data), formats=["JPEG"]) as image:
+            short, long = sorted(image.size)
+            if short > 1080 or long > 1920:
+                raise ValueError("Image exceeds 1080p.")
+            # A truncated JPEG can still have a valid header.
+            image.load()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Invalid JPEG image.") from exc
+
+
 def _realtime_url(base_url: str, model: str) -> str:
     """Build the DashScope realtime endpoint from a credential URL."""
     parsed = urlsplit(base_url)
@@ -270,17 +285,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         if len(data) > _MAX_JPEG_BYTES:
             raise ValueError("Base64 image exceeds 256 KiB.")
 
-        from PIL import Image
-
-        try:
-            with Image.open(BytesIO(data), formats=["JPEG"]) as image:
-                short, long = sorted(image.size)
-                if short > 1080 or long > 1920:
-                    raise ValueError("Image exceeds 1080p.")
-                # A truncated JPEG can still have a valid header.
-                image.load()
-        except (OSError, Image.DecompressionBombError) as exc:
-            raise ValueError("Invalid JPEG image.") from exc
+        generation = self._buffer_generation
+        websocket = self._ws
+        await asyncio.to_thread(_validate_jpeg, data)
+        if (
+            self._ws is not websocket
+            or self._buffer_generation != generation
+            or self.image_input_delay != 0
+        ):
+            return
         self._next_image_at = time.monotonic() + _IMAGE_INTERVAL_S
         # The reader can receive an error or a VAD commit during send.
         self._buffer_has_image = True
