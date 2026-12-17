@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Tests for tool-cache invalidation on tools/list_changed notifications."""
+"""Tests for MCP tool discovery, pagination and cache invalidation."""
 # pylint: disable=protected-access
 import asyncio
 from types import TracebackType
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import mcp.types
 
@@ -145,6 +145,129 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
             ("mcp__list_changed__echo", 1),
         )
         self.assertIs(client._cached_tools, cached)
+
+
+class MCPClientPaginationTest(IsolatedAsyncioTestCase):
+    """Discover all pages before filtering or updating the tool cache."""
+
+    def setUp(self) -> None:
+        self.enterContext(
+            patch("agentscope.mcp._mcp_client.SDKClient", _FakeClient),
+        )
+        self.list_tools = self.enterContext(
+            patch.object(_FakeClient, "list_tools"),
+        )
+        self.tools = [
+            mcp.types.Tool(name=name, input_schema={"type": "object"})
+            for name in ("first", "last")
+        ]
+        self.pages = [
+            mcp.types.ListToolsResult(tools=self.tools[:1], next_cursor="a/2"),
+            mcp.types.ListToolsResult(tools=[], next_cursor="b/3"),
+            mcp.types.ListToolsResult(tools=self.tools[1:]),
+        ]
+        self.calls = [
+            call(cache_mode="refresh"),
+            call(cursor="a/2", cache_mode="refresh"),
+            call(cursor="b/3", cache_mode="refresh"),
+        ]
+
+    async def _client(self, stateful: bool) -> MCPClient:
+        _FakeClient.instances.clear()
+        self.list_tools.reset_mock()
+        client = MCPClient(
+            name="paged",
+            is_stateful=stateful,
+            mcp_config=HttpMCPConfig(url="http://mcp.invalid/mcp"),
+        )
+        if stateful:
+            await client.connect()
+            self.addAsyncCleanup(client.close)
+        return client
+
+    async def test_discovery_across_empty_page(self) -> None:
+        """Listing and uncached lookup must both reach the last page."""
+        for stateful in (False, True):
+            for entry in ("list", "get"):
+                with self.subTest(stateful=stateful, entry=entry):
+                    client = await self._client(stateful)
+                    self.list_tools.side_effect = self.pages
+                    client.enable_tools = ["last"]
+                    if entry == "list":
+                        (tool,) = await client.list_tools()
+                    else:
+                        tool = await client.get_tool("last")
+                    self.assertEqual(tool._tool, self.tools[1])
+                    self.assertEqual(client._cached_tools, self.tools)
+                    self.assertEqual(self.pages[0].tools, self.tools[:1])
+                    self.assertEqual(
+                        self.list_tools.await_args_list,
+                        self.calls,
+                    )
+                    self.assertEqual(len(_FakeClient.instances), 1)
+
+    async def test_invalidated_page_restarts_without_its_cursor(self) -> None:
+        """Discard stale tools and cursors before fetching the next page."""
+        for stateful in (False, True):
+            for change in ("headers", "notification"):
+                with self.subTest(stateful=stateful, change=change):
+                    await self._check_invalidation(stateful, change)
+
+    async def _check_invalidation(self, stateful: bool, change: str) -> None:
+        client = await self._client(stateful)
+
+        async def page(**kwargs: Any) -> mcp.types.ListToolsResult:
+            self.assertNotEqual(kwargs.get("cursor"), "a/2")
+            if self.list_tools.await_count == 1:
+                if change == "headers":
+                    await client.set_runtime_headers({"X-Tenant": "B"})
+                else:
+                    await client._handle_server_message(
+                        mcp.types.ToolListChangedNotification(
+                            method="notifications/tools/list_changed",
+                        ),
+                    )
+                return self.pages[0]
+            return self.pages[1] if "cursor" not in kwargs else self.pages[2]
+
+        self.list_tools.side_effect = page
+        self.assertEqual(await client.list_raw_tools(), self.tools[1:])
+        self.assertEqual(client._cached_tools, self.tools[1:])
+        self.assertEqual(
+            self.list_tools.await_args_list,
+            [self.calls[0], self.calls[0], self.calls[2]],
+        )
+
+    async def test_failed_pagination_preserves_cache_and_allows_retry(
+        self,
+    ) -> None:
+        """A failed page or cursor cycle must not publish partial tools."""
+        first, middle, _ = self.pages
+        for stateful in (False, True):
+            for error, pages in (
+                ("failed", [first, RuntimeError("page failed")]),
+                ("repeated", [first, middle, first]),
+            ):
+                with self.subTest(stateful=stateful, error=error):
+                    client = await self._client(stateful)
+                    client._cached_tools = self.tools
+                    expected = [
+                        tool.model_copy(deep=True) for tool in self.tools
+                    ]
+                    self.list_tools.side_effect = pages
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        await client.list_raw_tools()
+                    self.assertIs(client._cached_tools, self.tools)
+                    self.assertEqual(client._cached_tools, expected)
+                    self.list_tools.side_effect = [
+                        mcp.types.ListToolsResult(tools=[]),
+                    ]
+                    self.assertEqual(await client.list_raw_tools(), [])
+                    self.assertEqual(client._cached_tools, [])
+                    self.assertEqual(
+                        self.list_tools.await_args_list,
+                        self.calls[: len(pages)] + self.calls[:1],
+                    )
 
 
 class MCPClientConcurrentDiscoveryTest(IsolatedAsyncioTestCase):

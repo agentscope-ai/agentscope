@@ -249,6 +249,7 @@ class TestSession(IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(records_after), 1)
         self.assertEqual(records_after[0].id, first_id)
+        self.assertEqual(records_after[0].generation, session.generation)
 
     async def test_create_with_explicit_session_id_uses_that_key(self) -> None:
         """A caller-provided session_id should be the stored record id."""
@@ -278,6 +279,20 @@ class TestSession(IsolatedAsyncioTestCase):
         )
         records = await self.storage.list_sessions(self.user_id, self.agent_id)
         self.assertEqual([record.id for record in records], [session_id])
+        self.assertNotEqual(session.generation, "legacy")
+        self.assertEqual(records[0].generation, session.generation)
+        await self.storage.delete_session(
+            self.user_id,
+            self.agent_id,
+            session_id,
+        )
+        fresh = await self.storage.upsert_session(
+            self.user_id,
+            self.agent_id,
+            session.config,
+            session_id=session_id,
+        )
+        self.assertNotEqual(fresh.generation, session.generation)
 
     async def test_delete(self) -> None:
         """Delete a session and verify it is gone from Redis."""
