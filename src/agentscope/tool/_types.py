@@ -7,6 +7,7 @@ from typing import (
     Type,
     Any,
     TypeAlias,
+    TYPE_CHECKING,
     Coroutine,
     AsyncGenerator,
     Generator,
@@ -19,6 +20,9 @@ from pydantic import BaseModel
 from ._response import ToolChunk
 from ._base import ToolBase
 from ._utils import _remove_title_field
+
+if TYPE_CHECKING:
+    from ..mcp import MCPClient
 
 
 @dataclass
@@ -39,6 +43,13 @@ class RegisteredTool:
     """The belonging group of the tool function"""
     original_name: str | None = field(default=None)
     """The original name of the tool function when it has been renamed."""
+
+    mcp_client: "MCPClient | None" = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    """Origin of this registration, independent of the wrapper type."""
 
     def __post_init__(self) -> None:
         """Validate the registered tool function after initialization."""

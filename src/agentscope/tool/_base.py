@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=unused-argument
 """The tool protocol in agentscope."""
+import hashlib
 import inspect
+import json
 import os
 from abc import abstractmethod, ABC
 from pathlib import Path
@@ -23,6 +25,7 @@ from ._response import ToolChunk
 from ._utils import _remove_title_field
 
 if TYPE_CHECKING:
+    from ..mcp import MCPClient
     from ..message import ToolResultBlock
 
 
@@ -198,6 +201,9 @@ class ToolBase(ABC):
     """The name of the MCP server this tool belongs to, which is required if
     this tool is an MCP tool."""
 
+    _mcp_client: "MCPClient | None" = None
+    """Origin of a discovered wrapper, used to validate a pending call."""
+
     # Class attributes for dangerous path checking
     dangerous_files: list[str] = DEFAULT_DANGEROUS_FILES
     """List of dangerous files that should be protected from auto-editing."""
@@ -219,6 +225,51 @@ class ToolBase(ABC):
         self._middlewares: List["ToolMiddlewareBase"] = (
             middlewares if middlewares is not None else []
         )
+
+    def _authorization_definition(self) -> str:
+        """Keep raw and display names distinct across refreshed wrappers."""
+        raw = getattr(self, "_tool", None)
+        permission = getattr(self, "_permission", None)
+        return json.dumps(
+            (
+                type(self).__module__,
+                type(self).__qualname__,
+                self.name,
+                getattr(raw, "name", None),
+                getattr(self, "is_read_only", False),
+                self.is_external_tool,
+                self.is_state_injected,
+                str(getattr(permission, "behavior", None)),
+                self.input_schema,
+                getattr(self, "_expected_definition", None),
+            ),
+            sort_keys=True,
+        )
+
+    def authorization_identity(
+        self,
+        definition: str | None = None,
+        *,
+        client: "MCPClient | None" = None,
+    ) -> str | None:
+        """Bind MCP approvals to the effective destination and definition."""
+        if client is None:
+            client = self._mcp_client
+        if client is None:
+            return None
+        # pylint: disable-next=protected-access
+        destination = client._confirmation_identity
+        identity = (
+            definition or self._authorization_definition(),
+            client.name,
+            client.is_stateful,
+            destination,
+            client.trust_annotations,
+            getattr(self, "_agent_id", None),
+            getattr(self, "_session_id", None),
+            getattr(self, "_registration_id", None),
+        )
+        return hashlib.sha256(repr(identity).encode()).hexdigest()
 
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
         """Dispatch toolkit inputs through the existing tool entry point."""

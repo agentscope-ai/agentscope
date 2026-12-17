@@ -708,6 +708,7 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
         dispatch = AsyncMock(
             return_value=ToolChunk(content=[], state="success"),
         )
+        dispatch._tool = Tool(name=name, inputSchema={})
         resolve = self.enterContext(
             patch.object(
                 MCPClient,

@@ -75,10 +75,46 @@ class PermissionEngine:
                 self.context.ask_rules[rule.tool_name] = []
             self.context.ask_rules[rule.tool_name].append(rule)
 
+    @staticmethod
+    def _scope_rules(
+        tool: ToolBase,
+        rules: list[PermissionRule],
+        target_identity: str | None = None,
+    ) -> list[PermissionRule]:
+        """Derive the scope of suggested grants from the resolved tool."""
+        identity = target_identity or tool.authorization_identity()
+        scoped = []
+        for rule in rules:
+            if rule.behavior != PermissionBehavior.ALLOW:
+                scoped.append(rule)
+                continue
+            if rule.tool_name != tool.name or (tool.is_mcp and not identity):
+                continue
+            scoped.append(
+                rule.model_copy(
+                    update={
+                        "target_identity": identity,
+                        "source": "suggested",
+                    },
+                ),
+            )
+        return scoped
+
+    def add_confirmed_rules(
+        self,
+        tool: ToolBase,
+        rules: list[PermissionRule],
+        target_identity: str | None = None,
+    ) -> None:
+        """Never take the destination of a grant from a confirmation body."""
+        for rule in self._scope_rules(tool, rules, target_identity):
+            self.add_rule(rule)
+
     async def check_permission(
         self,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Check permission for a tool execution request.
 
@@ -97,6 +133,8 @@ class PermissionEngine:
             tool_input (`dict[str, Any]`):
                 The tool input data, used for rule matching and
                 tool-specific checks.
+            target_identity (`str | None`):
+                Approval scope of the resolved registration.
 
         Returns:
             `PermissionDecision`:
@@ -104,21 +142,46 @@ class PermissionEngine:
         """
         mode = self.context.mode
         if mode == PermissionMode.DEFAULT:
-            return await self._check_default(tool, tool_input)
-        if mode == PermissionMode.EXPLORE:
-            return await self._check_explore(tool, tool_input)
-        if mode == PermissionMode.ACCEPT_EDITS:
-            return await self._check_accept_edits(tool, tool_input)
-        if mode == PermissionMode.BYPASS:
-            return await self._check_bypass(tool, tool_input)
-        if mode == PermissionMode.DONT_ASK:
-            return await self._check_dont_ask(tool, tool_input)
-        raise ValueError(f"Unknown permission mode: {mode}")
+            decision = await self._check_default(
+                tool,
+                tool_input,
+                target_identity,
+            )
+        elif mode == PermissionMode.EXPLORE:
+            decision = await self._check_explore(tool, tool_input)
+        elif mode == PermissionMode.ACCEPT_EDITS:
+            decision = await self._check_accept_edits(
+                tool,
+                tool_input,
+                target_identity,
+            )
+        elif mode == PermissionMode.BYPASS:
+            decision = await self._check_bypass(
+                tool,
+                tool_input,
+                target_identity,
+            )
+        elif mode == PermissionMode.DONT_ASK:
+            decision = await self._check_dont_ask(
+                tool,
+                tool_input,
+                target_identity,
+            )
+        else:
+            raise ValueError(f"Unknown permission mode: {mode}")
+        if decision.suggested_rules and (tool.is_mcp or target_identity):
+            decision.suggested_rules = self._scope_rules(
+                tool,
+                decision.suggested_rules,
+                target_identity,
+            )
+        return decision
 
     async def _check_default(
         self,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Permission check for :attr:`PermissionMode.DEFAULT`.
 
@@ -195,7 +258,11 @@ class PermissionEngine:
         # ================================================================
         # Step 5: Allow rules → ALLOW
         # ================================================================
-        allow = await self._check_allow_rules(tool, tool_input)
+        allow = await self._check_allow_rules(
+            tool,
+            tool_input,
+            target_identity,
+        )
         if allow:
             return allow
 
@@ -313,6 +380,7 @@ class PermissionEngine:
         self,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Permission check for :attr:`PermissionMode.ACCEPT_EDITS`.
 
@@ -389,7 +457,11 @@ class PermissionEngine:
         # ================================================================
         # Step 5: Allow rules → ALLOW
         # ================================================================
-        allow = await self._check_allow_rules(tool, tool_input)
+        allow = await self._check_allow_rules(
+            tool,
+            tool_input,
+            target_identity,
+        )
         if allow:
             return allow
 
@@ -411,6 +483,7 @@ class PermissionEngine:
         self,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Permission check for :attr:`PermissionMode.BYPASS`.
 
@@ -493,7 +566,11 @@ class PermissionEngine:
         # ================================================================
         # Step 5: Allow rules → ALLOW
         # ================================================================
-        allow = await self._check_allow_rules(tool, tool_input)
+        allow = await self._check_allow_rules(
+            tool,
+            tool_input,
+            target_identity,
+        )
         if allow:
             return allow
 
@@ -510,6 +587,7 @@ class PermissionEngine:
         self,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision:
         """Permission check for :attr:`PermissionMode.DONT_ASK`.
 
@@ -591,7 +669,11 @@ class PermissionEngine:
         # ================================================================
         # Step 5: Allow rules → ALLOW
         # ================================================================
-        allow = await self._check_allow_rules(tool, tool_input)
+        allow = await self._check_allow_rules(
+            tool,
+            tool_input,
+            target_identity,
+        )
         if allow:
             return allow
 
@@ -830,6 +912,7 @@ class PermissionEngine:
         self,
         tool: ToolBase,
         input_data: dict[str, Any],
+        target_identity: str | None = None,
     ) -> PermissionDecision | None:
         """Check if any allow rules match the request.
 
@@ -844,11 +927,26 @@ class PermissionEngine:
                 ALLOW decision if a rule matches, None otherwise
         """
         rules = self.context.allow_rules.get(tool.name, [])
+        if not rules:
+            return None
+        identity = target_identity or tool.authorization_identity()
+        # Legacy suggested MCP grants have no verifiable origin. This also
+        # protects a local fallback in the reserved MCP namespace.
+        applicable = []
+        for rule in rules:
+            if rule.target_identity is not None:
+                if rule.target_identity != identity:
+                    continue
+            elif rule.source == "suggested" and (
+                identity or tool.is_mcp or tool.name.startswith("mcp__")
+            ):
+                continue
+            applicable.append(rule)
         inputs = tool.get_permission_inputs(input_data)
         if not inputs:
             return None
         for operation in inputs:
-            for rule in rules:
+            for rule in applicable:
                 if await self._rule_matches(tool, rule, operation):
                     break
             else:

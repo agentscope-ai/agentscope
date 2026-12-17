@@ -2,7 +2,14 @@
 """The content blocks of messages."""
 from enum import StrEnum
 from typing import Literal, List, TypeAlias, Any
-from pydantic import BaseModel, Field, AnyUrl, field_serializer, ConfigDict
+from pydantic import (
+    BaseModel,
+    Field,
+    AnyUrl,
+    field_serializer,
+    ConfigDict,
+    PrivateAttr,
+)
 
 from .._utils._common import _generate_id, _generate_timestamp
 from ..permission import PermissionRule
@@ -192,6 +199,13 @@ class ToolCallBlock(BaseModel):
     suggested_rules: list[PermissionRule] = Field(default_factory=list)
     """The suggestions for this tool call when asking user, used to maintain
     the suggestions across requests."""
+    confirmation_target: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Opaque identity of the MCP target awaiting user confirmation."""
+    _pending_rules: list[PermissionRule] = PrivateAttr(default_factory=list)
+    """User-approved rules awaiting verification in the current reply."""
     created_at: str = Field(default_factory=_generate_timestamp)
     """The creation time of the block"""
     finished_at: str | None = None

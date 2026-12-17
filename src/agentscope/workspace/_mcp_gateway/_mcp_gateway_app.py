@@ -34,7 +34,9 @@ gateway does not need).
 
 import argparse
 import asyncio
+import hmac
 import itertools
+import json
 import re
 import secrets
 from typing import Any
@@ -55,6 +57,81 @@ class _State:
         self.registration_ids: dict[tuple[str, str, str], str] = {}
         # One watermark per host process, including DELETE-before-POST.
         self.retired: dict[str, int] = {}
+        self._identity_key = secrets.token_bytes(32)
+
+    def request_identity(self, client: MCPClient) -> str | None:
+        """Keep credentials and their reusable hashes inside the gateway."""
+        identity = getattr(client, "_confirmation_identity", None)
+        if identity is None:
+            return None
+        return hmac.digest(
+            self._identity_key,
+            identity.encode(),
+            "sha256",
+        ).hex()
+
+    def tool_identity(self, client: MCPClient, tool: dict) -> str:
+        """Bind one descriptor and its annotation policy independently."""
+        data = json.dumps((tool, client.trust_annotations), sort_keys=True)
+        return hmac.digest(self._identity_key, data.encode(), "sha256").hex()
+
+    def listing(
+        self,
+        client: MCPClient,
+        raw: list,
+        include_identity: bool,
+    ) -> Any:
+        """Keep the original list response for older hosts and clients."""
+        tools = [t.model_dump(mode="json") for t in raw]
+        if include_identity:
+            identity = self.request_identity(client)
+            if identity is not None:
+                return {
+                    "tools": tools,
+                    "request_identity": identity,
+                    "tool_identities": {
+                        t["name"]: self.tool_identity(client, t) for t in tools
+                    },
+                }
+        return tools
+
+    async def dispatch(
+        self,
+        client: MCPClient,
+        tool: str,
+        arguments: dict[str, Any],
+        expected_identity: str | None,
+        expected_definition: str | None,
+    ) -> dict[str, Any]:
+        """Verify the listed identity after the last asynchronous lookup."""
+        try:
+            tool_obj = await client.get_tool(tool)
+            if (
+                expected_identity is not None
+                and expected_identity != self.request_identity(client)
+            ):
+                raise HTTPException(
+                    409,
+                    "MCP identity changed. Refresh tools.",
+                )
+            if expected_definition is not None:
+                # pylint: disable-next=protected-access
+                raw = tool_obj._tool.model_dump(mode="json")
+                if expected_definition != self.tool_identity(client, raw):
+                    raise HTTPException(
+                        409,
+                        "MCP tool changed. Refresh tools.",
+                    )
+            # Sandbox calls return only the final result in this gateway.
+            tool_obj.stream_progress = False
+            chunk = await tool_obj(**arguments)
+        except HTTPException:
+            raise
+        except ValueError as e:
+            raise HTTPException(404, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, str(e)) from e
+        return {"chunk": chunk.model_dump(mode="json")}
 
 
 async def _build_client(
@@ -267,6 +344,7 @@ def _build_app(
         request: Request,
         agent_id: str = "",
         session_id: str = "",
+        registration_id: str | None = None,
     ) -> Response:
         """Replace live headers without rebuilding the MCP client."""
         body = await request.json()
@@ -277,9 +355,12 @@ def _build_app(
                 "headers must be a JSON object",
             )
         try:
-            async with state.lock:
-                client = _lookup(agent_id, session_id, name)
-                await client.set_runtime_headers(headers)
+            # A stateful update may wait for an active SDK call. Do not
+            # block unrelated registrations on the gateway-wide lock.
+            client = _lookup(agent_id, session_id, name, registration_id)
+            await client.set_runtime_headers(headers)
+            if _lookup(agent_id, session_id, name) is not client:
+                raise HTTPException(409, "MCP registration changed.")
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         return Response(status_code=204)
@@ -291,14 +372,15 @@ def _build_app(
         session_id: str = "",
         include_disabled: bool = False,
         registration_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+        include_identity: bool = False,
+    ) -> Any:
         client = _lookup(agent_id, session_id, name, registration_id)
         list_all = getattr(client, "list_all_raw_tools", None)
         if include_disabled and list_all is not None:
             raw = await list_all()
         else:
             raw = await client.list_raw_tools()
-        return [t.model_dump(mode="json") for t in raw]
+        return state.listing(client, raw, include_identity)
 
     @app.get("/mcps/{name}/tool-catalog")
     async def _tool_catalog(
@@ -306,7 +388,8 @@ def _build_app(
         agent_id: str = "",
         session_id: str = "",
         registration_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+        include_identity: bool = False,
+    ) -> Any:
         client = _lookup(agent_id, session_id, name, registration_id)
         list_all = getattr(client, "list_all_raw_tools", None)
         if list_all is None:
@@ -315,19 +398,27 @@ def _build_app(
                 "Update the sandbox AgentScope package and restart the "
                 "gateway to list disabled tools.",
             )
-        return [t.model_dump(mode="json") for t in await list_all()]
+        return state.listing(client, await list_all(), include_identity)
 
     @app.post("/mcps/{name}/tools")
     async def _call_tool_by_name(
         name: str,
         tool: str = Body(...),
         arguments: dict[str, Any] = Body(default_factory=dict),
+        expected_identity: str | None = Body(default=None),
+        expected_definition: str | None = Body(default=None),
         agent_id: str = "",
         session_id: str = "",
         registration_id: str | None = None,
     ) -> dict[str, Any]:
         client = _lookup(agent_id, session_id, name, registration_id)
-        return await _dispatch(client, tool, arguments)
+        return await state.dispatch(
+            client,
+            tool,
+            arguments,
+            expected_identity,
+            expected_definition,
+        )
 
     @app.post("/mcps/{name}/tools/{tool}")
     async def _call_tool(
@@ -340,23 +431,13 @@ def _build_app(
     ) -> dict[str, Any]:
         body = await request.json()
         client = _lookup(agent_id, session_id, name, registration_id)
-        return await _dispatch(client, tool, body.get("arguments") or {})
-
-    async def _dispatch(
-        client: MCPClient,
-        tool: str,
-        arguments: dict[str, Any],
-    ) -> dict[str, Any]:
-        try:
-            tool_obj = await client.get_tool(tool)
-            # Sandbox calls return only the final result in this gateway.
-            tool_obj.stream_progress = False
-            chunk = await tool_obj(**arguments)
-        except ValueError as e:
-            raise HTTPException(404, str(e)) from e
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(500, str(e)) from e
-        return {"chunk": chunk.model_dump(mode="json")}
+        return await state.dispatch(
+            client,
+            tool,
+            body.get("arguments") or {},
+            body.get("expected_identity"),
+            body.get("expected_definition"),
+        )
 
     return app
 
