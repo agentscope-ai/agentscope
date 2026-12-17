@@ -8,7 +8,7 @@ import re
 import warnings
 
 from asyncio import Queue
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from copy import deepcopy
 from contextlib import aclosing
 from fnmatch import fnmatch
@@ -653,12 +653,15 @@ class Agent:
                 logger.warning(
                     "Failed to compress context, which may be caused by "
                     "insufficient reserved context for compression. "
-                    "Trying to compress by removing the oldest context.",
+                    "Trying to compress with shortened tool results and "
+                    "without the oldest context.",
                 )
-                for i in range(1, len(msgs_to_compress) + 1):
-                    messages = (
+
+                def _build(msgs: list[Msg]) -> list[Msg]:
+                    """Wrap the messages into the compression input."""
+                    return (
                         msgs_system
-                        + msgs_to_compress[i:]
+                        + msgs
                         + instruction_msgs
                         + [
                             UserMsg(
@@ -667,19 +670,25 @@ class Agent:
                             ),
                         ]
                     )
-                    estimated_compression_tokens = (
-                        await self.model.count_tokens(
-                            messages,
-                            compression_tool_schema,
-                        )
-                    )
+
+                async def _fits(msgs: list[Msg]) -> bool:
+                    """Whether the compression input of the messages fits."""
                     # Considering trigger_ratio <= 0.9, at least reserve 10%
                     # tokens for compression response
-                    if (
-                        estimated_compression_tokens
+                    return (
+                        await self.model.count_tokens(
+                            _build(msgs),
+                            compression_tool_schema,
+                        )
                         < self.model.context_size * cfg.trigger_ratio
-                    ):
-                        break
+                    )
+
+                messages = _build(
+                    await self._fit_context_for_compression(
+                        msgs_to_compress,
+                        _fits,
+                    ),
+                )
 
                 try:
                     res = await self.model.generate_structured_output(
@@ -3281,6 +3290,89 @@ class Agent:
         await self.state.tool_context.clean_file_cache(
             reserved_file_paths=reserved_paths,
         )
+
+    async def _fit_context_for_compression(
+        self,
+        msgs: list[Msg],
+        fits: Callable[[list[Msg]], Awaitable[bool]],
+    ) -> list[Msg]:
+        """Fit the messages to compress into the compression input, after
+        the compression failed with an overflowing input.
+
+        One round of large tool results usually causes the overflow, so the
+        tool results are shortened first, and the summary still covers the
+        user's request and the calls made so far. Every tool result is cut to
+        the same, longest text length that fits, so the largest ones are
+        shortened first and the small ones stay intact.
+
+        If it still overflows, the oldest messages are removed, but the latest
+        one is always kept, so that the summary is never generated from an
+        empty context and then replaces the whole context.
+
+        The given messages are not modified, so the offloaded context still
+        keeps the complete tool results.
+
+        Args:
+            msgs (`list[Msg]`):
+                The messages to compress.
+            fits (`Callable[[list[Msg]], Awaitable[bool]]`):
+                Whether the compression input of the given messages fits.
+
+        Returns:
+            `list[Msg]`:
+                The messages for the compression input.
+        """
+
+        def _text_of(block: ToolResultBlock) -> str:
+            if isinstance(block.output, str):
+                return block.output
+            return "".join(
+                item.text
+                for item in block.output
+                if isinstance(item, TextBlock)
+            )
+
+        def _tool_results(candidates: list[Msg]) -> Iterator[ToolResultBlock]:
+            for msg in candidates:
+                if isinstance(msg.content, list):
+                    for block in msg.content:
+                        if isinstance(block, ToolResultBlock):
+                            yield block
+
+        longest = max(
+            (len(_text_of(block)) for block in _tool_results(msgs)),
+            default=0,
+        )
+
+        def _shorten(limit: int) -> list[Msg]:
+            candidates = deepcopy(msgs)
+            for block in _tool_results(candidates):
+                text = _text_of(block)
+                if len(text) > limit:
+                    block.output = (
+                        f"{text[:limit]}\n<system-info>The rest of this tool "
+                        "result was omitted to fit the context compression "
+                        "input.</system-info>"
+                    )
+            return candidates
+
+        # Binary search the longest text length that still fits
+        low, high = 0, longest
+        if longest and await fits(_shorten(0)):
+            while low < high:
+                mid = (low + high + 1) // 2
+                if await fits(_shorten(mid)):
+                    low = mid
+                else:
+                    high = mid - 1
+        candidates = _shorten(low)
+
+        # The whole messages are known to overflow unless shortened
+        last = len(candidates) - 1
+        start = min(1 if low == longest else 0, last)
+        while start < last and not await fits(candidates[start:]):
+            start += 1
+        return candidates[start:]
 
     async def _split_tool_result_for_compression(
         self,

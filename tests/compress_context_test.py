@@ -1762,6 +1762,91 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_overflow_retry_shortens_tool_results(self) -> None:
+        """A tool result that overflows the summary input is shortened, so
+        the retry still summarizes the user's request and the tool call."""
+        model = RecordingStructuredMockModel(
+            context_size=1000,
+            fail_structured_output_times=1,
+        )
+        model.set_structured_response(
+            StructuredResponse(
+                content={
+                    "task_overview": "1",
+                    "current_state": "2",
+                    "important_discoveries": "3",
+                    "next_steps": "4",
+                    "context_to_preserve": "5",
+                },
+            ),
+        )
+        tool_result = ToolResultBlock(
+            id="call",
+            name="Read",
+            output="x" * 4800,
+            state=ToolResultState.SUCCESS,
+        )
+        context = [
+            UserMsg("user", "Refactor the parser", id="request"),
+            AssistantMsg(
+                "Friday",
+                [
+                    ToolCallBlock(id="call", name="Read", input="{}"),
+                    tool_result,
+                ],
+                id="reply",
+            ),
+        ]
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=model,
+            state=AgentState(session_id="123", context=context),
+            toolkit=Toolkit(),
+        )
+
+        await agent.compress_context()
+
+        self.assertEqual(len(model.recorded_structured_messages), 2)
+        retry = model.recorded_structured_messages[-1]
+        self.assertEqual(
+            [msg.id for msg in retry[1:-1]],
+            ["request", "reply"],
+        )
+        retried_result = retry[2].content[1]
+        self.assertIsInstance(retried_result, ToolResultBlock)
+        self.assertIn("omitted to fit", retried_result.output)
+        self.assertLess(len(retried_result.output), 4800)
+        # The context itself keeps the complete tool result until replaced
+        self.assertEqual(tool_result.output, "x" * 4800)
+        self.assertNotEqual(agent.state.summary, "")
+
+    async def test_overflow_retry_keeps_the_latest_message(self) -> None:
+        """The retry never summarizes an empty context, even when the
+        latest message alone overflows the summary input."""
+        model = RecordingStructuredMockModel(
+            context_size=1000,
+            fail_structured_output_times=2,
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=model,
+            state=AgentState(
+                session_id="123",
+                context=[UserMsg("user", "x" * 4800, id="large")],
+            ),
+            toolkit=Toolkit(),
+        )
+
+        await agent.compress_context()
+
+        self.assertEqual(len(model.recorded_structured_messages), 2)
+        self.assertEqual(
+            [msg.id for msg in model.recorded_structured_messages[-1][1:-1]],
+            ["large"],
+        )
+
     async def test_compression_tool_compresses_below_hard_threshold(
         self,
     ) -> None:
