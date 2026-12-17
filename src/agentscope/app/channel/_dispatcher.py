@@ -117,7 +117,6 @@ class ChannelLifecycleDispatcher:
 
     async def _reconcile_locked(self) -> None:
         """Apply one storage snapshot; caller must hold the reconcile lock."""
-
         try:
             records = await self._storage.list_all_channels()
         except Exception:  # pylint: disable=broad-except
