@@ -17,6 +17,7 @@ issue #2360:
   with inline-vs-attachment disposition and token / header auth.
 """
 import io
+import os
 import tempfile
 from email.message import EmailMessage
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ from agentscope.app.access import (
     ResourcePermission,
     ResourceRef,
 )
+from agentscope.app.middleware._api_key_auth import API_KEY_ENV
 from agentscope.app.rag.blob_store import LocalBlobStore
 from agentscope.app.rag.knowledge_base_manager import (
     CollectionPerKbManager,
@@ -949,6 +951,47 @@ class DocumentDownloadTokenTest(_KnowledgeBaseDetailTestBase):
                 headers={"X-User-ID": "user-2"},
             )
             self.assertEqual(foreign.status_code, 404)
+
+
+class AuthenticatedDocumentDownloadTest(_KnowledgeBaseDetailTestBase):
+    """Signed links remain usable with the shared API-key gate enabled."""
+
+    async def asyncSetUp(self) -> None:
+        """Mount the real authentication middleware for these tests."""
+        with patch.dict(os.environ, {API_KEY_ENV: "test-api-key"}):
+            await super().asyncSetUp()
+
+    def test_signed_download_and_key_protected_issuance(self) -> None:
+        """Issue a scoped link with a key, then download with it alone."""
+        document = f"/knowledge_bases/{self._kb_id}/documents/doc-1"
+        issue = f"{document}/download_token"
+        identity = {"X-User-ID": "user-1"}
+        with TestClient(self._app) as client:
+            self.assertEqual(
+                client.post(issue, headers=identity).status_code,
+                401,
+            )
+            minted = client.post(
+                issue,
+                headers={**identity, "X-API-Key": "test-api-key"},
+            )
+            self.assertEqual(minted.status_code, 200)
+
+            fetched = client.get(
+                document,
+                params={"token": minted.json()["token"]},
+            )
+            self.assertEqual(fetched.status_code, 200)
+            self.assertEqual(fetched.content, self._file_bytes)
+
+            self.assertEqual(client.get(document).status_code, 401)
+            self.assertEqual(
+                client.get(
+                    document,
+                    params={"token": "invalid"},
+                ).status_code,
+                401,
+            )
 
 
 class KnowledgeBaseListEnrichmentTest(_KnowledgeBaseDetailTestBase):

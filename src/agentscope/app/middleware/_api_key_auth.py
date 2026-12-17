@@ -19,6 +19,7 @@ future issues (#1061 is the tracking issue for identity auth).
 from __future__ import annotations
 
 import hmac
+import re
 from collections.abc import Awaitable, Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -79,17 +80,21 @@ class APIKeyAuthMiddleware(BaseHTTPMiddleware):
         """Requests that do not need the shared key.
 
         - ``/health`` probes.
-        - ``OPTIONS``: CORS preflight requests cannot carry
-          credentials.
-        - ``GET /workspace/files?token=...``: browser-native
-          download; the route verifies the signed token itself,
-          while minting that token stays behind this gate.
+        - Signed downloads on the two GET routes that verify the token.
+          Issuing those tokens and all writes still require the API key.
+          CORS preflight is handled by the outer CORS middleware.
         """
         path = request.url.path
         if path == "/health" or path.startswith("/health/"):
             return True
-        if request.method == "OPTIONS":
-            return True
-        return path.rstrip("/") == "/workspace/files" and bool(
-            request.query_params.get("token"),
+        if request.method != "GET" or not request.query_params.get("token"):
+            return False
+
+        return (
+            path == "/workspace/files"
+            or re.fullmatch(
+                r"/knowledge_bases/[^/]+/documents/[^/]+",
+                path,
+            )
+            is not None
         )

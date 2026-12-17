@@ -24,6 +24,8 @@ from unittest import mock
 
 import fakeredis.aioredis
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -93,10 +95,30 @@ class TestAPIKeyAuthEnabled(unittest.IsolatedAsyncioTestCase):
         resp = self.client.get("/health")
         self.assertEqual(resp.status_code, 200)
 
-    def test_cors_preflight_not_blocked(self) -> None:
-        """OPTIONS preflight cannot carry credentials -> not 401."""
+    def test_plain_options_requires_key(self) -> None:
+        """An OPTIONS request not handled by CORS is not exempt."""
         resp = self.client.options("/agent/list")
-        self.assertEqual(resp.status_code, 405)
+        self.assertEqual(resp.status_code, 401)
+
+    def test_only_get_is_eligible_for_signed_download(self) -> None:
+        """The token exception never applies to non-GET methods."""
+        for path in (
+            "/workspace/files",
+            "/knowledge_bases/kb/documents/doc",
+        ):
+            for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD"):
+                with self.subTest(path=path, method=method):
+                    request = Request(
+                        {
+                            "type": "http",
+                            "method": method,
+                            "path": path,
+                            "query_string": b"token=signed",
+                            "headers": [],
+                        },
+                    )
+                    # pylint: disable=protected-access
+                    self.assertFalse(APIKeyAuthMiddleware._is_exempt(request))
 
     def test_workspace_download_token_passes(self) -> None:
         """GET /workspace/files?token=... skips the gate."""
@@ -173,7 +195,10 @@ class TestApiKeyAuthWiring(unittest.TestCase):
     silently disappearing while every unit test still passes.
     """
 
-    def _build_app(self) -> Any:
+    def _build_app(
+        self,
+        extra_middlewares: list[Middleware] | None = None,
+    ) -> Any:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
 
         class _Storage(RedisStorage):
@@ -199,6 +224,7 @@ class TestApiKeyAuthWiring(unittest.TestCase):
             message_bus=_Bus(),
             workspace_manager=LocalWorkspaceManager(workdir),
             enable_index_worker=False,
+            extra_middlewares=extra_middlewares,
         )
 
     def test_key_set_mounts_gate(self) -> None:
@@ -219,6 +245,52 @@ class TestApiKeyAuthWiring(unittest.TestCase):
             headers={"Authorization": "Bearer sk-wiring"},
         )
         self.assertEqual(resp.status_code, 404)
+
+    def test_cors_wraps_preflight_and_auth_responses(self) -> None:
+        """Configured CORS also wraps the API-key gate's 401 response."""
+        origin = "https://app.example.com"
+        with mock.patch.dict(os.environ, {API_KEY_ENV: "sk-wiring"}):
+            client = TestClient(
+                self._build_app(
+                    [
+                        Middleware(
+                            CORSMiddleware,
+                            allow_origins=[origin],
+                            allow_methods=["GET"],
+                            allow_headers=["X-API-Key"],
+                        ),
+                    ],
+                ),
+            )
+
+        headers = {"Origin": origin}
+        preflight = client.options(
+            "/agent/list",
+            headers={
+                **headers,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "x-api-key",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(
+            preflight.headers.get("access-control-allow-origin"),
+            origin,
+        )
+
+        rejected = client.get("/agent/list", headers=headers)
+        self.assertEqual(rejected.status_code, 401)
+        self.assertEqual(
+            rejected.headers.get("access-control-allow-origin"),
+            origin,
+        )
+
+        foreign = client.get(
+            "/agent/list",
+            headers={"Origin": "https://other.example.com"},
+        )
+        self.assertEqual(foreign.status_code, 401)
+        self.assertNotIn("access-control-allow-origin", foreign.headers)
 
     def test_key_unset_leaves_stack_unchanged(self) -> None:
         """Env key empty -> no gate in the stack (backward compatible)."""

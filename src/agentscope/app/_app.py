@@ -7,6 +7,7 @@ from weakref import WeakValueDictionary
 from typing import Type, TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
+from starlette.middleware.cors import CORSMiddleware
 
 from ._lifespan import lifespan
 from .access import DenyAllResourceAccessPolicy, ResourceAccessPolicyBase
@@ -510,16 +511,20 @@ def create_app(
             content={"detail": str(exc)},
         )
 
-    # Optional extra middlewares
-    for middleware in extra_middlewares or []:
-        app.add_middleware(middleware.cls, **middleware.kwargs)
-
-    # Opt-in authentication gate (#3314): with AGENTSCOPE_API_KEY set,
-    # every request must present the key; unset leaves behavior
-    # unchanged. Added after extra_middlewares so the gate is the
-    # outermost middleware and rejects unauthenticated traffic first.
     api_key = os.environ.get(API_KEY_ENV, "").strip()
+    cors_middlewares = []
+    for middleware in extra_middlewares or []:
+        if api_key and middleware.cls is CORSMiddleware:
+            cors_middlewares.append(middleware)
+        else:
+            app.add_middleware(middleware.cls, **middleware.kwargs)
+
+    # Starlette runs the most recently registered middleware first.
+    # Keep the gate outside other middleware, but inside configured CORS
+    # so preflight and browser-visible auth errors get the normal policy.
     if api_key:
         app.add_middleware(APIKeyAuthMiddleware, api_key=api_key)
+        for middleware in cors_middlewares:
+            app.add_middleware(middleware.cls, **middleware.kwargs)
 
     return app
