@@ -1913,41 +1913,67 @@ async def abandon_inbox_consumer(
 # ── enqueue_index_task ─────────────────────────────────────────────────
 
 
+def _index_payload(
+    owner: str,
+    kb: str,
+    doc: str,
+    batch: str | None,
+) -> dict[str, str]:
+    payload = {"user_id": owner, "knowledge_base_id": kb, "document_id": doc}
+    if batch is not None:
+        payload["reindex_id"] = batch
+    return payload
+
+
 async def enqueue_index_task(
     bus: "MessageBus",
     user_id: str,
     knowledge_base_id: str,
     document_id: str,
+    *,
+    reindex_id: str | None = None,
+    first_upload: bool = False,
 ) -> None:
-    """Enqueue a knowledge-document indexing task and signal consumers.
-
-    Pushes a structured payload onto the durable index-task queue and
-    publishes a signal so any subscribed
-    :class:`~agentscope.app._service.IndexTaskConsumer` drains it within
-    one ``subscribe`` round-trip.
-
-    The push happens *before* the publish so a worker woken by the
-    signal is guaranteed to find the entry on its drain.  Re-enqueuing
-    the same document is safe — the worker's lease CAS rejects
-    duplicates — so the queue may legitimately hold multiple entries
-    for the same document (one from upload, one from sweeper).
-
-    Args:
-        bus (`MessageBus`):
-            The application message bus.
-        user_id (`str`):
-            The owning user id.
-        knowledge_base_id (`str`):
-            The parent knowledge base id.
-        document_id (`str`):
-            The document id to index.
-    """
-    await bus.queue_push(
-        MessageBusKeys.index_tasks_queue(),
-        {
-            "user_id": user_id,
-            "knowledge_base_id": knowledge_base_id,
-            "document_id": document_id,
-        },
+    """Append a fresh upload directly; check for duplicates on recovery."""
+    if first_upload:
+        await bus.queue_push(
+            MessageBusKeys.index_tasks_queue(),
+            _index_payload(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                reindex_id,
+            ),
+        )
+        await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+        return
+    await enqueue_index_tasks(
+        bus,
+        [(user_id, knowledge_base_id, document_id, reindex_id)],
     )
+
+
+async def enqueue_index_tasks(
+    bus: "MessageBus",
+    tasks: list[tuple[str, str, str, str | None]],
+) -> int:
+    """Append missing tasks in order and retry the wake even on duplicates."""
+    queue = MessageBusKeys.index_tasks_queue()
+    if bus.supports_queue_deduplication:
+        added = await bus.queue_push_missing(
+            queue,
+            [_index_payload(*task) for task in tasks],
+            ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
+        )
+    elif any(batch is not None for _, _, _, batch in tasks):
+        raise NotImplementedError(
+            "Rebuilds require queue deduplication.",
+        )
+    else:
+        # Ordinary uploads retain at-least-once recovery on write-only buses.
+        unique = dict.fromkeys(tasks)
+        for task in unique:
+            await bus.queue_push(queue, _index_payload(*task))
+        added = len(unique)
     await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+    return added

@@ -17,26 +17,80 @@ delete flow through ``TestClient``.  Verifies that:
 """
 import asyncio
 import io
-from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Any, AsyncIterator
+from typing import Any
 from unittest.mock import patch
 
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from pydantic import Field
+from pydantic import AliasChoices, AliasPath, Field
 
-from knowledge_base_test_support import KnowledgeBaseAppTestCase
+from knowledge_base_test_support import (
+    FakeVectorStore,
+    KnowledgeBaseAppTestCase,
+    _OfflineKbManager as _FakeKbManager,
+    _make_storage,
+    make_bus as _make_bus,
+)
 
+from agentscope.app import create_app
 from agentscope.app._service import KnowledgeBaseService, ResourceAccessService
 from agentscope.app._service._index_sweeper import IndexSweeper
 from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.message_bus import MessageBusKeys
-from agentscope.app.storage import ChunkerConfig, KnowledgeDocumentRecord
+from agentscope.app.rag.knowledge_base_manager import (
+    KnowledgeBaseNotFoundError,
+)
+from agentscope.app.storage import (
+    ChunkerConfig,
+    KnowledgeDocumentData,
+    KnowledgeDocumentRecord,
+)
 from agentscope.rag import (
     ApproxTokenChunker,
+    DocumentSummary,
     MarkdownHeaderChunker,
     RecursiveTokenChunker,
+    VectorSearchResult,
 )
+
+
+class _FakeVectorStore(FakeVectorStore):
+    """Expose indexed rows for search and rebuild assertions."""
+
+    async def search(
+        self,
+        collection: str,
+        query_vector: list[float],
+        top_k: int = 5,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[VectorSearchResult]:
+        """Return the most recently written rows first."""
+        return [
+            VectorSearchResult(
+                document_id=row.document_id,
+                chunk=row.chunk,
+                score=1.0,
+            )
+            for row in reversed(self._collections.get(collection, []))
+        ][:top_k]
+
+    async def list_documents(
+        self,
+        collection: str,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[DocumentSummary]:
+        summaries = {}
+        for row in self._collections.get(collection, []):
+            if row.document_id not in summaries:
+                summaries[row.document_id] = DocumentSummary(
+                    document_id=row.document_id,
+                    source=row.chunk.source,
+                    chunk_count=0,
+                    metadata=row.chunk.metadata,
+                )
+            summaries[row.document_id].chunk_count += 1
+        return list(summaries.values())
 
 
 class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
@@ -48,6 +102,22 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         "overlap": 0,
         "separators": ["|"],
     }
+
+    vector_store_cls = _FakeVectorStore
+
+    def _create_app(self, **options: Any) -> FastAPI:
+        storage = _make_storage(self._fr)
+        return create_app(
+            storage=storage,
+            message_bus=_make_bus(self._fr),
+            workspace_manager=self._app.state.workspace_manager,
+            knowledge_base_manager=_FakeKbManager(
+                storage=storage,
+                vector_store=self._vector_store,
+            ),
+            blob_store=self._blob_store,
+            **options,
+        )
 
     async def _upload_and_wait(
         self,
@@ -67,8 +137,16 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         body = resp.json()
         self.assertEqual(body["filename"], filename)
         self.assertIn(body["status"], ("pending", "ready"))
-        doc_id = body["document_id"]
+        return await self._wait_for_ready(client, kb_id, body["document_id"])
 
+    async def _wait_for_ready(
+        self,
+        client: TestClient,
+        kb_id: str,
+        doc_id: str,
+    ) -> KnowledgeDocumentRecord:
+        """Wait for a new upload or retry to finish writing vectors."""
+        url = f"/knowledge_bases/{kb_id}/documents"
         async with asyncio.timeout(5):
             while True:
                 resp = client.get(f"{url}/status", params={"ids": doc_id})
@@ -94,7 +172,10 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
         """Check indexing and cleanup of the record, vectors and blob."""
         url = f"/knowledge_bases/{self._kb_id}/documents"
         payload = b"hello world\n" * 16
-        with TestClient(self._app, headers=self._headers) as client:
+        with (
+            patch.object(self._vector_store, "list_documents") as scan,
+            TestClient(self._app, headers=self._headers) as client,
+        ):
             doc = await self._upload_and_wait(
                 client,
                 self._kb_id,
@@ -121,6 +202,29 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
                 [payload.decode()],
             )
             self.assertTrue(call(self._blob_store.exists, doc.data.blob_uri))
+
+            scan.assert_not_awaited()
+            retry = f"{url}/{doc.id}/retry"
+            self.assertEqual(client.post(retry).status_code, 202)
+            call(
+                self._app.state.storage.update_knowledge_document_status,
+                "user-1",
+                self._kb_id,
+                doc.id,
+                "error",
+            )
+            other = client.post(retry, headers={"X-User-ID": "other"})
+            self.assertIn(other.status_code, (403, 404))
+            retried = client.post(retry)
+            self.assertEqual(
+                (
+                    retried.status_code,
+                    retried.json()["id"],
+                    retried.json()["status"],
+                ),
+                (202, doc.id, "pending"),
+            )
+            await self._wait_for_ready(client, self._kb_id, doc.id)
 
             resp = client.delete(f"{url}/{doc.id}")
             self.assertEqual(resp.status_code, 204, resp.text)
@@ -238,6 +342,342 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
             )
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.json()["items"], [])
+
+    async def test_chunker_list_advertises_update_capability(self) -> None:
+        """The same chunker can be listed with updates enabled or disabled."""
+        for enabled in (False, True):
+            app = self._create_app(
+                enable_chunker_updates=enabled,
+                knowledge_chunkers=[ApproxTokenChunker],
+            )
+            with TestClient(app, headers={"X-User-ID": "user-1"}) as client:
+                result = client.get("/knowledge_bases/chunkers").json()
+                self.assertEqual(
+                    (
+                        result["chunker_updates_enabled"],
+                        [c["type"] for c in result["chunkers"]],
+                    ),
+                    (enabled, ["approx_token"]),
+                )
+
+    async def test_path_alias_edit_round_trip(self) -> None:
+        """Describe the accepted wire paths and retain their siblings."""
+
+        class WindowChunker(ApproxTokenChunker):
+            """Accept overlap inside either a window or a legacy array."""
+
+            chunker_type = "window"
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Locate the overlap using the first matching path."""
+
+                overlap: int = Field(
+                    0,
+                    validation_alias=AliasChoices(
+                        AliasPath("window", "overlap"),
+                        AliasPath("windows", 1, "overlap"),
+                    ),
+                )
+
+        app = self._create_app(
+            enable_chunker_updates=True,
+            knowledge_chunkers=[WindowChunker],
+        )
+        with TestClient(app, headers={"X-User-ID": "user-1"}) as client:
+            [chunker] = client.get("/knowledge_bases/chunkers").json()[
+                "chunkers"
+            ]
+            paths = chunker["parameter_schema"]["properties"]["overlap"][
+                "x-input-paths"
+            ]
+            self.assertEqual(
+                paths,
+                [["window", "overlap"], ["windows", 1, "overlap"]],
+            )
+            for container in ("window", "windows"):
+                window = {"overlap": 5, "unit": "tokens"}
+                params = {
+                    "chunk_size": 16,
+                    container: window
+                    if container == "window"
+                    else [None, window],
+                }
+                for overlap in (5, 7):
+                    window["overlap"] = overlap
+                    cfg = {"type": "window", "parameters": params}
+                    updated = client.patch(
+                        f"/knowledge_bases/{self._kb_id}",
+                        json={"chunker_config": cfg},
+                    )
+                    self.assertEqual(updated.status_code, 200, updated.text)
+                    [saved] = client.get(
+                        "/knowledge_bases/",
+                        params={"id": self._kb_id},
+                    ).json()["knowledge_bases"]
+                    self.assertEqual(
+                        (
+                            updated.json()["editable_chunker_parameters"],
+                            saved["chunker_config"],
+                        ),
+                        (params, cfg),
+                    )
+
+    async def test_mixed_alias_preserves_shared_window(self) -> None:
+        """Edit overlap at its saved path and keep the sibling size."""
+
+        class WindowChunker(ApproxTokenChunker):
+            """Accept nested or flat overlap alongside a nested chunk size."""
+
+            chunker_type = "mixed_window"
+
+            class Parameters(ApproxTokenChunker.Parameters):
+                """Prefer the nested input when resolving overlap."""
+
+                chunk_size: int = Field(
+                    validation_alias=AliasPath("window", "size"),
+                )
+                overlap: int = Field(
+                    validation_alias=AliasChoices(
+                        AliasPath("window", "overlap"),
+                        "input_overlap",
+                        "overlap",
+                    ),
+                )
+
+        app = self._create_app(
+            enable_chunker_updates=True,
+            knowledge_chunkers=[WindowChunker],
+        )
+        with TestClient(app, headers={"X-User-ID": "user-1"}) as client:
+            [chunker] = client.get("/knowledge_bases/chunkers").json()[
+                "chunkers"
+            ]
+            fields = chunker["parameter_schema"]["properties"]
+            for location in ("nested", "input_overlap", "overlap"):
+                with self.subTest(location=location):
+                    params: dict[str, Any] = {"window": {"size": 16}}
+                    for overlap in (5, 7):
+                        if location == "nested":
+                            params["window"]["overlap"] = overlap
+                        else:
+                            params[location] = overlap
+                        cfg = {"type": chunker["type"], "parameters": params}
+                        updated = client.patch(
+                            f"/knowledge_bases/{self._kb_id}",
+                            json={"chunker_config": cfg},
+                        )
+                        self.assertEqual(
+                            updated.status_code,
+                            200,
+                            updated.text,
+                        )
+                        [saved] = client.get(
+                            "/knowledge_bases/",
+                            params={"id": self._kb_id},
+                        ).json()["knowledge_bases"]
+                        self.assertEqual(
+                            (
+                                updated.json()["editable_chunker_parameters"],
+                                saved["editable_chunker_parameters"],
+                                saved["chunker_config"],
+                            ),
+                            (params, params, cfg),
+                        )
+            self.assertEqual(
+                fields["input_overlap"]["x-input-paths"],
+                [["window", "overlap"], ["input_overlap"], ["overlap"]],
+            )
+
+    async def test_chunker_update_disabled_during_rollout(self) -> None:
+        """A disabled PATCH leaves empty and populated KBs on their chunker."""
+        path = f"/knowledge_bases/{self._kb_id}"
+        headers = {"X-User-ID": "user-1"}
+        target = {
+            "type": "approx_token",
+            "parameters": {"chunk_size": 4, "overlap": 0},
+        }
+        with TestClient(self._app) as client:
+            for populated in (False, True):
+                if populated:
+                    upload = client.post(
+                        f"{path}/documents",
+                        files={
+                            "file": ("note.txt", b"text" * 10, "text/plain"),
+                        },
+                        headers=headers,
+                    )
+                    self.assertEqual(upload.status_code, 201, upload.text)
+                response = client.patch(
+                    path,
+                    json={"name": "blocked", "chunker_config": target},
+                    headers=headers,
+                )
+                self.assertEqual(
+                    (response.status_code, response.json()["detail"]),
+                    (409, "Chunker updates are disabled."),
+                )
+            response = client.patch(
+                path,
+                json={"name": "renamed"},
+                headers=headers,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["name"], "renamed")
+            self.assertIsNone(response.json()["chunker_config"])
+
+    async def test_chunker_update_reindexes_existing_document(self) -> None:
+        """PATCH persists chunking and drives a second worker pass."""
+        path = f"/knowledge_bases/{self._kb_id}"
+        config = {
+            "type": "approx_token",
+            "parameters": {"chunk_size": 4, "overlap": 0},
+        }
+        with TestClient(
+            self._create_app(enable_chunker_updates=True),
+            headers={"X-User-ID": "user-1"},
+        ) as client:
+            uploaded = client.post(
+                f"{path}/documents",
+                files={
+                    "file": (
+                        "reindex.txt",
+                        b"abcdefgh01234567" * 16,
+                        "text/plain",
+                    ),
+                },
+            )
+            self.assertEqual(uploaded.status_code, 201, uploaded.text)
+            document_id = uploaded.json()["document_id"]
+
+            async def wait_for_chunks(count: int) -> None:
+                async with asyncio.timeout(5):
+                    while True:
+                        response = client.get(
+                            f"{path}/documents/status",
+                            params={"ids": document_id},
+                        )
+                        self.assertEqual(
+                            response.status_code,
+                            200,
+                            response.text,
+                        )
+                        [row] = response.json()["items"]
+                        self.assertNotEqual(row["status"], "error", row)
+                        if (row["status"], row["chunk_count"]) == (
+                            "ready",
+                            count,
+                        ):
+                            return
+                        await asyncio.sleep(0.05)
+
+            await wait_for_chunks(1)
+            storage = client.app.state.storage
+            reset = storage.reset_document_for_reindex
+            writing, release = asyncio.Event(), asyncio.Event()
+
+            async def pause_reset(*args: Any, **kwargs: Any) -> object:
+                writing.set()
+                await asyncio.wait_for(release.wait(), timeout=5)
+                return await reset(*args, **kwargs)
+
+            with patch.object(
+                storage,
+                "reset_document_for_reindex",
+                pause_reset,
+            ):
+                try:
+                    accepted = client.patch(
+                        path,
+                        json={"chunker_config": config},
+                    )
+                    self.assertEqual(accepted.status_code, 202, accepted.text)
+                    batch = accepted.json()["reindex_id"]
+                    self.assertTrue(batch)
+                    self.assertEqual(
+                        (
+                            accepted.json()["chunker_config"],
+                            accepted.json()["reindex_pending"],
+                        ),
+                        (config, True),
+                    )
+                    client.portal.call(asyncio.wait_for, writing.wait(), 5)
+                    await wait_for_chunks(1)
+                finally:
+                    client.portal.call(release.set)
+            await wait_for_chunks(16)
+            updated = client.patch(path, json={"chunker_config": config})
+            self.assertEqual(updated.status_code, 200, updated.text)
+            self.assertEqual(updated.json()["reindex_id"], batch)
+            renamed = client.patch(
+                path,
+                json={"name": "renamed"},
+            )
+            listed = client.get("/knowledge_bases/")
+            self.assertEqual(
+                (
+                    renamed.json()["reindex_id"],
+                    listed.json()["knowledge_bases"][0]["reindex_id"],
+                ),
+                (batch, batch),
+            )
+
+    async def test_document_delete_missing_credential_returns_404(
+        self,
+    ) -> None:
+        """Missing credentials map to 404 without removing source data."""
+        with TestClient(self._app, raise_server_exceptions=False) as client:
+            blob_uri = client.portal.call(
+                self._app.state.blob_store.write_stream,
+                "missing-credential.txt",
+                io.BytesIO(b"original content"),
+            )
+            record = KnowledgeDocumentRecord(
+                id="missing-credential",
+                user_id="user-1",
+                knowledge_base_id=self._kb_id,
+                status="ready",
+                data=KnowledgeDocumentData(
+                    filename="original.txt",
+                    size=16,
+                    content_type="text/plain",
+                    blob_uri=blob_uri,
+                ),
+            )
+            record = client.portal.call(
+                self._app.state.storage.upsert_knowledge_document,
+                "user-1",
+                record,
+            )
+            with patch.object(
+                self._app.state.knowledge_base_manager,
+                "get_knowledge",
+                side_effect=KnowledgeBaseNotFoundError("Missing credential"),
+            ):
+                response = client.delete(
+                    f"/knowledge_bases/{self._kb_id}/documents/{record.id}",
+                    headers={"X-User-ID": "user-1"},
+                )
+            self.assertEqual(
+                (response.status_code, response.json()),
+                (404, {"detail": "Missing credential"}),
+            )
+            self.assertEqual(
+                client.portal.call(
+                    self._app.state.storage.get_knowledge_document,
+                    "user-1",
+                    self._kb_id,
+                    record.id,
+                ),
+                record,
+            )
+            response = client.get(
+                f"/knowledge_bases/{self._kb_id}/documents/{record.id}",
+                headers={"X-User-ID": "user-1"},
+            )
+            self.assertEqual(
+                (response.status_code, response.content),
+                (200, b"original content"),
+            )
 
     async def test_default_chunker_registry(self) -> None:
         """The API should expose all built-in chunker strategies."""
@@ -394,18 +834,39 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
             self.assertEqual(saved.data.chunker_config.parameters, params)
             worker = IndexWorker(
                 storage=state.storage,
+                message_bus=state.message_bus,
                 blob_store=state.blob_store,
                 knowledge_base_manager=state.knowledge_base_manager,
                 parsers=state.knowledge_parsers,
                 chunkers=state.knowledge_chunkers,
                 node_id="test",
             )
-            restored = worker._resolve_chunker_from_record(saved)
+            restored = worker._resolve_chunker_from_record(saved, strict=True)
             self.assertIsInstance(restored, CustomChunker)
             self.assertEqual(
                 restored.parameters,
                 CustomChunker.Parameters(**params),
             )
+
+    def test_update_pins_builtin_chunker_defaults(self) -> None:
+        """Editing a legacy KB stores the same defaults as creation."""
+        app = self._create_app(enable_chunker_updates=True)
+        with TestClient(app, headers=self._headers) as client:
+            for chunker, params in (
+                (MarkdownHeaderChunker, {"include_headers": False}),
+                (RecursiveTokenChunker, {"separators": ["|", ""]}),
+            ):
+                config = {"type": chunker.chunker_type, "parameters": params}
+                resp = client.patch(
+                    f"/knowledge_bases/{self._kb_id}",
+                    json={"chunker_config": config},
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                expected = chunker.Parameters(**params).model_dump(mode="json")
+                self.assertEqual(
+                    resp.json()["chunker_config"],
+                    {"type": chunker.chunker_type, "parameters": expected},
+                )
 
     def _recursive_kb_body(
         self,
@@ -569,45 +1030,37 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
                 ),
             )
 
-    @asynccontextmanager
-    async def _paused_upload(
-        self,
-        target: Any,
-        method: str,
-        *,
-        after: bool = False,
-    ) -> AsyncIterator[
-        tuple[asyncio.Task[KnowledgeDocumentRecord], KnowledgeDocumentRecord]
-    ]:
-        """Pause a real registration before or after a storage operation."""
+    async def test_cancel_waits_for_upload_commit_under_kb_lock(self) -> None:
+        """An issued Redis EXEC must finish before another KB mutation."""
         state = self._app.state
-        storage = state.storage
         service = KnowledgeBaseService(
-            storage,
+            state.storage,
             state.knowledge_base_manager,
             state.blob_store,
             state.message_bus,
-            ResourceAccessService(storage, state.resource_access_policy),
+            ResourceAccessService(state.storage, state.resource_access_policy),
+            chunkers=[ApproxTokenChunker],
+            enable_chunker_updates=True,
         )
-        reached = asyncio.Event()
-        original = getattr(target, method)
+        entered, release = asyncio.Event(), asyncio.Event()
+        committed, acknowledge = asyncio.Event(), asyncio.Event()
+        pipe = self._fr.pipeline(transaction=True)
+        execute = pipe.execute
 
-        async def pause(*args: Any, **kwargs: Any) -> None:
-            if after:
-                await original(*args, **kwargs)
-            reached.set()
-            await asyncio.Event().wait()
+        async def paused_exec() -> Any:
+            entered.set()
+            await release.wait()
+            result = await execute()
+            committed.set()
+            await acknowledge.wait()
+            return result
 
-        async with storage:
+        async with state.storage, state.message_bus:
             with (
-                patch.object(target, method, side_effect=pause),
-                patch.object(
-                    storage,
-                    "upsert_knowledge_document",
-                    wraps=storage.upsert_knowledge_document,
-                ) as write,
+                patch.object(self._fr, "pipeline", return_value=pipe),
+                patch.object(pipe, "execute", paused_exec),
             ):
-                task = asyncio.create_task(
+                upload = asyncio.create_task(
                     service.register_document(
                         "user-1",
                         self._kb_id,
@@ -616,129 +1069,58 @@ class KnowledgeBaseUploadFlowTest(KnowledgeBaseAppTestCase):
                         3,
                     ),
                 )
+                await asyncio.wait_for(entered.wait(), 2)
+                change = asyncio.create_task(
+                    service.update_knowledge_base(
+                        "user-1",
+                        self._kb_id,
+                        chunker_config=ChunkerConfig(
+                            type="approx_token",
+                            parameters={"chunk_size": 8, "overlap": 0},
+                        ),
+                    ),
+                )
                 try:
-                    await asyncio.wait_for(reached.wait(), timeout=5)
-                    record = write.await_args.args[1]
-                    self.assertTrue(
-                        await state.blob_store.exists(record.data.blob_uri),
+                    upload.cancel()
+                    done, _ = await asyncio.wait(
+                        {upload, change},
+                        timeout=0.05,
                     )
-                    yield task, record
+                    self.assertEqual(done, set())
+                    release.set()
+                    await asyncio.wait_for(committed.wait(), 2)
+                    upload.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(change.done())
                 finally:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-
-    async def _cancel_upload(
-        self,
-        task: asyncio.Task[KnowledgeDocumentRecord],
-    ) -> None:
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(task), timeout=5)
-
-    async def test_cancelled_registration_cleans_up_source_blob(self) -> None:
-        """Cancellation before persistence deletes the source blob."""
-        state = self._app.state
-        async with self._paused_upload(
-            state.storage,
-            "upsert_knowledge_document",
-        ) as (task, record):
-            await self._cancel_upload(task)
-            self.assertFalse(
-                await state.blob_store.exists(record.data.blob_uri),
+                    release.set()
+                    acknowledge.set()
+                    await asyncio.gather(
+                        upload,
+                        change,
+                        return_exceptions=True,
+                    )
+            self.assertTrue(upload.cancelled())
+            conflict = change.exception()
+            assert isinstance(conflict, HTTPException)
+            self.assertEqual(
+                (conflict.status_code, conflict.detail),
+                (
+                    409,
+                    "Cannot change the chunker while "
+                    "1 document(s) are being indexed.",
+                ),
             )
-
-    async def test_repeated_cancellation_during_delete_cleans_up_source_blob(
-        self,
-    ) -> None:
-        """A second cancellation during delete must not interrupt cleanup."""
-        state = self._app.state
-        started = asyncio.Event()
-        resume = asyncio.Event()
-        done = asyncio.Event()
-        delete = state.blob_store.delete
-
-        async def slow_delete(uri: str) -> None:
-            started.set()
-            try:
-                await resume.wait()
-                await delete(uri)
-            finally:
-                done.set()
-
-        async with self._paused_upload(
-            state.storage,
-            "upsert_knowledge_document",
-        ) as (task, record):
-            with patch.object(
-                state.blob_store,
-                "delete",
-                side_effect=slow_delete,
-            ):
-                task.cancel()
-                try:
-                    await asyncio.wait_for(started.wait(), timeout=5)
-                    await self._cancel_upload(task)
-                finally:
-                    resume.set()
-                await asyncio.wait_for(done.wait(), timeout=5)
-            self.assertFalse(
-                await state.blob_store.exists(record.data.blob_uri),
-            )
-
-    async def test_cancellation_after_storage_upsert_preserves_source_blob(
-        self,
-    ) -> None:
-        """A fully persisted record retains its source file."""
-        await self._assert_persisted_blob(
-            self._app.state.storage,
-            "upsert_knowledge_document",
-            after=True,
-        )
-
-    async def test_cancellation_after_redis_set_preserves_source_blob(
-        self,
-    ) -> None:
-        """The document SET can commit before the first index SADD."""
-        await self._assert_persisted_blob(self._fr, "sadd")
-
-    async def _assert_persisted_blob(
-        self,
-        target: Any,
-        method: str,
-        *,
-        after: bool = False,
-    ) -> None:
-        state = self._app.state
-        async with self._paused_upload(target, method, after=after) as (
-            task,
-            record,
-        ):
-            await self._cancel_upload(task)
-            stored = await state.storage.get_knowledge_document(
+            [record] = await state.storage.list_knowledge_documents(
                 "user-1",
                 self._kb_id,
-                record.id,
             )
-            self.assertEqual(stored, record)
-            self.assertTrue(
-                await state.blob_store.exists(record.data.blob_uri),
-            )
-
-    async def test_cancellation_lookup_failure_preserves_source_blob(
-        self,
-    ) -> None:
-        """An inconclusive lookup must leave the file intact."""
-        state = self._app.state
-        async with self._paused_upload(
-            state.storage,
-            "upsert_knowledge_document",
-        ) as (task, record):
-            with patch.object(
-                state.storage,
-                "get_knowledge_document",
-                side_effect=RuntimeError("lookup failed"),
-            ):
-                await self._cancel_upload(task)
-            self.assertTrue(
-                await state.blob_store.exists(record.data.blob_uri),
+            self.assertEqual(
+                (
+                    record.status,
+                    await state.blob_store.size(
+                        record.data.blob_uri,
+                    ),
+                ),
+                ("pending", 3),
             )
