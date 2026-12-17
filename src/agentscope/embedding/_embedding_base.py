@@ -198,6 +198,12 @@ class EmbeddingModelBase(Generic[InputT]):
         """Check whether a batch should be retried after this error."""
         return isinstance(error, tuple(self._get_retryable_exceptions()))
 
+    def _get_retry_delay(self, error: Exception) -> float | None:
+        """Return seconds to wait, or ``None`` for a non-retryable error."""
+        if self._is_retryable_error(error):
+            return self.retry_delay
+        return None
+
     # ------------------------------------------------------------------
     # Public API — batching + concurrent retry
     # ------------------------------------------------------------------
@@ -384,7 +390,8 @@ class EmbeddingModelBase(Generic[InputT]):
             try:
                 return await self._call_api(inputs, **kwargs)
             except Exception as e:
-                if not self._is_retryable_error(e):
+                delay = self._get_retry_delay(e)
+                if delay is None:
                     raise
                 last_error = e
                 if attempt < self.max_retries:
@@ -394,9 +401,9 @@ class EmbeddingModelBase(Generic[InputT]):
                         attempt + 1,
                         self.model,
                         str(e),
-                        self.retry_delay,
+                        delay,
                     )
-                    await asyncio.sleep(self.retry_delay)
+                    await asyncio.sleep(delay)
                 else:
                     logger.warning(
                         "All %d attempt(s) failed for a batch of "
