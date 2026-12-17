@@ -199,14 +199,21 @@ class ExcelUploadTest(_UploadTestCase):
         xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
         iana_xlsm = "application/vnd.ms-excel.sheet.macroEnabled.12"
         parser = ExcelParser()
-        for routes, extensions in (
-            ({xls: parser, xlsx: parser}, [".xls", ".xlsx"]),
-            ({xlsm: parser}, [".xlsm"]),
-            ({iana_xlsm: parser}, [".xlsm"]),
-            ({xlsx.upper(): parser}, [".xlsx"]),
+        for routes, media_types, extensions in (
+            ({xls: parser, xlsx: parser}, [xls, xlsx], [".xls", ".xlsx"]),
+            ({xlsm: parser}, [xlsm], [".xlsm"]),
+            ({iana_xlsm: parser}, [], []),
+            ({xlsx.upper(): parser}, [], []),
+            ({iana_xlsm: parser, xlsm: parser}, [xlsm], [".xlsm"]),
             (
                 {xlsm: parser, "application/x-pdf": PDFParser()},
+                [xlsm, "application/x-pdf"],
                 [".pdf", ".xlsm"],
+            ),
+            (
+                {iana_xlsm: parser, "application/pdf": PDFParser()},
+                ["application/pdf"],
+                [".pdf"],
             ),
         ):
             with self.subTest(routes=routes):
@@ -218,10 +225,7 @@ class ExcelUploadTest(_UploadTestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(
                     response.json(),
-                    {
-                        "media_types": sorted(routes),
-                        "extensions": extensions,
-                    },
+                    {"media_types": media_types, "extensions": extensions},
                 )
 
     async def test_excel_alias_advertises_and_indexes_xlsx(self) -> None:
@@ -251,8 +255,9 @@ class ExcelUploadTest(_UploadTestCase):
                 },
             )
 
-    async def test_upload_indexes_xlsm_workbooks(self) -> None:
-        """Advertise and index XLSM regardless of the OS MIME table."""
+    @staticmethod
+    def _make_xlsm() -> bytes:
+        """Build a macro-free XLSM workbook for upload tests."""
         xlsx = _make_xlsx_simple(
             {"Sales": [["Account", "Amount"], ["Quarterly revenue", "42"]]},
         )
@@ -272,7 +277,26 @@ class ExcelUploadTest(_UploadTestCase):
                         b"macroEnabled.main+xml",
                     )
                 updated.writestr(name, entry)
+        return xlsm.getvalue()
 
+    async def test_lowercase_xlsm_route_indexes_iana_upload(self) -> None:
+        """A lowercase route accepts the mixed-case IANA upload type."""
+        mime_type = "application/vnd.ms-excel.sheet.macroEnabled.12"
+        self._app.state.knowledge_parsers = {mime_type.lower(): ExcelParser()}
+        with TestClient(self._app, headers=self._headers) as client:
+            doc = await self._upload_and_wait(
+                client,
+                self._kb_id,
+                "sales.xlsm",
+                self._make_xlsm(),
+                mime_type,
+            )
+            self.assertEqual(doc.data.content_type, mime_type)
+            self.assertGreater(doc.data.chunk_count, 0)
+
+    async def test_upload_indexes_xlsm_workbooks(self) -> None:
+        """Advertise and index XLSM regardless of the OS MIME table."""
+        xlsm = self._make_xlsm()
         mime_type = "application/vnd.ms-excel.sheet.macroEnabled.12"
         base = f"/knowledge_bases/{self._kb_id}/documents"
         self._app.state.knowledge_parsers = [ExcelParser()]
@@ -290,7 +314,7 @@ class ExcelUploadTest(_UploadTestCase):
                         client,
                         self._kb_id,
                         "sales.XLSM",
-                        xlsm.getvalue(),
+                        xlsm,
                         content_type,
                     )
                     self.assertEqual(doc.data.content_type, content_type)

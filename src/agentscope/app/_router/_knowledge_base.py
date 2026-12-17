@@ -259,17 +259,17 @@ async def list_supported_content_types(
     media_types: set[str] = set()
     extensions: set[str] = set()
     if isinstance(parsers, dict):
-        media_types.update(parsers)
         for media_type, parser in parsers.items():
-            normalized_type = media_type.lower()
-            if (
-                isinstance(parser, ExcelParser)
-                and normalized_type in EXCEL_MEDIA_TYPES.values()
-            ):
+            is_excel = isinstance(parser, ExcelParser)
+            # The worker lowercases upload types but uses dict keys as-is.
+            if is_excel and media_type != media_type.lower():
+                continue
+            media_types.add(media_type)
+            if is_excel and media_type in EXCEL_MEDIA_TYPES.values():
                 extensions.update(
                     ext
                     for ext in parser.supported_extensions()
-                    if EXCEL_MEDIA_TYPES.get(ext) == normalized_type
+                    if EXCEL_MEDIA_TYPES.get(ext) == media_type
                 )
             else:
                 extensions.update(parser.supported_extensions())
