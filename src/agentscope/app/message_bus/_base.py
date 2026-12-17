@@ -152,6 +152,18 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 consumption.
         """
 
+    supports_queue_deduplication: bool = False
+    """Opt in only when queue_push_missing checks the entire live queue."""
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Atomically append entries missing by their identity fields."""
+        raise NotImplementedError("This bus cannot deduplicate queue entries.")
+
     @abstractmethod
     async def queue_drain(
         self,
@@ -514,6 +526,45 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                     self.acquire_lock(key, ttl_secs=ttl_secs),
                 )
             yield
+
+    # Allow custom network transports one bounded acquisition after probing.
+    _available_lock_timeout_secs = 2.0
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Yield whether a renewable lock was acquired for this context.
+
+        Skip held locks. Custom transports without an atomic attempt can
+        race another writer after the probe, so bound their acquisition.
+        """
+        async with AsyncExitStack() as stack:
+            acquired = False
+            if not await self.is_locked(key):
+                try:
+                    await stack.enter_async_context(
+                        self.acquire_lock_bounded(
+                            key,
+                            ttl_secs=ttl_secs,
+                            timeout_secs=self._available_lock_timeout_secs,
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                else:
+                    acquired = True
+            yield acquired
+
+    async def first_locked(self, *keys: str) -> str | None:
+        """Return the first held key in input order, or None."""
+        for key in keys:
+            if await self.is_locked(key):
+                return key
+        return None
 
     @abstractmethod
     async def is_locked(self, key: str) -> bool:
