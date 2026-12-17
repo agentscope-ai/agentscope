@@ -70,6 +70,27 @@ def _read_shapes(
     return added_content
 
 
+def _slide_is_hidden(slide: Any) -> bool:
+    """Return whether a slide is hidden from the slide show.
+
+    PowerPoint stores the flag in the ``show`` attribute of the
+    ``<p:sld>`` element; ``"0"`` and ``"false"`` mean hidden and a
+    missing attribute means visible.
+
+    Args:
+        slide (`pptx.slide.Slide`):
+            The slide to inspect.
+
+    Returns:
+        `bool`:
+            ``True`` when the slide is hidden.
+    """
+    element = getattr(slide, "_element", None)
+    if element is None:
+        return False
+    return element.get("show") in ("0", "false")
+
+
 def _normalise_breaks(text: str) -> str:
     """Normalise PowerPoint line-break characters to ``\n``.
 
@@ -170,6 +191,9 @@ class PPTParser(ParserBase):
 
     Set ``include_speaker_notes=True`` to emit each slide's speaker
     notes in a separate text section after its visible content.
+
+    When ``visible_slides_only=True`` slides hidden in the slide show
+    are skipped, so only the slides an audience sees are indexed.
     """
 
     supported_media_types: list[str] = [
@@ -192,6 +216,7 @@ class PPTParser(ParserBase):
         slide_suffix: str | None = "</slide>",
         *,
         include_speaker_notes: bool = False,
+        visible_slides_only: bool = False,
     ) -> None:
         """Initialize the PowerPoint parser.
 
@@ -221,6 +246,9 @@ class PPTParser(ParserBase):
             include_speaker_notes (`bool`, defaults to ``False``):
                 Emit nonblank speaker notes as separate text sections
                 after the corresponding slide content.
+            visible_slides_only (`bool`, defaults to ``False``):
+                If ``True``, skip slides hidden from the slide show
+                instead of indexing every slide.
 
         Raises:
             `ValueError`: If ``table_format`` is not one of
@@ -237,6 +265,7 @@ class PPTParser(ParserBase):
         self.slide_prefix = slide_prefix
         self.slide_suffix = slide_suffix
         self.include_speaker_notes = include_speaker_notes
+        self.visible_slides_only = visible_slides_only
 
     async def parse(
         self,
@@ -255,7 +284,9 @@ class PPTParser(ParserBase):
 
         Returns:
             `list[Section]`:
-                Sections in deck order.  Text sections carry
+                Sections in deck order; hidden slides are skipped when
+                ``visible_slides_only=True`` while the remaining slides
+                keep their original numbers.  Text sections carry
                 ``{"slide": <starting at 1>}``; image sections add
                 ``{"media_type": "image/..."}``. Speaker notes sections
                 add ``{"speaker_notes": True}``.
@@ -291,6 +322,8 @@ class PPTParser(ParserBase):
         sections: list[Section] = []
         try:
             for slide_idx, slide in enumerate(prs.slides):
+                if self.visible_slides_only and _slide_is_hidden(slide):
+                    continue
                 sections.extend(
                     self._parse_slide(slide, slide_idx, filename),
                 )

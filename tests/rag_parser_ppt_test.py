@@ -6,6 +6,7 @@ import os
 import zipfile
 from importlib.util import find_spec
 from typing import Any
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import PropertyMock, patch
 
@@ -1253,3 +1254,123 @@ class PPTParserSpeakerNotesTest(IsolatedAsyncioTestCase):
             sections = await parser.parse(buffer.getvalue(), "absent.pptx")
             read.assert_not_called()
         self.assertEqual(sections, [])
+
+
+@skipUnless(_HAS_PPTX, "python-pptx is required")
+class PPTParserVisibleSlidesTest(IsolatedAsyncioTestCase):
+    """Check the opt-in skipping of slides hidden from the slide show."""
+
+    @staticmethod
+    def _deck_bytes() -> tuple[bytes, bytes]:
+        """Build a deck whose hidden middle slide carries a picture."""
+        from PIL import Image
+        from pptx import Presentation
+
+        deck = Presentation()
+        title_layout = deck.slide_layouts[5]
+        first = deck.slides.add_slide(title_layout)
+        first.shapes.title.text = "Visible first"
+        pixel = io.BytesIO()
+        Image.new("RGB", (1, 1)).save(pixel, "PNG")
+
+        hidden = deck.slides.add_slide(title_layout)
+        hidden.shapes.title.text = "Hidden middle"
+        hidden.shapes.add_picture(pixel, 0, 0)
+        hidden.notes_slide.notes_text_frame.text = "Hidden notes"
+        # python-pptx exposes no public API for the slide show flag.
+        hidden._element.set("show", "0")  # pylint: disable=protected-access
+
+        last = deck.slides.add_slide(title_layout)
+        last.shapes.title.text = "Visible last"
+        buffer = io.BytesIO()
+        deck.save(buffer)
+        return buffer.getvalue(), pixel.getvalue()
+
+    async def test_default_indexes_hidden_slides(self) -> None:
+        """Without the option a hidden slide keeps its place."""
+        data, pixel = self._deck_bytes()
+        name = "deck.pptx"
+        self.assertEqual(
+            _section_values(
+                await PPTParser(include_speaker_notes=True).parse(data, name),
+            ),
+            [
+                (
+                    "text",
+                    "<slide index=1>\nVisible first\n</slide>",
+                    name,
+                    {"slide": 1},
+                ),
+                (
+                    "text",
+                    "<slide index=2>\nHidden middle\n</slide>",
+                    name,
+                    {"slide": 2},
+                ),
+                (
+                    "data",
+                    base64.b64encode(pixel).decode("ascii"),
+                    name,
+                    {"slide": 2, "media_type": "image/png"},
+                ),
+                (
+                    "text",
+                    "Hidden notes",
+                    name,
+                    {"slide": 2, "speaker_notes": True},
+                ),
+                (
+                    "text",
+                    "<slide index=3>\nVisible last\n</slide>",
+                    name,
+                    {"slide": 3},
+                ),
+            ],
+        )
+
+    async def test_visible_slides_only_skips_hidden_slides(self) -> None:
+        """Hidden slide text, pictures and notes are not indexed."""
+        data, _pixel = self._deck_bytes()
+        name = "deck.pptx"
+        self.assertEqual(
+            _section_values(
+                await PPTParser(
+                    include_speaker_notes=True,
+                    visible_slides_only=True,
+                ).parse(data, name),
+            ),
+            [
+                (
+                    "text",
+                    "<slide index=1>\nVisible first\n</slide>",
+                    name,
+                    {"slide": 1},
+                ),
+                (
+                    "text",
+                    "<slide index=3>\nVisible last\n</slide>",
+                    name,
+                    {"slide": 3},
+                ),
+            ],
+        )
+
+    def test_slide_is_hidden_follows_the_show_attribute(self) -> None:
+        """Only an explicit false flag hides a slide."""
+        from agentscope.rag._parser._ppt import _slide_is_hidden
+
+        for show, expected in (
+            ("0", True),
+            ("false", True),
+            ("1", False),
+            ("true", False),
+            (None, False),
+        ):
+            with self.subTest(show=show):
+                slide = SimpleNamespace(
+                    _element=SimpleNamespace(
+                        get=lambda _name, v=show: v,
+                    ),
+                )
+                self.assertEqual(_slide_is_hidden(slide), expected)
+        self.assertFalse(_slide_is_hidden(SimpleNamespace()))
