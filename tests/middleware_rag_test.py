@@ -6,6 +6,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -574,6 +575,77 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
         self.assertEqual(events, ["reasoning-evt"])
         self.assertEqual(self.embedding_model.calls, [])
         self.assertEqual(agent.state.context, [])
+
+    async def test_shared_middleware_isolates_cached_inputs(self) -> None:
+        """Concurrent agents must search with their own reply inputs."""
+        middleware = self._middleware(mode="static", top_k=1)
+        agent_a = _make_agent()
+        agent_b = _make_agent()
+        release_reply = asyncio.Event()
+        searches: list[str] = []
+
+        async def hold_reply(**_kwargs: Any) -> AsyncGenerator:
+            await release_reply.wait()
+            yield "reply"
+
+        async def reasoning_next(**_kwargs: Any) -> AsyncGenerator:
+            yield "reasoning"
+
+        async def search(
+            _knowledge_bases: Any,
+            inputs: list[TextBlock | DataBlock],
+            **_kwargs: Any,
+        ) -> list:
+            searches.append(inputs[0].text)
+            return []
+
+        with patch(
+            "agentscope.middleware._rag._search_across",
+            new=search,
+        ):
+            reply_a = asyncio.create_task(
+                _drain(
+                    middleware.on_reply(
+                        agent_a,
+                        {"inputs": UserMsg("user", "query a")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+            reply_b = asyncio.create_task(
+                _drain(
+                    middleware.on_reply(
+                        agent_b,
+                        {"inputs": UserMsg("user", "query b")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+
+            await _drain(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    reasoning_next,
+                ),
+            )
+            await _drain(
+                middleware.on_reasoning(
+                    agent_b,
+                    {},
+                    reasoning_next,
+                ),
+            )
+            self.assertEqual(
+                searches,
+                ["user: query a", "user: query b"],
+            )
+
+            release_reply.set()
+            self.assertEqual(await reply_a, ["reply"])
+            self.assertEqual(await reply_b, ["reply"])
 
     async def test_multimodal_query_extraction(self) -> None:
         """DataBlocks reach the embedding model when it declares

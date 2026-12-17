@@ -921,8 +921,12 @@ class RAGMiddleware(MiddlewareBase):
         # consumed by ``on_reasoning`` so the auto-search can use the
         # original reply inputs (which are no longer in
         # ``agent.state.context`` by the time ``on_reasoning`` runs in
-        # a tool-call loop).  Cleared in ``on_reply``'s finally.
-        self._cached_inputs: list[TextBlock | DataBlock] | None = None
+        # a tool-call loop). Keep it per agent because one middleware
+        # instance can serve several agents concurrently.
+        self._cached_inputs: dict[
+            int,
+            list[TextBlock | DataBlock],
+        ] = {}
 
     # ------------------------------------------------------------------
     # Agentic mode — expose the search tool
@@ -969,8 +973,7 @@ class RAGMiddleware(MiddlewareBase):
 
         Args:
             agent (`Agent`):
-                The executing agent.  Unused, but part of the
-                middleware contract.
+                The executing agent whose reply inputs are cached.
             input_kwargs (`dict`):
                 Reply input kwargs (``inputs``, plus any extras);
                 forwarded unchanged.
@@ -981,6 +984,7 @@ class RAGMiddleware(MiddlewareBase):
             `Any`:
                 Whatever ``next_handler`` yields.
         """
+        agent_key = id(agent)
         inputs = input_kwargs.get("inputs")
 
         msgs: list[Msg] | None = None
@@ -1014,13 +1018,13 @@ class RAGMiddleware(MiddlewareBase):
                     first_text.text = f"{msg.name}: {first_text.text}"
                 blocks.extend(content)
 
-            self._cached_inputs = blocks
+            self._cached_inputs[agent_key] = blocks
 
         try:
             async for evt in next_handler(**input_kwargs):
                 yield evt
         finally:
-            self._cached_inputs = None
+            self._cached_inputs.pop(agent_key, None)
 
     async def on_reasoning(
         self,
@@ -1060,15 +1064,16 @@ class RAGMiddleware(MiddlewareBase):
         hint: HintBlock | None = None
 
         try:
+            cached_inputs = self._cached_inputs.get(id(agent))
             if (
                 self._parameters.mode == "static"
                 and agent.state.cur_iter == 0
-                and self._cached_inputs
+                and cached_inputs
             ):
                 try:
                     results = await _search_across(
                         self._knowledge_bases,
-                        self._cached_inputs,
+                        cached_inputs,
                         top_k=self._parameters.top_k,
                         score_threshold=self._parameters.score_threshold,
                         rerank_model=self._rerank_model,
