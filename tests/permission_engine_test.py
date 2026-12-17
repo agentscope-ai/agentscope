@@ -31,8 +31,10 @@ from agentscope.tool import (
     Bash,
     Write,
     Edit,
+    FunctionTool,
     LocalBackend,
     ToolBase,
+    ToolChunk,
 )
 
 
@@ -1812,6 +1814,62 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
                 f"Unexpected verdict for a read-only tool's safety ASK "
                 f"in {mode.value}",
             )
+
+    async def test_shared_safety_ask_keeps_separate_suggestions(self) -> None:
+        """A later check must not change an earlier result or the tool."""
+
+        def lookup() -> ToolChunk:
+            """Return a placeholder."""
+            return ToolChunk(content=[])
+
+        for mode in (
+            PermissionMode.DEFAULT,
+            PermissionMode.ACCEPT_EDITS,
+            PermissionMode.DONT_ASK,
+        ):
+            with self.subTest(mode=mode):
+                engine = PermissionEngine(PermissionContext(mode=mode))
+                shared = self._safety_ask()
+                tools = [
+                    FunctionTool(
+                        lookup,
+                        name=name,
+                        is_read_only=True,
+                        permission=shared,
+                    )
+                    for name in ("alpha", "beta")
+                ]
+                results = [
+                    await engine.check_permission(tool, {}) for tool in tools
+                ]
+
+                self.assertEqual(shared, self._safety_ask())
+                self.assertEqual(
+                    [result.suggested_rules for result in results],
+                    [await tool.generate_suggestions({}) for tool in tools],
+                )
+
+    async def test_explore_explains_safety_denial(self) -> None:
+        """Keep the tool's warning without suggesting an ineffective rule."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.EXPLORE),
+        )
+        for reason in (None, "tool-level safety check"):
+            with self.subTest(reason=reason):
+                ask = self._safety_ask()
+                ask.decision_reason = reason
+                tool = _ReadOnlyGuardedTool(ask)
+                self.assertEqual(
+                    await engine.check_permission(tool, {}),
+                    PermissionDecision(
+                        behavior=PermissionBehavior.DENY,
+                        message=(
+                            "Explore mode cannot approve ReadOnlyGuardedTool "
+                            "(dangerous input)"
+                        ),
+                        decision_reason=reason or ask.message,
+                    ),
+                )
 
     async def test_read_only_tool_passthrough_still_auto_allows(self) -> None:
         """A read-only tool with nothing to say is still auto-allowed."""

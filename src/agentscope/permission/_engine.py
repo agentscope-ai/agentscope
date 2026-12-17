@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The permission engine for checking and enforcing permission rules."""
+from dataclasses import replace
 from typing import Any, List, TYPE_CHECKING
 
 from ._context import PermissionContext
@@ -183,11 +184,11 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            tool_decision.suggested_rules = await self._generate_suggestions(
+            return await self._with_suggestions(
+                tool_decision,
                 tool,
                 tool_input,
             )
-            return tool_decision
 
         # ================================================================
         # Step 4: Read-only fast path → ALLOW
@@ -381,11 +382,11 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            tool_decision.suggested_rules = await self._generate_suggestions(
+            return await self._with_suggestions(
+                tool_decision,
                 tool,
                 tool_input,
             )
-            return tool_decision
 
         # ================================================================
         # Step 4: Read-only fast path → ALLOW
@@ -587,11 +588,12 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            tool_decision.suggested_rules = await self._generate_suggestions(
+            ask = await self._with_suggestions(
+                tool_decision,
                 tool,
                 tool_input,
             )
-            return self._convert_ask_to_deny(tool, tool_decision)
+            return self._convert_ask_to_deny(tool, ask)
 
         # ================================================================
         # Step 4: Read-only fast path → ALLOW
@@ -618,6 +620,18 @@ class PermissionEngine:
             ),
             decision_reason="User is not available to answer permission "
             "prompts",
+        )
+
+    async def _with_suggestions(
+        self,
+        decision: PermissionDecision,
+        tool: ToolBase,
+        tool_input: dict[str, Any],
+    ) -> PermissionDecision:
+        """Attach suggestions without mutating a tool's shared decision."""
+        return replace(
+            decision,
+            suggested_rules=await self._generate_suggestions(tool, tool_input),
         )
 
     @staticmethod
@@ -765,17 +779,10 @@ class PermissionEngine:
             return PermissionDecision(
                 behavior=PermissionBehavior.DENY,
                 message=(
-                    f"Permission denied for {tool.name} "
-                    f"(explore mode is read-only)"
+                    f"Explore mode cannot approve {tool.name} "
+                    f"({decision.message})"
                 ),
-                decision_reason=(
-                    "Explore mode converted the tool's safety ASK to DENY. "
-                    f"Original reason: {decision.decision_reason}"
-                ),
-                suggested_rules=await self._generate_suggestions(
-                    tool,
-                    tool_input,
-                ),
+                decision_reason=decision.decision_reason or decision.message,
             )
         return None
 

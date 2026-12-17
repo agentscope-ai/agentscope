@@ -324,10 +324,10 @@ class ToolBase(ABC):
         override this to inspect ``tool_input`` — for example, ``Bash`` is
         statically marked as not read-only but ``ls -a`` is in fact read-only.
 
-        Should be cheap — the permission engine calls this for every
-        invocation. Returning ``True`` only means "this invocation has no
-        side effects"; it never suppresses a refusal from
-        :meth:`check_permissions`, which the engine consults as well.
+        Keep this check cheap. The engine may skip it when a rule or
+        :meth:`check_permissions` already determines the outcome.
+        Returning ``True`` indicates that the invocation has no side effects
+        and does not override a refusal from :meth:`check_permissions`.
 
         Args:
             tool_input (`dict[str, Any]`):
