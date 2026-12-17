@@ -23,6 +23,8 @@ from utils import AnyString
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
+    DataBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -299,6 +301,84 @@ class TestAnthropicNonStream(IsolatedAsyncioTestCase):
                     ),
                 ],
             ),
+        )
+
+    async def test_prompt_caching_on_wire(self) -> None:
+        """Opt in to automatic caching without overriding caller controls."""
+        bodies = []
+        backend = (
+            httpx2
+            if issubclass(DefaultAsyncHttpxClient, httpx2.AsyncClient)
+            else httpx
+        )
+
+        def capture(request: Any) -> Any:
+            bodies.append(json.loads(request.content))
+            return backend.Response(
+                200,
+                json={
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "offline",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+
+        messages = [UserMsg("user", "Hello")]
+        extra = {"metadata": {"user_id": "user-1"}}
+        manual = {"type": "ephemeral", "ttl": "1h"}
+        async with DefaultAsyncHttpxClient(
+            transport=backend.MockTransport(capture),
+        ) as client:
+            model = AnthropicChatModel(
+                credential=self.model.credential,
+                model="offline",
+                stream=False,
+                client_kwargs={"http_client": client},
+            )
+            await model(messages, extra_body=extra)
+            model.parameters = AnthropicChatModel.Parameters(
+                prompt_caching=True,
+            )
+            await model(messages, extra_body=extra)
+            await model(
+                messages,
+                extra_body={**extra, "cache_control": manual},
+            )
+            image = DataBlock(
+                source=Base64Source(data="AAAA", media_type="image/png"),
+                cache_control=manual,
+            )
+            await model([UserMsg("user", [image])])
+            result = AssistantMsg(
+                "assistant",
+                [
+                    ToolCallBlock(id="t", name="read", input="{}"),
+                    ToolResultBlock(id="t", name="read", output=[image]),
+                ],
+            )
+            await model([*messages, result])
+
+        default, cached, custom, marked, nested = bodies
+        self.assertNotIn("cache_control", default)
+        self.assertEqual(
+            cached,
+            {**default, "cache_control": {"type": "ephemeral"}},
+        )
+        self.assertEqual(custom, {**default, "cache_control": manual})
+        self.assertEqual(extra, {"metadata": {"user_id": "user-1"}})
+        self.assertNotIn("cache_control", marked)
+        self.assertEqual(
+            marked["messages"][0]["content"][0]["cache_control"],
+            manual,
+        )
+        self.assertNotIn("cache_control", nested)
+        self.assertEqual(
+            nested["messages"][-1]["content"][0]["content"],
+            marked["messages"][0]["content"],
         )
 
     async def test_tool_result_error_flag_on_wire(self) -> None:
