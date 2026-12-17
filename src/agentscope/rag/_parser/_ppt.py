@@ -228,6 +228,57 @@ def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
     return rows
 
 
+def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
+    """Align category levels and numeric series by their saved point index."""
+    from pptx.oxml.ns import qn
+
+    series = list(plot.series)
+    if not series:
+        return []
+    count, columns = _chart_columns([(item, "val") for item in series])
+
+    # python-pptx treats categories without a ptCount as an empty sequence.
+    # OOXML stores hierarchical labels from the leaf up to the root.
+    cat = plot._element.cat  # pylint: disable=protected-access
+    levels: list[dict[int, str]] = []
+    if cat is not None:
+        for declared in cat.iter(qn("c:ptCount")):
+            count = max(count, int(declared.get("val")))
+        for level in reversed(list(cat.iter(qn("c:lvl"))) or [cat]):
+            labels = {}
+            for point in level.iter(qn("c:pt")):
+                index = int(point.get("idx"))
+                count = max(count, index + 1)
+                labels[index] = point.findtext(qn("c:v")) or ""
+            levels.append(labels)
+
+    # A synthetic header must not suppress an AlternateContent fallback.
+    if not any(columns) and not any(
+        text.strip() for level in levels for text in level.values()
+    ):
+        return []
+
+    leaves = levels.pop() if levels else {}
+    header = (
+        [f"Category {n + 1}" for n in range(len(levels) + 1)]
+        if levels
+        else ["Category"]
+    )
+    rows = [header + [_series_name(item) for item in series]]
+    parents = [""] * len(levels)
+    for index in range(count):
+        # Parents span rows until the next group. A missing leaf stays blank.
+        new_group = False
+        for depth, level in enumerate(levels):
+            if new_group or index in level:
+                parents[depth] = level.get(index, "")
+                new_group = True
+        row = [*parents, leaves.get(index, "")]
+        row.extend(column.get(index, "") for column in columns)
+        rows.append(row)
+    return rows
+
+
 def _extract_chart_text(chart: Any, table_format: str) -> str:
     """Render a native chart's title and cached data as text.
 
@@ -250,56 +301,40 @@ def _extract_chart_text(chart: Any, table_format: str) -> str:
     from pptx.chart.plot import BubblePlot, XyPlot
 
     blocks: list[str] = []
-    if chart.has_title and chart.chart_title.has_text_frame:
-        title = _normalise_breaks(chart.chart_title.text_frame.text).strip()
-        if title:
-            blocks.append(title)
+    if chart.has_title:
+        title = chart.chart_title
+        if title.has_text_frame:
+            text = title.text_frame.text
+        else:
+            # A linked title stores its last value in the string cache.
+            # pylint: disable-next=protected-access
+            text = title._element.xpath(
+                "string(./c:tx/c:strRef/c:strCache/c:pt/c:v)",
+            )
+        text = _normalise_breaks(text).strip()
+        if text:
+            blocks.append(text)
 
-    for plot in chart.plots:
-        if isinstance(plot, (BubblePlot, XyPlot)):
-            rows = _extract_xy_chart_rows(plot, isinstance(plot, BubblePlot))
-            if len(rows) > 1:
-                blocks.append(
-                    _table_to_markdown(rows)
-                    if table_format == "markdown"
-                    else _table_to_json(rows),
+    render = (
+        _table_to_markdown if table_format == "markdown" else _table_to_json
+    )
+    plots = chart.plots
+    # Iteration would construct an unsupported plot before entering the try.
+    # pylint: disable-next=consider-using-enumerate
+    for index in range(len(plots)):
+        try:
+            plot = plots[index]
+            if isinstance(plot, (BubblePlot, XyPlot)):
+                rows = _extract_xy_chart_rows(
+                    plot,
+                    isinstance(plot, BubblePlot),
                 )
-            continue
-        series = list(plot.series)
-        if not series:
-            continue
-        categories = plot.categories
-        depth = max(1, categories.depth)
-        leaves = categories.levels[0] if depth > 1 else categories
-        # Empty category cells may be absent from the XML cache. Use their
-        # explicit indices so a gap cannot shift later labels onto values.
-        labels = dict(
-            zip(
-                (category.idx for category in leaves),
-                categories.flattened_labels,
-            ),
-        )
-        count, columns = _chart_columns([(item, "val") for item in series])
-        # A synthetic header must not suppress an AlternateContent fallback.
-        if not any(columns) and not any(
-            label.strip() for path in labels.values() for label in path
-        ):
-            continue
-        header = (
-            ["Category"]
-            if depth == 1
-            else [f"Category {level + 1}" for level in range(depth)]
-        )
-        rows = [header + [_series_name(item) for item in series]]
-        for index in range(max(len(categories), count)):
-            row = list(labels.get(index, ("",) * depth))
-            row.extend(column.get(index, "") for column in columns)
-            rows.append(row)
-        blocks.append(
-            _table_to_markdown(rows)
-            if table_format == "markdown"
-            else _table_to_json(rows),
-        )
+            else:
+                rows = _extract_category_chart_rows(plot)
+            if len(rows) > 1:
+                blocks.append(render(rows))
+        except (ValueError, NotImplementedError) as exc:
+            logger.warning("Skipping chart plot %d: %s", index, exc)
     return "\n".join(blocks)
 
 

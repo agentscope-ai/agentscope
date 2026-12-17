@@ -1441,6 +1441,129 @@ class PPTChartTest(IsolatedAsyncioTestCase):
             "| Q3 | 30.0 |\n\nAfter\n</slide>",
         )
 
+    async def test_categories_without_count_keep_trailing_label(self) -> None:
+        """The last category can extend beyond the numeric series."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2", "Q3"]
+        data.add_series("Sales", (10, 20))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        count = root.xpath(".//c:cat//c:ptCount")[0]
+        count.getparent().remove(count)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser().parse(buffer.getvalue(), "labels.pptx")
+        await self._assert_output(
+            sections,
+            "labels.pptx",
+            "<slide index=1>\nQuarterly revenue\n"
+            "| Category | Sales |\n"
+            "| --- | --- |\n"
+            "| Q1 | 10.0 |\n"
+            "| Q2 | 20.0 |\n"
+            "| Q3 |  |\n\n</slide>",
+        )
+
+    async def test_missing_leaf_keeps_its_parent(self) -> None:
+        """Parent ranges survive a gap without repeating the last leaf."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        east = data.add_category("East")
+        east.add_sub_category("Q1")
+        east.add_sub_category("Q2")
+        data.add_category("West").add_sub_category("Q3")
+        data.add_series("Sales", (10, 20, 30))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        leaf = root.xpath(".//c:cat//c:lvl[1]/c:pt[@idx='1']")[0]
+        leaf.getparent().remove(leaf)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser(
+            table_format="json",
+            slide_prefix=None,
+            slide_suffix=None,
+        ).parse(buffer.getvalue(), "regions.pptx")
+        await self._assert_output(
+            sections,
+            "regions.pptx",
+            self._JSON_HEADER + '[["Category 1", "Category 2", "Sales"], '
+            '["East", "Q1", "10.0"], ["East", "", "20.0"], '
+            '["West", "Q3", "30.0"]]',
+        )
+
+    async def test_unsupported_plot_keeps_title_and_other_plots(self) -> None:
+        """Skip unsupported plots before or after a readable plot."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1"]
+        data.add_series("Sales", (10,))
+        deck = self._deck(XL_CHART_TYPE.PIE, data, surrounding_text=False)
+        table = "\n| Category | Sales |\n| --- | --- |\n| Q1 | 10.0 |\n"
+        for position in ("only", "first", "last"):
+            with self.subTest(position=position):
+                presentation = Presentation(io.BytesIO(deck))
+                chart = presentation.slides[0].shapes[0].chart
+                # pylint: disable-next=protected-access
+                pie = chart.part._element.xpath(".//c:pieChart")[0]
+                if position == "only":
+                    pie.tag = qn("c:pie3DChart")
+                elif position == "first":
+                    pie.addprevious(pie.makeelement(qn("c:pie3DChart")))
+                else:
+                    pie.addnext(pie.makeelement(qn("c:pie3DChart")))
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser().parse(
+                    buffer.getvalue(),
+                    "plots.pptx",
+                )
+                body = "" if position == "only" else table
+                await self._assert_output(
+                    sections,
+                    "plots.pptx",
+                    f"<slide index=1>\nQuarterly revenue{body}\n</slide>",
+                )
+
+    async def test_chart_title_from_string_cache(self) -> None:
+        """A title linked to a cell retains its cached units."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1"]
+        data.add_series("Sales", (10,))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        tx = root.xpath(".//c:title/c:tx")[0]
+        tx.remove(tx[0])
+        ref = etree.SubElement(tx, qn("c:strRef"))
+        etree.SubElement(ref, qn("c:f")).text = "Sheet1!$A$1"
+        cache = etree.SubElement(ref, qn("c:strCache"))
+        etree.SubElement(cache, qn("c:ptCount"), val="1")
+        point = etree.SubElement(cache, qn("c:pt"), idx="0")
+        etree.SubElement(point, qn("c:v")).text = "Revenue in USD millions"
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser().parse(buffer.getvalue(), "units.pptx")
+        await self._assert_output(
+            sections,
+            "units.pptx",
+            "<slide index=1>\nRevenue in USD millions\n"
+            "| Category | Sales |\n| --- | --- |\n"
+            "| Q1 | 10.0 |\n\n</slide>",
+        )
+
     async def test_empty_chart_allows_alternate_content_fallback(self) -> None:
         """A generated table header alone must not hide fallback text."""
         from lxml import etree
