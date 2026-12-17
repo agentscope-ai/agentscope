@@ -757,6 +757,59 @@ class DashScopeParseTest(unittest.TestCase):
             ],
         )
 
+    def test_failed_response_keeps_details_and_usage(self) -> None:
+        """A terminal failure needs no preceding error event."""
+        event = self.model._parse(
+            {
+                "type": "response.done",
+                "response": {
+                    "id": "r1",
+                    "status": "failed",
+                    "status_details": {
+                        "error": {"code": "server_error", "message": "bad"},
+                    },
+                    "usage": {"input_tokens": 5, "output_tokens": 9},
+                },
+            },
+        )
+        self.assertEqual(
+            event,
+            me.ModelErrorEvent(
+                code="server_error",
+                message="bad",
+                response=me.ResponseDoneEvent(
+                    item_id="r1",
+                    input_tokens=5,
+                    output_tokens=9,
+                ),
+            ),
+        )
+        self.assertEqual(self.model._item_id, "")
+
+    def test_stale_failure_keeps_current_response(self) -> None:
+        """A previous failure must not detach deltas from the active reply."""
+        self.model._parse(
+            {
+                "type": "response.done",
+                "response": {"id": "older", "status": "failed"},
+            },
+        )
+        self.assertEqual(
+            self.model._parse(
+                {"type": "response.audio_transcript.delta", "delta": "A"},
+            ),
+            me.TranscriptDeltaEvent(item_id="r1", delta="A"),
+        )
+        self.assertEqual(
+            self.model._parse(
+                {"type": "response.done", "response": {"status": "failed"}},
+            ),
+            me.ModelErrorEvent(
+                code="response_failed",
+                response=me.ResponseDoneEvent(item_id="r1"),
+            ),
+        )
+
     def test_tool_call_done_frame_is_authoritative(self) -> None:
         """Accumulated deltas are only a fallback for a done frame that
         omits ``arguments``."""
@@ -1247,6 +1300,7 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
                     "type": "response.done",
                     "response": {
                         "id": "r1",
+                        "status": "completed",
                         "usage": {"input_tokens": 5, "output_tokens": 9},
                     },
                 },
@@ -1289,6 +1343,81 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
             with self.assertLogs("as", level="ERROR"):
                 await agent._on_model_event(error)
             self.assertEqual(agent._pending_tools, {"c1": tool})
+            failed = self.model._parse(
+                {
+                    "type": "response.done",
+                    "response": {"id": "r1", "status": "failed"},
+                },
+            )
+            assert failed is not None
+            with (
+                patch.object(agent, "toolkit", Mock()),
+                patch.object(agent, "_schedule_tools") as schedule,
+            ):
+                await agent._on_model_event(failed)
+            schedule.assert_not_called()
+            self.assertEqual(agent._pending_tools, {})
+            self.assertEqual(
+                agent.state.context[0].finished_reason,
+                ReplyFinishedReason.ERROR,
+            )
+
+    async def test_failed_response_after_unscoped_error(self) -> None:
+        """Preserve late transcription and account for a failed reply once."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            turn = agent._user_turn
+            assert turn is not None
+            await self.model.push_image(self._jpeg())
+            frames: list[dict] = [
+                {"type": "response.created", "response": {"id": "r1"}},
+                {"type": "response.audio_transcript.delta", "delta": "A"},
+                {"type": "error", "error": {"param": None, "code": "E1"}},
+                {
+                    "type": "response.done",
+                    "response": {
+                        "id": "r1",
+                        "status": "failed",
+                        "usage": {"input_tokens": 5, "output_tokens": 9},
+                    },
+                },
+                {
+                    "type": TRANSCRIPTION_DONE,
+                    "item_id": "u1",
+                    "transcript": "Hi",
+                },
+            ]
+            with self.assertLogs("as", level="ERROR"):
+                for frame in frames:
+                    event = self.model._parse(frame)
+                    assert event is not None
+                    await agent._on_model_event(event)
+            ends = []
+            while not agent._out.empty():
+                output = agent._out.get_nowait().event
+                if isinstance(output, ReplyEndEvent):
+                    ends.append((output.reply_id, output.finished_reason))
+            self.assertEqual(
+                ends,
+                [
+                    ("r1", ReplyFinishedReason.ERROR),
+                    (turn.reply_id, ReplyFinishedReason.COMPLETED),
+                ],
+            )
+            reply, user = agent.state.context
+            self.assertEqual(
+                (reply.get_text_content(), reply.finished_reason, reply.usage),
+                (
+                    "A",
+                    ReplyFinishedReason.ERROR,
+                    Usage(input_tokens=5, output_tokens=9),
+                ),
+            )
+            self.assertEqual(
+                (user.id, user.get_text_content()),
+                (turn.reply_id, "Hi"),
+            )
 
     async def test_server_commit_during_image_send(self) -> None:
         """A delayed image send cannot affect the next audio buffer."""
