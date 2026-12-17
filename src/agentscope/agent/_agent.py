@@ -2274,9 +2274,9 @@ class Agent:
         Raises:
             `asyncio.CancelledError`:
                 Re-raised after cancelling workers and draining queued events
-                when the caller task is cancelled. Also re-raised when a worker
-                is cancelled before reaching the toolkit, so the reply loop
-                finalizes that call as interrupted rather than retrying it.
+                when the caller task is cancelled. Also raised if a cancelled
+                worker leaves its tool call unfinished and no ordinary worker
+                exception takes precedence.
             `ExceptionGroup`:
                 Raised after all tool calls finish when one or more of them
                 raised an ordinary exception. Each individual exception is
@@ -2356,16 +2356,17 @@ class Agent:
                 exceptions,
             )
 
-        # Design intent: a worker cancelled *before* it reaches the toolkit
-        # cannot emit an interrupted ToolResultEndEvent, so gather returns its
-        # CancelledError as a value. Exception filtering above cannot see it
-        # (CancelledError derives from BaseException), and the reply loop would
-        # treat the unfinished call as retryable and execute its body after
-        # cancellation. Assumption: ordinary worker failures keep precedence,
-        # so this branch runs only when no Exception was collected. Delegate
-        # to the reply loop's existing CancelledError path, which finalizes
-        # every unfinished call via interrupt_reply().
-        if any(isinstance(r, asyncio.CancelledError) for r in results):
+        # A worker can be cancelled during middleware cleanup after its
+        # result was saved. Only unfinished calls are at risk of replay.
+        cancelled_ids = {
+            call.id
+            for call, result in zip(tool_calls, results, strict=True)
+            if isinstance(result, asyncio.CancelledError)
+        }
+        if cancelled_ids and any(
+            call.id in cancelled_ids
+            for call in self.state.get_unfinished_tool_calls(self.name)
+        ):
             raise asyncio.CancelledError()
 
     async def _into_queue(

@@ -23,6 +23,7 @@ from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
     EventBase,
     ReplyEndEvent,
+    ToolResultEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     ToolResultStartEvent,
@@ -466,16 +467,30 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
     async def test_worker_cancelled_before_toolkit_entry_not_replayed(
         self,
     ) -> None:
-        """A single worker cancelled by an external controller in on_acting
-        must be finalized as interrupted, not scheduled again."""
-        entered = asyncio.Event()
+        """An unfinished call must be interrupted without being replayed."""
+        await self._check_worker_cancellation(after_result=False)
+
+    async def test_worker_cancelled_after_tool_result(self) -> None:
+        """Cancelling middleware cleanup must preserve the final reply."""
+        await self._check_worker_cancellation(after_result=True)
+
+    async def _check_worker_cancellation(self, after_result: bool) -> None:
+        """Cancel the target before execution or during middleware cleanup."""
+        loop = asyncio.get_running_loop()
+        worker: asyncio.Future[asyncio.Task] = loop.create_future()
         sibling_done = asyncio.Event()
-        worker_holder: list[asyncio.Task] = []
         entries: list[str] = []
         tool_calls: list[str] = []
 
+        async def wait_for_cancel() -> None:
+            """Let the controller cancel this worker at the chosen boundary."""
+            task = asyncio.current_task()
+            assert task is not None
+            worker.set_result(task)
+            await asyncio.Event().wait()
+
         class GateMiddleware(MiddlewareBase):
-            """Block the target worker before it reaches the toolkit."""
+            """Block only the first invocation of the target."""
 
             async def on_acting(
                 self,
@@ -486,19 +501,18 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                 """Capture the worker task on first entry only."""
                 del agent
                 call = input_kwargs["tool_call"]
+                first_target = call.name == "target" and not entries
                 if call.name == "target":
-                    entries.append(call.id or "target")
-                    if len(entries) == 1:
-                        worker_holder.append(
-                            asyncio.current_task(),  # type: ignore[arg-type]
-                        )
-                        entered.set()
-                        await asyncio.Event().wait()
+                    entries.append(call.id)
+                if first_target and not after_result:
+                    await wait_for_cancel()
                 async for chunk in next_handler(**input_kwargs):
                     yield chunk
+                if first_target and after_result:
+                    await wait_for_cancel()
 
         async def target() -> ToolChunk:
-            """Record a re-execution of the cancelled call."""
+            """Record execution of the target tool."""
             tool_calls.append("target")
             return ToolChunk(content=[TextBlock(text="target")])
 
@@ -508,11 +522,21 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             sibling_done.set()
             return ToolChunk(content=[TextBlock(text="sibling")])
 
+        async def followup() -> ToolChunk:
+            """Keep an unrelated call pending until the next batch."""
+            tool_calls.append("followup")
+            return ToolChunk(content=[TextBlock(text="followup")])
+
         tools = [
             FunctionTool(target, is_concurrency_safe=True, is_read_only=True),
             FunctionTool(
                 sibling,
                 is_concurrency_safe=True,
+                is_read_only=True,
+            ),
+            FunctionTool(
+                followup,
+                is_concurrency_safe=False,
                 is_read_only=True,
             ),
         ]
@@ -530,6 +554,11 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                             ToolCallBlock(
                                 id="tc-sibling",
                                 name="sibling",
+                                input="{}",
+                            ),
+                            ToolCallBlock(
+                                id="tc-followup",
+                                name="followup",
                                 input="{}",
                             ),
                         ],
@@ -556,29 +585,44 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             ):
                 events.append(event)
 
-        async def controller() -> None:
-            """Cancel the captured worker, never the parent reply task."""
-            await asyncio.wait_for(entered.wait(), timeout=5)
-            await asyncio.wait_for(sibling_done.wait(), timeout=5)
-            victim = worker_holder[0]
-            assert victim is not drive_task
-            victim.cancel("external worker cancel")
-            await asyncio.gather(victim, return_exceptions=True)
-
         drive_task = asyncio.create_task(drive())
-        control_task = asyncio.create_task(controller())
-        await asyncio.wait_for(drive_task, timeout=5)
-        await asyncio.wait_for(control_task, timeout=5)
+        try:
+            victim = await asyncio.wait_for(worker, timeout=5)
+            await asyncio.wait_for(sibling_done.wait(), timeout=5)
+            self.assertIsNot(victim, drive_task)
+            self.assertTrue(victim.cancel("external worker cancel"))
+            await asyncio.wait_for(drive_task, timeout=5)
+        finally:
+            if not drive_task.done():
+                drive_task.cancel()
+                await asyncio.gather(drive_task, return_exceptions=True)
 
         self.assertEqual(entries, ["tc-target"])
-        self.assertEqual(tool_calls, ["sibling"])
+        self.assertCountEqual(
+            tool_calls,
+            ["target", "sibling", "followup"] if after_result else ["sibling"],
+        )
+        self.assertCountEqual(
+            [
+                (event.tool_call_id, event.state)
+                for event in events
+                if isinstance(event, ToolResultEndEvent)
+            ],
+            [
+                ("tc-target", "success" if after_result else "interrupted"),
+                ("tc-sibling", "success"),
+                ("tc-followup", "success" if after_result else "interrupted"),
+            ],
+        )
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+        self.assertEqual(model.cnt, 2 if after_result else 1)
         self.assertEqual(
             [
                 event.finished_reason
                 for event in events
                 if isinstance(event, ReplyEndEvent)
             ],
-            ["interrupted"],
+            ["completed" if after_result else "interrupted"],
         )
 
     async def test_cancelled_error_propagates_after_tool_cleanup(self) -> None:
