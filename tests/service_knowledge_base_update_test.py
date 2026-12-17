@@ -2344,8 +2344,109 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 patch.object(self._service, "_storage", sql),
                 patch.object(self._manager, "_storage", sql),
                 patch.object(self._service._access, "_storage", sql),
+                patch.object(self._sweeper, "_storage", sql),
             ):
                 yield sql
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_redis_rebuild_lost_ready_reply(self) -> None:
+        """A committed ready state survives a lost Redis reply."""
+        await self._check_ready_failure(committed=True)
+
+    @skipUnless(
+        find_spec("aiosqlite")
+        and find_spec("sqlalchemy")
+        and find_spec("qdrant_client"),
+        "SQLite and Qdrant are required",
+    )
+    async def test_sql_rebuild_lost_ready_reply(self) -> None:
+        """A committed ready state survives a lost SQL reply."""
+        async with self._sql_chunker_storage(external=False):
+            await self._check_ready_failure(committed=True)
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_ready_commit_failure(self) -> None:
+        """The sweeper can recover a failed ready write."""
+        await self._check_ready_failure(committed=False)
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_rebuild_ready_readback_failure(self) -> None:
+        """A failed readback must not publish an error or drop the lease."""
+        await self._check_ready_failure(committed=False, fail_read=True)
+
+    async def _check_ready_failure(
+        self,
+        *,
+        committed: bool,
+        fail_read: bool = False,
+    ) -> None:
+        owner, kb = self._kb_key
+        async with QdrantStore(location=":memory:") as store:
+            self._manager._vector_store = store
+            doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+            key = (owner, kb, doc.id)
+            worker = self.make_worker()
+            await worker.process(*key)
+            await self._configure_chunk_size(1)
+            queue = MessageBusKeys.index_tasks_queue()
+            await self._bus.queue_drain(queue)
+            save = self._storage.update_knowledge_document_status
+
+            async def timeout(*args: Any, **kwargs: Any) -> bool:
+                if args[3] != "ready":
+                    return await save(*args, **kwargs)
+                if committed:
+                    await save(*args, **kwargs)
+                read.reset_mock()
+                if fail_read:
+                    read.side_effect = TimeoutError("readback")
+                raise TimeoutError("ready write")
+
+            with patch.object(
+                self._storage,
+                "get_knowledge_document",
+                wraps=self._storage.get_knowledge_document,
+            ) as read, patch.object(
+                self._storage,
+                "update_knowledge_document_status",
+                side_effect=timeout,
+            ) as write:
+                await worker.process(*key)
+            read.assert_awaited_once_with(*key)
+            states = [call.args[3] for call in write.await_args_list]
+            self.assertEqual(
+                [state for state in states if state in {"ready", "error"}],
+                ["ready"],
+            )
+            row = await self._storage.get_knowledge_document(*key)
+            if not committed:
+                self.assertEqual(
+                    (row.status, row.data.needs_reconciliation),
+                    ("indexing", True),
+                )
+                self.assertIsNotNone(row.processing_node)
+                self.assertIsNotNone(row.lease_expires_at)
+                row.lease_expires_at = datetime.now() - timedelta(seconds=1)
+                await self._storage.upsert_knowledge_document(owner, row)
+                await self._sweeper._sweep_once()
+                [(_, task)] = await self._bus.queue_drain(queue)
+                self.assertEqual(task["document_id"], doc.id)
+                await self.make_worker(node_id="next").process(*key)
+                row = await self._storage.get_knowledge_document(*key)
+            chunks, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (
+                    row.status,
+                    row.data.error,
+                    row.data.index_revision,
+                    row.data.needs_reconciliation,
+                    row.processing_node,
+                    row.lease_expires_at,
+                    len(chunks),
+                    total,
+                ),
+                ("ready", None, 2, False, None, None, 4, 4),
+            )
 
     @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
     async def test_autocommit_rejects_only_chunker_changes(self) -> None:

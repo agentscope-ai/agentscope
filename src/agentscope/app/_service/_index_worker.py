@@ -649,7 +649,6 @@ class IndexWorker:
                 lease_token,
                 begin_replacement=replacing,
             )
-            chunk_count = None
             try:
                 chunk_count = await self._write_document_chunks(
                     knowledge,
@@ -660,24 +659,15 @@ class IndexWorker:
                     replacing=replacing,
                     cleanup=cleanup,
                 )
-                saved = await self._storage.update_knowledge_document_status(
-                    user_id,
-                    knowledge_base_id,
-                    document_id,
-                    "ready",
-                    chunk_count=chunk_count,
-                    **status_options,
-                )
             except Exception as exc:
                 if not replacing or store is None:
                     raise
                 # An insert can commit a prefix before reporting failure.
                 # Reconcile before a new writer can replace those rows.
-                if chunk_count is None:
-                    chunk_count = await self._count_failed_replacement(
-                        knowledge,
-                        document_id,
-                    )
+                chunk_count = await self._count_failed_replacement(
+                    knowledge,
+                    document_id,
+                )
                 if chunk_count is None or not await self._mark_error(
                     user_id,
                     knowledge_base_id,
@@ -688,8 +678,63 @@ class IndexWorker:
                 ):
                     raise _RebuildRecoveryRequired from exc
                 return
-            if saved is False:
-                raise _RebuildRecoveryRequired
+
+            await self._publish_ready(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                chunk_count,
+                data.reindex_id,
+                **status_options,
+            )
+
+    async def _publish_ready(
+        self,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+        chunk_count: int,
+        reindex_id: str | None,
+        **status_options: Any,
+    ) -> None:
+        """Verify uncertain rebuild commits before releasing the lease."""
+        key = (user_id, kb_id, document_id)
+        try:
+            saved = await self._storage.update_knowledge_document_status(
+                *key,
+                "ready",
+                chunk_count=chunk_count,
+                **status_options,
+            )
+        except Exception:
+            if reindex_id is None:
+                raise
+            # A lost reply can follow a committed ready transition.
+            # Never overwrite it with error or retry the write blindly.
+            logger.warning(
+                "Verifying uncertain ready write for %s",
+                document_id,
+                exc_info=True,
+            )
+            try:
+                row = await self._storage.get_knowledge_document(*key)
+            except Exception as exc:
+                logger.exception(
+                    "Cannot verify ready state for %s",
+                    document_id,
+                )
+                raise _RebuildRecoveryRequired from exc
+            token = status_options["expected_lease_token"]
+            saved = (
+                row is not None
+                and row.status == "ready"
+                and row.processing_node == token
+                and row.data.reindex_id == reindex_id
+                and row.data.chunk_count == chunk_count
+                and not row.data.needs_reconciliation
+            )
+        if saved is False:
+            raise _RebuildRecoveryRequired
 
     async def _confirm_write_lease(
         self,
