@@ -582,7 +582,8 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
             clock.monotonic = lambda: 2.0
             await agent._on_model_event(audio)
             self.assertEqual(
-                agent.last_turn_metrics.backend_first_audio_at, 1.0
+                agent.last_turn_metrics.backend_first_audio_at,
+                1.0,
             )
 
     async def test_barge_in_keeps_generated_text(self) -> None:
