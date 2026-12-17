@@ -44,9 +44,9 @@ def supports_chunker_updates(update: _Update) -> _Update:
 
     Apply to overrides of update_knowledge_base that honor chunker_config,
     reindex_id and reindex_pending. Mark the concrete implementation.
-    Unmarked overrides and functools.wraps proxies remain metadata-only.
+    Decorate the outermost wrapper to opt it in explicitly.
     """
-    setattr(update, "supports_chunker_updates", True)
+    setattr(update, "supports_chunker_updates", update)
     return update
 
 

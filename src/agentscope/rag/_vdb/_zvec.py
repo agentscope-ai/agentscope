@@ -34,7 +34,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._vector_store import (
-    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -124,9 +123,6 @@ class ZvecStore(VectorStoreBase):
 
     _METADATA_KEY_PREFIX = "m:"
     """Namespace of a filter key derived from a metadata pair."""
-
-    _MAX_QUERY_RESULTS = 100_000
-    """Upper bound for a single native scalar query."""
 
     _TRANSIENT_SCAN_MARKER = "create_iterator is not allowed"
     """Fragment of the SDK error raised while a write repairs the index.
@@ -447,7 +443,6 @@ class ZvecStore(VectorStoreBase):
     # Data operations
     # ------------------------------------------------------------------
 
-    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -537,146 +532,31 @@ class ZvecStore(VectorStoreBase):
                     f"zvec failed to write a record: {status.message()}",
                 )
 
-    async def finalize_document_upload(
+    async def _document_positions(
         self,
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int | None,
-    ) -> int:
-        """Compact the actual scoped output of a custom write."""
+    ) -> list[tuple[int, int]]:
+        """Verify the failed document without loading or moving vectors."""
         handle = await self._get_collection(collection)
-        keys = self._filter_keys(document_id, metadata_filter)
-        ids = await self._read_with_scan_retry(
-            self._uploaded_ids,
-            handle,
-            keys,
-            chunk_count or 0,
-        )
-        return await asyncio.to_thread(
-            self._in_native_call,
-            self._compact_upload,
-            handle,
-            document_id,
-            ids,
-        )
+        keys = set(self._filter_keys(document_id, metadata_filter))
 
-    def _uploaded_ids(
-        self,
-        handle: "Collection",
-        keys: list[str],
-        chunk_count: int,
-    ) -> list[str]:
-        """Enumerate actual scoped IDs without fetching vectors."""
-        expression = self._build_expression(keys)
-        limit = min(
-            max(chunk_count + 1, self._batch_size),
-            self._MAX_QUERY_RESULTS,
-        )
-        while True:
-            hits = handle.query(
-                filter=expression,
-                topk=limit,
-                output_fields=[self._DOCUMENT_ID_FIELD],
+        def scan() -> list[tuple[int, int]]:
+            positions = []
+            with handle.iter_docs(
+                output_fields=[self._FILTER_KEY_FIELD, self._CHUNK_FIELD],
                 include_vector=False,
-            )
-            if len(hits) < limit:
-                return [row.id for row in hits]
-            if limit == self._MAX_QUERY_RESULTS:
-                break
-            limit = min(limit * 2, self._MAX_QUERY_RESULTS)
+            ) as docs:
+                for doc in docs:
+                    if keys.issubset(doc.field(self._FILTER_KEY_FIELD) or []):
+                        chunk = json.loads(doc.field(self._CHUNK_FIELD))
+                        positions.append(
+                            (chunk["chunk_index"], chunk["total_chunks"]),
+                        )
+            return positions
 
-        # Scalar queries have no cursor. At the native result limit, stream
-        # only filter keys and collect IDs in the same document and scope.
-        scope = set(keys)
-        with handle.iter_docs(
-            output_fields=[self._FILTER_KEY_FIELD],
-            include_vector=False,
-        ) as docs:
-            return [
-                row.id
-                for row in docs
-                if scope.issubset(row.field(self._FILTER_KEY_FIELD) or [])
-            ]
-
-    def _compact_upload(
-        self,
-        handle: "Collection",
-        document_id: str,
-        ids: list[str],
-    ) -> int:
-        """Move survivors left in input order without re-running the hook."""
-        import zvec
-
-        retained = []
-        for start in range(0, len(ids), self._batch_size):
-            batch_ids = ids[start : start + self._batch_size]
-            rows = handle.fetch(
-                batch_ids,
-                output_fields=[self._CHUNK_FIELD],
-                include_vector=False,
-            )
-            for key in batch_ids:
-                chunk = json.loads(rows[key].field(self._CHUNK_FIELD))
-                old = chunk["chunk_index"]
-                if old < 0 or key != self._record_id(document_id, old):
-                    raise ValueError("Invalid Zvec chunk index or record ID.")
-                retained.append((old, chunk["total_chunks"]))
-        retained.sort()
-        total = len(retained)
-        old_indexes = {old for old, _ in retained}
-        vacant = [
-            self._record_id(document_id, i)
-            for i in range(total)
-            if i not in old_indexes
-        ]
-        for start in range(0, len(vacant), self._batch_size):
-            if handle.fetch(
-                vacant[start : start + self._batch_size],
-                output_fields=[self._DOCUMENT_ID_FIELD],
-                include_vector=False,
-            ):
-                raise ValueError("A target chunk is outside this upload.")
-        changes = [
-            (self._record_id(document_id, old), new)
-            for new, (old, old_total) in enumerate(retained)
-            if old != new or old_total != total
-        ]
-        # Each target is at or below its source. Reading in ascending
-        # batches keeps future sources intact and bounds vector memory.
-        for start in range(0, len(changes), self._batch_size):
-            batch = changes[start : start + self._batch_size]
-            rows = handle.fetch([key for key, _ in batch], include_vector=True)
-            docs = []
-            for key, index in batch:
-                row = rows[key]
-                chunk = json.loads(row.field(self._CHUNK_FIELD))
-                chunk.update(chunk_index=index, total_chunks=total)
-                docs.append(
-                    zvec.Doc(
-                        id=self._record_id(document_id, index),
-                        fields={
-                            **row.fields,
-                            self._CHUNK_FIELD: json.dumps(chunk),
-                        },
-                        vectors=row.vectors,
-                    ),
-                )
-            for status in handle.upsert(docs):
-                if not status.ok():
-                    raise RuntimeError(status.message())
-        obsolete = [
-            self._record_id(document_id, old)
-            for old, _ in retained
-            if old >= total
-        ]
-        for start in range(0, len(obsolete), self._batch_size):
-            for status in handle.delete(
-                obsolete[start : start + self._batch_size],
-            ):
-                if not status.ok():
-                    raise RuntimeError(status.message())
-        return total
+        return await self._read_with_scan_retry(scan)
 
     async def delete(
         self,

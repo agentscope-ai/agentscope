@@ -210,6 +210,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     may be supplied for tests or for sharing a pool across services.
     """
 
+    supports_queue_deduplication = True
+
     def __init__(
         self,
         host: str = "localhost",

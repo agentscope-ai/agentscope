@@ -1098,12 +1098,11 @@ class KnowledgeBaseService:
                 break
             revision = document.data.index_revision
             try:
-                chunks = await knowledge.read_existing(
-                    knowledge.list_chunks(
-                        document_id,
-                        offset=offset,
-                        limit=page_size,
-                    ),
+                chunks = await knowledge.list_chunks(
+                    document_id,
+                    offset=offset,
+                    limit=page_size,
+                    existing_only=True,
                 )
             except NotImplementedError as exc:
                 raise HTTPException(
@@ -1129,7 +1128,14 @@ class KnowledgeBaseService:
                 and document.data.reindex_id == current.data.reindex_id
                 and document.data.chunk_count == current.data.chunk_count
             ):
-                return chunks, current.data.chunk_count
+                total = current.data.chunk_count
+                if current.status == "error" and current.data.reindex_id:
+                    # A stored prefix still carries the intended full length.
+                    chunks = [
+                        chunk.model_copy(update={"total_chunks": total})
+                        for chunk in chunks
+                    ]
+                return chunks, total
             document = current
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -1386,8 +1392,10 @@ class KnowledgeBaseService:
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
         try:
-            hits = await knowledge.read_existing(
-                knowledge.search(queries=[query], top_k=top_k),
+            hits = await knowledge.search(
+                queries=[query],
+                top_k=top_k,
+                existing_only=True,
             )
         except KnowledgeBaseNotFoundError as exc:
             raise HTTPException(

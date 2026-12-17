@@ -20,7 +20,6 @@ import fakeredis.aioredis
 from fastapi import HTTPException
 
 from rag_vdb_elasticsearch_test import _SnapshotESClient
-from rag_vdb_mongodb_test import _FakeMongoClient
 from service_knowledge_base_upload_test import (
     _FakeKbManager,
     _FakeVectorStore,
@@ -48,10 +47,10 @@ from agentscope.embedding import EmbeddingResponse
 from agentscope.message import TextBlock
 from agentscope.rag import (
     ApproxTokenChunker,
+    Chunk,
     ChunkerBase,
     ElasticsearchStore,
     KnowledgeBase,
-    MongoDBStore,
     QdrantStore,
     TextParser,
     VectorRecord,
@@ -211,16 +210,6 @@ class _KnowledgeBaseServiceTestCase(IsolatedAsyncioTestCase):
             return_value=handle,
         )
 
-    def _mongo_store(
-        self,
-        store_type: type[MongoDBStore] = MongoDBStore,
-    ) -> MongoDBStore:
-        """Install a MongoDB test store on the manager used by the worker."""
-        store = store_type("mongodb://mock", "test-db")
-        store._client = _FakeMongoClient("test-db")
-        self._manager._vector_store = store
-        return store
-
     async def _store_document(
         self,
         document_id: str,
@@ -335,7 +324,23 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 unique = {r.chunk.content.text: r for r in records}
                 retained = list(unique.values())
                 writes.append([r.chunk.chunk_index for r in retained])
+                for index, record in enumerate(retained):
+                    record.chunk.chunk_index = index
+                    record.chunk.total_chunks = len(retained)
                 await super().insert(collection, retained)
+
+            async def finalize_document_upload(
+                self,
+                collection: str,
+                document_id: str,
+                metadata_filter: dict | None,
+                chunk_count: int,
+            ) -> int:
+                return await self.count_document_chunks(
+                    collection,
+                    document_id,
+                    metadata_filter,
+                )
 
         async with DeduplicatingStore(location=":memory:") as store:
             self._manager._vector_store = store
@@ -380,63 +385,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             self.assertEqual(
                 [(h.chunk.chunk_index, h.chunk.content.text) for h in hits],
                 [(0, "edited")],
-            )
-
-    async def test_mongo_rebuild_publishes_only_retained_rows(self) -> None:
-        """Count deduplicated or empty output after in-place replacement."""
-
-        class DeduplicatingStore(MongoDBStore):
-            """Keep the last chunk for each text, or drop all chunks."""
-
-            discard_all = False
-
-            async def insert(
-                self,
-                collection: str,
-                records: list[VectorRecord],
-            ) -> None:
-                unique = {r.chunk.content.text: r for r in records}
-                retained = [r.model_copy(deep=True) for r in unique.values()]
-                for record in retained:
-                    record.chunk.metadata["stamp"] = True
-                await super().insert(
-                    collection,
-                    [] if self.discard_all else retained,
-                )
-
-        owner, kb = "user-1", self._knowledge_base_id
-        self._mongo_store(DeduplicatingStore)
-        worker = self.make_worker()
-        content = b"abcdabcd"
-        doc = await self._upload_text(kb, "file.txt", content)
-        key = (owner, kb, doc.id)
-        cases: list[tuple[int | None, list[tuple[str, int, int]]]] = [
-            (None, [("abcdabcd", 0, 1)]),
-            (1, [("abcd", 0, 1)]),
-            (2, []),
-        ]
-        for size, expected in cases:
-            if size is not None:
-                await self._configure_chunk_size(size)
-            with patch.object(DeduplicatingStore, "discard_all", size == 2):
-                await worker.process(*key)
-            row = await self._storage.get_knowledge_document(*key)
-            chunks, total = await self._service.list_document_chunks(*key)
-            self.assertEqual(
-                [c.metadata["stamp"] for c in chunks],
-                [True] * len(expected),
-            )
-            self.assertEqual(
-                (
-                    row.status,
-                    row.data.chunk_count,
-                    total,
-                    [
-                        (c.content.text, c.chunk_index, c.total_chunks)
-                        for c in chunks
-                    ],
-                ),
-                ("ready", len(expected), len(expected), expected),
             )
 
     async def test_rebuild_replaces_unflushed_elasticsearch_rows(
@@ -699,8 +647,39 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         self.assertIsNotNone(row.lease_expires_at)
 
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_partial_rebuild_compacts_sparse_pages(self) -> None:
-        """A failed store may have retained only nonconsecutive chunks."""
+    async def test_store_owns_chunk_ids_after_insert(self) -> None:
+        """Publication must not move points or issue a second write."""
+        async with QdrantStore(location=":memory:") as store:
+            await store.create_collection("docs", dimensions=1)
+            record = VectorRecord(
+                document_id="note",
+                vector=[1.0],
+                chunk=Chunk(
+                    content=TextBlock(text="last"),
+                    source="note.txt",
+                    chunk_index=3,
+                    total_chunks=4,
+                ),
+            )
+            await store.insert("docs", [record])
+            client = store.get_client()
+            with (
+                patch.object(client, "upsert") as upsert,
+                patch.object(client, "delete") as delete,
+            ):
+                await store.finalize_document_upload("docs", "note", None, 4)
+                with self.assertRaises(ValueError):
+                    await store.count_document_chunks("docs", "note", None)
+            upsert.assert_not_awaited()
+            delete.assert_not_awaited()
+            self.assertEqual(
+                await store.list_chunks("docs", "note"),
+                [record.chunk],
+            )
+
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_sparse_failed_write_waits_for_recovery(self) -> None:
+        """Do not rewrite sparse results in the failure handler."""
         async with QdrantStore(location=":memory:") as store:
             self._manager._vector_store = store
             owner, kb = self._kb_key
@@ -718,16 +697,27 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             with patch.object(store, "insert", fail):
                 await worker.process(*key)
             row = await self._storage.get_knowledge_document(*key)
-            self.assertEqual((row.status, row.data.chunk_count), ("error", 2))
-            pages = []
-            for number in (1, 2, 3):
-                chunks, total = await self._service.list_document_chunks(
-                    *key,
-                    page=number,
-                    page_size=1,
-                )
-                pages.append((total, [c.content.text for c in chunks]))
-            self.assertEqual(pages, [(2, ["efgh"]), (2, ["mnop"]), (2, [])])
+            self.assertEqual(
+                (row.status, row.data.needs_reconciliation),
+                ("indexing", True),
+            )
+            handle = await self._manager.get_knowledge(owner, kb)
+            remaining = await handle.list_chunks(doc.id)
+            self.assertEqual(
+                [(c.chunk_index, c.content.text) for c in remaining],
+                [(1, "efgh"), (3, "mnop")],
+            )
+            with self.assertRaises(HTTPException) as pending:
+                await self._service.list_document_chunks(*key)
+            self.assertEqual(pending.exception.status_code, 409)
+            row.lease_expires_at = datetime.now() - timedelta(seconds=1)
+            await self._storage.upsert_knowledge_document(owner, row)
+            await self.make_worker(node_id="next").process(*key)
+            chunks, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
+                (total, [c.content.text for c in chunks]),
+                (4, ["abcd", "efgh", "ijkl", "mnop"]),
+            )
 
     async def test_invalid_embedding_dimensions_preserve_old_chunks(
         self,
@@ -773,7 +763,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await self.make_worker().process(owner, kb, doc.id)
             reader = await self._manager.get_knowledge(owner, kb)
             with patch.object(store, "has_collection") as exists:
-                hits = await reader.read_existing(reader.search(["q"]))
+                hits = await reader.search(["q"], existing_only=True)
                 self.assertEqual([hit.document_id for hit in hits], [doc.id])
                 exists.assert_not_awaited()
 
@@ -870,19 +860,20 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         raw = await self._manager.get_knowledge(owner, kb)
         entered, resume = asyncio.Event(), asyncio.Event()
         blocked = 0
-        ensure = raw._ensure_document_collection
+        exists = raw.vector_store.has_collection
 
-        async def paused() -> None:
+        async def paused(collection: str) -> bool:
             nonlocal blocked
             blocked += 1
             if blocked == 2:
                 entered.set()
-            await resume.wait()
-            await ensure()
+            if blocked <= 2:
+                await resume.wait()
+            return await exists(collection)
 
         with self._route_knowledge(raw), patch.object(
-            raw,
-            "_ensure_document_collection",
+            raw.vector_store,
+            "has_collection",
             paused,
         ):
             reads = asyncio.gather(
@@ -1929,7 +1920,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         requested = ChunkerConfig(type="alternate_approx_token")
         with patch.object(
             self._bus,
-            "queue_push",
+            "queue_push_missing",
             side_effect=RuntimeError("queue unavailable"),
         ):
             accepted = await self._service.update_knowledge_base(

@@ -61,6 +61,8 @@ class InMemoryMessageBus(
     numeric prefix (as :meth:`log_read` does internally).
     """
 
+    supports_queue_deduplication = True
+
     # An uncontended asyncio.Lock is acquired without suspending.
     _available_lock_timeout_secs = 0.0
 
@@ -186,6 +188,28 @@ class InMemoryMessageBus(
         if ttl_secs is not None:
             self._queue_expires_at[key] = now + ttl_secs
         return entry_id
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Check and append in one event-loop turn, without a paged read."""
+        self._drop_expired_queue(key, time.monotonic())
+
+        def identity(payload: dict) -> tuple:
+            return tuple(payload.get(field) for field in identity_fields)
+
+        seen = {identity(row) for _, row in self._queues.get(key, [])}
+        added = 0
+        for payload in payloads:
+            item = identity(payload)
+            if item not in seen:
+                self._queues[key].append((self._next_id(), deepcopy(payload)))
+                seen.add(item)
+                added += 1
+        return added
 
     async def queue_drain(
         self,

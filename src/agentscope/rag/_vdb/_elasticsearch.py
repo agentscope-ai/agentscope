@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .._document import Chunk
 from ._vector_store import (
-    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -126,7 +125,6 @@ class ElasticsearchStore(VectorStoreBase):
         """Return whether an Elasticsearch index exists."""
         return bool(await self.get_client().indices.exists(index=name))
 
-    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -155,10 +153,6 @@ class ElasticsearchStore(VectorStoreBase):
                 ],
             )
 
-        await self._bulk_write(operations)
-
-    async def _bulk_write(self, operations: list[dict]) -> None:
-        """Raise on partial writes before publishing the document."""
         response = await self.get_client().bulk(
             operations=operations,
             refresh=self._refresh,
@@ -187,16 +181,13 @@ class ElasticsearchStore(VectorStoreBase):
         if self._refresh is False and await self.has_collection(collection):
             await self.refresh_search(collection)
 
-    async def finalize_document_upload(
+    async def _document_positions(
         self,
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int | None,
-    ) -> int:
-        """Compact surviving rows and preserve vectors and custom fields."""
-        if self._refresh is False:
-            await self.refresh_search(collection)
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
         positions = []
         async with aclosing(
             self._document_pages(
@@ -210,84 +201,9 @@ class ElasticsearchStore(VectorStoreBase):
                 for hit in hits:
                     chunk = hit["_source"]["chunk"]
                     positions.append(
-                        (
-                            chunk["chunk_index"],
-                            hit["_id"],
-                            chunk["total_chunks"],
-                        ),
+                        (chunk["chunk_index"], chunk["total_chunks"]),
                     )
-
-        total = len(positions)
-        old_ids = {key for _, key, _ in positions}
-        changes = {}
-        final_ids = set()
-        for index, (old, key, old_total) in enumerate(sorted(positions)):
-            target = key
-            if key == self._chunk_id(document_id, old):
-                target = self._chunk_id(document_id, index)
-            final_ids.add(target)
-            if old != index or old_total != total:
-                changes[key] = (target, index)
-        if len(final_ids) != total:
-            raise ValueError(
-                "Compaction would overwrite a custom document ID.",
-            )
-        if not changes:
-            return total
-
-        # Read through a PIT so moves cannot overwrite later source rows.
-        moves = any(key != target for key, (target, _) in changes.items())
-        options = (
-            {"_source": True, "fields": ["vector"]}
-            if moves
-            else {"_source": False}
-        )
-        async with aclosing(
-            self._document_pages(
-                collection,
-                document_id,
-                metadata_filter,
-                **options,
-            ),
-        ) as pages:
-            async for hits in pages:
-                ops = []
-                for hit in hits:
-                    key = hit["_id"]
-                    if key not in changes:
-                        continue
-                    target, index = changes.pop(key)
-                    address = {"_index": collection, "_id": target}
-                    numbers = {"chunk_index": index, "total_chunks": total}
-                    if target == key:
-                        ops.extend(
-                            [{"update": address}, {"doc": {"chunk": numbers}}],
-                        )
-                    else:
-                        source = hit["_source"]
-                        if "vector" not in source:
-                            source["vector"] = hit["fields"]["vector"][0]
-                        source["chunk"].update(numbers)
-                        # A new ID must not replace another tenant's row.
-                        action = "index" if target in old_ids else "create"
-                        ops.extend([{action: address}, source])
-                if ops:
-                    await self._bulk_write(ops)
-        if changes:
-            raise RuntimeError(
-                "Uploaded documents changed during publication.",
-            )
-        obsolete = list(old_ids - final_ids)
-        for start in range(0, len(obsolete), 1000):
-            await self._bulk_write(
-                [
-                    {"delete": {"_index": collection, "_id": key}}
-                    for key in obsolete[start : start + 1000]
-                ],
-            )
-        if self._refresh is False:
-            await self.refresh_search(collection)
-        return total
+        return positions
 
     async def delete(
         self,
@@ -551,14 +467,7 @@ class ElasticsearchStore(VectorStoreBase):
     @staticmethod
     def _record_id(record: VectorRecord) -> str:
         """Build a stable ID so re-indexing replaces the same chunk."""
-        return ElasticsearchStore._chunk_id(
-            record.document_id,
-            record.chunk.chunk_index,
-        )
-
-    @staticmethod
-    def _chunk_id(document_id: str, index: int) -> str:
-        raw = f"{document_id}\0{index}"
+        raw = f"{record.document_id}\0{record.chunk.chunk_index}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod

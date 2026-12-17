@@ -30,7 +30,7 @@ from typing import Any, TYPE_CHECKING
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker, KnowledgeBase, MarkdownHeaderChunker
+from ...rag import ApproxTokenChunker, MarkdownHeaderChunker
 from ...rag._chunker import BUILTIN_CHUNKERS
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
@@ -46,7 +46,14 @@ if TYPE_CHECKING:
         KnowledgeDocumentRecord,
         StorageBase,
     )
-    from ...rag import Chunk, ChunkerBase, ParserBase, Section, VectorRecord
+    from ...rag import (
+        Chunk,
+        ChunkerBase,
+        KnowledgeBase,
+        ParserBase,
+        Section,
+        VectorRecord,
+    )
 
 
 class _RebuildRecoveryRequired(Exception):
@@ -609,10 +616,7 @@ class IndexWorker:
             "size_bytes": data.size,
         }
         records = None
-        if (
-            isinstance(knowledge, KnowledgeBase)
-            and knowledge.supports_prepared_writes
-        ):
+        if knowledge.supports_prepared_writes:
             # Keep standard embedding outside the mutation lock. A custom
             # upload hook owns both embedding and insertion in one call.
             records = await knowledge.prepare_document(
@@ -633,14 +637,11 @@ class IndexWorker:
             # Only skip cleanup if the status writes consumed the marker.
             # Legacy storage may leave it set across attempts.
             cleanup = not first_upload or current.data.first_upload
-            store = (
-                knowledge.vector_store
-                if isinstance(knowledge, KnowledgeBase)
-                else None
-            )
-            if cleanup and store is not None:
+            if cleanup:
                 await finish_write(
-                    store.prepare_for_replacement(knowledge.collection),
+                    knowledge.vector_store.prepare_for_replacement(
+                        knowledge.collection,
+                    ),
                 )
             await self._confirm_write_lease(
                 user_id,
@@ -660,7 +661,7 @@ class IndexWorker:
                     cleanup=cleanup,
                 )
             except Exception as exc:
-                if not replacing or store is None:
+                if not replacing:
                     raise
                 # An insert can commit a prefix before reporting failure.
                 # Reconcile before a new writer can replace those rows.
@@ -774,7 +775,7 @@ class IndexWorker:
 
     @staticmethod
     async def _write_document_chunks(
-        knowledge: KnowledgeBase,
+        knowledge: "KnowledgeBase",
         document_id: str,
         chunks: list["Chunk"],
         metadata: dict,
@@ -796,31 +797,29 @@ class IndexWorker:
             )
         else:
             await finish_write(knowledge.write_document_records(records))
-        count = len(chunks)
-        if isinstance(knowledge, KnowledgeBase):
-            count = await finish_write(
-                knowledge.finalize_document_upload(
-                    document_id,
-                    count,
-                    refresh=replacing,
-                ),
-            )
+        count = await finish_write(
+            knowledge.finalize_document_upload(
+                document_id,
+                len(records) if records is not None else len(chunks),
+                refresh=replacing,
+            ),
+        )
         await finish_write(knowledge.ensure_collection())
         return count
 
     @staticmethod
     async def _count_failed_replacement(
-        knowledge: KnowledgeBase,
+        knowledge: "KnowledgeBase",
         document_id: str,
     ) -> int | None:
         """Count survivors without masking the original indexing error."""
         try:
-            return await finish_write(
-                knowledge.finalize_document_upload(
-                    document_id,
-                    None,
-                    refresh=True,
-                ),
+            store = knowledge.vector_store
+            await finish_write(store.refresh_search(knowledge.collection))
+            return await store.count_document_chunks(
+                knowledge.collection,
+                document_id,
+                knowledge.metadata_filter,
             )
         except Exception:
             logger.warning(
@@ -838,7 +837,7 @@ class IndexWorker:
         document_id: str,
         lease_token: str,
         reindex_id: str | None,
-        knowledge: KnowledgeBase,
+        knowledge: "KnowledgeBase",
     ) -> AsyncIterator["KnowledgeDocumentRecord | None"]:
         """Admit under the KB lock and hold the document lock through write."""
         namespace = MessageBusKeys.knowledge_vector_writes(user_id, kb_id)
@@ -892,7 +891,6 @@ class IndexWorker:
                     )
                     if (
                         admitted
-                        and isinstance(knowledge, KnowledgeBase)
                         and current is not None
                         and current.processing_node == lease_token
                     ):

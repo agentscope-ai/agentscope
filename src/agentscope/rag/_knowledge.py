@@ -30,7 +30,6 @@ buggy parser cannot rebind a record into another scope.
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
 from typing import TypeVar
 
 from ._document import Chunk
@@ -42,7 +41,6 @@ from ._vdb import (
     VectorSearchResult,
     VectorStoreBase,
 )
-from ._vdb._vector_store import _preserves_chunk_layout
 from .._logging import logger
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
@@ -52,28 +50,18 @@ _ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
 
 
 _Result = TypeVar("_Result")
-_read_handle: ContextVar["KnowledgeBase | None"] = ContextVar(
-    "knowledge_base_read_handle",
-    default=None,
-)
 
 
 def _declares_capability(method: object, name: str) -> bool:
-    """Ignore flags copied by functools.wraps onto unrelated overrides."""
-    return (
-        not hasattr(method, "__wrapped__")
-        and getattr(method, name, False) is True
-    )
+    """Only an explicit declaration on this callable survives wrapping."""
+    target = getattr(method, "__func__", method)
+    return getattr(target, name, None) is target
 
 
 def _supports_prepared_writes(insert: _Result) -> _Result:
     """Allow the worker to separate embedding from the locked write."""
-    setattr(insert, "supports_prepared_writes", True)
+    setattr(insert, "supports_prepared_writes", insert)
     return insert
-
-
-class _MissingCollection(Exception):
-    """An existing collection was removed or has not been created yet."""
 
 
 class KnowledgeBase:
@@ -248,24 +236,6 @@ class KnowledgeBase:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def read_existing(
-        self,
-        operation: Awaitable[list[_Result]],
-    ) -> list[_Result]:
-        """Run a read on this handle without creating a missing collection."""
-        token = _read_handle.set(self)
-        try:
-            return await operation
-        except _MissingCollection:
-            return []
-        except Exception:
-            # The collection may disappear after ensure_collection succeeds.
-            if not await self.vector_store.has_collection(self.collection):
-                return []
-            raise
-        finally:
-            _read_handle.reset(token)
-
     def _get_model_dimensions(self) -> int:
         """Read the model dimensions when the store needs them."""
         return self.embedding_model.dimensions
@@ -291,10 +261,6 @@ class KnowledgeBase:
 
     async def _ensure_document_collection(self) -> None:
         """Prepare the backing collection for document reads and writes."""
-        if _read_handle.get() is self:
-            if not await self.vector_store.has_collection(self.collection):
-                raise _MissingCollection
-            return
         if self._collection_ready:
             return
         async with self._collection_lock:
@@ -316,6 +282,8 @@ class KnowledgeBase:
         queries: list[str | TextBlock | DataBlock],
         top_k: int = 5,
         score_threshold: float | None = None,
+        *,
+        existing_only: bool = False,
     ) -> list[VectorSearchResult]:
         """Search the knowledge base with one or more queries.
 
@@ -337,6 +305,8 @@ class KnowledgeBase:
             top_k (`int`, defaults to ``5``):
                 Maximum number of results returned across all queries
                 (after dedup).  Must be at least ``1``.
+            existing_only (bool):
+                Read without creating a missing collection.
             score_threshold (`float | None`, optional):
                 Minimum :attr:`VectorSearchResult.score` for a hit to
                 be retained.  The scale depends on the store's metric —
@@ -367,13 +337,23 @@ class KnowledgeBase:
                 return []
 
         response = await model(queries)
-        # These native searches cannot create a collection. read_existing()
-        # checks for concurrent deletion on failure, saving a round trip.
-        if _read_handle.get() is not self or type(self._vector_store) not in (
-            ElasticsearchStore,
-            QdrantStore,
-        ):
+        if not existing_only:
             await self.ensure_collection()
+        elif type(self._vector_store) not in (ElasticsearchStore, QdrantStore):
+            # Native ES and Qdrant searches never create collections.
+            if not await self._vector_store.has_collection(self._collection):
+                return []
+            try:
+                await self._vector_store.ensure_search_index(
+                    self._collection,
+                    dimensions=self._dimensions,
+                )
+            except Exception:
+                if not await self._vector_store.has_collection(
+                    self._collection,
+                ):
+                    return []
+                raise
 
         async def search_vector(
             vector: list[float],
@@ -407,6 +387,14 @@ class KnowledgeBase:
                     cancellation = exc
             if cancellation is not None:
                 raise cancellation from search_error
+            if (
+                existing_only
+                and isinstance(search_error, Exception)
+                and not await self._vector_store.has_collection(
+                    self._collection,
+                )
+            ):
+                return []
             raise
 
         best: dict[tuple[str, int], VectorSearchResult] = {}
@@ -500,7 +488,6 @@ class KnowledgeBase:
         await self.write_document_records(records)
         return document_id
 
-    @_preserves_chunk_layout
     async def prepare_document(
         self,
         chunks: list[Chunk],
@@ -552,7 +539,6 @@ class KnowledgeBase:
             for vector, chunk in zip(response.embeddings, chunks)
         ]
 
-    @_preserves_chunk_layout
     async def write_document_records(
         self,
         records: list[VectorRecord],
@@ -585,31 +571,17 @@ class KnowledgeBase:
     async def finalize_document_upload(
         self,
         document_id: str,
-        chunk_count: int | None,
+        chunk_count: int,
         *,
         refresh: bool,
     ) -> int:
-        """Confirm the stored count after a write or failed replacement."""
-        if (
-            chunk_count is not None
-            and self.supports_prepared_writes
-            and all(
-                _declares_capability(write, "preserves_chunk_layout")
-                for write in (
-                    self.prepare_document,
-                    self.write_document_records,
-                    self._vector_store.insert,
-                )
-            )
-        ):
-            count = chunk_count
-        else:
-            count = await self._vector_store.finalize_document_upload(
-                self._collection,
-                document_id,
-                self._metadata_filter,
-                chunk_count,
-            )
+        """Publish and count a completed document write."""
+        count = await self._vector_store.finalize_document_upload(
+            self._collection,
+            document_id,
+            self._metadata_filter,
+            chunk_count,
+        )
         if refresh:
             await self._vector_store.refresh_search(self._collection)
         return count
@@ -662,6 +634,7 @@ class KnowledgeBase:
         *,
         offset: int = 0,
         limit: int = 30,
+        existing_only: bool = False,
     ) -> list[Chunk]:
         """List one document's chunks ordered by ``chunk_index``.
 
@@ -674,6 +647,8 @@ class KnowledgeBase:
             offset (`int`, defaults to ``0``):
                 Number of leading chunks to skip; equals the first
                 returned chunk's ``chunk_index``.
+            existing_only (bool):
+                Read without creating a missing collection.
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
 
@@ -687,11 +662,24 @@ class KnowledgeBase:
                 If the configured vector store does not support chunk
                 listing.
         """
-        await self._ensure_document_collection()
-        return await self._vector_store.list_chunks(
-            self._collection,
-            document_id,
-            offset=offset,
-            limit=limit,
-            metadata_filter=self._metadata_filter,
-        )
+        if existing_only:
+            if not await self._vector_store.has_collection(self._collection):
+                return []
+        else:
+            await self._ensure_document_collection()
+        try:
+            return await self._vector_store.list_chunks(
+                self._collection,
+                document_id,
+                offset=offset,
+                limit=limit,
+                metadata_filter=self._metadata_filter,
+            )
+        except NotImplementedError:
+            raise
+        except Exception:
+            if existing_only and not await self._vector_store.has_collection(
+                self._collection,
+            ):
+                return []
+            raise

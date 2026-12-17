@@ -488,6 +488,10 @@ class MilvusLiteStoreTest(IsolatedAsyncioTestCase):
             for i in (1, 0)
         ]
         await self.store.insert("kb-1", records)
+        self.assertEqual(
+            await self.store.count_document_chunks("kb-1", "doc-1", None),
+            5,
+        )
 
         page = await self.store.list_chunks(
             "kb-1",

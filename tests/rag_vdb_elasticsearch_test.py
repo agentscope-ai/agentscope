@@ -91,14 +91,8 @@ class _SnapshotESClient(_FakeClient):
             action, address = next(iter(op.items()))
             rows = self.written[address["_index"]]
             key = address["_id"]
-            if action == "delete":
-                del rows[key]
-            elif action == "update":
-                rows[key]["chunk"].update(next(items)["doc"]["chunk"])
-            else:
-                if action == "create":
-                    assert key not in rows
-                rows[key] = next(items)
+            assert action == "index"
+            rows[key] = next(items)
         return {"errors": False}
 
     @staticmethod
@@ -140,10 +134,8 @@ class _SnapshotESClient(_FakeClient):
             for pos, (key, source) in enumerate(rows[start:], start):
                 if self._matches(source, kwargs["query"]):
                     payload = deepcopy(source)
-                    vector = payload.pop("vector")
+                    payload.pop("vector")
                     hit = {"_id": key, "_source": payload, "sort": [pos]}
-                    if "fields" in kwargs:
-                        hit["fields"] = {"vector": [vector]}
                     hits.append(hit)
                     if len(hits) == kwargs["size"]:
                         break
@@ -168,42 +160,25 @@ class _SnapshotESClient(_FakeClient):
 
 
 class ElasticsearchUploadPublicationTest(IsolatedAsyncioTestCase):
-    """Check compaction against a stateful index with deferred refresh."""
+    """Check read-only recounts with deferred refresh."""
 
-    async def test_compact_upload_preserves_scoped_rows_and_vectors(
-        self,
-    ) -> None:
+    async def test_failed_write_counts_only_visible_scope(self) -> None:
         store = ElasticsearchStore("http://mock", refresh=False)
         client = _SnapshotESClient()
         store._client = client
         await store.create_collection("shared", dimensions=3)
         records = [
             _record("doc", i, {"tenant": tenant})
-            for i, tenant in [(1, "a"), (2, "a"), (3, "b")]
+            for i, tenant in [(0, "a"), (1, "b")]
         ]
-        for record in records:
-            record.vector[0] = float(record.chunk.chunk_index)
         await store.insert("shared", records)
-        original = deepcopy(client.written["shared"])
-        for row in client.written["shared"].values():
-            row["business"] = row["chunk"]["content"]["text"]
-        self.assertEqual(
-            await store.finalize_document_upload(
-                "shared",
-                "doc",
-                {"tenant": "a"},
-                10,
-            ),
-            2,
+        await store.refresh_search("shared")
+        count = await store.count_document_chunks(
+            "shared",
+            "doc",
+            {"tenant": "a"},
         )
-        expected = {}
-        for record, index in zip(records, [0, 1, 3], strict=True):
-            row = original[store._record_id(record)]
-            row["business"] = row["chunk"]["content"]["text"]
-            record.chunk.chunk_index = index
-            row["chunk"]["chunk_index"] = index
-            expected[store._record_id(record)] = row
-        self.assertEqual(client.visible["shared"], expected)
+        self.assertEqual((count, client.bulk.await_count), (1, 1))
 
 
 class ElasticsearchStoreTest(IsolatedAsyncioTestCase):

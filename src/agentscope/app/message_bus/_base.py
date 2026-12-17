@@ -42,7 +42,6 @@ responsibility.
 """
 import asyncio
 import json
-import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -153,14 +152,8 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 consumption.
         """
 
-    @property
-    def supports_queue_deduplication(self) -> bool:
-        """Whether recovery can check queue membership or append atomically."""
-        return (
-            type(self).queue_read is not MessageBus.queue_read
-            or type(self).queue_push_missing
-            is not MessageBus.queue_push_missing
-        )
+    supports_queue_deduplication: bool = False
+    """Opt in only when queue_push_missing checks the entire live queue."""
 
     async def queue_push_missing(
         self,
@@ -168,27 +161,8 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         payloads: list[dict],
         identity_fields: tuple[str, ...],
     ) -> int:
-        """Append entries whose string identity fields are absent.
-
-        Serialize competing producers and check the live queue so a removed
-        entry can be submitted again. Write-only buses need a native
-        implementation to support deduplication.
-        """
-        async with self.acquire_lock(f"{key}:push_missing"):
-            entries = await self.queue_read(key, max_count=sys.maxsize)
-
-            def identity(payload: dict) -> str:
-                return json.dumps([payload.get(f) for f in identity_fields])
-
-            seen = {identity(entry) for _, entry in entries}
-            added = 0
-            for payload in payloads:
-                item = identity(payload)
-                if item not in seen:
-                    await self.queue_push(key, payload)
-                    seen.add(item)
-                    added += 1
-            return added
+        """Atomically append entries missing by their identity fields."""
+        raise NotImplementedError("This bus cannot deduplicate queue entries.")
 
     @abstractmethod
     async def queue_drain(

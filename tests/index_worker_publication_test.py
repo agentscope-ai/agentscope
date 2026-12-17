@@ -22,11 +22,6 @@ from pydantic import (
     Field,
     field_validator,
 )
-from rag_vdb_elasticsearch_test import _SnapshotESClient
-from rag_vdb_mongodb_test import (
-    _FakeMongoClient,
-    _FixedKeyMongoStore,
-)
 from service_enqueue_index_task_test import _make_bus
 from service_knowledge_base_update_test import (
     _AlternateApproxTokenChunker,
@@ -54,18 +49,13 @@ from agentscope.rag import (
     ApproxTokenChunker,
     Chunk,
     KnowledgeBase,
-    ElasticsearchStore,
     MilvusLiteStore,
-    MongoDBStore,
     QdrantStore,
     TextParser,
     VectorRecord,
     ZvecStore,
 )
 from agentscope.message import TextBlock
-
-if find_spec("pymongo"):
-    from pymongo import ReplaceOne
 
 
 class _LegacyStatusStorage(RedisStorage):
@@ -435,6 +425,27 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 self.assertEqual(repaired[:-1], initial[1:])
                 self.assertEqual(repaired[-1][1], lost[0][1])
 
+    async def test_capped_reads_do_not_hide_queued_tasks(self) -> None:
+        """A truncated read cannot be treated as proof of absence."""
+        queue = MessageBusKeys.index_tasks_queue()
+        for i in range(101):
+            await self._bus.queue_push(queue, {"id": str(i)})
+        read = self._bus.queue_read
+
+        async def capped(key: str, max_count: int = 100) -> list:
+            return await read(key, min(max_count, 100))
+
+        with patch.object(self._bus, "queue_read", capped):
+            added = await self._bus.queue_push_missing(
+                queue,
+                [{"id": "100"}, {"id": "101"}, {"id": "101"}],
+                ("id",),
+            )
+        self.assertEqual(
+            (added, [row for _, row in await read(queue, 200)]),
+            (1, [{"id": str(i)} for i in range(102)]),
+        )
+
     async def test_write_only_bus_accepts_uploads_and_rejects_rebuild(
         self,
     ) -> None:
@@ -447,9 +458,9 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             pending_grace=timedelta(0),
         )
         with patch.object(
-            type(self._bus),
-            "queue_read",
-            MessageBus.queue_read,
+            self._bus,
+            "supports_queue_deduplication",
+            False,
         ):
             doc = await self._upload_text(kb, "note.txt", b"abcdefgh")
             before = await self._storage.get_knowledge_base(owner, kb)
@@ -501,9 +512,9 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual([row.id for row in pending], [kb])
         queue = MessageBusKeys.index_tasks_queue()
         with patch.object(
-            type(self._bus),
-            "queue_read",
-            MessageBus.queue_read,
+            self._bus,
+            "supports_queue_deduplication",
+            False,
         ):
             sweep = IndexSweeper(
                 self._storage,
@@ -1108,8 +1119,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 patch.object(store, "insert", partial_write),
                 patch.object(
                     store,
-                    "finalize_document_upload",
-                    wraps=store.finalize_document_upload,
+                    "count_document_chunks",
+                    wraps=store.count_document_chunks,
                     side_effect=TimeoutError() if recount_fails else None,
                 ),
                 patch.object(
@@ -1127,8 +1138,18 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             if failure == "once":
                 chunks, total = await self._service.list_document_chunks(*key)
                 self.assertEqual(
-                    (row.status, row.data.error, len(chunks), total),
-                    ("error", "RuntimeError: partial write", 2, 2),
+                    (
+                        row.status,
+                        row.data.error,
+                        [(c.chunk_index, c.total_chunks) for c in chunks],
+                        total,
+                    ),
+                    (
+                        "error",
+                        "RuntimeError: partial write",
+                        [(0, 2), (1, 2)],
+                        2,
+                    ),
                 )
                 return
 
@@ -1549,178 +1570,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertIsNotNone(stored.data.reindex_id)
         self.assertEqual(updated.data.reindex_id, stored.data.reindex_id)
 
-    async def test_mongo_deduplicated_positions_can_be_updated(self) -> None:
-        """Read two compacted chunks and upsert each by its published index."""
-
-        class LastDuplicate(_FixedKeyMongoStore):
-            """Use the last occurrence and key the row by its chunk index."""
-
-            async def insert(
-                self,
-                collection: str,
-                records: list[VectorRecord],
-            ) -> None:
-                by_text = {r.chunk.content.text: r for r in records}
-                await super().insert(collection, list(by_text.values()))
-
-        store = self._mongo_store(LastDuplicate)
-        owner, kb = self._kb_key
-        await self._configure_chunk_size(2)
-        doc = await self._upload_text(kb, "note.txt", b"abcd" * 4 + b"ijkl")
-        key = (owner, kb, doc.id)
-        worker = self.make_worker()
-        handle = await self._manager.get_knowledge(owner, kb)
-
-        for size, first_text in ((2, "abcdabcd"), (1, "abcd")):
-            if size == 1:
-                await self._configure_chunk_size(size)
-            writes = store.writes
-            await worker.process(*key)
-            row = await self._storage.get_knowledge_document(*key)
-            chunks, total = await self._service.list_document_chunks(*key)
-            self.assertEqual(
-                (
-                    store.writes - writes,
-                    row.status,
-                    row.data.chunk_count,
-                    total,
-                    [
-                        (c.chunk_index, c.total_chunks, c.content.text)
-                        for c in chunks
-                    ],
-                ),
-                (1, "ready", 2, 2, [(0, 2, first_text), (1, 2, "ijkl")]),
-            )
-            stored = store._col(handle.collection)._docs
-            self.assertEqual(
-                [stored[f"{doc.id}-{i}"]["vector"] for i in range(2)],
-                [[float(store.writes)]] * 2,
-            )
-            for chunk in chunks:
-                chunk.content = TextBlock(text=f"updated-{chunk.chunk_index}")
-            await handle.insert_document(chunks, doc.id)
-            hits = await store.search(handle.collection, [1.0], 10)
-            self.assertCountEqual([hit.chunk for hit in hits], chunks)
-
-    async def test_first_upload_with_legacy_mongo_key(self) -> None:
-        """Legacy hooks preserve the SDK key for either surviving chunk."""
-
-        class LegacyStore(MongoDBStore):
-            """Keep one chunk under a stable application key."""
-
-            position = 0
-
-            async def insert(
-                self,
-                collection: str,
-                records: list[VectorRecord],
-            ) -> None:
-                survivor = records[self.position]
-                await self._col(collection).bulk_write(
-                    [
-                        ReplaceOne(
-                            {"_id": "fixed"},
-                            {"_id": "fixed", **survivor.model_dump()},
-                            upsert=True,
-                        ),
-                    ],
-                )
-
-        self._service._enable_chunker_updates = False
-        store = self._mongo_store(LegacyStore)
-        owner, kb = self._kb_key
-        template = await self._storage.get_knowledge_base(owner, kb)
-        for position, expected in ((0, (0, 1, "abcd")), (-1, (1, 2, "efgh"))):
-            store.position = position
-            created = await self._manager.create_knowledge_base(
-                owner,
-                "legacy",
-                "",
-                template.data.embedding_model_config,
-                _token_config(1),
-            )
-            doc = await self._upload_text(created.id, "note.txt", b"abcdefgh")
-            key = (owner, created.id, doc.id)
-            await self.make_worker().process(*key)
-            row = await self._storage.get_knowledge_document(*key)
-            page, total = await self._service.list_document_chunks(*key)
-            self.assertEqual(
-                (
-                    row.status,
-                    row.data.chunk_count,
-                    total,
-                    [
-                        (c.chunk_index, c.total_chunks, c.content.text)
-                        for c in page
-                    ],
-                ),
-                ("ready", 1, 1, [expected]),
-            )
-            page[0].content = TextBlock(text="updated")
-            handle = await self._manager.get_knowledge(owner, created.id)
-            await handle.insert_document(page, doc.id)
-            self.assertEqual(
-                (
-                    list(store._col(handle.collection)._docs),
-                    await store.list_chunks(handle.collection, doc.id),
-                ),
-                (["fixed"], page),
-            )
-
-    async def test_mongo_store_hook_compacts_upload_and_rebuild(self) -> None:
-        """Keep the last input using only the store's insert hook."""
-        await self._check_store_insert_hook(self._mongo_store())
-
-    @skipUnless(find_spec("zvec"), "zvec is required")
-    async def test_zvec_store_hook_compacts_upload_and_rebuild(self) -> None:
-        """Filtered Zvec output is pageable without scanning the collection."""
-        async with ZvecStore(path=self._temporary_directory.name) as store:
-            self._manager._vector_store = store
-            with patch.object(store, "_scan_documents") as scan:
-                await self._check_store_insert_hook(store)
-                scan.assert_not_called()
-
-    async def _check_store_insert_hook(
-        self,
-        store: MongoDBStore | ZvecStore,
-    ) -> None:
-        owner, kb = self._kb_key
-        await self._configure_chunk_size(1)
-        write = store.insert
-        seen = []
-
-        @wraps(write)
-        async def keep_last(collection: str, records: list) -> None:
-            seen.append([r.chunk.chunk_index for r in records])
-            await write(collection, records[-1:])
-
-        doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
-        key = (owner, kb, doc.id)
-        worker = self.make_worker()
-        with patch.object(store, "insert", keep_last):
-            for size, expected in [(1, "mnop"), (2, "ijklmnop")]:
-                if size == 2:
-                    await self._configure_chunk_size(size)
-                await worker.process(*key)
-                row = await self._storage.get_knowledge_document(*key)
-                page, total = await self._service.list_document_chunks(
-                    *key,
-                    page_size=1,
-                )
-                self.assertEqual(
-                    (
-                        row.status,
-                        row.data.chunk_count,
-                        total,
-                        [
-                            (c.chunk_index, c.total_chunks, c.content.text)
-                            for c in page
-                        ],
-                    ),
-                    ("ready", 1, 1, [(0, 1, expected)]),
-                )
-        self.assertEqual(seen, [[0, 1, 2, 3], [0, 1]])
-
     @skipUnless(find_spec("zvec"), "zvec is required")
     async def test_zvec_expanding_hook_counts_upload_and_rebuild(self) -> None:
         """Publish every output chunk when the hook splits each input."""
@@ -1728,12 +1577,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         class SplitChunks(KnowledgeBase):
             """Split each input text in half at write time."""
 
-            async def insert_document(
+            async def prepare_document(
                 self,
                 chunks: list[Chunk],
-                document_id: str | None = None,
+                document_id: str,
                 document_metadata: dict | None = None,
-            ) -> str:
+            ) -> list[VectorRecord]:
                 expanded = []
                 for chunk in chunks:
                     text = chunk.content.text
@@ -1748,7 +1597,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                                 },
                             ),
                         )
-                return await super().insert_document(
+                return await super().prepare_document(
                     expanded,
                     document_id,
                     document_metadata,
@@ -1798,7 +1647,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         async with ZvecStore(path=self._temporary_directory.name) as store:
             self._manager._vector_store = store
             worker = self.make_worker()
-            with patch.object(store, "finalize_document_upload") as finish:
+            with patch.object(store, "count_document_chunks") as recount:
                 docs = [
                     await self._upload_text(kb, name, b"abcdefgh")
                     for name in ("one.txt", "two.txt")
@@ -1814,7 +1663,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                         (row.status, row.data.chunk_count),
                         ("ready", 2),
                     )
-                finish.assert_not_called()
+                recount.assert_not_called()
 
     async def test_patch_requires_acknowledged_batch(self) -> None:
         """A permissive manager cannot acknowledge a batch it ignored."""
@@ -1843,6 +1692,20 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await self._bus.queue_read(MessageBusKeys.index_tasks_queue()),
             [],
         )
+
+    async def test_explicit_chunker_support_on_wrapped_update(self) -> None:
+        """Explicit opt-in belongs to the wrapper that accepts the batch."""
+        update = self._manager.update_knowledge_base
+
+        @supports_chunker_updates
+        @wraps(update)
+        async def logged(**kwargs: Any) -> KnowledgeBaseRecord | None:
+            return await update(**kwargs)
+
+        with patch.object(self._manager, "update_knowledge_base", logged):
+            result = await self._configure_chunk_size(3)
+        self.assertEqual(result.data.chunker_config, _token_config(3))
+        self.assertIsNotNone(result.data.reindex_id)
 
     async def test_metadata_only_manager_rejects_mixed_patch(self) -> None:
         """A refused batch must not commit a rename or description."""
@@ -2018,12 +1881,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await self._service.delete_knowledge_base(owner, kb)
         self.assertEqual(missing.exception.status_code, 404)
 
-    async def test_mongodb_upload_counts_only_hook_output(self) -> None:
-        """Renumber native MongoDB hook output before publishing ready."""
-        store = MongoDBStore("mongodb://mock", "test-db")
-        store._client = _FakeMongoClient("test-db")
-        await self._check_partial_upload(store)
-
     @skipUnless(find_spec("zvec"), "zvec is required")
     async def test_cancelled_document_delete_finishes_before_rebuild(
         self,
@@ -2125,99 +1982,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 ),
                 (None, []),
             )
-
-    @skipUnless(find_spec("milvus_lite"), "milvus-lite is required")
-    async def test_milvus_upload_counts_only_hook_output(self) -> None:
-        """A real Milvus Lite collection exposes survivors on page one."""
-        path = Path(self._temporary_directory.name) / "uploads.db"
-        async with MilvusLiteStore(uri=str(path)) as store:
-            await self._check_partial_upload(store)
-
-    async def test_elasticsearch_upload_counts_only_hook_output(self) -> None:
-        """Publish the surviving first or last row with deferred refresh."""
-        store = ElasticsearchStore("http://mock", refresh=False)
-        client = _SnapshotESClient()
-        store._client = client
-        await self._check_partial_upload(store)
-        sources = [
-            row for index in client.visible.values() for row in index.values()
-        ]
-        self.assertEqual(len(sources), 2)
-        self.assertTrue(all(row["vector"] for row in sources))
-
-    async def _check_partial_upload(
-        self,
-        store: MilvusLiteStore | MongoDBStore | ElasticsearchStore,
-    ) -> None:
-        owner, kb = "user-1", self._knowledge_base_id
-        raw = await self._manager.get_knowledge(owner, kb)
-        sizes = []
-
-        class KeepOne(KnowledgeBase):
-            """Write a selected chunk from the parser's output."""
-
-            keep = 0
-
-            async def insert_document(
-                self,
-                chunks: list[Chunk],
-                **kwargs: object,
-            ) -> str:
-                sizes.append(len(chunks))
-                chosen = chunks[self.keep]
-                chosen.metadata["business"] = "retained"
-                return await super().insert_document([chosen], **kwargs)
-
-        handle = _on_store(
-            raw,
-            store,
-            knowledge_type=KeepOne,
-            metadata_filter={"tenant": owner},
-        )
-        with self._route_knowledge(handle):
-            await self._configure_chunk_size(1)
-            for keep, expected in [(0, "0000"), (-1, "9999")]:
-                handle.keep = keep
-                doc = await self._upload_text(
-                    kb,
-                    "note.txt",
-                    b"0000111122223333444455556666777788889999",
-                    "text/plain",
-                )
-                key = (owner, kb, doc.id)
-                await self.make_worker().process(*key)
-                row = await self._storage.get_knowledge_document(*key)
-                self.assertEqual(row.data.error, None)
-                page, total = await self._service.list_document_chunks(
-                    *key,
-                    page_size=1,
-                )
-                self.assertEqual(
-                    (
-                        row.status,
-                        row.data.chunk_count,
-                        total,
-                        [
-                            (
-                                c.content.text,
-                                c.chunk_index,
-                                c.total_chunks,
-                                c.metadata["business"],
-                            )
-                            for c in page
-                        ],
-                    ),
-                    ("ready", 1, 1, [(expected, 0, 1, "retained")]),
-                )
-                self.assertEqual(
-                    await self._service.list_document_chunks(
-                        *key,
-                        page=2,
-                        page_size=1,
-                    ),
-                    ([], 1),
-                )
-        self.assertEqual(sizes, [10, 10])
 
     async def test_worker_requires_target_chunker_before_publication(
         self,
@@ -2428,13 +2192,13 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         class FilterShort(KnowledgeBase):
             """Keep chunks longer than four characters."""
 
-            async def insert_document(
+            async def prepare_document(
                 self,
                 chunks: list[Chunk],
-                document_id: str | None = None,
+                document_id: str,
                 document_metadata: dict | None = None,
-            ) -> str:
-                return await super().insert_document(
+            ) -> list[VectorRecord]:
+                return await super().prepare_document(
                     [c for c in chunks if len(c.content.text) > 4],
                     document_id,
                     document_metadata,
@@ -2463,150 +2227,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 ),
                 ("ready", 0, ([], 0)),
             )
-
-    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_rebuild_counts_final_qdrant_hook_rows(self) -> None:
-        """Publish the last upsert of a surviving chunk or an empty result."""
-        revisions = []
-
-        class PruningKnowledge(KnowledgeBase):
-            """Clear a document and optionally write back one revised chunk."""
-
-            clear = False
-
-            async def insert_document(
-                self,
-                chunks: list[Chunk],
-                document_id: str | None = None,
-                document_metadata: dict | None = None,
-            ) -> str:
-                insert = super().insert_document
-                key = await insert(chunks, document_id, document_metadata)
-                await self.delete_document(key)
-                if not self.clear:
-                    for revision in (1, 2):
-                        await insert(chunks[:1], key, {"revision": revision})
-                        [chunk] = await self.list_chunks(key)
-                        revisions.append(chunk.metadata["revision"])
-                return key
-
-        owner, kb = self._kb_key
-        async with self._qdrant_hook(PruningKnowledge) as handle:
-            doc = await self._upload_text(kb, "prune.txt", b"abcd" * 10)
-            key = (owner, kb, doc.id)
-            worker = self.make_worker()
-            await worker.process(*key)
-            cases: dict[int, list[int]] = {1: [2], 2: []}
-            for size, expected in cases.items():
-                await self._configure_chunk_size(size)
-                handle.clear = not expected
-                await worker.process(*key)
-                row = await self._storage.get_knowledge_document(*key)
-                chunks, total = await self._service.list_document_chunks(*key)
-                self.assertEqual(
-                    (
-                        row.status,
-                        row.data.chunk_count,
-                        total,
-                        [c.metadata["revision"] for c in chunks],
-                    ),
-                    ("ready", len(expected), len(expected), expected),
-                )
-        self.assertEqual(revisions, [1, 2, 1, 2])
-
-    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
-    async def test_array_tag_delete_and_published_pagination(self) -> None:
-        """Check tag deletion and pagination on upload and rebuild."""
-        owner, kb = "user-1", self._knowledge_base_id
-        observed = []
-
-        class TaggedKnowledge(KnowledgeBase):
-            """Delete the first chunk by one of its tags."""
-
-            async def insert_document(
-                self,
-                chunks: list[Chunk],
-                document_id: str | None = None,
-                document_metadata: dict | None = None,
-            ) -> str:
-                for chunk in chunks:
-                    tag = "drop" if chunk.chunk_index == 0 else "keep"
-                    chunk.metadata["tags"] = [tag, "old"]
-                key = await super().insert_document(
-                    chunks,
-                    document_id,
-                    document_metadata,
-                )
-                tag_filter = {"tags": "drop"}
-                matching = await self.vector_store.list_chunks(
-                    self.collection,
-                    key,
-                    metadata_filter=tag_filter,
-                )
-                await self.vector_store.delete(
-                    self.collection,
-                    key,
-                    metadata_filter=tag_filter,
-                )
-                observed.append(
-                    (
-                        [c.chunk_index for c in matching],
-                        [c.chunk_index for c in await self.list_chunks(key)],
-                    ),
-                )
-                return key
-
-        async with self._qdrant_hook(
-            TaggedKnowledge,
-            metadata_filter={"tenant": owner},
-        ):
-            await self._configure_chunk_size(1)
-            texts = [f"{i:04d}" for i in range(10)]
-            doc = await self._upload_text(
-                kb,
-                "tagged.txt",
-                "".join(texts).encode(),
-            )
-            key = (owner, kb, doc.id)
-            target = _AlternateApproxTokenChunker
-            worker = self.make_worker([ApproxTokenChunker, target])
-            for rebuild in (False, True):
-                if rebuild:
-                    await self._service.update_knowledge_base(
-                        owner,
-                        kb,
-                        chunker_config=ChunkerConfig(
-                            type=target.chunker_type,
-                            parameters=_token_config(1).parameters,
-                        ),
-                    )
-                    await self._sweeper._resume_reindexes()
-                await worker.process(*key)
-                row = await self._storage.get_knowledge_document(*key)
-                self.assertEqual(
-                    (row.status, row.data.chunk_count),
-                    ("ready", 9),
-                )
-                for page in range(1, 5):
-                    chunks, total = await self._service.list_document_chunks(
-                        *key,
-                        page=page,
-                        page_size=3,
-                    )
-                    start = (page - 1) * 3
-                    expected = texts[1:][start : start + 3]
-                    self.assertEqual(total, 9)
-                    self.assertEqual(
-                        [
-                            (c.chunk_index, c.total_chunks, c.content.text)
-                            for c in chunks
-                        ],
-                        [
-                            (i, 9, text)
-                            for i, text in enumerate(expected, start)
-                        ],
-                    )
-            self.assertEqual(observed, [([0], list(range(1, 10)))] * 2)
 
     async def test_empty_kb_requires_explicit_chunker_on_first_upload(
         self,

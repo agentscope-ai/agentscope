@@ -423,20 +423,19 @@ async def _search_across(
         rerank_candidate_k = top_k
 
     queries_list = list(queries)
+    options = {"existing_only": True} if existing_collections_only else {}
 
     async def _search_one(
         kb: "KnowledgeBase",
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
-            search = kb.search(
+            return await kb.search(
                 queries=queries_list,
                 top_k=rerank_candidate_k,
                 score_threshold=score_threshold,
+                **options,
             )
-            if existing_collections_only:
-                return await kb.read_existing(search)
-            return await search
         except Exception as error:
             return error
 

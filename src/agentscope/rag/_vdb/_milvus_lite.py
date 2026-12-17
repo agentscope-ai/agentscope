@@ -12,7 +12,6 @@ import os
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._vector_store import (
-    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -231,7 +230,6 @@ class MilvusLiteStore(VectorStoreBase):
     # Data operations
     # ------------------------------------------------------------------
 
-    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -266,10 +264,7 @@ class MilvusLiteStore(VectorStoreBase):
                 collection_name=collection,
                 data=[
                     {
-                        "id": self._record_id(
-                            record.document_id,
-                            record.chunk.chunk_index,
-                        ),
+                        "id": self._record_id(record),
                         "vector": record.vector,
                         "document_id": record.document_id,
                         "chunk": record.chunk.model_dump(mode="json"),
@@ -280,7 +275,7 @@ class MilvusLiteStore(VectorStoreBase):
             )
 
     @staticmethod
-    def _record_id(document_id: str, index: int) -> str:
+    def _record_id(record: VectorRecord) -> str:
         """Deterministic entity ID for ``(document_id, chunk_index)``.
 
         Mirrors the Elasticsearch backend's recipe: a SHA-256 over the
@@ -289,26 +284,23 @@ class MilvusLiteStore(VectorStoreBase):
         idempotent (via ``upsert``).
 
         Args:
-            document_id (`str`):
-                The owning document ID.
-            index (`int`):
-                The chunk position within the document.
+            record (`VectorRecord`):
+                The record to derive an ID for.
 
         Returns:
             `str`:
                 The 64-character hex digest.
         """
-        raw = f"{document_id}\0{index}"
+        raw = f"{record.document_id}\0{record.chunk.chunk_index}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    async def finalize_document_upload(
+    async def _document_positions(
         self,
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int | None,
-    ) -> int:
-        """Publish the scoped hook output in contiguous chunk order."""
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
         client = self.get_client()
         await self._ensure_loaded(client, collection)
         expr = self._build_document_filter(document_id)
@@ -322,67 +314,10 @@ class MilvusLiteStore(VectorStoreBase):
             expr,
             ["id", "chunk"],
         )
-        by_id = {row["id"]: row["chunk"] for row in rows}
-        ordered = sorted(by_id, key=lambda key: by_id[key]["chunk_index"])
-        total = len(ordered)
-        changes = {}
-        final_ids = set()
-        for index, key in enumerate(ordered):
-            old = by_id[key]["chunk_index"]
-            target = key
-            if old != index or by_id[key]["total_chunks"] != total:
-                if key == self._record_id(document_id, old):
-                    target = self._record_id(document_id, index)
-                changes[key] = (target, index)
-            final_ids.add(target)
-        if len(final_ids) != total:
-            raise ValueError("Compaction would overwrite a custom entity ID.")
-        new_ids = list(final_ids - by_id.keys())
-        for start in range(0, len(new_ids), self._batch_size):
-            if await asyncio.to_thread(
-                client.get,
-                collection_name=collection,
-                ids=new_ids[start : start + self._batch_size],
-                output_fields=["id"],
-            ):
-                raise ValueError("A target entity ID is outside this upload.")
-        # Snapshot changed vectors before overwriting overlapping positions.
-        updates = []
-        keys = list(changes)
-        for start in range(0, len(keys), self._batch_size):
-            batch = await asyncio.to_thread(
-                client.get,
-                collection_name=collection,
-                ids=keys[start : start + self._batch_size],
-                output_fields=[
-                    "id",
-                    "document_id",
-                    "vector",
-                    "chunk",
-                    "metadata",
-                ],
-            )
-            for row in batch:
-                target, index = changes[row["id"]]
-                row["id"] = target
-                row["chunk"].update(chunk_index=index, total_chunks=total)
-                updates.append(row)
-        if len(updates) != len(changes):
-            raise RuntimeError("Uploaded entities changed during publication.")
-        for start in range(0, len(updates), self._batch_size):
-            await asyncio.to_thread(
-                client.upsert,
-                collection_name=collection,
-                data=updates[start : start + self._batch_size],
-            )
-        obsolete = list(by_id.keys() - final_ids)
-        for start in range(0, len(obsolete), self._batch_size):
-            await asyncio.to_thread(
-                client.delete,
-                collection_name=collection,
-                ids=obsolete[start : start + self._batch_size],
-            )
-        return total
+        return [
+            (row["chunk"]["chunk_index"], row["chunk"]["total_chunks"])
+            for row in rows
+        ]
 
     async def delete(
         self,

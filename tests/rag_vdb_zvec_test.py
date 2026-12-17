@@ -1172,48 +1172,28 @@ class ZvecStoreDataTest(_ZvecStoreTestBase):
             ],
         )
 
-    async def test_large_custom_upload_compacts_only_its_scope(self) -> None:
-        """A capped query still finds sparse outputs beyond the input count."""
+    async def test_recount_respects_scope_and_rejects_gaps(self) -> None:
+        """Count only a pageable prefix of the requested document."""
         store = self.store
         await store.create_collection("kb", dimensions=2)
         records = [
-            _make_record(text, [1.0, 0.0], doc, i, 21, {"tenant": tenant})
-            for doc, tenant, i, text in (
-                ("doc", "a", 18, "last"),
-                ("doc", "a", 3, "first"),
-                ("doc", "a", 9, "middle"),
-                ("doc", "b", 20, "other tenant"),
-                ("other", "a", 2, "other document"),
+            _make_record("text", [1.0, 0.0], doc, i, 3, {"tenant": tenant})
+            for doc, tenant, i in (
+                ("doc", "a", 0),
+                ("doc", "b", 2),
+                ("other", "a", 1),
             )
         ]
         await store.insert("kb", records)
-        with mock.patch.object(store, "_MAX_QUERY_RESULTS", 2):
-            total = await store.finalize_document_upload(
-                "kb",
-                "doc",
-                {"tenant": "a"},
-                chunk_count=1,
-            )
-        rows = await store.list_chunks("kb", "doc")
-        other = await store.list_chunks("kb", "other")
         self.assertEqual(
-            (
-                total,
-                [
-                    (c.chunk_index, c.total_chunks, c.content.text)
-                    for c in rows + other
-                ],
-            ),
-            (
-                3,
-                [
-                    (0, 3, "first"),
-                    (1, 3, "middle"),
-                    (2, 3, "last"),
-                    (20, 21, "other tenant"),
-                    (2, 21, "other document"),
-                ],
-            ),
+            await store.count_document_chunks("kb", "doc", {"tenant": "a"}),
+            1,
+        )
+        with self.assertRaises(ValueError):
+            await store.count_document_chunks("kb", "doc", None)
+        self.assertEqual(
+            [c.chunk_index for c in await store.list_chunks("kb", "doc")],
+            [0, 2],
         )
 
     async def test_list_chunks_pagination_and_isolation(self) -> None:

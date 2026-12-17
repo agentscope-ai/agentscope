@@ -61,6 +61,16 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
             await restored.ensure_collection()
         self.assertEqual(idx.await_args.kwargs["dimensions"](), 1024)
 
+    async def test_hosted_search_propagates_embedding_failure(self) -> None:
+        """An absent collection must not hide model errors."""
+        kb = self.knowledge
+        kb.embedding_model.side_effect = RuntimeError("embedding outage")
+        self.store.has_collection.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "embedding outage"):
+            await kb.search(["q"], existing_only=True)
+        self.store.has_collection.assert_not_awaited()
+        self.store.search.assert_not_awaited()
+
     async def test_hosted_search_checks_only_on_failure(self) -> None:
         """Read-only searches cannot recreate a concurrently deleted KB."""
         store = ElasticsearchStore("http://mock")
@@ -72,15 +82,18 @@ class KnowledgeSearchLifecycleTest(IsolatedAsyncioTestCase):
             patch.object(store, "search", return_value=[]) as search,
         ):
             for _ in range(3):
-                self.assertEqual(await kb.read_existing(kb.search(["q"])), [])
+                self.assertEqual(
+                    await kb.search(["q"], existing_only=True),
+                    [],
+                )
             exists.assert_not_awaited()
             search.side_effect = RuntimeError("index unavailable")
             exists.return_value = False
-            self.assertEqual(await kb.read_existing(kb.search(["q"])), [])
+            self.assertEqual(await kb.search(["q"], existing_only=True), [])
             exists.assert_awaited_once_with("docs")
             exists.return_value = True
             with self.assertRaisesRegex(RuntimeError, "index unavailable"):
-                await kb.read_existing(kb.search(["q"]))
+                await kb.search(["q"], existing_only=True)
             create.assert_not_awaited()
 
     async def test_first_use_after_loading_pre_loader_pickle(self) -> None:
