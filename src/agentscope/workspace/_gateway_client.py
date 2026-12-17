@@ -40,6 +40,7 @@ from pydantic import PrivateAttr
 
 from .._logging import logger
 from ..mcp import MCPClient
+from ..mcp._config import MCPToolSummary
 from ..message import ToolResultState
 from ..permission import (
     PermissionBehavior,
@@ -679,6 +680,12 @@ class GatewayMCPClient(MCPClient):
         raise ValueError(
             f"Tool {name!r} not found in MCP {self.name!r}.",
         )
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Return only a complete cached catalog for management persistence."""
+        if self._cached_tools_filtered:
+            return None
+        return super().cached_tool_summaries()
 
     # ── helpers ───────────────────────────────────────────────────
 

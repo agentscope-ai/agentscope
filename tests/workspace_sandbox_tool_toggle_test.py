@@ -14,7 +14,11 @@ from agentscope.app._router import _workspace as routes
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.tool import ToolChunk
 from agentscope.workspace import DockerWorkspace
-from agentscope.workspace._gateway_client import GatewayClient
+from agentscope.workspace._base import MCPPersistenceError
+from agentscope.workspace._gateway_client import (
+    GatewayCatalogUnavailableError,
+    GatewayClient,
+)
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
     _State,
@@ -80,6 +84,90 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
             ),
         )
         self.scope = {"agent_id": "agent", "session_id": "session"}
+
+
+class SandboxMCPCatalogTest(_SandboxGatewayTestCase):
+    """Filtered or failed discoveries cannot poison management catalogs."""
+
+    async def test_filtered_discovery_does_not_poison_catalog(self) -> None:
+        """Pausing an MCP keeps a filtered tool list out of the catalog."""
+        self.workspace.default_mcps[0].disable_tools = ["write"]
+        with patch.object(
+            MCPClient,
+            "_discover_tools",
+            AsyncMock(
+                return_value=[
+                    Tool(name="read", inputSchema={}),
+                    Tool(name="write", inputSchema={}),
+                ],
+            ),
+        ):
+            (proxy,) = await self.workspace.list_mcps(**self.scope)
+            await proxy.list_tools()
+            self.assertIsNone(proxy.cached_tool_summaries())
+            await self.workspace.set_mcp_enabled(
+                "files",
+                False,
+                **self.scope,
+            )
+        self.assertIsNone(
+            self.workspace.get_mcp_catalog("files", **self.scope),
+        )
+
+    async def test_legacy_fallback_does_not_poison_catalog(self) -> None:
+        """A filtered legacy response is read-only and not persisted."""
+        with (
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                AsyncMock(side_effect=GatewayCatalogUnavailableError("old")),
+            ),
+            patch.object(
+                MCPClient,
+                "list_raw_tools",
+                AsyncMock(
+                    return_value=[Tool(name="read", inputSchema={})],
+                ),
+            ),
+        ):
+            response = await self.host.get(
+                "/workspace/mcp",
+                params={**self.scope, "include_disabled": "true"},
+            )
+
+        self.assertEqual(
+            (
+                response.status_code,
+                response.json()[0]["tool_catalog_read_only"],
+            ),
+            (200, True),
+        )
+        self.assertIsNone(
+            self.workspace.get_mcp_catalog("files", **self.scope),
+        )
+
+    async def test_catalog_commit_waits_for_persistence(self) -> None:
+        """A failed declaration write does not expose a new catalog."""
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        await proxy.list_all_raw_tools()
+
+        with patch.object(
+            self.workspace,
+            "_persist_mcp_specs",
+            AsyncMock(side_effect=MCPPersistenceError("disk full")),
+        ):
+            with self.assertRaises(MCPPersistenceError):
+                await self.workspace.set_mcp_enabled(
+                    "files",
+                    False,
+                    **self.scope,
+                )
+
+        self.assertIsNone(
+            self.workspace.get_mcp_catalog("files", **self.scope),
+        )
+        (spec,) = self.workspace.list_mcp_specs(**self.scope)
+        self.assertTrue(spec.enabled)
 
 
 class SandboxToolToggleTest(_SandboxGatewayTestCase):

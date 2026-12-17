@@ -1088,12 +1088,14 @@ class WorkspaceBase:
 
             candidate_mapping = dict(self._mcp_specs)
             candidate_mapping[key] = candidate_session
+            candidate_catalogs = dict(self._mcp_catalogs)
             if tool_name is None and not enabled and live is not None:
-                catalogs = self._mcp_catalogs.setdefault(key, {})
+                catalogs = dict(candidate_catalogs.get(key, {}))
                 if mcp_name not in catalogs:
                     discovered = live.cached_tool_summaries()
                     if discovered is not None:
                         catalogs[mcp_name] = discovered
+                        candidate_catalogs[key] = catalogs
             write = asyncio.create_task(
                 self._persist_mcp_specs(
                     candidate_mapping,
@@ -1105,6 +1107,7 @@ class WorkspaceBase:
             cancellation = await self._finish_mcp_write(write)
 
             self._mcp_specs = candidate_mapping
+            self._mcp_catalogs = candidate_catalogs
             # A cold handshake may have published its client during the write.
             live = self._mcp_instances.get(key, {}).get(mcp_name)
             if live is not None:
