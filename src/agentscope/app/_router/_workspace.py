@@ -109,9 +109,7 @@ def _stdio_rejection_reason(
         )
     if config.env:
         blocked = sorted(
-            key
-            for key in config.env
-            if key.upper() in _BLOCKED_STDIO_ENV_KEYS
+            key for key in config.env if key.upper() in _BLOCKED_STDIO_ENV_KEYS
         )
         if blocked:
             joined = ", ".join(repr(key) for key in blocked)
