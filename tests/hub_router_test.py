@@ -1529,6 +1529,8 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         async def connect(client: MCPClient) -> None:
             if client.name == "slow":
                 await asyncio.sleep(0.12)
+            # pylint: disable=protected-access
+            client._is_connected = True
 
         async def discover(client: MCPClient) -> list[mcp_types.Tool]:
             cached = await workspace.get_mcp_client(
