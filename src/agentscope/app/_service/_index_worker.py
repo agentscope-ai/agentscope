@@ -34,13 +34,16 @@ from ...rag import (
     ApproxTokenChunker,
     KnowledgeBase,
     MarkdownHeaderChunker,
-    VectorStoreBase,
 )
 from ...rag._chunker import BUILTIN_CHUNKERS
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
-from ._knowledge_reindex import document_mutation_gate, finish_write
+from ._knowledge_reindex import (
+    document_mutation_gate,
+    finish_write,
+    managed_vector_store,
+)
 
 if TYPE_CHECKING:
     from ..message_bus import MessageBus
@@ -619,11 +622,7 @@ class IndexWorker:
             "media_type": media_type,
             "size_bytes": data.size,
         }
-        # Legacy upload handles own collection setup and insertion.
-        managed = replacing or (
-            isinstance(knowledge, KnowledgeBase)
-            and isinstance(knowledge.vector_store, VectorStoreBase)
-        )
+        managed = replacing or managed_vector_store(knowledge) is not None
         records = None
         if managed and knowledge.supports_prepared_writes:
             # Keep standard embedding outside the mutation lock. A custom
@@ -696,6 +695,7 @@ class IndexWorker:
                 document_id,
                 chunk_count,
                 data.reindex_id,
+                lease_token,
                 **status_options,
             )
 
@@ -706,9 +706,10 @@ class IndexWorker:
         document_id: str,
         chunk_count: int,
         reindex_id: str | None,
+        lease_token: str,
         **status_options: Any,
     ) -> None:
-        """Verify uncertain rebuild commits before releasing the lease."""
+        """Verify uncertain ready commits before releasing the lease."""
         key = (user_id, kb_id, document_id)
         try:
             saved = await self._storage.update_knowledge_document_status(
@@ -718,8 +719,6 @@ class IndexWorker:
                 **status_options,
             )
         except Exception:
-            if reindex_id is None:
-                raise
             # A lost reply can follow a committed ready transition.
             # Never overwrite it with error or retry the write blindly.
             logger.warning(
@@ -735,11 +734,10 @@ class IndexWorker:
                     document_id,
                 )
                 raise _RebuildRecoveryRequired from exc
-            token = status_options["expected_lease_token"]
             saved = (
                 row is not None
                 and row.status == "ready"
-                and row.processing_node == token
+                and row.processing_node == lease_token
                 and row.data.reindex_id == reindex_id
                 and row.data.chunk_count == chunk_count
                 and not row.data.needs_reconciliation

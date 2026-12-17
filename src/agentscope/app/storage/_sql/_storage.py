@@ -202,17 +202,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         self._auto_migrate = auto_migrate
         self._external_engine: "AsyncEngine | None" = engine
         self._engine_kwargs = engine_kwargs or {}
-        # An external engine can commit on execute, before Session.commit.
-        options = self._engine_kwargs
-        isolation = options.get("execution_options", {}).get(
-            "isolation_level",
-            options.get("isolation_level"),
-        )
-        self._may_autocommit = (
-            engine is not None
-            or str(isolation).upper() == "AUTOCOMMIT"
-            or bool(options.get("connect_args", {}).get("autocommit"))
-        )
 
         # Populated in __aenter__; None until the context is entered.
         self._engine: "AsyncEngine | None" = None
@@ -467,10 +456,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     )
             can_abort = row_cls is KnowledgeDocumentRow
             try:
-                if can_abort and self._may_autocommit:
-                    # A connection failure precedes even an autocommit write.
-                    await sess.connection()
-                    can_abort = False
+                if can_abort:
+                    # A lost execute reply can follow an autocommit write.
+                    can_abort = not await _is_autocommit(sess)
                 await sess.execute(
                     self._upsert_stmt(row_cls, values, ["id"], update_cols),
                 )

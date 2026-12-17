@@ -2365,11 +2365,23 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         """A failed readback must not publish an error or drop the lease."""
         await self._check_ready_failure(committed=False, fail_read=True)
 
+    @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
+    async def test_upload_ready_write_timeout(self) -> None:
+        """Verify a lost reply or leave the upload for lease recovery."""
+        self._service._enable_chunker_updates = False
+        for committed in (True, False):
+            with self.subTest(committed=committed):
+                await self._check_ready_failure(
+                    committed=committed,
+                    rebuild=False,
+                )
+
     async def _check_ready_failure(
         self,
         *,
         committed: bool,
         fail_read: bool = False,
+        rebuild: bool = True,
     ) -> None:
         owner, kb = self._kb_key
         async with QdrantStore(location=":memory:") as store:
@@ -2377,8 +2389,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
             key = (owner, kb, doc.id)
             worker = self.make_worker()
-            await worker.process(*key)
-            await self._configure_chunk_size(1)
+            if rebuild:
+                await worker.process(*key)
+                await self._configure_chunk_size(1)
             queue = MessageBusKeys.index_tasks_queue()
             await self._bus.queue_drain(queue)
             save = self._storage.update_knowledge_document_status
@@ -2413,7 +2426,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             if not committed:
                 self.assertEqual(
                     (row.status, row.data.needs_reconciliation),
-                    ("indexing", True),
+                    ("indexing", rebuild),
                 )
                 self.assertIsNotNone(row.processing_node)
                 self.assertIsNotNone(row.lease_expires_at)
@@ -2436,7 +2449,9 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     len(chunks),
                     total,
                 ),
-                ("ready", None, 2, False, None, None, 4, 4),
+                ("ready", None, 2, False, None, None, 4, 4)
+                if rebuild
+                else ("ready", None, 1, False, None, None, 1, 1),
             )
 
     @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
@@ -2551,6 +2566,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ("execute", {}, False),
             ("commit", {}, True),
             ("execute", {"isolation_level": "AUTOCOMMIT"}, True),
+            ("execute", {"connect_args": {"isolation_level": None}}, True),
         ):
             async with AsyncSQLAlchemyStorage(
                 "sqlite+aiosqlite:///:memory:",

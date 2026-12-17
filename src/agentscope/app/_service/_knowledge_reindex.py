@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Coroutine
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from ...rag import KnowledgeBase, VectorStoreBase
 from .._bus_ops import enqueue_index_tasks
 from ..message_bus import MessageBusKeys
 
@@ -19,6 +20,14 @@ if TYPE_CHECKING:
 
 
 _WriteResult = TypeVar("_WriteResult")
+
+
+def managed_vector_store(knowledge: KnowledgeBase) -> VectorStoreBase | None:
+    """Legacy handles manage their own writes and deletions."""
+    if not isinstance(knowledge, KnowledgeBase):
+        return None
+    store = knowledge.vector_store
+    return store if isinstance(store, VectorStoreBase) else None
 
 
 async def finish_write(

@@ -237,7 +237,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual(created.data.chunker_config, config)
 
     async def test_disabled_edits_retry_legacy_store_upload(self) -> None:
-        """Retry after insertion without requiring replacement hooks."""
+        """Retry and delete without requiring replacement hooks."""
         self._service._enable_chunker_updates = False
         owner, kb = self._kb_key
         raw = await self._manager.get_knowledge(owner, kb)
@@ -253,7 +253,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         doc = await self._upload_text(kb, "note.txt", b"legacy")
         key = (owner, kb, doc.id)
         worker = self.make_worker()
-        with self._route_knowledge(_on_store(raw, store)):
+        handle = _on_store(raw, store)
+        with self._route_knowledge(handle):
             with patch.object(
                 store,
                 "ensure_search_index",
@@ -270,6 +271,17 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertEqual(
             (total, [c.content.text for c in page]),
             (1, ["legacy"]),
+        )
+
+        with self._route_knowledge(handle):
+            await self._service.delete_document(*key)
+        self.assertEqual(
+            (
+                await raw.list_chunks(doc.id),
+                await self._storage.get_knowledge_document(*key),
+                await self._service._blob_store.exists(doc.data.blob_uri),
+            ),
+            ([], None, False),
         )
 
     async def test_disabled_edits_preserve_custom_reads(self) -> None:
@@ -402,6 +414,31 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await asyncio.gather(*consumer._inflight)
         ready = await storage.get_knowledge_document(owner, kb, doc.id)
         self.assertEqual((ready.status, ready.data.chunk_count), ("ready", 1))
+
+    async def test_legacy_upload_lost_ready_reply(self) -> None:
+        """Verify the lease even when the status API takes no token."""
+        storage = _LegacyStatusStorage()
+        storage._client = self._redis
+        doc = await self._upload_text(self._knowledge_base_id, "x.txt", b"x")
+        key = (*self._kb_key, doc.id)
+        save = storage.update_knowledge_document_status
+
+        async def lose_reply(*args: Any, **kwargs: Any) -> None:
+            await save(*args, **kwargs)
+            if args[3] == "ready":
+                raise TimeoutError("ready reply lost")
+
+        with patch.object(self, "_storage", storage), patch.object(
+            storage,
+            "update_knowledge_document_status",
+            side_effect=lose_reply,
+        ):
+            await self.make_worker().process(*key)
+        row = await storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (row.status, row.data.chunk_count, row.processing_node),
+            ("ready", 1, None),
+        )
 
     async def test_stale_upload_and_rebuild_share_one_lease(self) -> None:
         """Both deliveries resolve the current pass from persisted state."""

@@ -57,6 +57,7 @@ from ._access import (
 from ._knowledge_reindex import (
     document_mutation_gate,
     finish_write,
+    managed_vector_store,
     wait_for_document_writes,
 )
 
@@ -1351,8 +1352,10 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
-        store = knowledge.vector_store
-        if await store.has_collection(knowledge.collection):
+        store = managed_vector_store(knowledge)
+        if store is None:
+            await knowledge.delete_document(document_id)
+        elif await store.has_collection(knowledge.collection):
             await store.prepare_for_replacement(knowledge.collection)
             await knowledge.delete_document(document_id)
             await store.refresh_search(knowledge.collection)
