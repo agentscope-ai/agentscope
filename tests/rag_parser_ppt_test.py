@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests for PowerPoint parsing and speaker notes."""
+"""Tests for PowerPoint parsing, charts and speaker notes."""
 import base64
 import io
 import os
@@ -18,10 +18,13 @@ from rag_parser_test_support.fixtures import (
 from utils import AnyString
 
 from agentscope.message import TextBlock
-from agentscope.rag import PPTParser, Section
+from agentscope.rag import ApproxTokenChunker, PPTParser, Section
 
 _HAS_PPTX = find_spec("pptx") is not None
 if _HAS_PPTX:
+    from pptx.chart.data import BubbleChartData, CategoryChartData, XyChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.oxml.ns import qn
     from pptx.slide import Slide
 
 
@@ -1292,3 +1295,686 @@ class PPTParserSpeakerNotesTest(IsolatedAsyncioTestCase):
             sections = await parser.parse(buffer.getvalue(), "absent.pptx")
             read.assert_not_called()
         self.assertEqual(sections, [])
+
+
+@skipUnless(_HAS_PPTX, "python-pptx is not installed")
+class PPTChartTest(IsolatedAsyncioTestCase):
+    """Chart data must survive parsing and downstream chunking."""
+
+    _JSON_HEADER = (
+        "Quarterly revenue\n"
+        "<system-info>A table loaded as a JSON array:</system-info>\n"
+    )
+
+    async def _assert_output(
+        self,
+        sections: list[Section],
+        source: str,
+        *texts: str,
+    ) -> None:
+        """Compare complete sections and their short, one-to-one chunks."""
+        expected = [
+            {
+                "content": {
+                    "type": "text",
+                    "text": text,
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": source,
+                "metadata": {"slide": 1},
+            }
+            for text in texts
+        ]
+        self.assertEqual([s.model_dump() for s in sections], expected)
+        chunks = await ApproxTokenChunker().chunk(sections)
+        self.assertEqual(
+            [chunk.model_dump() for chunk in chunks],
+            [
+                {
+                    **section,
+                    "chunk_index": index,
+                    "total_chunks": len(expected),
+                }
+                for index, section in enumerate(expected)
+            ],
+        )
+
+    @staticmethod
+    def _deck(
+        chart_type: int,
+        data: object,
+        *,
+        grouped: bool = False,
+        surrounding_text: bool = True,
+    ) -> bytes:
+        """Build a slide with a native chart between two text shapes."""
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        shapes = (
+            slide.shapes.add_group_shape().shapes if grouped else slide.shapes
+        )
+        if surrounding_text:
+            shapes.add_textbox(0, 0, Inches(4), Inches(1)).text = "Before"
+        chart = shapes.add_chart(
+            chart_type,
+            0,
+            Inches(1),
+            Inches(4),
+            Inches(3),
+            data,
+        ).chart
+        chart.has_title = True
+        chart.chart_title.text_frame.text = "Quarterly revenue"
+        if surrounding_text:
+            shapes.add_textbox(
+                0,
+                Inches(4),
+                Inches(4),
+                Inches(1),
+            ).text = "After"
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        return buffer.getvalue()
+
+    async def test_common_category_charts_are_indexable(self) -> None:
+        """Column, line and pie charts retain labels, zero and missing data."""
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2", "Q3"]
+        data.add_series("Revenue", (120, 0, None))
+        for chart_type in (
+            XL_CHART_TYPE.COLUMN_CLUSTERED,
+            XL_CHART_TYPE.LINE,
+            XL_CHART_TYPE.PIE,
+        ):
+            with self.subTest(chart_type=chart_type):
+                sections = await PPTParser().parse(
+                    self._deck(chart_type, data, surrounding_text=False),
+                    "revenue.pptx",
+                )
+                await self._assert_output(
+                    sections,
+                    "revenue.pptx",
+                    "<slide index=1>\nQuarterly revenue\n"
+                    "| Category | Revenue |\n"
+                    "| --- | --- |\n"
+                    "| Q1 | 120.0 |\n"
+                    "| Q2 | 0.0 |\n"
+                    "| Q3 |  |\n\n</slide>",
+                )
+
+    async def test_grouped_chart_uses_table_options_and_shape_order(
+        self,
+    ) -> None:
+        """JSON and separate_table apply to charts inside shape groups."""
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2"]
+        data.add_series("Actual", (10, 20))
+        data.add_series("Target", (15, 25))
+        sections = await PPTParser(
+            table_format="json",
+            separate_table=True,
+        ).parse(
+            self._deck(XL_CHART_TYPE.COLUMN_CLUSTERED, data, grouped=True),
+            "grouped.pptx",
+        )
+        await self._assert_output(
+            sections,
+            "grouped.pptx",
+            "<slide index=1>\nBefore",
+            self._JSON_HEADER + '[["Category", "Actual", "Target"], '
+            '["Q1", "10.0", "15.0"], ["Q2", "20.0", "25.0"]]',
+            "After\n</slide>",
+        )
+
+    async def test_hierarchical_categories_retain_parent_labels(self) -> None:
+        """Hierarchies remain separate columns, including repeated leaves."""
+        data = CategoryChartData()
+        data.add_category("East").add_sub_category("Q1")
+        data.add_category("West").add_sub_category("Q1")
+        data.add_series("Sales|USD", (10, -5))
+        sections = await PPTParser().parse(
+            self._deck(XL_CHART_TYPE.COLUMN_CLUSTERED, data),
+            "regions.pptx",
+        )
+        await self._assert_output(
+            sections,
+            "regions.pptx",
+            "<slide index=1>\nBefore\nQuarterly revenue\n"
+            "| Category 1 | Category 2 | Sales\\|USD |\n"
+            "| --- | --- | --- |\n"
+            "| East | Q1 | 10.0 |\n"
+            "| West | Q1 | -5.0 |\n\nAfter\n</slide>",
+        )
+
+    async def test_sparse_category_cache_keeps_value_alignment(self) -> None:
+        """An omitted blank label must not shift the following values."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "", "Q3"]
+        data.add_series("Revenue", (10, 20, 30))
+        presentation = Presentation(
+            io.BytesIO(self._deck(XL_CHART_TYPE.LINE, data)),
+        )
+        chart = presentation.slides[0].shapes[1].chart
+        # OOXML omits c:pt for empty cached cells but retains ptCount.
+        element = chart.part._element  # pylint: disable=protected-access
+        empty_label = element.xpath(".//c:cat//c:pt[@idx='1']")[0]
+        empty_label.getparent().remove(empty_label)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser().parse(buffer.getvalue(), "sparse.pptx")
+        await self._assert_output(
+            sections,
+            "sparse.pptx",
+            "<slide index=1>\nBefore\nQuarterly revenue\n"
+            "| Category | Revenue |\n"
+            "| --- | --- |\n"
+            "| Q1 | 10.0 |\n"
+            "|  | 20.0 |\n"
+            "| Q3 | 30.0 |\n\nAfter\n</slide>",
+        )
+
+    async def test_categories_without_count_keep_trailing_label(self) -> None:
+        """The last category can extend beyond the numeric series."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2", "Q3"]
+        data.add_series("Sales", (10, 20))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        count = root.xpath(".//c:cat//c:ptCount")[0]
+        count.getparent().remove(count)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser().parse(buffer.getvalue(), "labels.pptx")
+        await self._assert_output(
+            sections,
+            "labels.pptx",
+            "<slide index=1>\nQuarterly revenue\n"
+            "| Category | Sales |\n"
+            "| --- | --- |\n"
+            "| Q1 | 10.0 |\n"
+            "| Q2 | 20.0 |\n"
+            "| Q3 |  |\n\n</slide>",
+        )
+
+    async def test_missing_leaf_keeps_its_parent(self) -> None:
+        """Parent ranges survive a gap without repeating the last leaf."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        east = data.add_category("East")
+        east.add_sub_category("Q1")
+        east.add_sub_category("Q2")
+        data.add_category("West").add_sub_category("Q3")
+        data.add_series("Sales", (10, 20, 30))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        leaf = root.xpath(".//c:cat//c:lvl[1]/c:pt[@idx='1']")[0]
+        leaf.getparent().remove(leaf)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser(
+            table_format="json",
+            slide_prefix=None,
+            slide_suffix=None,
+        ).parse(buffer.getvalue(), "regions.pptx")
+        await self._assert_output(
+            sections,
+            "regions.pptx",
+            self._JSON_HEADER + '[["Category 1", "Category 2", "Sales"], '
+            '["East", "Q1", "10.0"], ["East", "", "20.0"], '
+            '["West", "Q3", "30.0"]]',
+        )
+
+    async def test_unsupported_plot_keeps_title_and_other_plots(self) -> None:
+        """Skip unsupported plots before or after a readable plot."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1"]
+        data.add_series("Sales", (10,))
+        deck = self._deck(XL_CHART_TYPE.PIE, data, surrounding_text=False)
+        table = "\n| Category | Sales |\n| --- | --- |\n| Q1 | 10.0 |\n"
+        for position in ("only", "first", "last"):
+            with self.subTest(position=position):
+                presentation = Presentation(io.BytesIO(deck))
+                chart = presentation.slides[0].shapes[0].chart
+                # pylint: disable-next=protected-access
+                pie = chart.part._element.xpath(".//c:pieChart")[0]
+                if position == "only":
+                    pie.tag = qn("c:pie3DChart")
+                elif position == "first":
+                    pie.addprevious(pie.makeelement(qn("c:pie3DChart")))
+                else:
+                    pie.addnext(pie.makeelement(qn("c:pie3DChart")))
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser().parse(
+                    buffer.getvalue(),
+                    "plots.pptx",
+                )
+                body = "" if position == "only" else table
+                await self._assert_output(
+                    sections,
+                    "plots.pptx",
+                    f"<slide index=1>\nQuarterly revenue{body}\n</slide>",
+                )
+
+    async def test_chart_title_from_string_cache(self) -> None:
+        """A title linked to a cell retains its cached units."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1"]
+        data.add_series("Sales", (10,))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        tx = root.xpath(".//c:title/c:tx")[0]
+        tx.remove(tx[0])
+        ref = etree.SubElement(tx, qn("c:strRef"))
+        etree.SubElement(ref, qn("c:f")).text = "Sheet1!$A$1"
+        cache = etree.SubElement(ref, qn("c:strCache"))
+        etree.SubElement(cache, qn("c:ptCount"), val="1")
+        point = etree.SubElement(cache, qn("c:pt"), idx="0")
+        etree.SubElement(point, qn("c:v")).text = "Revenue in USD millions"
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser().parse(buffer.getvalue(), "units.pptx")
+        await self._assert_output(
+            sections,
+            "units.pptx",
+            "<slide index=1>\nRevenue in USD millions\n"
+            "| Category | Sales |\n| --- | --- |\n"
+            "| Q1 | 10.0 |\n\n</slide>",
+        )
+
+    async def test_empty_chart_allows_alternate_content_fallback(self) -> None:
+        """A generated table header alone must not hide fallback text."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1"]
+        data.add_series("Revenue", (10,))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        shapes = presentation.slides[0].shapes
+        frame = shapes[0]
+        frame.chart.has_title = False
+        root = frame.chart.part._element  # pylint: disable=protected-access
+        for node in root.xpath(".//c:tx | .//c:strCache | .//c:numCache"):
+            node.getparent().remove(node)
+        fallback = shapes.add_textbox(0, 0, 100000, 100000)
+        fallback.text = "Q1 revenue 10"
+        mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+        alt = etree.SubElement(shapes.element, mc + "AlternateContent")
+        choice = etree.SubElement(alt, mc + "Choice", Requires="p")
+        choice.append(frame.element)
+        etree.SubElement(alt, mc + "Fallback").append(fallback.element)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        for fmt in ("markdown", "json"):
+            with self.subTest(fmt=fmt):
+                sections = await PPTParser(table_format=fmt).parse(
+                    buffer.getvalue(),
+                    "fallback.pptx",
+                )
+                await self._assert_output(
+                    sections,
+                    "fallback.pptx",
+                    "<slide index=1>\nQ1 revenue 10\n</slide>",
+                )
+
+    async def test_chart_fallback_depends_on_cached_values(self) -> None:
+        """A discarded chart must not leave a title or split adjacent text."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2"]
+        data.add_series("Sales", (10, 20))
+        deck = self._deck(XL_CHART_TYPE.PIE, data)
+        table = (
+            "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
+            "| Q1 | 10.0 |\n| Q2 | 20.0 |\n"
+        )
+        labels = (
+            "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
+            "| Q1 |  |\n| Q2 |  |\n"
+        )
+        zeros = (
+            "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
+            "| Q1 | 0.0 |\n| Q2 | 0.0 |\n"
+        )
+        fallback_data = "Q1: 10; Q2: 20"
+        merged = [f"Before\n{fallback_data}\nAfter"]
+        for case, fallback_text, expected in (
+            ("title", fallback_data, merged),
+            ("title", "", ["Before", "Quarterly revenue", "After"]),
+            ("labels", fallback_data, merged),
+            ("labels", "", ["Before", labels, "After"]),
+            ("values", "Fallback copy", ["Before", table, "After"]),
+            ("zero", "Fallback copy", ["Before", zeros, "After"]),
+        ):
+            with self.subTest(case=case, fallback=fallback_text):
+                presentation = Presentation(io.BytesIO(deck))
+                shapes = presentation.slides[0].shapes
+                frame = shapes[1]
+                # pylint: disable-next=protected-access
+                root = frame.chart.part._element
+                if case == "title":
+                    root.xpath(".//c:pieChart")[0].tag = qn("c:pie3DChart")
+                elif case == "labels":
+                    cache = root.xpath(".//c:val/c:numRef/c:numCache")[0]
+                    cache.getparent().remove(cache)
+                elif case == "zero":
+                    for value in root.xpath(".//c:val//c:pt/c:v"):
+                        value.text = "0"
+                fallback = shapes.add_textbox(0, 0, 100000, 100000)
+                fallback.text = fallback_text
+                mc = (
+                    "{http://schemas.openxmlformats.org/"
+                    "markup-compatibility/2006}"
+                )
+                alt = etree.Element(mc + "AlternateContent")
+                frame.element.addprevious(alt)
+                choice = etree.SubElement(alt, mc + "Choice", Requires="p")
+                choice.append(frame.element)
+                backup = etree.SubElement(alt, mc + "Fallback")
+                backup.append(fallback.element)
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser(
+                    separate_table=True,
+                    slide_prefix=None,
+                    slide_suffix=None,
+                ).parse(buffer.getvalue(), "choice.pptx")
+                await self._assert_output(sections, "choice.pptx", *expected)
+
+    async def test_sparse_chart_indices_skip_empty_rows(self) -> None:
+        """Only stored labels and values should contribute rows."""
+        from pptx import Presentation
+
+        line = CategoryChartData()
+        line.categories = ["Q1", "", "Q3"]
+        line.add_series("Sales", (0, None, 30))
+        scatter = XyChartData()
+        xy = scatter.add_series("Sales")
+        xy.add_data_point(1, 0)
+        xy.add_data_point(3, 30)
+        bubble = BubbleChartData()
+        bubbles = bubble.add_series("Sales")
+        bubbles.add_data_point(1, 0, 5)
+        bubbles.add_data_point(3, 30, 8)
+        for kind, data, expected in (
+            (
+                XL_CHART_TYPE.LINE,
+                line,
+                '[["Category", "Sales"], ["Q1", "0.0"], ["Q3", "30.0"]]',
+            ),
+            (
+                XL_CHART_TYPE.XY_SCATTER,
+                scatter,
+                '[["Series", "X", "Y"], ["Sales", "1.0", "0.0"], '
+                '["Sales", "3.0", "30.0"]]',
+            ),
+            (
+                XL_CHART_TYPE.BUBBLE,
+                bubble,
+                '[["Series", "X", "Y", "Size"], '
+                '["Sales", "1.0", "0.0", "5.0"], '
+                '["Sales", "3.0", "30.0", "8.0"]]',
+            ),
+        ):
+            with self.subTest(kind=kind):
+                deck = self._deck(kind, data, surrounding_text=False)
+                presentation = Presentation(io.BytesIO(deck))
+                chart = presentation.slides[0].shapes[0].chart
+                root = chart.part._element  # pylint: disable=protected-access
+                caches = root.xpath(".//c:cat//c:strCache | .//c:numCache")
+                for cache in caches:
+                    cache.find(qn("c:ptCount")).set("val", "7")
+                    cache.findall(qn("c:pt"))[-1].set("idx", "4")
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser(
+                    table_format="json",
+                    slide_prefix=None,
+                    slide_suffix=None,
+                ).parse(buffer.getvalue(), "sparse.pptx")
+                await self._assert_output(
+                    sections,
+                    "sparse.pptx",
+                    self._JSON_HEADER + expected,
+                )
+
+    async def test_shared_categories_from_later_series(self) -> None:
+        """Fill gaps by index without overwriting labels or mixing ranges."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2"]
+        data.add_series("Sales", (10, 20))
+        data.add_series("Cost", (4, 8))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        for case in ("no cat", "no cache", "missing point", "other range"):
+            with self.subTest(case=case):
+                presentation = Presentation(io.BytesIO(deck))
+                chart = presentation.slides[0].shapes[0].chart
+                root = chart.part._element  # pylint: disable=protected-access
+                first, second = root.xpath(".//c:ser/c:cat")
+                if case == "no cat":
+                    remove = first
+                elif case == "no cache":
+                    remove = first.xpath(".//c:strCache")[0]
+                else:
+                    remove = first.xpath(".//c:pt[@idx='1']")[0]
+                    second.xpath(".//c:pt/c:v")[0].text = "Conflict"
+                remove.getparent().remove(remove)
+                if case == "other range":
+                    second.xpath(".//c:f")[0].text = "Sheet1!$D$2:$D$3"
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser().parse(
+                    buffer.getvalue(),
+                    "shared.pptx",
+                )
+                label = "" if case == "other range" else "Q2"
+                await self._assert_output(
+                    sections,
+                    "shared.pptx",
+                    "<slide index=1>\nQuarterly revenue\n"
+                    "| Category | Sales | Cost |\n"
+                    "| --- | --- | --- |\n"
+                    "| Q1 | 10.0 | 4.0 |\n"
+                    f"| {label} | 20.0 | 8.0 |\n\n</slide>",
+                )
+
+    async def test_category_points_without_counts(self) -> None:
+        """Keep indexed points, error cells and a literal series title."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Q1", "Q2", "Q3"]
+        data.add_series("Revenue", (10, 20, 30))
+        data.add_series("Cost", (1, None, 3))
+        deck = self._deck(XL_CHART_TYPE.LINE, data)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[1].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        tx = root.xpath(".//c:ser/c:tx")[0]
+        tx.remove(tx[0])
+        etree.SubElement(tx, qn("c:v")).text = "Sales"
+        for count in root.xpath(".//c:val//c:ptCount"):
+            count.getparent().remove(count)
+        root.xpath(".//c:val//c:pt[@idx='1']/c:v")[0].text = "#N/A"
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser(
+            separate_table=True,
+            table_format="json",
+        ).parse(buffer.getvalue(), "category.pptx")
+        await self._assert_output(
+            sections,
+            "category.pptx",
+            "<slide index=1>\nBefore",
+            self._JSON_HEADER
+            + '[["Category", "Sales", "Cost"], ["Q1", "10.0", "1.0"], '
+            '["Q2", "#N/A", ""], ["Q3", "30.0", "3.0"]]',
+            "After\n</slide>",
+        )
+
+    async def test_scatter_error_preserves_other_points(self) -> None:
+        """An error in one coordinate must not discard the series."""
+        from lxml import etree
+        from pptx import Presentation
+
+        data = XyChartData()
+        series = data.add_series("A")
+        series.add_data_point(1, 10)
+        series.add_data_point(2, 20)
+        deck = self._deck(XL_CHART_TYPE.XY_SCATTER, data)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[1].chart
+        root = chart.part._element  # pylint: disable=protected-access
+        tx = root.xpath(".//c:ser/c:tx")[0]
+        tx.remove(tx[0])
+        etree.SubElement(tx, qn("c:v")).text = "Sales"
+        root.xpath(".//c:yVal//c:pt/c:v")[0].text = "#N/A"
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser(separate_table=True).parse(
+            buffer.getvalue(),
+            "scatter.pptx",
+        )
+        await self._assert_output(
+            sections,
+            "scatter.pptx",
+            "<slide index=1>\nBefore",
+            "Quarterly revenue\n"
+            "| Series | X | Y |\n"
+            "| --- | --- | --- |\n"
+            "| Sales | 1.0 | #N/A |\n"
+            "| Sales | 2.0 | 20.0 |\n",
+            "After\n</slide>",
+        )
+
+    async def test_scatter_and_bubble_coordinates_are_indexable(self) -> None:
+        """Keep each series' point order, X/Y pairs and bubble sizes."""
+        for chart_type, data_class, sizes in (
+            (XL_CHART_TYPE.XY_SCATTER, XyChartData, False),
+            (XL_CHART_TYPE.BUBBLE, BubbleChartData, True),
+        ):
+            data = data_class()
+            first = data.add_series("A|B")
+            for point in ((10, 20, 50), (0, -2, 0), (10, 30, 80)):
+                first.add_data_point(*point if sizes else point[:2])
+            data.add_series("Other").add_data_point(
+                *(-1, 0, 5) if sizes else (-1, 0),
+            )
+            if sizes:
+                markdown = (
+                    "Quarterly revenue\n"
+                    "| Series | X | Y | Size |\n"
+                    "| --- | --- | --- | --- |\n"
+                    "| A\\|B | 10.0 | 20.0 | 50.0 |\n"
+                    "| A\\|B | 0.0 | -2.0 | 0.0 |\n"
+                    "| A\\|B | 10.0 | 30.0 | 80.0 |\n"
+                    "| Other | -1.0 | 0.0 | 5.0 |\n"
+                )
+                payload = (
+                    '[["Series", "X", "Y", "Size"], '
+                    '["A|B", "10.0", "20.0", "50.0"], '
+                    '["A|B", "0.0", "-2.0", "0.0"], '
+                    '["A|B", "10.0", "30.0", "80.0"], '
+                    '["Other", "-1.0", "0.0", "5.0"]]'
+                )
+            else:
+                markdown = (
+                    "Quarterly revenue\n"
+                    "| Series | X | Y |\n"
+                    "| --- | --- | --- |\n"
+                    "| A\\|B | 10.0 | 20.0 |\n"
+                    "| A\\|B | 0.0 | -2.0 |\n"
+                    "| A\\|B | 10.0 | 30.0 |\n"
+                    "| Other | -1.0 | 0.0 |\n"
+                )
+                payload = (
+                    '[["Series", "X", "Y"], ["A|B", "10.0", "20.0"], '
+                    '["A|B", "0.0", "-2.0"], ["A|B", "10.0", "30.0"], '
+                    '["Other", "-1.0", "0.0"]]'
+                )
+            for table_format, expected in (
+                ("markdown", markdown),
+                ("json", self._JSON_HEADER + payload),
+            ):
+                with self.subTest(chart=chart_type, format=table_format):
+                    sections = await PPTParser(
+                        table_format=table_format,
+                        slide_prefix=None,
+                        slide_suffix=None,
+                    ).parse(
+                        self._deck(chart_type, data, surrounding_text=False),
+                        "coordinates.pptx",
+                    )
+                    await self._assert_output(
+                        sections,
+                        "coordinates.pptx",
+                        expected,
+                    )
+
+    async def test_sparse_bubble_coordinates_do_not_shift_points(self) -> None:
+        """Missing X, Y or size cells keep their original point positions."""
+        from pptx import Presentation
+
+        data = BubbleChartData()
+        series = data.add_series("Observations")
+        for point in ((10, 20, 50), (0, -2, 0), (10, 30, 80)):
+            series.add_data_point(*point)
+        presentation = Presentation(
+            io.BytesIO(self._deck(XL_CHART_TYPE.BUBBLE, data)),
+        )
+        chart = presentation.slides[0].shapes[1].chart
+        element = chart.part._element  # pylint: disable=protected-access
+        for field, index in (("xVal", 1), ("yVal", 0), ("bubbleSize", 2)):
+            point = element.xpath(f".//c:{field}//c:pt[@idx='{index}']")[0]
+            point.getparent().remove(point)
+        # Numeric data can also be stored inline, without a workbook ref.
+        reference = element.xpath(".//c:xVal/c:numRef")[0]
+        cache = reference.find(qn("c:numCache"))
+        parent = reference.getparent()
+        parent.remove(reference)
+        cache.tag = qn("c:numLit")
+        parent.append(cache)
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+        sections = await PPTParser(
+            table_format="json",
+            separate_table=True,
+        ).parse(buffer.getvalue(), "sparse-bubble.pptx")
+        await self._assert_output(
+            sections,
+            "sparse-bubble.pptx",
+            "<slide index=1>\nBefore",
+            self._JSON_HEADER + '[["Series", "X", "Y", "Size"], '
+            '["Observations", "10.0", "", "50.0"], '
+            '["Observations", "", "-2.0", "0.0"], '
+            '["Observations", "10.0", "30.0", ""]]',
+            "After\n</slide>",
+        )
