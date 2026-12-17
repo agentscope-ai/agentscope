@@ -268,6 +268,23 @@ class _BlockingCommands:
 class TestOpenSandboxExecCancel(IsolatedAsyncioTestCase):
     """Cancelling ``exec_shell`` must interrupt the remote command."""
 
+    async def _start(self, commands: _BlockingCommands) -> asyncio.Task:
+        """Start the shell and ensure it is reaped even on test failure."""
+        backend = OpenSandboxBackend(
+            SimpleNamespace(commands=commands),
+            workdir="/workspace",
+        )
+        task = asyncio.create_task(backend.exec_shell(["sleep", "600"]))
+
+        async def cleanup() -> None:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        self.addAsyncCleanup(cleanup)
+        await asyncio.wait_for(commands.started.wait(), timeout=5)
+        return task
+
     async def _cancel(
         self,
         commands: Any,
@@ -282,12 +299,7 @@ class TestOpenSandboxExecCancel(IsolatedAsyncioTestCase):
             `asyncio.Task`:
                 The finished ``exec_shell`` task.
         """
-        backend = OpenSandboxBackend(
-            SimpleNamespace(commands=commands),
-            workdir="/workspace",
-        )
-        task = asyncio.create_task(backend.exec_shell(["sleep", "600"]))
-        await commands.started.wait()
+        task = await self._start(commands)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         return task
@@ -327,12 +339,8 @@ class TestOpenSandboxExecCancel(IsolatedAsyncioTestCase):
             delivered.append(execution_id)
 
         commands.interrupt = interrupt
-        backend = OpenSandboxBackend(
-            SimpleNamespace(commands=commands),
-            workdir="/workspace",
-        )
-        task = asyncio.create_task(backend.exec_shell(["sleep", "600"]))
-        await commands.started.wait()
+        task = await self._start(commands)
+        self.addCleanup(release.set)
         task.cancel()
         await asyncio.wait_for(entered.wait(), timeout=5)
         task.cancel()
@@ -370,6 +378,39 @@ class TestOpenSandboxExecCancel(IsolatedAsyncioTestCase):
                     (task.cancelled(), len(logs.records)),
                     (True, 1),
                 )
+
+    async def test_interrupt_timeout_does_not_wait_for_sdk_cleanup(
+        self,
+    ) -> None:
+        """The caller can finish while the SDK unwinds cancellation."""
+        commands = _BlockingCommands("exec-1")
+        unwinding, release = asyncio.Event(), asyncio.Event()
+
+        async def interrupt(execution_id: str) -> None:
+            del execution_id
+            try:
+                await asyncio.Event().wait()
+            finally:
+                unwinding.set()
+                await release.wait()
+
+        commands.interrupt = interrupt
+        task = await self._start(commands)
+        with patch(
+            "agentscope.workspace._opensandbox._opensandbox_backend."
+            "_INTERRUPT_TIMEOUT_SECONDS",
+            0.01,
+        ), self.assertLogs("as", level="WARNING") as logs:
+            task.cancel()
+            try:
+                await asyncio.wait_for(unwinding.wait(), timeout=5)
+                await asyncio.wait({task}, timeout=1)
+                self.assertEqual(
+                    (task.cancelled(), len(logs.records)),
+                    (True, 1),
+                )
+            finally:
+                release.set()
 
     async def test_finished_or_failed_run_does_not_interrupt(self) -> None:
         """Only cancellation interrupts; results and errors are unchanged."""
@@ -570,7 +611,6 @@ class _StubExecd:
                 + b"\r\n",
             )
             await writer.drain()
-            # Hold the stream open until the client goes away.
             await reader.read()
         else:
             writer.write(
@@ -608,7 +648,6 @@ class TestOpenSandboxToolStopInterrupt(IsolatedAsyncioTestCase):
         from agentscope.permission import PermissionMode
         from agentscope.tool import Bash, Toolkit
 
-        # Cleanups run in reverse: stop tasks, close clients, stop execd.
         execd = await self.enterAsyncContext(_StubExecd("exec-4726"))
         commands = CommandsAdapter(
             ConnectionConfig(request_timeout=timedelta(seconds=5)),
@@ -624,7 +663,6 @@ class TestOpenSandboxToolStopInterrupt(IsolatedAsyncioTestCase):
             SimpleNamespace(commands=commands),
             workdir="/workspace",
         )
-        # Stop only after the client has seen the execution id.
         announced = asyncio.Event()
         make_handlers = backend._make_run_handlers
 

@@ -26,9 +26,7 @@ from .._lease import SandboxLeaseLost
 if TYPE_CHECKING:
     from opensandbox.sandbox import Sandbox
 
-#: Upper bound on the interrupt request sent when ``exec_shell`` is
-#: cancelled. Kept well under the background task manager's 5s shutdown
-#: budget so a cancelled task still records its terminal state.
+# Leave time to record task status within the 5s shutdown budget.
 _INTERRUPT_TIMEOUT_SECONDS = 2.0
 
 
@@ -78,6 +76,7 @@ class OpenSandboxBackend(BackendBase):
         self._sandbox = sandbox
         self._workdir = workdir
         self._prepare_for_reuse = prepare_for_reuse
+        self._pending_interrupts: set[asyncio.Task[None]] = set()
 
     async def _ensure_lease(self) -> None:
         """Raise SandboxLeaseLost if the lease check confirms expiry."""
@@ -159,8 +158,7 @@ class OpenSandboxBackend(BackendBase):
                 stderr=self._execution_stream_bytes(res, "stderr"),
             )
         except asyncio.CancelledError:
-            # Closing the SSE stream does not stop the remote command, so
-            # interrupt it before propagating the cancellation.
+            # Closing the SSE stream leaves the remote command running.
             if execution_ids:
                 await self._interrupt_on_cancel(execution_ids[0])
             raise
@@ -187,10 +185,7 @@ class OpenSandboxBackend(BackendBase):
         async def _send() -> None:
             """Send the bounded interrupt request and log any failure."""
             try:
-                await asyncio.wait_for(
-                    self._sandbox.commands.interrupt(execution_id),
-                    timeout=_INTERRUPT_TIMEOUT_SECONDS,
-                )
+                await self._sandbox.commands.interrupt(execution_id)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Failed to interrupt OpenSandbox execution %s after "
@@ -200,9 +195,21 @@ class OpenSandboxBackend(BackendBase):
                 )
 
         cleanup = asyncio.create_task(_send())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _INTERRUPT_TIMEOUT_SECONDS
         while not cleanup.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                self._pending_interrupts.add(cleanup)
+                cleanup.add_done_callback(self._pending_interrupts.discard)
+                cleanup.cancel()
+                logger.warning(
+                    "Timed out interrupting OpenSandbox execution %s",
+                    execution_id,
+                )
+                return
             try:
-                await asyncio.shield(cleanup)
+                await asyncio.wait({cleanup}, timeout=remaining)
             except asyncio.CancelledError:
                 pass
 
