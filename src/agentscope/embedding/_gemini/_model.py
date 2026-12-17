@@ -278,16 +278,18 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
 
         return batches
 
-    @classmethod
-    def _get_retryable_exceptions(cls) -> tuple[type[Exception], ...]:
-        """Return Gemini exceptions that warrant a retry."""
+    def _is_retryable_error(self, error: Exception) -> bool:
+        """Retry only the transient HTTP statuses used by the Gemini SDK."""
         from google.genai import errors
 
-        # Mirrors the Gemini chat model: APIError is the common parent of
-        # ClientError (4xx) and ServerError (5xx), and 429 surfaces as
-        # ClientError — so we accept the wider set to make sure rate
-        # limits are retried.
-        return (errors.APIError,)
+        return isinstance(error, errors.APIError) and error.code in (
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+        )
 
     # ------------------------------------------------------------------
     # _call_api — single batch

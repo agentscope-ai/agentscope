@@ -4,6 +4,8 @@
 from datetime import datetime
 from typing import Any
 
+import httpx
+
 from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._cache_base import EmbeddingCacheBase
@@ -90,13 +92,9 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[type[Exception], ...]:
         """Return Ollama exceptions that warrant a retry."""
-        import httpx
-
-        # Local service: retry transient transport-layer failures only,
-        # mirroring the Ollama chat model. ollama.ResponseError wraps
-        # server-side errors regardless of cause (incl. 4xx like "model
-        # not found"), so we don't retry on it.
+        # The Ollama SDK translates httpx.ConnectError to ConnectionError.
         return (
+            ConnectionError,
             httpx.ConnectError,
             httpx.ReadTimeout,
             httpx.RemoteProtocolError,
