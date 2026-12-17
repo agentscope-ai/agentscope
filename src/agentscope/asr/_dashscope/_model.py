@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from ...credential import DashScopeCredential
 from ...message import TextBlock
+from ...types import JSONSerializableObject
 from .._asr_base import ASRModelBase
 from .._asr_response import ASRResponse
 
@@ -113,7 +114,8 @@ class DashScopeASRModel(ASRModelBase):
 
         Returns:
             `ASRResponse`:
-                The final recognized text.
+                The final recognized text with the provider request ID and
+                usage in ``metadata`` when available.
 
         Raises:
             `ValueError`:
@@ -169,7 +171,18 @@ class DashScopeASRModel(ASRModelBase):
         )
         if not isinstance(text, str):
             raise RuntimeError("DashScope ASR response did not contain text")
-        return ASRResponse(content=TextBlock(text=text))
+
+        metadata: dict[str, JSONSerializableObject] = {}
+        request_id = getattr(response, "request_id", None)
+        if isinstance(request_id, str) and request_id:
+            metadata["request_id"] = request_id
+        usage = getattr(response, "usage", None)
+        if isinstance(usage, dict):
+            metadata["usage"] = dict(usage)
+        return ASRResponse(
+            content=TextBlock(text=text),
+            metadata=metadata or None,
+        )
 
     @staticmethod
     def _resolve_audio_format(filename: str) -> tuple[str, str]:
