@@ -907,6 +907,81 @@ class ExcelParserVisibleSheetsTest(IsolatedAsyncioTestCase):
                     "\n".join(section.content.text for section in sections),
                 )
 
+    async def test_missing_hidden_image_keeps_visible_image(self) -> None:
+        """A missing image on a skipped sheet cannot affect visible images."""
+        from openpyxl import Workbook
+        from openpyxl.drawing.image import Image
+
+        expected = [
+            {
+                "content": {
+                    "type": "text",
+                    "text": "Sheet: Report\n| Total |\n| --- |\n",
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": "report.xlsx",
+                "metadata": {"sheet": "Report"},
+            },
+            {
+                "content": {
+                    "type": "data",
+                    "id": AnyString(),
+                    "source": {
+                        "type": "base64",
+                        "data": _PNG_PIXEL_B64,
+                        "media_type": "image/png",
+                    },
+                    "name": "report.xlsx",
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": "report.xlsx",
+                "metadata": {
+                    "sheet": "Report",
+                    "media_type": "image/png",
+                },
+            },
+        ]
+
+        for state in ("hidden", "veryHidden"):
+            book = Workbook()
+            report = book.active
+            report.title = "Report"
+            report.append(["Total"])
+            report.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A2")
+            hidden = book.create_sheet("Inputs")
+            hidden.sheet_state = state
+            hidden.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A1")
+            original = io.BytesIO()
+            book.save(original)
+            book.close()
+
+            damaged = io.BytesIO()
+            with zipfile.ZipFile(original) as source:
+                missing = "xl/media/image2.png"
+                self.assertIn(missing, source.namelist())
+                with zipfile.ZipFile(damaged, "w") as target:
+                    for name in source.namelist():
+                        if name != missing:
+                            target.writestr(name, source.read(name))
+
+            for split in (False, True):
+                with self.subTest(state=state, separate_sheet=split):
+                    sections = await ExcelParser(
+                        include_image=True,
+                        visible_sheets_only=True,
+                        separate_sheet=split,
+                    ).parse(damaged.getvalue(), "report.xlsx")
+                    expected[0]["metadata"] = (
+                        {"sheet": "Report"} if split else {}
+                    )
+                    self.assertEqual(
+                        [s.model_dump() for s in sections],
+                        expected,
+                    )
+
     async def test_visible_sheets_only_merges_visible_sheets(self) -> None:
         """Merged mode concatenates the visible sheets only."""
         sections = await ExcelParser(

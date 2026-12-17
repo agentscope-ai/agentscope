@@ -190,6 +190,25 @@ def _restore_native_excel_values(
                 )
 
 
+def _read_sheet_images(worksheet: Any) -> list[Any]:
+    """Load drawings for one sheet of pandas' read-only workbook."""
+    from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+    from openpyxl.packaging.relationship import get_dependents, get_rels_path
+    from openpyxl.reader.drawings import find_images
+
+    archive = worksheet.parent._archive
+    path = get_rels_path(worksheet._worksheet_path)
+    if path not in archive.namelist():
+        return []
+
+    relationships = get_dependents(archive, path)
+    images = []
+    for rel in relationships.find(SpreadsheetDrawing._rel_type):
+        _, drawing_images = find_images(archive, rel.target)
+        images.extend(drawing_images)
+    return images
+
+
 def _extract_images_from_worksheet(
     worksheet: Any,
     filename: str,
@@ -211,10 +230,12 @@ def _extract_images_from_worksheet(
     """
     images: list[tuple[int, DataBlock]] = []
 
-    if not (hasattr(worksheet, "_images") and worksheet._images):
-        return images
-
-    for img in worksheet._images:
+    sheet_images = (
+        _read_sheet_images(worksheet)
+        if worksheet.parent.read_only
+        else worksheet._images
+    )
+    for img in sheet_images:
         try:
             row_index = 0
             if hasattr(img, "anchor") and hasattr(img.anchor, "_from"):
@@ -427,7 +448,14 @@ class ExcelParser(ParserBase):
 
         workbook = None
         try:
-            if self.include_image:
+            if (
+                self.include_image
+                and self.visible_sheets_only
+                and excel_file.engine == "openpyxl"
+            ):
+                # A second, eager load would read hidden drawings too.
+                workbook = excel_file.book
+            elif self.include_image:
                 try:
                     from openpyxl import load_workbook
 
@@ -463,7 +491,7 @@ class ExcelParser(ParserBase):
 
             return sections
         finally:
-            if workbook is not None:
+            if workbook is not None and workbook is not excel_file.book:
                 workbook.close()
             excel_file.close()
 
