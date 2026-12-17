@@ -117,6 +117,7 @@ tools = [
 ]
 # ------------ Realtime voice ------------
 realtime = [
+    "pillow",
     "websockets>=14",
 ]
 realtime-local = ["sounddevice"]

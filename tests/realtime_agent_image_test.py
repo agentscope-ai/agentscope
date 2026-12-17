@@ -1,0 +1,141 @@
+# -*- coding: utf-8 -*-
+"""Realtime agent image uploads, backpressure and reconnection."""
+# pylint: disable=protected-access
+import asyncio
+from typing import AsyncIterator
+from unittest.mock import patch
+
+from realtime_agent_test_support import (
+    FakeTransport,
+    RealtimeAgentTestCase,
+    ScriptedModel,
+)
+
+from agentscope.agent import RealtimeAgent
+from agentscope.realtime import (
+    AudioFrame,
+    ControlFrame,
+    ControlFrameType,
+    ImageFrame,
+    ModelDisconnectedError,
+    TransportFrame,
+)
+
+
+class RealtimeAgentImageTest(RealtimeAgentTestCase):
+    """Image delivery alongside audio and control frames."""
+
+    async def test_audio_model_ignores_images(self) -> None:
+        """An audio adapter needs no new implementation."""
+        model = ScriptedModel([[]])
+        agent = RealtimeAgent("Friday", "test", model)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield ImageFrame(jpeg=b"unused")
+            yield AudioFrame(pcm=bytes(2))
+
+        with self.assertRaises(NotImplementedError):
+            await model.push_image(b"unused")
+        transport = FakeTransport(0)
+        with patch.object(transport, "incoming", frames):
+            async with agent:
+                self.assertEqual(await self._collect(agent, transport), [])
+        self.assertEqual(
+            model.calls,
+            ["connect(session=1,td_off=False)", "push_audio", "close"],
+        )
+
+    async def test_slow_images_leave_audio_and_controls_live(self) -> None:
+        """Only the newest queued image survives a blocked upload."""
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        class ImageModel(ScriptedModel):
+            """Hold the first upload until the control frame arrives."""
+
+            supports_image_input = True
+
+            async def push_image(self, jpeg: bytes) -> None:
+                self.calls.append(jpeg.decode())
+                if jpeg == b"first":
+                    await release.wait()
+                else:
+                    finished.set()
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield ImageFrame(jpeg=b"first")
+            yield ImageFrame(jpeg=b"old")
+            yield ImageFrame(jpeg=b"latest")
+            yield AudioFrame(pcm=bytes(2))
+            yield ControlFrame(type=ControlFrameType.INTERRUPT)
+            release.set()
+            await finished.wait()
+
+        model = ImageModel([[]])
+        agent = RealtimeAgent("Friday", "test", model)
+        transport = FakeTransport(0)
+
+        async def interrupt() -> None:
+            model.calls.append("interrupt")
+
+        with (
+            patch.object(transport, "incoming", frames),
+            patch.object(agent, "_barge_in", interrupt),
+        ):
+            async with agent:
+                await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            model.calls,
+            [
+                "connect(session=1,td_off=False)",
+                "first",
+                "push_audio",
+                "interrupt",
+                "latest",
+                "close",
+            ],
+        )
+
+    async def test_image_disconnect_drops_queued_frames(self) -> None:
+        """A new audio connection never replays stale snapshots."""
+        release = asyncio.Event()
+        failed = asyncio.Event()
+
+        class ImageModel(ScriptedModel):
+            """Fail the first send with a queued replacement."""
+
+            supports_image_input = True
+
+            async def push_image(self, jpeg: bytes) -> None:
+                self.calls.append(jpeg.decode())
+                if jpeg == b"first":
+                    await release.wait()
+                    failed.set()
+                    raise ModelDisconnectedError("closed")
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield ImageFrame(jpeg=b"first")
+            yield ImageFrame(jpeg=b"stale")
+            release.set()
+            await failed.wait()
+            yield ImageFrame(jpeg=b"offline")
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(jpeg=b"new")
+
+        model = ImageModel([[], []])
+        agent = RealtimeAgent("Friday", "test", model)
+        transport = FakeTransport(0)
+        with patch.object(transport, "incoming", frames):
+            async with agent:
+                await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            model.calls,
+            [
+                "connect(session=1,td_off=False)",
+                "first",
+                "connect(session=2,td_off=False)",
+                "push_audio",
+                "new",
+                "close",
+            ],
+        )

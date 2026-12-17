@@ -23,6 +23,7 @@ from ...realtime._transport._base import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    ImageFrame,
     TransportBase,
 )
 from ...realtime._vad import SpeechTransition, VADBase
@@ -292,6 +293,8 @@ class RealtimeAgent:
         self._connection_generation = 0
         self._downlink: asyncio.Task | None = None
         self._backlog: list[bytes] = []
+        self._pending_image: ImageFrame | None = None
+        self._image_task: asyncio.Task | None = None
         self._retry_at = 0.0
         self._backoff = 1.0
 
@@ -418,6 +421,7 @@ class RealtimeAgent:
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
         self._closing = True
+        self._discard_images()
         if self._downlink is not None:
             self._downlink.cancel()
             await asyncio.gather(self._downlink, return_exceptions=True)
@@ -463,8 +467,7 @@ class RealtimeAgent:
         if task.cancelled() or task.exception() is None:
             return
         self._downlink = None
-        self._connected = False
-        self._connected_event.clear()
+        self._mark_disconnected()
         logger.error(
             "RealtimeAgent: downlink pump crashed",
             exc_info=task.exception(),
@@ -632,7 +635,7 @@ class RealtimeAgent:
             | UserInterruptEvent
         ),
     ) -> None:
-        """Feed the agent anything that is not audio.
+        """Feed the agent a text turn, external result or interrupt.
 
         Mirrors :meth:`Agent.reply`'s ``inputs``: a text turn (which cuts
         off any reply in progress first), the outcome of a permission
@@ -732,12 +735,67 @@ class RealtimeAgent:
     # ------------------------------------------------------------------
 
     async def _pump_uplink(self, transport: TransportBase) -> None:
-        """Forward user audio and control frames until *transport* ends."""
-        async for frame in transport.incoming():
-            if isinstance(frame, AudioFrame):
-                await self._on_audio(frame)
-            else:
-                await self._on_control(frame)
+        """Forward audio and controls without waiting for image uploads."""
+        try:
+            async for frame in transport.incoming():
+                if isinstance(frame, AudioFrame):
+                    await self._on_audio(frame)
+                elif isinstance(frame, ImageFrame):
+                    if (
+                        self._connected
+                        and not self._closing
+                        and self.model.supports_image_input
+                    ):
+                        self._pending_image = frame
+                else:
+                    await self._on_control(frame)
+                if self._pending_image is not None:
+                    await self._start_image_upload()
+        finally:
+            task = self._image_task
+            self._discard_images()
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _start_image_upload(self) -> None:
+        """Start one sender once the provider can accept images."""
+        if self._image_task is not None and not self._image_task.done():
+            return
+        if self.model.image_input_delay is None:
+            return
+        task = asyncio.create_task(self._send_images(), name="rt-images")
+        self._image_task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        # Give a ready image a chance to precede the next VAD boundary.
+        await asyncio.sleep(0)
+
+    async def _send_images(self) -> None:
+        """Take the latest snapshot only after the rate limit expires."""
+        while self._pending_image is not None:
+            delay = self.model.image_input_delay
+            if delay is None:
+                return
+            if delay > 0:
+                await asyncio.sleep(delay)
+                continue
+            frame, self._pending_image = self._pending_image, None
+            try:
+                await self.model.push_image(frame.jpeg)
+            except ModelDisconnectedError:
+                self._mark_disconnected()
+                return
+            except ValueError as exc:
+                logger.warning("RealtimeAgent: dropped image (%s)", exc)
+            except Exception:  # noqa: BLE001
+                logger.exception("RealtimeAgent: image upload failed")
+
+    def _discard_images(self) -> None:
+        """Prevent queued frames crossing a turn or connection boundary."""
+        self._pending_image = None
+        task, self._image_task = self._image_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def _on_audio(self, frame: AudioFrame) -> None:
         """Run our VAD if we own it, reconnect if needed, forward audio."""
@@ -758,6 +816,7 @@ class RealtimeAgent:
 
     def _mark_disconnected(self) -> None:
         """Forget the model session so the next input reconnects."""
+        self._discard_images()
         self._connected = False
         self._connected_event.clear()
 
@@ -786,6 +845,7 @@ class RealtimeAgent:
                 self._end_user_turn()
             now = time.monotonic()
             self._metrics.user_speech_end_at = now
+            self._discard_images()
             await self.model.commit_turn()
             self._metrics.turn_committed_at = time.monotonic()
             # With turn detection off nothing answers a committed turn
@@ -928,6 +988,7 @@ class RealtimeAgent:
                 await self._barge_in()
 
             case me.SpeechEndedEvent():
+                self._discard_images()
                 turn = (
                     self._find_user_turn(event.item_id)
                     if event.item_id
@@ -995,9 +1056,14 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
-                response=me.ResponseDoneEvent() as done,
+            case me.ResponseDoneEvent() | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent(),
             ):
+                done = (
+                    event.response
+                    if isinstance(event, me.ModelErrorEvent)
+                    else event
+                )
                 async with self._barge_lock:
                     reply = self._reply
                     if reply is None or reply.item_id != done.item_id:
