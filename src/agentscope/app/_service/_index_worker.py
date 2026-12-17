@@ -36,6 +36,7 @@ from ...rag import (
     MarkdownHeaderChunker,
 )
 from ...rag._chunker import BUILTIN_CHUNKERS
+from ...rag._vdb._vector_store import InvalidChunkLayoutError
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
@@ -672,11 +673,11 @@ class IndexWorker:
             except Exception as exc:
                 if not replacing:
                     raise
-                # An insert can commit a prefix before reporting failure.
-                # Reconcile before a new writer can replace those rows.
-                chunk_count = await self._count_failed_replacement(
+                # Reconcile before a new writer can replace these rows.
+                chunk_count = await self._reconcile_failed_replacement(
                     knowledge,
-                    document_id,
+                    current,
+                    lease_token,
                 )
                 if chunk_count is None or not await self._mark_error(
                     user_id,
@@ -818,24 +819,41 @@ class IndexWorker:
         await finish_write(knowledge.ensure_collection())
         return count
 
-    @staticmethod
-    async def _count_failed_replacement(
+    async def _reconcile_failed_replacement(
+        self,
         knowledge: KnowledgeBase,
-        document_id: str,
+        document: "KnowledgeDocumentRecord",
+        lease_token: str,
     ) -> int | None:
-        """Count survivors without masking the original indexing error."""
+        """Keep a pageable prefix or verify removal of an invalid layout."""
         try:
             store = knowledge.vector_store
-            await finish_write(store.refresh_search(knowledge.collection))
-            return await store.count_document_chunks(
+            scope = (
                 knowledge.collection,
-                document_id,
+                document.id,
                 knowledge.metadata_filter,
             )
+            await finish_write(store.refresh_search(knowledge.collection))
+            try:
+                return await store.count_document_chunks(*scope)
+            except InvalidChunkLayoutError as exc:
+                # A scan can outlive the lease. Recheck before deleting.
+                await self._confirm_write_lease(
+                    document.user_id,
+                    document.knowledge_base_id,
+                    document.id,
+                    lease_token,
+                    begin_replacement=False,
+                )
+                await finish_write(knowledge.delete_document(document.id))
+                await finish_write(store.refresh_search(knowledge.collection))
+                if await store.count_document_chunks(*scope) != 0:
+                    raise RuntimeError("Incomplete chunk cleanup.") from exc
+                return 0
         except Exception:
             logger.warning(
                 "Could not verify chunk count for %s after replacement",
-                document_id,
+                document.id,
                 exc_info=True,
             )
             return None
@@ -1082,7 +1100,11 @@ class IndexWorker:
                 lease_token,
                 begin_replacement=False,
             )
-            return await self._count_failed_replacement(knowledge, document_id)
+            return await self._reconcile_failed_replacement(
+                knowledge,
+                current,
+                lease_token,
+            )
 
     async def _mark_error(
         self,

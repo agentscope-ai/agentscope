@@ -52,6 +52,10 @@ async def _rollback_collection(
         raise cancellation
 
 
+class InvalidChunkLayoutError(ValueError):
+    """A complete scan found chunks that cannot be paged as a prefix."""
+
+
 class VectorRecord(BaseModel):
     """A single record to insert into a vector store collection.
 
@@ -314,7 +318,9 @@ class VectorStoreBase(ABC):
                 old != index or declared != total
                 for index, (old, declared) in enumerate(positions)
             ):
-                raise ValueError("Incomplete chunk layout after a write.")
+                raise InvalidChunkLayoutError(
+                    "Incomplete chunk layout after a write.",
+                )
             return count
 
         # Third-party stores need not implement optional chunk pagination.

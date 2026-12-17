@@ -677,9 +677,99 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 [record.chunk],
             )
 
+    async def test_sparse_bulk_failure_stops_until_manual_retry(self) -> None:
+        """A rejected middle item must not trigger repeated embeddings."""
+        client = _SnapshotESClient()
+        store = ElasticsearchStore("http://mock", refresh=False)
+        store._client = client
+        self._manager._vector_store = store
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"abcdefghijklmnop")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
+        await self._configure_chunk_size(1)
+        queue = MessageBusKeys.index_tasks_queue()
+        await self._bus.queue_drain(queue)
+        bulk = client.bulk.side_effect
+
+        async def reject_second(operations: list, refresh: bool) -> dict:
+            # Each bulk item consists of an action and a source.
+            await bulk(operations[:2] + operations[4:], refresh)
+            ok = {"index": {"status": 201}}
+            bad = {"index": {"status": 400, "error": {"type": "invalid"}}}
+            return {"errors": True, "items": [ok, bad, ok, ok]}
+
+        client.bulk.side_effect = reject_second
+        await worker.process(*key)
+        row = await self._storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (
+                row.status,
+                row.data.chunk_count,
+                row.data.needs_reconciliation,
+                row.processing_node,
+                row.lease_expires_at,
+            ),
+            ("error", 0, False, None, None),
+        )
+        self.assertIn("Elasticsearch bulk insert failed", row.data.error)
+        await self._sweeper._sweep_once()
+        self.assertEqual(await self._bus.queue_read(queue), [])
+        self.assertEqual(
+            await self._service.list_document_chunks(*key),
+            ([], 0),
+        )
+        self.assertEqual(await self._service.search(owner, kb, "note"), [])
+
+        client.bulk.side_effect = bulk
+        await self._service.retry_document(*key)
+        await worker.process(*key)
+        chunks, total = await self._service.list_document_chunks(*key)
+        self.assertEqual(
+            (total, [c.content.text for c in chunks]),
+            (4, ["abcd", "efgh", "ijkl", "mnop"]),
+        )
+
+    async def test_sparse_cleanup_requires_confirmed_removal(self) -> None:
+        """Delete only after a complete scan and a successful lease check."""
+        worker = self.make_worker()
+        handle = await self._manager.get_knowledge(*self._kb_key)
+        doc = await self._store_document("note", "indexing")
+        sparse = [(1, 2)]
+        for reads, owns_lease, deleted in (
+            ([ValueError("decode failure")], True, False),
+            ([sparse], False, False),
+            ([sparse, TimeoutError("readback")], True, True),
+            ([sparse, [(0, 2)]], True, True),
+        ):
+            with (
+                self.subTest(reads=reads, owns_lease=owns_lease),
+                patch.object(
+                    handle.vector_store,
+                    "_document_positions",
+                    side_effect=reads,
+                ),
+                patch.object(
+                    self._storage,
+                    "renew_knowledge_document_lease",
+                    return_value=owns_lease,
+                ),
+                patch.object(handle, "delete_document") as delete,
+            ):
+                count = await worker._reconcile_failed_replacement(
+                    handle,
+                    doc,
+                    "lease",
+                )
+                self.assertEqual(
+                    (count, delete.await_count),
+                    (None, int(deleted)),
+                )
+
     @skipUnless(find_spec("qdrant_client"), "qdrant-client is required")
     async def test_sparse_failed_write_waits_for_recovery(self) -> None:
-        """Do not rewrite sparse results in the failure handler."""
+        """Recover a failed cleanup even if the next embedding fails."""
         async with QdrantStore(location=":memory:") as store:
             self._manager._vector_store = store
             owner, kb = self._kb_key
@@ -692,10 +782,18 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
 
             async def fail(collection: str, records: list) -> None:
                 await insert(collection, records[1::2])
+                delete.side_effect = TimeoutError("cleanup failed")
                 raise RuntimeError("partial write")
 
-            with patch.object(store, "insert", fail):
+            queue = MessageBusKeys.index_tasks_queue()
+            await self._bus.queue_drain(queue)
+            with patch.object(store, "insert", fail), patch.object(
+                store,
+                "delete",
+                wraps=store.delete,
+            ) as delete:
                 await worker.process(*key)
+            self.assertEqual(delete.await_count, 2)
             row = await self._storage.get_knowledge_document(*key)
             self.assertEqual(
                 (row.status, row.data.needs_reconciliation),
@@ -712,11 +810,21 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             self.assertEqual(pending.exception.status_code, 409)
             row.lease_expires_at = datetime.now() - timedelta(seconds=1)
             await self._storage.upsert_knowledge_document(owner, row)
-            await self.make_worker(node_id="next").process(*key)
-            chunks, total = await self._service.list_document_chunks(*key)
+            await self._sweeper._sweep_once()
+            [(_, task)] = await self._bus.queue_drain(queue)
+            self.assertEqual(task["document_id"], doc.id)
+            handle.embedding_model.side_effect = RuntimeError("outage")
+            with self._route_knowledge(handle):
+                await self.make_worker(node_id="next").process(*key)
+            row = await self._storage.get_knowledge_document(*key)
             self.assertEqual(
-                (total, [c.content.text for c in chunks]),
-                (4, ["abcd", "efgh", "ijkl", "mnop"]),
+                (
+                    row.status,
+                    row.data.needs_reconciliation,
+                    row.processing_node,
+                    await self._service.list_document_chunks(*key),
+                ),
+                ("error", False, None, ([], 0)),
             )
 
     async def test_invalid_embedding_dimensions_preserve_old_chunks(
