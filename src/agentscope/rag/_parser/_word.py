@@ -273,6 +273,8 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     break_tags = {qn("w:br"), qn("w:cr")}
     move_source_tag = qn("w:moveFrom")
     cell_tag = qn("w:tc")
+    table_tag = qn("w:tbl")
+    cell_blocks = f"{_TABLE_PARAGRAPHS} | .//w:tbl[not(ancestor::w:p)]"
     table_data: list[list[str]] = []
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
@@ -289,8 +291,12 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             paragraphs: list[str] = []
             last_text_cell = None
             pending_blanks = 0
-            # Include visible nested rows and content controls.
-            for p_elem in tc.xpath(_TABLE_PARAGRAPHS):
+            for p_elem in tc.xpath(cell_blocks):
+                # A nested table can have no visible rows or paragraphs.
+                if p_elem.tag == table_tag:
+                    last_text_cell = None
+                    pending_blanks = 0
+                    continue
                 # Do not carry blank lines across nested cell boundaries.
                 cell = next(p_elem.iterancestors(cell_tag))
                 if cell is not last_text_cell:
