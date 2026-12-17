@@ -16,7 +16,7 @@ import base64
 import inspect
 import json
 from collections import deque
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from typing import Any, Coroutine, Literal, Sequence, TYPE_CHECKING
 
@@ -1315,11 +1315,21 @@ class ChatService:
                 # Reject missing records up front with a clear error so the
                 # downstream assembly code can rely on non-None values.
                 #
-                session_record = await self._storage.get_session(
-                    user_id,
-                    agent_id,
-                    session_id,
-                )
+                try:
+                    session_record = await self._storage.get_session(
+                        user_id,
+                        agent_id,
+                        session_id,
+                    )
+                except Exception:
+                    # Name the failure reply without masking the read error.
+                    with suppress(Exception):
+                        agent_record = await self.resolve_agent(
+                            user_id,
+                            agent_id,
+                        )
+                        worker_name = agent_record.data.name
+                    raise
                 if input_msg is None and (
                     session_record is None
                     or (
