@@ -43,6 +43,7 @@ from ..storage import (
     KnowledgeDocumentRecord,
     StorageBase,
 )
+from ..storage._base import ReindexTransactionRequired
 from ..._logging import logger
 from ...rag import ApproxTokenChunker, Chunk
 from ...rag._chunker import BUILTIN_CHUNKERS
@@ -458,15 +459,21 @@ class KnowledgeBaseService:
                 status_code=status.HTTP_501_NOT_IMPLEMENTED,
                 detail="This manager cannot update the chunker.",
             )
-        record = await finish_write(
-            update(
-                user_id=owner_id,
-                knowledge_base_id=knowledge_base_id,
-                name=name,
-                description=description,
-                **options,
-            ),
-        )
+        try:
+            record = await finish_write(
+                update(
+                    user_id=owner_id,
+                    knowledge_base_id=knowledge_base_id,
+                    name=name,
+                    description=description,
+                    **options,
+                ),
+            )
+        except ReindexTransactionRequired as exc:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=str(exc),
+            ) from exc
         if record is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

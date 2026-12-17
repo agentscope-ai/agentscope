@@ -16,13 +16,14 @@ nodes in a distributed deployment regardless of each node's local
 timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
+import sqlite3
 from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 
 import sqlalchemy as sa
 
-from .._base import StorageBase
+from .._base import ReindexTransactionRequired, StorageBase
 from .._model._message_window import MessageWindow
 from .._model._session import _origin_kwargs
 from .._model._session_list import SessionListItem
@@ -99,6 +100,37 @@ def _to_naive_utc(dt: datetime) -> datetime:
     is tz-naive so it matches the values produced by :func:`_utcnow`.
     """
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+async def _is_autocommit(session: "AsyncSession") -> bool:
+    """Check the actual writer, including externally managed engines."""
+    connection = await session.connection()
+    raw = await connection.get_raw_connection()
+    dialect = connection.dialect
+    dbapi: Any = raw.dbapi_connection
+    if dialect.driver == "aiosqlite" and hasattr(
+        sqlite3.Connection,
+        "autocommit",
+    ):
+        # Python 3.12 can override isolation_level. aiosqlite only exposes
+        # the native flag on its worker thread.
+        driver = raw.driver_connection
+        # pylint: disable-next=protected-access
+        mode = await driver._execute(getattr, driver._conn, "autocommit")
+        if isinstance(mode, bool):
+            return mode
+    detect = getattr(dialect, "detect_autocommit_setting", None)
+    if detect is not None:
+        try:
+            return bool(detect(dbapi))
+        except NotImplementedError:
+            pass
+    # Earlier SQLAlchemy 2.0 releases lack the dialect detector.
+    if dialect.name == "sqlite":
+        return dbapi.isolation_level is None
+    if dialect.name in ("mysql", "mariadb"):
+        return bool(dbapi.get_autocommit())
+    return bool(dbapi.autocommit)
 
 
 class AsyncSQLAlchemyStorage(StorageBase):
@@ -416,6 +448,22 @@ class AsyncSQLAlchemyStorage(StorageBase):
         update_cols += tuple(extra or ())
 
         async with self._session() as sess:
+            if (
+                isinstance(record, KnowledgeBaseRecord)
+                and record.data.reindex_id
+                and await _is_autocommit(sess)
+            ):
+                # A rename can carry a previously accepted batch ID.
+                current = await sess.scalar(
+                    select(KnowledgeReindexRow.batch_id).where(
+                        KnowledgeReindexRow.knowledge_base_id == record.id,
+                    ),
+                )
+                if current != record.data.reindex_id:
+                    raise ReindexTransactionRequired(
+                        "Chunker updates require a SQL transaction. "
+                        "Disable AUTOCOMMIT before changing the chunker.",
+                    )
             can_abort = row_cls is KnowledgeDocumentRow
             try:
                 if can_abort and self._may_autocommit:

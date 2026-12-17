@@ -34,6 +34,10 @@ from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
 
 
+class ReindexTransactionRequired(RuntimeError):
+    """A chunker change and its batch must commit together."""
+
+
 class StorageBase(ABC):
     """The storage abstract base class."""
 

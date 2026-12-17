@@ -3,6 +3,7 @@
 """Unit tests for knowledge-base chunker configuration updates."""
 import asyncio
 import json
+import sqlite3
 import tempfile
 import uuid
 from contextlib import AbstractContextManager, asynccontextmanager
@@ -59,7 +60,7 @@ from agentscope.rag import (
 
 if find_spec("sqlalchemy"):
     from agentscope.app.storage import AsyncSQLAlchemyStorage
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 
 def _token_config(size: int, *, overlap: int = 0) -> ChunkerConfig:
@@ -2319,6 +2320,135 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             ),
             (None, False),
         )
+
+    @asynccontextmanager
+    async def _sql_chunker_storage(
+        self,
+        external: bool,
+        **options: Any,
+    ) -> AsyncIterator["AsyncSQLAlchemyStorage"]:
+        """Exercise PATCH and uploads against the same SQLite database."""
+        url = "sqlite+aiosqlite:///:memory:"
+        engine = create_async_engine(url, **options) if external else None
+        if engine is not None:
+            self.addAsyncCleanup(engine.dispose)
+        parent = await self._storage.get_knowledge_base(*self._kb_key)
+        async with AsyncSQLAlchemyStorage(
+            url,
+            engine=engine,
+            engine_kwargs=None if external else options,
+        ) as sql:
+            await sql.upsert_knowledge_base(parent.user_id, parent)
+            with (
+                patch.object(self, "_storage", sql),
+                patch.object(self._service, "_storage", sql),
+                patch.object(self._manager, "_storage", sql),
+                patch.object(self._service._access, "_storage", sql),
+            ):
+                yield sql
+
+    @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
+    async def test_autocommit_rejects_only_chunker_changes(self) -> None:
+        """Reject mixed PATCH before writing any metadata or batch."""
+        owner, kb = self._kb_key
+        isolation = {"isolation_level": "AUTOCOMMIT"}
+        modes: list[dict[str, Any]] = [
+            isolation,
+            {"execution_options": isolation},
+        ]
+        if hasattr(sqlite3.Connection, "autocommit"):
+            modes.append({"connect_args": {"autocommit": True}})
+        update = self._service.update_knowledge_base
+        for external in (False, True):
+            for options in modes:
+                with self.subTest(external=external, options=options):
+                    async with self._sql_chunker_storage(
+                        external,
+                        **options,
+                    ) as sql:
+                        await self._store_document("existing", "ready")
+                        before = await sql.get_knowledge_base(owner, kb)
+                        with self.assertRaises(HTTPException) as rejected:
+                            await update(
+                                owner,
+                                kb,
+                                name="rejected",
+                                chunker_config=_token_config(8),
+                            )
+                        batches = (
+                            await sql.list_pending_knowledge_base_reindexes()
+                        )
+                        self.assertEqual(
+                            (
+                                rejected.exception.status_code,
+                                await sql.get_knowledge_base(owner, kb),
+                                batches,
+                            ),
+                            (501, before, []),
+                        )
+                        self.assertIn("AUTOCOMMIT", rejected.exception.detail)
+                        saved = await update(
+                            owner,
+                            kb,
+                            name="renamed",
+                            chunker_config=self._original_chunker,
+                        )
+                        doc = await self._upload_text(kb, "file.txt", b"abc")
+                        self.assertEqual(
+                            (saved.data.name, doc.status),
+                            ("renamed", "pending"),
+                        )
+
+    @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
+    async def test_autocommit_preserves_existing_batch_on_rename(self) -> None:
+        """A previously accepted batch may still accompany metadata edits."""
+        update = self._service.update_knowledge_base
+        async with self._sql_chunker_storage(external=True) as sql:
+            await self._store_document("existing", "ready")
+            saved = await update(
+                *self._kb_key,
+                chunker_config=_token_config(8),
+            )
+            assert sql._engine is not None
+            sql._engine.update_execution_options(isolation_level="AUTOCOMMIT")
+            renamed = await update(*self._kb_key, name="renamed")
+            saved.data.name = "renamed"
+            self.assertEqual(
+                (
+                    renamed.data,
+                    await sql.list_pending_knowledge_base_reindexes(),
+                ),
+                (saved.data, [renamed]),
+            )
+
+    @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
+    async def test_sql_chunker_rollback_allows_same_patch_retry(self) -> None:
+        """A failed batch insert must roll back the parent configuration."""
+        update = self._service.update_knowledge_base
+        config = _token_config(8)
+        for external in (False, True):
+            with self.subTest(external=external):
+                async with self._sql_chunker_storage(external) as sql:
+                    await self._store_document("existing", "ready")
+                    before = await sql.get_knowledge_base(*self._kb_key)
+                    with patch.object(
+                        sql,
+                        "_save_reindex_batch",
+                        side_effect=ConnectionError("batch insert failed"),
+                    ), self.assertRaises(ConnectionError):
+                        await update(*self._kb_key, chunker_config=config)
+                    self.assertEqual(
+                        await sql.get_knowledge_base(*self._kb_key),
+                        before,
+                    )
+                    saved = await update(*self._kb_key, chunker_config=config)
+                    self.assertEqual(
+                        (
+                            saved.data.reindex_pending,
+                            await sql.list_pending_knowledge_base_reindexes(),
+                        ),
+                        (True, [saved]),
+                    )
 
     @skipUnless(find_spec("aiosqlite") and find_spec("sqlalchemy"), "SQLite")
     async def test_sql_upload_commit_boundary(self) -> None:
