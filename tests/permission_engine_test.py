@@ -1297,6 +1297,7 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
             {},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertEqual(decision.suggested_rules, [])
 
     async def test_non_bypass_immune_ask_overridden_by_allow_rule(
         self,
@@ -1306,19 +1307,17 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
         text, governs immunity."""
         context = PermissionContext(mode=PermissionMode.DEFAULT)
         engine = PermissionEngine(context)
-        engine.add_rule(
-            PermissionRule(
-                tool_name="FakeAskTool",
-                rule_content=None,
-                behavior=PermissionBehavior.ALLOW,
-                source="test",
-            ),
+        tool = _FakeToolReturningAsk(bypass_immune=False)
+        first = await engine.check_permission(tool, {})
+        self.assertEqual(first.behavior, PermissionBehavior.ASK)
+        self.assertEqual(
+            first.suggested_rules,
+            await tool.generate_suggestions({}),
         )
+        for rule in first.suggested_rules or []:
+            engine.add_rule(rule)
 
-        decision = await engine.check_permission(
-            _FakeToolReturningAsk(bypass_immune=False),
-            {},
-        )
+        decision = await engine.check_permission(tool, {})
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
 
     async def test_bypass_mode_ignores_bypass_immune_field(self) -> None:
@@ -1815,8 +1814,8 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
                 f"in {mode.value}",
             )
 
-    async def test_shared_safety_ask_keeps_separate_suggestions(self) -> None:
-        """A later check must not change an earlier result or the tool."""
+    async def test_shared_safety_ask_omits_suggestions(self) -> None:
+        """Strip even tool-supplied rules without changing shared state."""
 
         def lookup() -> ToolChunk:
             """Return a placeholder."""
@@ -1830,6 +1829,13 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 engine = PermissionEngine(PermissionContext(mode=mode))
                 shared = self._safety_ask()
+                rule = PermissionRule(
+                    tool_name="alpha",
+                    rule_content=None,
+                    behavior=PermissionBehavior.ALLOW,
+                    source="tool",
+                )
+                shared.suggested_rules = [rule]
                 tools = [
                     FunctionTool(
                         lookup,
@@ -1839,15 +1845,12 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
                     )
                     for name in ("alpha", "beta")
                 ]
-                results = [
-                    await engine.check_permission(tool, {}) for tool in tools
-                ]
-
-                self.assertEqual(shared, self._safety_ask())
-                self.assertEqual(
-                    [result.suggested_rules for result in results],
-                    [await tool.generate_suggestions({}) for tool in tools],
-                )
+                for tool in tools:
+                    with patch.object(tool, "generate_suggestions") as hook:
+                        result = await engine.check_permission(tool, {})
+                    hook.assert_not_called()
+                    self.assertEqual(result.suggested_rules, [])
+                    self.assertEqual(shared.suggested_rules, [rule])
 
     async def test_explore_explains_safety_denial(self) -> None:
         """Keep the tool's warning without suggesting an ineffective rule."""

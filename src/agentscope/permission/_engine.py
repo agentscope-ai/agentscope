@@ -130,8 +130,7 @@ class PermissionEngine:
         2. Ask rules → ASK (with suggestions)
         3. ``tool.check_permissions``:
             - ALLOW / DENY → returned as-is
-            - Safety ASK (bypass-immune) → returned with suggestions; cannot
-              be overridden by allow rules
+            - Safety ASK → require confirmation without rule suggestions
             - Non-safety ASK / PASSTHROUGH → continue
         4. Read-only fast path → ALLOW
         5. Allow rules → ALLOW
@@ -184,11 +183,7 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            return await self._with_suggestions(
-                tool_decision,
-                tool,
-                tool_input,
-            )
+            return replace(tool_decision, suggested_rules=[])
 
         # ================================================================
         # Step 4: Read-only fast path → ALLOW
@@ -330,7 +325,7 @@ class PermissionEngine:
         3. ``tool.check_permissions``:
             - ALLOW (e.g. ``Write`` to a file in the working directory) /
               DENY → returned as-is
-            - Safety ASK (bypass-immune) → returned with suggestions
+            - Safety ASK → require confirmation without rule suggestions
             - Non-safety ASK / PASSTHROUGH → continue
         4. :meth:`ToolBase.check_read_only` → True → ALLOW (fast path)
         5. Allow rules → ALLOW
@@ -382,11 +377,7 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            return await self._with_suggestions(
-                tool_decision,
-                tool,
-                tool_input,
-            )
+            return replace(tool_decision, suggested_rules=[])
 
         # ================================================================
         # Step 4: Read-only fast path → ALLOW
@@ -537,7 +528,7 @@ class PermissionEngine:
         3. ``tool.check_permissions``:
             - ALLOW (e.g. an edit within a working directory) / DENY →
               returned as-is
-            - Safety ASK → DENY (converted, with suggestions preserved)
+            - Safety ASK → DENY without rule suggestions
             - Non-safety ASK / PASSTHROUGH → continue
         4. Read-only fast path → ALLOW
         5. Allow rules → ALLOW
@@ -588,12 +579,7 @@ class PermissionEngine:
         ):
             return tool_decision
         if self._is_safety_ask(tool_decision):
-            ask = await self._with_suggestions(
-                tool_decision,
-                tool,
-                tool_input,
-            )
-            return self._convert_ask_to_deny(tool, ask)
+            return self._convert_ask_to_deny(tool, tool_decision)
 
         # ================================================================
         # Step 4: Read-only fast path → ALLOW
@@ -622,18 +608,6 @@ class PermissionEngine:
             "prompts",
         )
 
-    async def _with_suggestions(
-        self,
-        decision: PermissionDecision,
-        tool: ToolBase,
-        tool_input: dict[str, Any],
-    ) -> PermissionDecision:
-        """Attach suggestions without mutating a tool's shared decision."""
-        return replace(
-            decision,
-            suggested_rules=await self._generate_suggestions(tool, tool_input),
-        )
-
     @staticmethod
     def _convert_ask_to_deny(
         tool: ToolBase,
@@ -642,12 +616,9 @@ class PermissionEngine:
         """Convert an ASK decision into a DENY for DONT_ASK mode.
 
         DONT_ASK's invariant is "never return ASK" — the user is not
-        available to answer prompts. This helper turns whatever produced
-        the ASK (an ASK rule, a safety check) into a DENY while
-        preserving traceability by carrying the original reason and
-        ``suggested_rules`` forward; callers (e.g. a UI surfacing the
-        scheduled-task failure) can still show the user what rule they
-        could add to unblock the operation in the future.
+        available to answer prompts. Keep the original reason, but omit
+        suggestions for safety checks because allow rules cannot override
+        them.
 
         Args:
             tool (`ToolBase`):
@@ -657,8 +628,7 @@ class PermissionEngine:
 
         Returns:
             `PermissionDecision`:
-                A DENY decision with the original ASK's reason and
-                suggestions attached.
+                A DENY decision with the original ASK's reason.
         """
         return PermissionDecision(
             behavior=PermissionBehavior.DENY,
@@ -671,7 +641,11 @@ class PermissionEngine:
                 f"DONT_ASK mode converted ASK to DENY. "
                 f"Original reason: {ask_decision.decision_reason}"
             ),
-            suggested_rules=ask_decision.suggested_rules,
+            suggested_rules=(
+                []
+                if ask_decision.bypass_immune
+                else ask_decision.suggested_rules
+            ),
         )
 
     @staticmethod
