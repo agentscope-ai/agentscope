@@ -516,10 +516,13 @@ class _FakeGateway:
 class _FakeGatewayMCPClient:
     """Small gateway MCP client fake for add/remove tests."""
 
+    registration_pending = False
+
     def __init__(self, spec: dict[str, object]) -> None:
         self._spec = spec
         self.name = str(spec["name"])
         self.is_stateful = bool(spec.get("is_stateful"))
+        self.enabled = bool(spec.get("enabled", True))
         self.connected = False
         self.closed = False
 
@@ -1527,6 +1530,7 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
                                     "timeout": 30.0,
                                 },
                                 "is_stateful": False,
+                                "enabled": True,
                                 "enable_tools": None,
                                 "disable_tools": None,
                                 "execution_timeout": None,

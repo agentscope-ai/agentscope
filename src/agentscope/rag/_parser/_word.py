@@ -35,10 +35,23 @@ if TYPE_CHECKING:
 
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_ROW_TAG = _W_NS + "tr"
+_ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
+# Text boxes are read by their outer paragraph. A row deletion lives in
+# the row properties, so its paragraphs have no enclosing w:del element.
+_TABLE_PARAGRAPHS = (
+    ".//w:p[not(ancestor::w:p or ancestor::w:tr[w:trPr/w:del])]"
+)
 _MC_ALTERNATE_CONTENT = (
     "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
     "AlternateContent"
 )
+
+
+def _is_deleted_row(element: Any) -> bool:
+    """Skip a tracked-deleted row before walking its cells."""
+    return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
 
 
 def _extract_text_from_paragraph(
@@ -56,8 +69,8 @@ def _extract_text_from_paragraph(
     with readable Word text, retaining the fallback when its choices cannot
     supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
-    both the paragraph and its text boxes. Paragraph boundaries within each
-    text box are retained.
+    both the paragraph and its text boxes. Paragraph boundaries and interior
+    blank paragraphs within each text box are retained.
 
     Args:
         para (`DocxParagraph`):
@@ -71,6 +84,7 @@ def _extract_text_from_paragraph(
             The paragraph's text, with each text box on its own line.
     """
     from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
     paragraph_tag = qn("w:p")
@@ -84,9 +98,11 @@ def _extract_text_from_paragraph(
     root = para._element
 
     def iter_text(element: Any) -> Iterator[Any]:
-        """Visit text and inline separators in one readable branch."""
+        """Visit text, inline separators and blank text-box paragraphs."""
         if element.tag in removed_tags:
             # Deleted and moved-away runs do not belong to the current text.
+            return
+        if _is_deleted_row(element):
             return
         if element.tag in (text_tag, no_break_hyphen_tag) or (
             element.tag in separator_tags
@@ -108,6 +124,13 @@ def _extract_text_from_paragraph(
                 ):
                     break
             yield from texts
+        elif element.tag == text_box_tag:
+            for block in _body_elements(element):
+                if block.tag == paragraph_tag and _is_blank_paragraph(
+                    Paragraph(block, para),
+                ):
+                    yield block
+                yield from iter_text(block)
         else:
             for child in element:
                 yield from iter_text(child)
@@ -115,6 +138,13 @@ def _extract_text_from_paragraph(
     own_parts: list[str] = []
     text_boxes: dict[Any, dict[Any, list[str]]] = {}
     for element in iter_text(root):
+        if element.tag == paragraph_tag:
+            # A blank before any visible content does not start a block.
+            box = next(element.iterancestors(text_box_tag))
+            paragraphs = text_boxes.get(box)
+            if paragraphs is not None:
+                paragraphs.setdefault(element, [])
+            continue
         if element.tag == text_tag:
             value = element.text or ""
         elif element.tag == no_break_hyphen_tag:
@@ -147,13 +177,13 @@ def _extract_text_from_paragraph(
                 break
         parts.append(value)
 
-    blocks = [
-        "".join(own_parts),
-        *(
-            "\n".join("".join(parts) for parts in paragraphs.values())
-            for paragraphs in text_boxes.values()
-        ),
-    ]
+    blocks = ["".join(own_parts)]
+    for paragraphs in text_boxes.values():
+        while not paragraphs[next(reversed(paragraphs))]:
+            paragraphs.popitem()
+        blocks.append(
+            "\n".join("".join(parts) for parts in paragraphs.values()),
+        )
     if not preserve_whitespace:
         blocks = [block.strip() for block in blocks]
         if not any(blocks):
@@ -219,7 +249,10 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     Horizontal merges (``w:gridSpan``) are expanded with empty strings so
     that every row has the same number of columns. Omitted leading and
     trailing cells (``w:gridBefore`` / ``w:gridAfter``) are also padded to
-    preserve their grid positions. Vertically merged
+    preserve their grid positions. A row whose deletion was tracked in
+    Word (``<w:del>`` directly under ``<w:trPr>``) is omitted: Word does
+    not show it, and its cell XML is only a record of the removed
+    content. Vertically merged
     continuation cells (``w:vMerge`` without ``val="restart"``) are kept
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
@@ -242,7 +275,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
     for tr in _body_elements(table._element):
-        if tr.tag != qn("w:tr"):
+        if tr.tag != _ROW_TAG or _is_deleted_row(tr):
             continue
         row_data: list[str] = []
         grid_before = tr.find(f"{qn('w:trPr')}/{qn('w:gridBefore')}")
@@ -252,9 +285,8 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             if tc.tag != qn("w:tc"):
                 continue
             paragraphs: list[str] = []
-            # Include paragraphs of tables nested in this cell and those
-            # wrapped in content controls, but not text-box paragraphs.
-            for p_elem in tc.xpath(".//w:p[not(ancestor::w:p)]"):
+            # Include visible nested rows and content controls.
+            for p_elem in tc.xpath(_TABLE_PARAGRAPHS):
                 if p_elem.xpath(
                     ".//w:txbxContent[not(ancestor::w:del"
                     " or ancestor::w:moveFrom)]",
@@ -369,7 +401,7 @@ def _extract_image_blocks(
         in_pict: bool = False,
     ) -> Iterator[Any]:
         """Visit the pictures of one readable branch, each once."""
-        if element.tag in removed_tags:
+        if element.tag in removed_tags or _is_deleted_row(element):
             return
         if element.tag == blip_tag:
             if in_drawing and element.get(qn("r:embed")):
@@ -620,11 +652,13 @@ class WordParser(ParserBase):
 
             elif isinstance(element, CT_Tbl):
                 table_data = _extract_table_data(Table(element, doc))
-                rendered = (
-                    _table_to_markdown(table_data)
+                render_table = (
+                    _table_to_markdown
                     if self.table_format == "markdown"
-                    else _table_to_json(table_data)
+                    else _table_to_json
                 )
+                # Wrapped rows may contain pictures even without text rows.
+                rendered = render_table(table_data) if table_data else ""
 
                 if rendered:
                     if self.separate_table:
@@ -644,11 +678,9 @@ class WordParser(ParserBase):
                 # this pass they are silently dropped.
                 if self.include_image:
                     image_blocks: list[DataBlock] = []
-                    # Skip removed paragraphs and nested text boxes,
-                    # which are already covered by their outer paragraph.
                     for p_elem in element.xpath(
-                        ".//w:p[not(ancestor::w:p or ancestor::w:del"
-                        " or ancestor::w:moveFrom)]",
+                        f"{_TABLE_PARAGRAPHS}"
+                        "[not(ancestor::w:del or ancestor::w:moveFrom)]",
                     ):
                         image_blocks.extend(
                             _extract_image_blocks(

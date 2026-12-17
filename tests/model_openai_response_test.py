@@ -32,7 +32,12 @@ from agentscope.message import (
     ToolResultState,
     ThinkingBlock,
 )
-from agentscope.model import ChatResponse, ChatUsage, OpenAIResponseModel
+from agentscope.model import (
+    ChatResponse,
+    ChatUsage,
+    FinishedReason,
+    OpenAIResponseModel,
+)
 from agentscope.credential import OpenAICredential
 from agentscope.tool import ToolChoice
 
@@ -288,13 +293,19 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
         )
         stream = await self.model([])
         finals = [c async for c in stream]
-        self.assertEqual(
-            [
-                (c.finished_reason, c.usage.output_tokens)
-                for c in [complete, *finals]
-            ],
-            [("length", 5), ("length", 5)],
+        expected = ChatResponse(
+            id=response.id,
+            created_at=A,
+            content=[],
+            is_last=True,
+            finished_reason=FinishedReason.LENGTH,
+            usage=ChatUsage(
+                input_tokens=10,
+                output_tokens=5,
+                time=cast(float, AnyValue()),
+            ),
         )
+        self.assertEqual([complete, *finals], [expected, expected])
 
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
@@ -1004,20 +1015,11 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
 
     async def test_stream_text(self) -> None:
         """Stream text yields deltas then final with full content."""
-        completed_resp = MagicMock()
-        completed_resp.id = "resp-1"
-        completed_resp.output = []
-        completed_resp.usage = MagicMock()
-        completed_resp.usage.input_tokens = 10
-        completed_resp.usage.output_tokens = 5
-        completed_resp.usage.input_tokens_details = None
+        completed_resp = _mock_completion(response_id="resp-1")
 
         events = [
-            _make_event(
-                "response.output_text.delta",
-                delta="Hello",
-                response=MagicMock(id="resp-1"),
-            ),
+            _make_event("response.created", response=MagicMock(id="resp-1")),
+            _make_event("response.output_text.delta", delta="Hello"),
             _make_event(
                 "response.output_text.delta",
                 delta=" world",
@@ -1032,42 +1034,71 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
         responses = [r async for r in gen]
 
         self.assertTrue(stream.exited)
-
-        self.assertListEqual(
-            [(r.is_last, r.content) for r in responses],
+        usage = ChatUsage(
+            input_tokens=10,
+            output_tokens=5,
+            time=cast(float, AnyValue()),
+        )
+        self.assertEqual(
+            responses,
             [
-                (
-                    False,
-                    [
+                ChatResponse(
+                    id="resp-1",
+                    created_at=A,
+                    is_last=is_last,
+                    content=[
                         TextBlock.model_construct(
                             id=A,
                             created_at=A,
-                            text="Hello",
+                            text=text,
                         ),
                     ],
-                ),
-                (
-                    False,
-                    [
-                        TextBlock.model_construct(
-                            id=A,
-                            created_at=A,
-                            text=" world",
-                        ),
-                    ],
-                ),
-                (
-                    True,
-                    [
-                        TextBlock.model_construct(
-                            id=A,
-                            created_at=A,
-                            text="Hello world",
-                        ),
-                    ],
-                ),
+                    usage=usage if is_last else None,
+                )
+                for text, is_last in (
+                    ("Hello", False),
+                    (" world", False),
+                    ("Hello world", True),
+                )
             ],
         )
+
+    async def test_stream_response_id_without_usage(self) -> None:
+        """Keep the local id until a provider supplies a response id."""
+        for upstream_id in ("resp-late", None):
+            with self.subTest(upstream_id=upstream_id):
+                completed = _mock_completion()
+                completed.id = upstream_id
+                completed.usage = None
+                events = [
+                    _make_event("response.output_text.delta", delta="Hi"),
+                    _make_event("response.completed", response=completed),
+                ]
+                self.mock_client.responses.create = AsyncMock(
+                    return_value=_MockAsyncEventStream(events),
+                )
+                chunks = [r async for r in await self.model([])]
+                local_id = chunks[0].id
+                self.assertTrue(local_id)
+                self.assertNotEqual(local_id, upstream_id)
+                text = TextBlock.model_construct(id=A, created_at=A, text="Hi")
+                self.assertEqual(
+                    chunks,
+                    [
+                        ChatResponse(
+                            id=local_id,
+                            created_at=A,
+                            content=[text],
+                            is_last=False,
+                        ),
+                        ChatResponse(
+                            id=upstream_id or local_id,
+                            created_at=A,
+                            content=[text],
+                            is_last=True,
+                        ),
+                    ],
+                )
 
     async def test_stream_reasoning_and_text(
         self,

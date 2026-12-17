@@ -7,11 +7,14 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from fastapi import HTTPException
 
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._bus_ops import deliver_to_inbox
+from agentscope.app._router._chat import ChatRequest, chat
 from agentscope.app._service import ChatService
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
@@ -234,6 +237,127 @@ async def _get_model(*_: object, **__: object) -> object:
 
 class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
     """Verify mutable session state is loaded after lock acquisition."""
+
+    async def test_missing_continuation_returns_404(self) -> None:
+        """A client cannot start a continuation on a missing session."""
+        request = ChatRequest(agent_id="a", session_id="s", input=None)
+        storage = Mock(get_session=AsyncMock(return_value=None))
+        registry = ChatRunRegistry()
+        service = Mock(run=AsyncMock())
+        with self.assertRaises(HTTPException) as ctx:
+            await chat(request, "u", storage, service, registry, Mock())
+        self.assertEqual(ctx.exception.status_code, 404)
+        service.run.assert_not_called()
+        self.assertIsNone(registry.get("s"))
+
+    async def test_deleted_continuation_only_notifies_live_clients(
+        self,
+    ) -> None:
+        """Deletion after acceptance must end the turn without persistence."""
+        for current in (None, SimpleNamespace(generation="new")):
+            with self.subTest(current=current):
+                await self._check_stale_continuation(current)
+
+    async def _check_stale_continuation(
+        self,
+        current: SimpleNamespace | None,
+    ) -> None:
+        """The router and the locked run see different session instances."""
+        bus = InMemoryMessageBus()
+        original = SimpleNamespace(generation="old")
+        storage = Mock(
+            get_session=AsyncMock(side_effect=[original, current]),
+            upsert_message=AsyncMock(),
+        )
+        access = Mock(resolve_agent=AsyncMock())
+        service = ChatService(storage, Mock(), Mock(), Mock(), bus, access)
+        registry = ChatRunRegistry()
+        request = ChatRequest(agent_id="a", session_id="s", input=None)
+        with patch.object(bus, "publish", wraps=bus.publish) as publish:
+            async with bus.acquire_lock(MessageBusKeys.session_lock("s")):
+                response = await chat(
+                    request,
+                    "u",
+                    storage,
+                    service,
+                    registry,
+                    bus,
+                )
+                self.assertEqual(response.status, "started")
+                task = registry.get("s")
+            await task
+        publish.assert_awaited_once()
+        key, payload = publish.await_args.args
+        self.assertEqual(key, MessageBusKeys.session_events("s"))
+        event = ReplyEndEvent.model_validate(payload)
+        self.assertEqual(event.session_id, "s")
+        self.assertEqual(event.finished_reason, "error")
+        self.assertEqual(event.error.message, "Session no longer exists.")
+        self.assertEqual(await bus.log_read(key), [])
+        storage.upsert_message.assert_not_awaited()
+        access.resolve_agent.assert_not_awaited()
+
+    async def test_stale_wakes_do_not_start_a_new_session(self) -> None:
+        """Ignore a replaced generation or an empty legacy wake under lock."""
+        bus = InMemoryMessageBus()
+        storage = Mock(
+            get_session=AsyncMock(
+                return_value=SimpleNamespace(generation="new"),
+            ),
+            upsert_message=AsyncMock(),
+        )
+        access = Mock(resolve_agent=AsyncMock())
+        service = ChatService(storage, Mock(), Mock(), Mock(), bus, access)
+        inbox = MessageBusKeys.inbox("s")
+        with patch.object(bus, "publish", wraps=bus.publish) as publish:
+            await service.run("u", "s", "a", wakeup=True)
+            # A stale wake must leave the new session's own input alone.
+            payload = {"type": "hint", "hint": "new work"}
+            entry = await bus.queue_push(inbox, payload)
+            await service.run(
+                "u",
+                "s",
+                "a",
+                wakeup=True,
+                session_generation="old",
+            )
+        self.assertEqual(await bus.queue_read(inbox), [(entry, payload)])
+        self.assertEqual(storage.get_session.await_count, 2)
+        access.resolve_agent.assert_not_awaited()
+        storage.upsert_message.assert_not_awaited()
+        publish.assert_not_awaited()
+
+    async def test_idle_wakeup_after_deletion_does_not_write_events(
+        self,
+    ) -> None:
+        """Deletion between dispatch and run lock leaves no event log."""
+        bus = InMemoryMessageBus()
+        storage = Mock(
+            get_session=AsyncMock(return_value=None),
+            upsert_message=AsyncMock(),
+        )
+        service = ChatService(
+            storage,
+            object(),
+            object(),
+            object(),
+            bus,
+            _Access(
+                AgentRecord(
+                    id="agent-1",
+                    user_id="user-1",
+                    data=AgentData(name="agent"),
+                ),
+            ),
+        )
+        with patch.object(bus, "publish", wraps=bus.publish) as publish:
+            await service.run("user-1", "deleted", "agent-1", wakeup=True)
+        publish.assert_not_awaited()
+        storage.upsert_message.assert_not_awaited()
+        self.assertEqual(
+            await bus.log_read(MessageBusKeys.session_events("deleted")),
+            [],
+        )
 
     async def test_service_binds_and_clears_each_reply_identity(self) -> None:
         """A service task processing A then B ignores an interrupt for A."""
@@ -525,6 +649,11 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                     "agent_id": agent.id,
                     "kind": "wake",
                     "input": None,
+                    **(
+                        {}
+                        if stage == "before"
+                        else {"session_generation": session.generation}
+                    ),
                 },
             ],
         )

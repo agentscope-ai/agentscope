@@ -113,6 +113,54 @@ class ToolMiddlewareBase(ABC):
         """
 
 
+async def _run_tool_middlewares(
+    tool: "ToolBase",
+    handler: Callable,
+    kwargs: dict[str, Any],
+) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+    """Run the middleware chain with a per-call terminal handler."""
+    # Subclasses may omit super().__init__().
+    middlewares = getattr(tool, "_middlewares", [])
+    if not middlewares:
+        result = handler(**kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    # Keep the private cursor separate from tool arguments named "index".
+    async def execute_chain(
+        index: int = 0,
+        /,
+        **chain_kwargs: Any,
+    ) -> AsyncGenerator[ToolChunk, None]:
+        """Execute the tool middleware chain."""
+        if index >= len(middlewares):
+            result = handler(**chain_kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, AsyncGenerator):
+                async for chunk in result:
+                    yield chunk
+            else:
+                yield result
+        else:
+            mw = middlewares[index]
+            input_kwargs = dict(chain_kwargs)
+
+            async def next_handler(
+                **kw: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                async for chunk in execute_chain(index + 1, **kw):
+                    yield chunk
+
+            async for chunk in mw.on_tool_call(
+                tool=tool,
+                input_kwargs=input_kwargs,
+                next_handler=next_handler,
+            ):
+                yield chunk
+
+    return execute_chain(**kwargs)
+
+
 class ToolBase(ABC):
     """The tool protocol."""
 
@@ -172,6 +220,11 @@ class ToolBase(ABC):
             middlewares if middlewares is not None else []
         )
 
+    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
+        """Dispatch toolkit inputs through the existing tool entry point."""
+        result = self(**kwargs)
+        return await result if inspect.isawaitable(result) else result
+
     async def call(
         self,
         *args: Any,
@@ -205,6 +258,7 @@ class ToolBase(ABC):
 
     async def __call__(
         self,
+        /,
         *args: Any,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
@@ -217,6 +271,8 @@ class ToolBase(ABC):
         parameters; any positional argument actually passed here is rejected
         (raising :exc:`TypeError`) so it fails loudly instead of being silently
         dropped.
+        The receiver is positional-only so a tool can accept ``self`` as an
+        input key.
 
         Middlewares are applied in an onion fashion: the first registered
         middleware is the outermost layer and runs its pre-logic before
@@ -228,57 +284,7 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
-        # ``getattr`` with a default so the no-middleware path keeps working
-        # even if a subclass overrides ``__init__`` without calling
-        # ``super().__init__()``.
-        middlewares = getattr(self, "_middlewares", [])
-        if not middlewares:
-            if inspect.isasyncgenfunction(self.call):
-                return self.call(**kwargs)
-            return await self.call(**kwargs)
-
-        # Keep the private cursor separate from tool arguments named "index".
-        async def execute_chain(
-            index: int = 0,
-            /,
-            **chain_kwargs: Any,
-        ) -> AsyncGenerator[ToolChunk, None]:
-            """Execute the tool middleware chain."""
-            if index >= len(middlewares):
-                # Innermost layer: run the tool's own ``call``. ``call`` is
-                # always async but comes in two shapes — an async generator
-                # function (e.g. ``Bash``) or a coroutine returning a single
-                # ``ToolChunk`` / an async generator (e.g. ``FunctionTool``).
-                # Normalize both into a single stream so middlewares never have
-                # to distinguish them.
-                if inspect.isasyncgenfunction(self.call):
-                    async for chunk in self.call(**chain_kwargs):
-                        yield chunk
-                else:
-                    result = await self.call(**chain_kwargs)
-                    if isinstance(result, AsyncGenerator):
-                        async for chunk in result:
-                            yield chunk
-                    else:
-                        yield result
-            else:
-                mw = middlewares[index]
-                input_kwargs = dict(chain_kwargs)
-
-                async def next_handler(
-                    **kw: Any,
-                ) -> AsyncGenerator[ToolChunk, None]:
-                    async for chunk in execute_chain(index + 1, **kw):
-                        yield chunk
-
-                async for chunk in mw.on_tool_call(
-                    tool=self,
-                    input_kwargs=input_kwargs,
-                    next_handler=next_handler,
-                ):
-                    yield chunk
-
-        return execute_chain(**kwargs)
+        return await _run_tool_middlewares(self, self.call, kwargs)
 
     @abstractmethod
     async def check_permissions(
@@ -324,8 +330,10 @@ class ToolBase(ABC):
         override this to inspect ``tool_input`` — for example, ``Bash`` is
         statically marked as not read-only but ``ls -a`` is in fact read-only.
 
-        Should be cheap — the permission engine may call this before the
-        full :meth:`check_permissions` flow.
+        Keep this check cheap. The engine may skip it when a rule or
+        :meth:`check_permissions` already determines the outcome.
+        Returning ``True`` indicates that the invocation has no side effects
+        and does not override a refusal from :meth:`check_permissions`.
 
         Args:
             tool_input (`dict[str, Any]`):

@@ -60,6 +60,7 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
             user_id="u",
             session_id=_SID,
             agent_id="a",
+            session_generation="generation-1",
         )
 
     async def _deliver(self) -> None:
@@ -179,6 +180,7 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
             user_id: str,
             session_id: str,
             agent_id: str,
+            session_generation: str | None = None,
         ) -> None:
             lock_states.append(
                 await bus.is_locked(MessageBusKeys.inbox_lock(session_id)),
@@ -188,6 +190,7 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                 user_id=user_id,
                 session_id=session_id,
                 agent_id=agent_id,
+                session_generation=session_generation,
             )
 
         with (
@@ -216,6 +219,7 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                     "agent_id": "a",
                     "kind": "wake",
                     "input": None,
+                    "session_generation": "generation-1",
                 },
             ]
             if pending and not successor

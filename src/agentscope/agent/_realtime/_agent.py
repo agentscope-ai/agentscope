@@ -960,12 +960,11 @@ class RealtimeAgent:
                 reply = self._start_reply(event.item_id)
                 if reply is None:
                     return
+                if self._metrics.backend_first_audio_at is None:
+                    self._metrics.backend_first_audio_at = time.monotonic()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, rate)
-                self._metrics.backend_first_audio_at = (
-                    self._metrics.backend_first_audio_at or time.monotonic()
-                )
 
             case me.TranscriptDeltaEvent():
                 reply = self._start_reply(event.item_id)
@@ -2453,7 +2452,9 @@ class RealtimeAgent:
             async with lock:
                 for call in calls:
                     async with self._barge_lock:
-                        interrupted = self._reply_id != reply_id
+                        interrupted = (
+                            self._closing or self._reply_id != reply_id
+                        )
                     if interrupted:
                         await self._report_tool(
                             reply_id,
@@ -2465,12 +2466,16 @@ class RealtimeAgent:
                     await self._run_tool(reply_id, call)
             # Unless the user cut the reply short while the tools ran.
             async with self._barge_lock:
-                if request_response and self._reply_id == reply_id:
+                if (
+                    request_response
+                    and not self._closing
+                    and self._reply_id == reply_id
+                ):
                     await self.model.request_response()
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool execution failed")
             async with self._barge_lock:
-                if self._reply_id == reply_id:
+                if not self._closing and self._reply_id == reply_id:
                     self._finish_reply(ReplyFinishedReason.ERROR)
         finally:
             if not request_response:
@@ -2517,12 +2522,16 @@ class RealtimeAgent:
             return
 
         decision = await self._engine.check_permission(tool, tool_input)
-        if self._reply_id != reply_id:
+        if self._closing or self._reply_id != reply_id:
             await self._report_tool(
                 reply_id,
                 call,
                 "Reply interrupted before tool execution.",
-                state=ToolResultState.DENIED,
+                state=(
+                    ToolResultState.INTERRUPTED
+                    if self._closing
+                    else ToolResultState.DENIED
+                ),
             )
             return
         if decision.behavior in (
@@ -2530,6 +2539,14 @@ class RealtimeAgent:
             PermissionBehavior.PASSTHROUGH,
         ):
             confirmed = await self._ask_user(reply_id, call, decision)
+            if self._closing:
+                await self._report_tool(
+                    reply_id,
+                    call,
+                    "Reply interrupted before tool execution.",
+                    state=ToolResultState.INTERRUPTED,
+                )
+                return
             if not confirmed:
                 await self._report_tool(
                     reply_id,
@@ -2626,7 +2643,7 @@ class RealtimeAgent:
             self._confirmations.pop(call.id, None)
             self._confirmation_replies.pop(call.id, None)
 
-        if self._reply_id != reply_id:
+        if self._closing or self._reply_id != reply_id:
             return False
         for rule in result.rules or []:
             self._engine.add_rule(rule)
@@ -2678,11 +2695,12 @@ class RealtimeAgent:
                 state=state,
             ),
         )
-        # The result starts more model work. An IDLE received before this
-        # send cannot complete the reply, and a completion received during
-        # the send must not be overwritten after it returns.
+        # An IDLE preceding this result cannot acknowledge it, even if close
+        # skips the send. Preserve any completion received during the send.
         if work := self._background_tools.get(reply_id):
             work.model_done = False
+        if self._closing:
+            return
         if self._reply_id == reply_id:
             await self.model.push_tool_result(block)
         else:
