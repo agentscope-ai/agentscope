@@ -15,10 +15,11 @@ from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pytest import MonkeyPatch
 
@@ -1205,6 +1206,38 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             await self.storage.list_knowledge_documents("user-1", kb.id),
             [],
         )
+
+    async def test_legacy_mysql_document_upload(self) -> None:
+        """Older async adapters expose autocommit only on the driver."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        for name, driver in (("mysql", "aiomysql"), ("mariadb", "asyncmy")):
+            with self.subTest(driver=driver), patch.object(
+                AsyncSession,
+                "connection",
+            ) as connect:
+                connection = connect.return_value
+                connection.dialect = SimpleNamespace(name=name, driver=driver)
+                raw = connection.get_raw_connection.return_value
+                raw.dbapi_connection = object()
+                raw.driver_connection = Mock(spec=["get_autocommit"])
+                get_mode = raw.driver_connection.get_autocommit
+                for enabled in (False, True):
+                    get_mode.return_value = enabled
+                    doc = _kd_record(owner, kb.id)
+                    await self.storage.upsert_knowledge_document(owner, doc)
+                    saved = await self.storage.get_knowledge_document(
+                        owner,
+                        kb.id,
+                        doc.id,
+                    )
+                    self.assertEqual(saved, doc)
+                    async with self.storage._session() as session:
+                        self.assertIs(
+                            await sql_storage._is_autocommit(session),
+                            enabled,
+                        )
 
     async def test_document_write_returns_database_timestamp(self) -> None:
         """Simulate a seconds-precision column on the retry update."""

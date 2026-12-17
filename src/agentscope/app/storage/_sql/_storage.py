@@ -130,7 +130,8 @@ async def _is_autocommit(session: "AsyncSession") -> bool:
     if dialect.name == "sqlite":
         return dbapi.isolation_level is None
     if dialect.name in ("mysql", "mariadb"):
-        return bool(dbapi.get_autocommit())
+        # Older async adapters expose this only on the native connection.
+        return bool(raw.driver_connection.get_autocommit())
     return bool(dbapi.autocommit)
 
 
