@@ -19,11 +19,7 @@ from agentscope.mcp._config import MCPToolSummary
 from agentscope.tool import LocalBackend, ToolChunk
 from agentscope.workspace import DockerWorkspace
 from agentscope.workspace._base import MCPPersistenceError
-from agentscope.workspace._gateway_client import (
-    GatewayCatalogUnavailableError,
-    GatewayClient,
-    GatewayMCPClient,
-)
+from agentscope.workspace._gateway_client import GatewayClient
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
     _State,
@@ -943,29 +939,21 @@ class SandboxCatalogRegistrationTest(_SandboxGatewayTestCase):
 class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
     """Filtered tool lists must not poison management catalogs or .mcp."""
 
-    def _persistent_workspace(
-        self,
-        tmpdir: str,
-        *,
-        disable_tools: list[str] | None = None,
-    ) -> DockerWorkspace:
-        """Bind a DockerWorkspace to a temp LocalBackend for .mcp tests."""
-        spec = MCPClient(
-            name="files",
-            is_stateful=False,
-            disable_tools=disable_tools,
-            mcp_config=HttpMCPConfig(url="https://files.invalid"),
-        )
-        ws = DockerWorkspace(host_workdir=tmpdir, default_mcps=[spec])
-        ws.workdir = tmpdir
-        ws._backend = LocalBackend()
-        ws._gateway = self.workspace._gateway
-        return ws
+    async def asyncSetUp(self) -> None:
+        """Keep local storage alive until the sandbox workspace closes."""
+        # pylint: disable-next=consider-using-with
+        tmpdir = self.enterContext(tempfile.TemporaryDirectory())
+        await super().asyncSetUp()
+        self.workspace.host_workdir = tmpdir
+        self.workspace.workdir = tmpdir
+        self.workspace._backend = LocalBackend()
 
     async def test_filtered_agent_cache_does_not_poison_pause_catalog(
         self,
     ) -> None:
         """Pausing after agent discovery must not drop disabled tools."""
+        ws = self.workspace
+        ws.default_mcps[0].disable_tools = ["write"]
         discover = AsyncMock(
             return_value=[
                 Tool(name="read", inputSchema={}),
@@ -973,111 +961,111 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
             ],
         )
         self.enterContext(patch.object(MCPClient, "_discover_tools", discover))
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = self._persistent_workspace(
-                tmpdir,
-                disable_tools=["write"],
-            )
-            self.addAsyncCleanup(ws.close)
-            app = FastAPI()
-            app.include_router(routes.workspace_router)
-            service = Mock(resolve=AsyncMock(return_value=ws))
-            app.dependency_overrides[
-                routes.get_workspace_service
-            ] = lambda: service
-            app.dependency_overrides[
-                routes.get_current_user_id
-            ] = lambda: "user"
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://host",
-            ) as host:
-                (proxy,) = await ws.list_mcps(**self.scope)
-                agent_tools = await proxy.list_tools()
-                self.assertEqual(
-                    [t.name for t in agent_tools],
-                    ["mcp__files__read"],
-                )
-                self.assertIsNone(proxy.cached_tool_summaries())
+        (proxy,) = await ws.list_mcps(**self.scope)
+        agent_tools = await proxy.list_tools()
+        self.assertEqual(
+            [t.name for t in agent_tools],
+            ["mcp__files__read"],
+        )
+        self.assertIsNone(proxy.cached_tool_summaries())
 
-                paused = await host.patch(
-                    "/workspace/mcp/files",
-                    params=self.scope,
-                    json={"enabled": False},
-                )
-                self.assertEqual(paused.status_code, 204)
-                self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
+        paused = await self.host.patch(
+            "/workspace/mcp/files",
+            params=self.scope,
+            json={"enabled": False},
+        )
+        self.assertEqual(paused.status_code, 204)
+        self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
 
-                mcp_path = os.path.join(tmpdir, ".mcp")
-                with open(mcp_path, encoding="utf-8") as fh:
-                    persisted = json.load(fh)
-                entry = persisted["mcps"][self.scope["agent_id"]][
-                    self.scope["session_id"]
-                ][0]
-                self.assertNotIn("last_tool_catalog", entry)
+        mcp_path = os.path.join(ws.workdir, ".mcp")
+        with open(mcp_path, encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        entry = persisted["mcps"][self.scope["agent_id"]][
+            self.scope["session_id"]
+        ][0]
+        self.assertNotIn("last_tool_catalog", entry)
 
-                management = {**self.scope, "include_disabled": "true"}
-                listed_paused = await host.get(
-                    "/workspace/mcp",
-                    params=management,
-                )
-                (row,) = listed_paused.json()
-                self.assertEqual(
-                    (row["tool_catalog_available"], row["tools"]),
-                    (False, []),
-                )
+        management = {**self.scope, "include_disabled": "true"}
+        listed_paused = await self.host.get(
+            "/workspace/mcp",
+            params=management,
+        )
+        (row,) = listed_paused.json()
+        self.assertEqual(
+            (row["tool_catalog_available"], row["tools"]),
+            (False, []),
+        )
 
-                # Management discovery preserves both enabled and disabled.
-                resumed = await host.patch(
-                    "/workspace/mcp/files",
-                    params=self.scope,
-                    json={"enabled": True},
-                )
-                self.assertEqual(resumed.status_code, 204)
-                full_list = await host.get("/workspace/mcp", params=management)
-                (full_row,) = full_list.json()
-                self.assertEqual(
-                    [(t["raw_name"], t["enabled"]) for t in full_row["tools"]],
-                    [("read", True), ("write", False)],
-                )
+        # Management discovery preserves both enabled and disabled.
+        resumed = await self.host.patch(
+            "/workspace/mcp/files",
+            params=self.scope,
+            json={"enabled": True},
+        )
+        self.assertEqual(resumed.status_code, 204)
+        full_list = await self.host.get("/workspace/mcp", params=management)
+        (full_row,) = full_list.json()
+        self.assertEqual(
+            [(t["raw_name"], t["enabled"]) for t in full_row["tools"]],
+            [("read", True), ("write", False)],
+        )
 
-                re_paused = await host.patch(
-                    "/workspace/mcp/files",
-                    params=self.scope,
-                    json={"enabled": False},
-                )
-                self.assertEqual(re_paused.status_code, 204)
-                after = await host.get("/workspace/mcp", params=management)
-                (after_row,) = after.json()
-                self.assertEqual(
-                    (
-                        after_row["tool_catalog_available"],
-                        [
-                            (t["raw_name"], t["enabled"])
-                            for t in after_row["tools"]
-                        ],
-                    ),
-                    (True, [("read", True), ("write", False)]),
-                )
+        re_paused = await self.host.patch(
+            "/workspace/mcp/files",
+            params=self.scope,
+            json={"enabled": False},
+        )
+        self.assertEqual(re_paused.status_code, 204)
+        after = await self.host.get("/workspace/mcp", params=management)
+        (after_row,) = after.json()
+        self.assertEqual(
+            (
+                after_row["tool_catalog_available"],
+                [(t["raw_name"], t["enabled"]) for t in after_row["tools"]],
+            ),
+            (True, [("read", True), ("write", False)]),
+        )
+
+    async def test_empty_filters_preserve_only_complete_catalogs(self) -> None:
+        """An empty denylist allows all tools, an empty allowlist none."""
+        ws = self.workspace
+        read = MCPToolSummary(
+            name="mcp__files__read",
+            raw_name="read",
+            description="",
+        )
+        for session, allowed, denied, expected in (
+            ("no_filter", None, None, [read]),
+            ("empty_deny", None, [], [read]),
+            ("empty_allow", [], None, None),
+        ):
+            with self.subTest(allowed=allowed, denied=denied):
+                scope = {**self.scope, "session_id": session}
+                spec = ws.default_mcps[0]
+                spec.enable_tools = allowed
+                spec.disable_tools = denied
+                (proxy,) = await ws.list_mcps(**scope)
+                await proxy.list_tools()
+                await ws.set_mcp_enabled("files", False, **scope)
+                await ws._restore_mcp_specs()
+                saved = ws.get_mcp_catalog("files", **scope)
+                self.assertEqual(saved, expected)
 
     async def test_legacy_gateway_fallback_does_not_poison_catalog(
         self,
     ) -> None:
-        """Read-only fallback on an old gateway must not save _mcp_catalogs."""
+        """A legacy /tools response can ignore include_disabled on pause."""
+        ws = self.workspace
+        ws.default_mcps[0].disable_tools = ["write"]
+        (proxy,) = await ws.list_mcps(**self.scope)
+        await ws.set_mcp_tool_enabled("files", "write", True, **self.scope)
+        legacy = Mock(spec=["list_raw_tools"])
+        legacy.list_raw_tools = AsyncMock(
+            return_value=[Tool(name="read", inputSchema={})],
+        )
+        key = (self.scope["agent_id"], self.scope["session_id"])
         management = {**self.scope, "include_disabled": "true"}
-        (proxy,) = await self.workspace.list_mcps(**self.scope)
-        with (
-            patch.object(
-                GatewayMCPClient,
-                "list_all_raw_tools",
-                AsyncMock(side_effect=GatewayCatalogUnavailableError("old")),
-            ),
-            patch.object(
-                GatewayMCPClient,
-                "list_raw_tools",
-                AsyncMock(return_value=[Tool(name="read", inputSchema={})]),
-            ),
-        ):
+        with patch.dict(self.gateway_state.clients[key], files=legacy):
             res = await self.host.get("/workspace/mcp", params=management)
             (row,) = res.json()
             self.assertEqual(
@@ -1085,61 +1073,57 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
                     res.status_code,
                     row["tool_catalog_read_only"],
                     [t["raw_name"] for t in row["tools"]],
-                    self.workspace.get_mcp_catalog("files", **self.scope),
+                    ws.get_mcp_catalog("files", **self.scope),
                 ),
                 (200, True, ["read"], None),
             )
+            with self.assertRaisesRegex(ValueError, "not found"):
+                await proxy.get_tool("write")
+            legacy.list_raw_tools.assert_awaited_once_with()
+            await ws.set_mcp_enabled("files", False, **self.scope)
+            await ws._restore_mcp_specs()
+            paused = await self.host.get("/workspace/mcp", params=management)
+            (row,) = paused.json()
+            self.assertEqual(
+                (row["tool_catalog_available"], row["tools"]),
+                (False, []),
+            )
 
             # A previously remembered full catalog must not be overwritten.
-            full = [
-                MCPToolSummary(
-                    name="mcp__files__read",
-                    raw_name="read",
-                    description="",
-                ),
-                MCPToolSummary(
-                    name="mcp__files__write",
-                    raw_name="write",
-                    description="",
-                ),
-            ]
-            await self.workspace.remember_mcp_catalog(
-                proxy,
-                full,
-                **self.scope,
+            await ws.set_mcp_enabled("files", True, **self.scope)
+            full = proxy.summarize_tools(
+                [Tool(name=n, inputSchema={}) for n in ("read", "write")],
             )
+            await ws.remember_mcp_catalog(proxy, full, **self.scope)
             await self.host.get("/workspace/mcp", params=management)
-            saved = self.workspace.get_mcp_catalog("files", **self.scope)
-            self.assertEqual(
-                [t.raw_name for t in saved or []],
-                ["read", "write"],
-            )
+            await ws.set_mcp_enabled("files", False, **self.scope)
+            await ws._restore_mcp_specs()
+            self.assertEqual(ws.get_mcp_catalog("files", **self.scope), full)
 
     async def test_pause_persistence_failure_does_not_mutate_catalogs(
         self,
     ) -> None:
         """A failing .mcp write during pause keeps _mcp_catalogs clean."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = self._persistent_workspace(tmpdir)
-            self.addAsyncCleanup(ws.close)
-            (proxy,) = await ws.list_mcps(**self.scope)
-            await proxy.list_all_raw_tools()
-            self.assertIsNotNone(proxy.cached_tool_summaries())
-            self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
+        ws = self.workspace
+        ws.default_mcps[0].disable_tools = ["write"]
+        (proxy,) = await ws.list_mcps(**self.scope)
+        await proxy.list_all_raw_tools()
+        self.assertIsNotNone(proxy.cached_tool_summaries())
+        self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
 
-            backend = ws.get_backend()
-            with patch.object(
-                backend,
-                "write_file_atomic",
-                AsyncMock(side_effect=OSError("disk full")),
-            ):
-                with self.assertRaises(MCPPersistenceError):
-                    await ws.set_mcp_enabled(
-                        "files",
-                        False,
-                        **self.scope,
-                    )
+        backend = ws.get_backend()
+        with patch.object(
+            backend,
+            "write_file_atomic",
+            AsyncMock(side_effect=OSError("disk full")),
+        ):
+            with self.assertRaises(MCPPersistenceError):
+                await ws.set_mcp_enabled(
+                    "files",
+                    False,
+                    **self.scope,
+                )
 
-            self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
-            self.assertEqual(ws._mcp_catalogs, {})
-            self.assertTrue(proxy.enabled)
+        self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
+        self.assertEqual(ws._mcp_catalogs, {})
+        self.assertTrue(proxy.enabled)
