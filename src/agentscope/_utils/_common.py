@@ -95,6 +95,12 @@ def _normalize_local_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _normalize_media_type(media_type: str) -> str:
+    """Lowercase the MIME type and subtype, preserving parameter values."""
+    mime, separator, parameters = media_type.partition(";")
+    return mime.lower() + separator + parameters
+
+
 def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     """Whether any dict in ``repaired`` lost a key it has in ``original``."""
     if isinstance(original, dict) and isinstance(repaired, dict):
