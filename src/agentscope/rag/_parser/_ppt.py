@@ -41,7 +41,7 @@ class _ShapeContent(NamedTuple):
     """Inline text or a standalone section, pending branch selection."""
 
     value: str | Section
-    title_only: bool = False
+    prefer_fallback: bool = False
 
 
 def _read_shapes(
@@ -53,7 +53,7 @@ def _read_shapes(
 
     python-pptx skips shapes wrapped in ``mc:AlternateContent``, such as a
     text box holding an equation. Prefer the first readable branch, keeping
-    a title-only chart as a last resort if the alternatives are empty.
+    chart titles and labels without values if the alternatives are empty.
     """
     for element in parent.iterchildren():
         if element.tag == _MC_NS + "AlternateContent":
@@ -61,16 +61,16 @@ def _read_shapes(
                 _MC_NS + "Choice",
                 _MC_NS + "Fallback",
             )
-            titles: list[_ShapeContent] = []
+            deferred: list[_ShapeContent] = []
             for branch in branches:
                 items = list(_read_shapes(shapes, branch, read_leaf))
-                if any(not item.title_only for item in items):
+                if any(not item.prefer_fallback for item in items):
                     yield from items
                     break
-                if not titles:
-                    titles = items
+                if not deferred:
+                    deferred = items
             else:
-                yield from titles
+                yield from deferred
         elif element.tag in _SHAPE_TAGS:
             # pylint: disable-next=protected-access
             shape = shapes._shape_factory(element)
@@ -172,23 +172,19 @@ def _series_name(series: Any) -> str:
 
 def _chart_columns(
     sources: list[tuple[Any, str]],
-) -> tuple[int, list[dict[int, str]]]:
+) -> list[dict[int, str]]:
     """Read sparse numeric caches, including inline data and error cells.
-
-    A cache may omit ptCount or individual points. Use the largest declared
-    count or observed index across columns to keep the rows aligned.
 
     Args:
         sources (list):
             Series and numeric field for each output column.
 
     Returns:
-        tuple: The row count and columns keyed by point index.
+        list: One dictionary of values keyed by point index per column.
     """
     from pptx.oxml.ns import qn
 
     columns: list[dict[int, str]] = []
-    count = 0
     for series, field in sources:
         # pylint: disable-next=protected-access
         caches = series._element.xpath(
@@ -196,12 +192,8 @@ def _chart_columns(
         )
         values: dict[int, str] = {}
         for cache in caches:
-            declared_count = cache.find(qn("c:ptCount"))
-            if declared_count is not None:
-                count = max(count, int(declared_count.get("val")))
             for point in cache.findall(qn("c:pt")):
                 index = int(point.get("idx"))
-                count = max(count, index + 1)
                 text = (point.findtext(qn("c:v")) or "").strip()
                 if not text:
                     continue
@@ -211,7 +203,12 @@ def _chart_columns(
                     # Preserve Excel errors such as #N/A in their own cell.
                     values[index] = text
         columns.append(values)
-    return count, columns
+    return columns
+
+
+def _chart_indices(columns: list[dict[int, str]]) -> list[int]:
+    """Visit stored points only, regardless of ptCount or gaps in indices."""
+    return sorted({index for column in columns for index in column})
 
 
 def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
@@ -230,22 +227,19 @@ def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
     fields = ["xVal", "yVal", "bubbleSize"] if bubble else ["xVal", "yVal"]
     rows = [["Series", "X", "Y", "Size"] if bubble else ["Series", "X", "Y"]]
     for series in plot.series:
-        count, columns = _chart_columns([(series, field) for field in fields])
-        if not any(columns):
-            continue
+        columns = _chart_columns([(series, field) for field in fields])
         name = _series_name(series)
         rows.extend(
             [name, *(column.get(index, "") for column in columns)]
-            for index in range(count)
+            for index in _chart_indices(columns)
         )
     return rows
 
 
-def _chart_categories(plot: Any) -> tuple[int, list[dict[int, str]]]:
+def _chart_categories(plot: Any) -> list[dict[int, str]]:
     """Read shared category labels without combining unrelated ranges."""
     from pptx.oxml.ns import qn
 
-    count = 0
     levels: list[dict[int, str]] = []
     reference = ""
     # python-pptx only checks the first series, which may lack a cache.
@@ -255,8 +249,6 @@ def _chart_categories(plot: Any) -> tuple[int, list[dict[int, str]]]:
         if reference and formula != reference:
             continue
         reference = formula
-        for declared in cat.iter(qn("c:ptCount")):
-            count = max(count, int(declared.get("val")))
         if next(cat.iter(qn("c:pt")), None) is None:
             continue
         # OOXML orders levels from the leaf up to the root.
@@ -268,29 +260,22 @@ def _chart_categories(plot: Any) -> tuple[int, list[dict[int, str]]]:
         for level, labels in zip(reversed(nodes), levels):
             for point in level.iter(qn("c:pt")):
                 index = int(point.get("idx"))
-                count = max(count, index + 1)
                 if not labels.get(index, "").strip():
                     labels[index] = point.findtext(qn("c:v")) or ""
         if not reference:
             # Inline labels have no range to match against another series.
             break
-    return count, levels
+    return levels
 
 
-def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
-    """Align category levels and numeric series by their saved point index."""
+def _extract_category_chart_rows(plot: Any) -> tuple[list[list[str]], bool]:
+    """Return aligned rows and whether any series has cached values."""
     series = list(plot.series)
     if not series:
-        return []
-    count, columns = _chart_columns([(item, "val") for item in series])
-    category_count, levels = _chart_categories(plot)
-
-    # A synthetic header must not suppress an AlternateContent fallback.
-    if not any(columns) and not any(
-        text.strip() for level in levels for text in level.values()
-    ):
-        return []
-
+        return [], False
+    columns = _chart_columns([(item, "val") for item in series])
+    levels = _chart_categories(plot)
+    indices = _chart_indices(levels + columns)
     leaves = levels.pop() if levels else {}
     header = (
         [f"Category {n + 1}" for n in range(len(levels) + 1)]
@@ -299,7 +284,7 @@ def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
     )
     rows = [header + [_series_name(item) for item in series]]
     parents = [""] * len(levels)
-    for index in range(max(category_count, count)):
+    for index in indices:
         # Parents span rows until the next group. A missing leaf stays blank.
         new_group = False
         for depth, level in enumerate(levels):
@@ -308,8 +293,9 @@ def _extract_category_chart_rows(plot: Any) -> list[list[str]]:
                 new_group = True
         row = [*parents, leaves.get(index, "")]
         row.extend(column.get(index, "") for column in columns)
-        rows.append(row)
-    return rows
+        if any(cell.strip() for cell in row):
+            rows.append(row)
+    return rows, any(columns)
 
 
 def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
@@ -328,7 +314,7 @@ def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
             The table rendering format, ``"markdown"`` or ``"json"``.
 
     Returns:
-        tuple: Rendered text and whether only a title was extracted.
+        tuple: Rendered text and whether to prefer a readable fallback.
     """
     from pptx.chart.plot import BubblePlot, XyPlot
 
@@ -351,7 +337,7 @@ def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
         _table_to_markdown if table_format == "markdown" else _table_to_json
     )
     plots = chart.plots
-    has_table = False
+    has_values = False
     # Iteration would construct an unsupported plot before entering the try.
     # pylint: disable-next=consider-using-enumerate
     for index in range(len(plots)):
@@ -362,14 +348,15 @@ def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
                     plot,
                     isinstance(plot, BubblePlot),
                 )
+                plot_has_values = len(rows) > 1
             else:
-                rows = _extract_category_chart_rows(plot)
+                rows, plot_has_values = _extract_category_chart_rows(plot)
             if len(rows) > 1:
                 blocks.append(render(rows))
-                has_table = True
+                has_values = has_values or plot_has_values
         except (ValueError, NotImplementedError) as exc:
             logger.warning("Skipping chart plot %d: %s", index, exc)
-    return "\n".join(blocks), bool(blocks) and not has_table
+    return "\n".join(blocks), not has_values
 
 
 class PPTParser(ParserBase):
@@ -386,6 +373,8 @@ class PPTParser(ParserBase):
       numeric values as tables, using ``table_format`` and
       ``separate_table``. Scatter/XY charts use series, X and Y columns;
       bubble charts also include size. Point order is preserved per series.
+      Gaps with no cached points are omitted. Missing cells within a
+      populated row stay blank.
       Cached values use the underlying numbers, so dates may be serial
       numbers and percentages may be fractions. Error cells such as
       ``#N/A`` retain their text. Embedded workbooks are not recalculated.
@@ -595,10 +584,10 @@ class PPTParser(ParserBase):
             # 2. Tables and charts may be inline or standalone.
             has_chart = getattr(shape, "has_chart", False)
             if has_chart or getattr(shape, "has_table", False):
-                title_only = False
+                prefer_fallback = False
                 try:
                     if has_chart:
-                        rendered, title_only = _extract_chart_text(
+                        rendered, prefer_fallback = _extract_chart_text(
                             shape.chart,
                             self.table_format,
                         )
@@ -623,14 +612,14 @@ class PPTParser(ParserBase):
                 if not rendered:
                     return None
                 if not self.separate_table:
-                    return _ShapeContent(rendered, title_only)
+                    return _ShapeContent(rendered, prefer_fallback)
                 return _ShapeContent(
                     Section(
                         content=TextBlock(text=rendered),
                         source=filename,
                         metadata={"slide": slide_no},
                     ),
-                    title_only,
+                    prefer_fallback,
                 )
 
             # 3. Text frames.

@@ -1601,7 +1601,7 @@ class PPTChartTest(IsolatedAsyncioTestCase):
                     "<slide index=1>\nQ1 revenue 10\n</slide>",
                 )
 
-    async def test_title_only_chart_prefers_readable_fallback(self) -> None:
+    async def test_chart_fallback_depends_on_cached_values(self) -> None:
         """A discarded chart must not leave a title or split adjacent text."""
         from lxml import etree
         from pptx import Presentation
@@ -1614,19 +1614,38 @@ class PPTChartTest(IsolatedAsyncioTestCase):
             "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
             "| Q1 | 10.0 |\n| Q2 | 20.0 |\n"
         )
-        for supported, fallback_text, expected in (
-            (False, "Q1: 10; Q2: 20", ["Before\nQ1: 10; Q2: 20\nAfter"]),
-            (False, "", ["Before", "Quarterly revenue", "After"]),
-            (True, "Fallback copy", ["Before", table, "After"]),
+        labels = (
+            "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
+            "| Q1 |  |\n| Q2 |  |\n"
+        )
+        zeros = (
+            "Quarterly revenue\n| Category | Sales |\n| --- | --- |\n"
+            "| Q1 | 0.0 |\n| Q2 | 0.0 |\n"
+        )
+        fallback_data = "Q1: 10; Q2: 20"
+        merged = [f"Before\n{fallback_data}\nAfter"]
+        for case, fallback_text, expected in (
+            ("title", fallback_data, merged),
+            ("title", "", ["Before", "Quarterly revenue", "After"]),
+            ("labels", fallback_data, merged),
+            ("labels", "", ["Before", labels, "After"]),
+            ("values", "Fallback copy", ["Before", table, "After"]),
+            ("zero", "Fallback copy", ["Before", zeros, "After"]),
         ):
-            with self.subTest(supported=supported, fallback=fallback_text):
+            with self.subTest(case=case, fallback=fallback_text):
                 presentation = Presentation(io.BytesIO(deck))
                 shapes = presentation.slides[0].shapes
                 frame = shapes[1]
-                if not supported:
-                    # pylint: disable-next=protected-access
-                    root = frame.chart.part._element
+                # pylint: disable-next=protected-access
+                root = frame.chart.part._element
+                if case == "title":
                     root.xpath(".//c:pieChart")[0].tag = qn("c:pie3DChart")
+                elif case == "labels":
+                    cache = root.xpath(".//c:val/c:numRef/c:numCache")[0]
+                    cache.getparent().remove(cache)
+                elif case == "zero":
+                    for value in root.xpath(".//c:val//c:pt/c:v"):
+                        value.text = "0"
                 fallback = shapes.add_textbox(0, 0, 100000, 100000)
                 fallback.text = fallback_text
                 mc = (
@@ -1647,6 +1666,63 @@ class PPTChartTest(IsolatedAsyncioTestCase):
                     slide_suffix=None,
                 ).parse(buffer.getvalue(), "choice.pptx")
                 await self._assert_output(sections, "choice.pptx", *expected)
+
+    async def test_sparse_chart_indices_skip_empty_rows(self) -> None:
+        """Only stored labels and values should contribute rows."""
+        from pptx import Presentation
+
+        line = CategoryChartData()
+        line.categories = ["Q1", "", "Q3"]
+        line.add_series("Sales", (0, None, 30))
+        scatter = XyChartData()
+        xy = scatter.add_series("Sales")
+        xy.add_data_point(1, 0)
+        xy.add_data_point(3, 30)
+        bubble = BubbleChartData()
+        bubbles = bubble.add_series("Sales")
+        bubbles.add_data_point(1, 0, 5)
+        bubbles.add_data_point(3, 30, 8)
+        for kind, data, expected in (
+            (
+                XL_CHART_TYPE.LINE,
+                line,
+                '[["Category", "Sales"], ["Q1", "0.0"], ["Q3", "30.0"]]',
+            ),
+            (
+                XL_CHART_TYPE.XY_SCATTER,
+                scatter,
+                '[["Series", "X", "Y"], ["Sales", "1.0", "0.0"], '
+                '["Sales", "3.0", "30.0"]]',
+            ),
+            (
+                XL_CHART_TYPE.BUBBLE,
+                bubble,
+                '[["Series", "X", "Y", "Size"], '
+                '["Sales", "1.0", "0.0", "5.0"], '
+                '["Sales", "3.0", "30.0", "8.0"]]',
+            ),
+        ):
+            with self.subTest(kind=kind):
+                deck = self._deck(kind, data, surrounding_text=False)
+                presentation = Presentation(io.BytesIO(deck))
+                chart = presentation.slides[0].shapes[0].chart
+                root = chart.part._element  # pylint: disable=protected-access
+                caches = root.xpath(".//c:cat//c:strCache | .//c:numCache")
+                for cache in caches:
+                    cache.find(qn("c:ptCount")).set("val", "7")
+                    cache.findall(qn("c:pt"))[-1].set("idx", "4")
+                buffer = io.BytesIO()
+                presentation.save(buffer)
+                sections = await PPTParser(
+                    table_format="json",
+                    slide_prefix=None,
+                    slide_suffix=None,
+                ).parse(buffer.getvalue(), "sparse.pptx")
+                await self._assert_output(
+                    sections,
+                    "sparse.pptx",
+                    self._JSON_HEADER + expected,
+                )
 
     async def test_shared_categories_from_later_series(self) -> None:
         """Fill gaps by index without overwriting labels or mixing ranges."""
