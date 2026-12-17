@@ -4,17 +4,20 @@
 import binascii
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from utils import AnyValue
 
 from agentscope.credential import OpenAICredential
 from agentscope.embedding import FileEmbeddingCache, OpenAIEmbeddingModel
+from agentscope.embedding._openai._model import _retry_after
 
 A = AnyValue()
 
@@ -502,6 +505,21 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
 
                 self.assertEqual(len(requests), budget + 1)
 
+    @skipUnless(hasattr(time, "tzset"), "Requires process timezone support")
+    def test_retry_after_asctime_uses_utc(self) -> None:
+        """A timezone-less HTTP date is UTC even on a UTC+8 host."""
+        self.addCleanup(time.tzset)
+        with (
+            patch.dict(os.environ, TZ="UTC-8"),
+            patch(
+                "agentscope.embedding._openai._model.unix_time",
+                return_value=1704067200,
+            ),
+        ):
+            time.tzset()
+            headers = {"retry-after": "Mon Jan  1 00:00:05 2024"}
+            self.assertEqual(_retry_after(headers), 5)
+
     async def test_sdk_retryable_statuses_recover_within_budget(
         self,
     ) -> None:
@@ -519,10 +537,21 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
             (503, {"retry-after-ms": "250", "Retry-After": "5"}, 0.25),
             (429, {"retry-after-ms": "bad", "Retry-After": "2"}, 2),
             (429, {"Retry-After": "Thu, 01 Jan 1970 00:00:05 GMT"}, 5),
+            (408, {"Retry-After": "Thu Jan  1 00:00:05 1970"}, 5),
+            (408, {"Retry-After": "Thu, 01 Jan 1970 00:03:00 GMT"}, None),
+            (408, {"Retry-After": "Wed, 31 Dec 1969 23:59:59 GMT"}, 1),
             (429, {"Retry-After": "invalid"}, 1),
+            (429, {"Retry-After": "Infinity"}, 1),
+            (429, {"Retry-After": "9" * 400}, None),
             (429, {"Retry-After": "0"}, 1),
             (429, {"Retry-After": "60"}, 60),
-            (429, {"Retry-After": "61"}, 1),
+            (429, {"Retry-After": "61"}, 61),
+            (408, {"Retry-After": "90"}, 90),
+            (408, {"Retry-After": "120"}, 120),
+            (408, {"Retry-After": "121"}, None),
+            (408, {"Retry-After": "180"}, None),
+            (408, {"retry-after-ms": "180000", "Retry-After": "5"}, None),
+            (408, {"x-should-retry": "true", "Retry-After": "180"}, None),
         ]
         for status, headers, delay in cases:
             with self.subTest(status=status, headers=headers):
@@ -586,8 +615,14 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                             max_retries=1,
                         )
                         if delay is None:
-                            with self.assertRaises(openai.APIStatusError):
+                            with self.assertRaises(
+                                openai.APIStatusError,
+                            ) as caught:
                                 await model(["sample"])
+                            self.assertEqual(
+                                caught.exception.status_code,
+                                status,
+                            )
                             sleep.assert_not_awaited()
                             self.assertEqual(len(requests), 1)
                         else:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import struct
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from time import time as unix_time
 from typing import Any, Type
@@ -16,6 +16,9 @@ from .._cache_base import EmbeddingCacheBase
 from .._embedding_base import EmbeddingModelBase
 from ...credential import CredentialBase
 from ...message import TextBlock
+
+
+_MAX_RETRY_AFTER_DELAY = 120
 
 
 class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
@@ -77,8 +80,8 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             max_retries (`int`, defaults to ``3``):
                 Number of retries on transient failures.
             retry_delay (`float`, defaults to ``1.0``):
-                Seconds between attempts when the service does not
-                supply a retry delay in the range (0, 60] seconds.
+                Seconds between attempts without a valid server delay.
+                Server delays above 120 seconds stop retries for the batch.
         """
         import openai
 
@@ -141,7 +144,12 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             or error.status_code >= 500
             or super()._get_retry_delay(error) is not None
         ):
-            return _retry_after(headers) or self.retry_delay
+            delay = _retry_after(headers)
+            if delay is None:
+                return self.retry_delay
+            if delay > _MAX_RETRY_AFTER_DELAY:
+                return None
+            return delay
         return None
 
     async def _call_api(
@@ -240,16 +248,22 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
         value = headers.get(key)
         if not value:
             continue
+        # Ignore infinity literals but let overflowing numbers stop retries.
+        if value.strip().lower() in ("inf", "+inf", "infinity", "+infinity"):
+            continue
         try:
             delay = float(value) / divisor
         except ValueError:
             if key == "retry-after-ms":
                 continue
             try:
-                delay = parsedate_to_datetime(value).timestamp() - unix_time()
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                delay = date.timestamp() - unix_time()
             except (ValueError, OverflowError, OSError):
                 return None
-        if 0 < delay <= 60:
+        if delay > 0:
             return delay
     return None
 
