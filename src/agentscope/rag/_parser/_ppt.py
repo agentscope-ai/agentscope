@@ -149,13 +149,60 @@ def _extract_image_data(shape: Any) -> tuple[bytes, str] | None:
     return image_bytes, media_type or _guess_image_media_type(image_bytes)
 
 
+def _series_name(series: Any) -> str:
+    """Read a cached series name or its inline c:tx/c:v equivalent."""
+    if name := series.name:
+        return name
+    # pylint: disable-next=protected-access
+    return series._element.xpath("string(./c:tx/c:v)")
+
+
+def _chart_columns(
+    sources: list[tuple[Any, str]],
+) -> tuple[int, list[dict[int, str]]]:
+    """Read sparse numeric caches, including inline data and error cells.
+
+    A cache may omit ptCount or individual points. Use the largest declared
+    count or observed index across columns to keep the rows aligned.
+
+    Args:
+        sources (list):
+            Series and numeric field for each output column.
+
+    Returns:
+        tuple: The row count and columns keyed by point index.
+    """
+    from pptx.oxml.ns import qn
+
+    columns: list[dict[int, str]] = []
+    count = 0
+    for series, field in sources:
+        # pylint: disable-next=protected-access
+        caches = series._element.xpath(
+            f"./c:{field}/c:numRef/c:numCache | ./c:{field}/c:numLit",
+        )
+        values: dict[int, str] = {}
+        for cache in caches:
+            declared_count = cache.find(qn("c:ptCount"))
+            if declared_count is not None:
+                count = max(count, int(declared_count.get("val")))
+            for point in cache.findall(qn("c:pt")):
+                index = int(point.get("idx"))
+                count = max(count, index + 1)
+                text = (point.findtext(qn("c:v")) or "").strip()
+                if not text:
+                    continue
+                try:
+                    values[index] = str(float(text))
+                except ValueError:
+                    # Preserve Excel errors such as #N/A in their own cell.
+                    values[index] = text
+        columns.append(values)
+    return count, columns
+
+
 def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
     """Read scatter/bubble points in series order, aligned by cache index.
-
-    python-pptx exposes Y values but no public accessors for saved X values
-    or bubble sizes. Read those OOXML numeric caches directly, including
-    inline numeric data. Missing cells stay empty rather than shifting the
-    remaining coordinates or truncating them to the shortest column.
 
     Args:
         plot (`Any`):
@@ -167,35 +214,15 @@ def _extract_xy_chart_rows(plot: Any, bubble: bool) -> list[list[str]]:
         `list[list[str]]`:
             A header followed by one row per point, in series/point order.
     """
-    from pptx.oxml.ns import qn
-
     fields = ["xVal", "yVal", "bubbleSize"] if bubble else ["xVal", "yVal"]
     rows = [["Series", "X", "Y", "Size"] if bubble else ["Series", "X", "Y"]]
     for series in plot.series:
-        columns: list[dict[int, str]] = []
-        count = 0
-        for field in fields:
-            # pylint: disable-next=protected-access
-            caches = series._element.xpath(
-                f"./c:{field}/c:numRef/c:numCache | ./c:{field}/c:numLit",
-            )
-            values: dict[int, str] = {}
-            for cache in caches:
-                declared_count = cache.find(qn("c:ptCount"))
-                if declared_count is not None:
-                    count = max(count, int(declared_count.get("val")))
-                for point in cache.findall(qn("c:pt")):
-                    index = int(point.get("idx"))
-                    value = point.find(qn("c:v"))
-                    values[index] = (
-                        str(float(value.text))
-                        if value is not None and value.text
-                        else ""
-                    )
-                    count = max(count, index + 1)
-            columns.append(values)
+        count, columns = _chart_columns([(series, field) for field in fields])
+        if not any(columns):
+            continue
+        name = _series_name(series)
         rows.extend(
-            [series.name, *(column.get(index, "") for column in columns)]
+            [name, *(column.get(index, "") for column in columns)]
             for index in range(count)
         )
     return rows
@@ -252,18 +279,21 @@ def _extract_chart_text(chart: Any, table_format: str) -> str:
                 categories.flattened_labels,
             ),
         )
-        values = [item.values for item in series]
+        count, columns = _chart_columns([(item, "val") for item in series])
+        # A synthetic header must not suppress an AlternateContent fallback.
+        if not any(columns) and not any(
+            label.strip() for path in labels.values() for label in path
+        ):
+            continue
         header = (
             ["Category"]
             if depth == 1
             else [f"Category {level + 1}" for level in range(depth)]
         )
-        rows = [header + [item.name for item in series]]
-        for index in range(max(len(categories), *(len(v) for v in values))):
+        rows = [header + [_series_name(item) for item in series]]
+        for index in range(max(len(categories), count)):
             row = list(labels.get(index, ("",) * depth))
-            for column in values:
-                value = column[index] if index < len(column) else None
-                row.append("" if value is None else str(value))
+            row.extend(column.get(index, "") for column in columns)
             rows.append(row)
         blocks.append(
             _table_to_markdown(rows)
@@ -287,6 +317,9 @@ class PPTParser(ParserBase):
       numeric values as tables, using ``table_format`` and
       ``separate_table``. Scatter/XY charts use series, X and Y columns;
       bubble charts also include size. Point order is preserved per series.
+      Cached values use the underlying numbers, so dates may be serial
+      numbers and percentages may be fractions. Error cells such as
+      ``#N/A`` retain their text. Embedded workbooks are not recalculated.
     - **Picture** shapes emit a standalone :class:`Section` whose
       ``content`` is a :class:`DataBlock` holding the base64-encoded
       image bytes.
