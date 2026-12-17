@@ -47,8 +47,9 @@ class EmbeddingModelBase(Generic[InputT]):
       results.  Each batch call is wrapped with retry logic.
     - Subclasses only implement :meth:`_call_api` for a **single
       batch** — no batching or retry code needed.
-    - Each subclass may override :meth:`_get_retryable_exceptions` to
-      declare provider-specific retriable errors.
+    - Subclasses can declare retryable exception types via
+      :meth:`_get_retryable_exceptions` or override
+      :meth:`_is_retryable_error` to inspect individual errors.
     """
 
     class Parameters(BaseModel):
@@ -139,9 +140,8 @@ class EmbeddingModelBase(Generic[InputT]):
                 batches and calls :meth:`_call_api` concurrently.
             max_retries (`int`):
                 The maximum number of retries for each batch API call.
-                Only exceptions listed in
-                :meth:`_get_retryable_exceptions` count against this
-                budget.
+                Only errors accepted by :meth:`_is_retryable_error`
+                count against this budget.
             retry_delay (`float`):
                 Seconds to sleep between retry attempts.
         """
@@ -194,16 +194,9 @@ class EmbeddingModelBase(Generic[InputT]):
         """
         return ()
 
-    @classmethod
-    def _is_retryable_error(cls, error: Exception) -> bool:
-        """Return whether ``error`` should trigger a retry.
-
-        Defaults to an ``isinstance`` check against
-        :meth:`_get_retryable_exceptions`.  Subclasses whose provider
-        decides retryability per response (status code, headers) can
-        override this instead of widening the exception tuple.
-        """
-        return isinstance(error, tuple(cls._get_retryable_exceptions()))
+    def _is_retryable_error(self, error: Exception) -> bool:
+        """Check whether a batch should be retried after this error."""
+        return isinstance(error, tuple(self._get_retryable_exceptions()))
 
     # ------------------------------------------------------------------
     # Public API — batching + concurrent retry

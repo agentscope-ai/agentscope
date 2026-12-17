@@ -45,9 +45,10 @@ class PermissionDecision:
 
     - ``DEFAULT`` / ``ACCEPT_EDITS``: honored — allow rules cannot
       override.
-    - ``EXPLORE``: not applicable (the engine resolves EXPLORE via
-      :meth:`ToolBase.check_read_only` and does not invoke
-      :meth:`ToolBase.check_permissions`).
+    - ``EXPLORE``: converted to DENY — for a read-only invocation the
+      engine still asks :meth:`ToolBase.check_permissions` for restrictive
+      verdicts before applying the read-only ALLOW; non-read-only
+      invocations are DENIed by EXPLORE regardless of the tool's opinion.
     - ``BYPASS``: **intentionally ignored** — BYPASS's contract is
       "the user has opted out of safety prompts; only deny / ask
       rules remain as guardrails." Use deny rules in BYPASS to
