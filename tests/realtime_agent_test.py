@@ -547,6 +547,31 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
                         summary.append(("reply_end", event.finished_reason))
         return summary
 
+    async def test_backend_first_audio_precedes_transport_send(self) -> None:
+        """Both sends must see the timestamp of the first chunk."""
+        agent = RealtimeAgent("Friday", "be brief", ScriptedModel([[]]))
+        agent._transport = FakeTransport(frames=0)
+        audio = me.AudioDeltaEvent(
+            item_id="r1",
+            pcm=PCM_100MS,
+            sample_rate=24000,
+        )
+        seen: list[float | None] = []
+
+        async def send_audio(*_args: object) -> None:
+            seen.append(agent.last_turn_metrics.backend_first_audio_at)
+
+        with (
+            patch("agentscope.agent._realtime._agent.time") as clock,
+            patch.object(agent._transport, "send_audio", send_audio),
+        ):
+            for now in (1.0, 2.0):
+                clock.monotonic.return_value = now
+                await agent._on_model_event(audio)
+
+        self.assertEqual(seen, [1.0, 1.0])
+        self.assertEqual(agent.last_turn_metrics.backend_first_audio_at, 1.0)
+
     async def test_barge_in_keeps_generated_text(self) -> None:
         """A barge-in keeps generated text and closes the active reply."""
         script = REPLY_R1 + [
@@ -4407,6 +4432,31 @@ class GeminiThinkingAgentTest(IsolatedAsyncioTestCase):
                     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _spoken_tool_script() -> list[me.ModelEvent]:
+    """Speak a short preamble, then call the streaming tool."""
+    return [
+        me.ResponseCreatedEvent(item_id="r1"),
+        me.TranscriptDeltaEvent(
+            item_id="r1",
+            delta="Let me check.",
+        ),
+        me.AudioDeltaEvent(
+            item_id="r1",
+            pcm=PCM_100MS,
+            sample_rate=24000,
+        ),
+        me.ToolCallEvent(
+            item_id="r1",
+            tool_call=ToolCallBlock(
+                id="c1",
+                name="stream_tool",
+                input='{"q": "x"}',
+            ),
+        ),
+        me.ResponseDoneEvent(item_id="r1"),
+    ]
+
+
 class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
     """The complete event stream of a turn that calls a tool and then
     answers with speech, asserted as one structure."""
@@ -4633,25 +4683,7 @@ class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
                         item_id="u1",
                         text="What is the weather?",
                     ),
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
+                    *_spoken_tool_script(),
                     "WAIT",
                     me.ResponseCreatedEvent(item_id="r2"),
                     me.TranscriptDeltaEvent(
@@ -4737,25 +4769,7 @@ class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
         model = ScriptedModel(
             [
                 [
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
+                    *_spoken_tool_script(),
                     "WAIT",
                     me.ResponseCreatedEvent(item_id="r2"),
                     me.TranscriptDeltaEvent(
@@ -4831,31 +4845,7 @@ class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
     async def test_barge_in_while_tool_runs_clears_first_audio(self) -> None:
         """A reply waiting on a tool still clears its queued audio."""
         tool = BlockingTool()
-        model = ScriptedModel(
-            [
-                [
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
-                ],
-            ],
-        )
+        model = ScriptedModel([_spoken_tool_script()])
         agent = RealtimeAgent(
             "Friday",
             "be brief",

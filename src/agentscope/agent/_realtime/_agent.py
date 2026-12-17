@@ -960,12 +960,11 @@ class RealtimeAgent:
                 reply = self._start_reply(event.item_id)
                 if reply is None:
                     return
+                if self._metrics.backend_first_audio_at is None:
+                    self._metrics.backend_first_audio_at = time.monotonic()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, rate)
-                self._metrics.backend_first_audio_at = (
-                    self._metrics.backend_first_audio_at or time.monotonic()
-                )
 
             case me.TranscriptDeltaEvent():
                 reply = self._start_reply(event.item_id)
