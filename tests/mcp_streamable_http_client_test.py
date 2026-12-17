@@ -5,7 +5,7 @@ from multiprocessing import Process
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from mcp.server import MCPServer
-from mcp.types import EmbeddedResource, TextResourceContents
+from mcp.types import EmbeddedResource, ResourceLink, TextResourceContents
 
 from agentscope.mcp import MCPClient, HttpMCPConfig
 
@@ -23,9 +23,7 @@ async def tool_1(arg1: str, arg2: list[int]) -> str:
 
 
 async def tool_2() -> list:
-    """
-    A test tool function return the EmbeddedResource type
-    """
+    """Return embedded text and two named resource links."""
     return [
         EmbeddedResource(
             type="resource",
@@ -35,6 +33,12 @@ async def tool_2() -> list:
                 text="test content",
             ),
         ),
+        ResourceLink(
+            name="quarterly report",
+            uri="https://example.com/report",
+            mime_type="application/pdf",
+        ),
+        ResourceLink(name="notes", uri="https://example.com/notes"),
     ]
 
 
@@ -122,7 +126,7 @@ class StreamableHttpMCPClientTest(IsolatedAsyncioTestCase):
         self.assertFalse(client.is_connected)
 
     async def test_embedded_content(self) -> None:
-        """Test the EmbeddedContent functionality."""
+        """Preserve embedded text and named links over Streamable HTTP."""
         # Test with stateless client (is_stateful=False)
         client = MCPClient(
             name="test_embedded_content",
@@ -143,4 +147,33 @@ class StreamableHttpMCPClientTest(IsolatedAsyncioTestCase):
   "meta": null,
   "text": "test content"
 }""",
+        )
+        self.assertEqual(
+            [
+                block.model_dump(
+                    mode="json",
+                    exclude={"id", "created_at", "finished_at"},
+                )
+                for block in res.content[1:]
+            ],
+            [
+                {
+                    "type": "data",
+                    "name": "quarterly report",
+                    "source": {
+                        "type": "url",
+                        "url": "https://example.com/report",
+                        "media_type": "application/pdf",
+                    },
+                },
+                {
+                    "type": "data",
+                    "name": "notes",
+                    "source": {
+                        "type": "url",
+                        "url": "https://example.com/notes",
+                        "media_type": "application/octet-stream",
+                    },
+                },
+            ],
         )

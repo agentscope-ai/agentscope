@@ -6,18 +6,43 @@ import base64
 import json
 import operator
 import pickle
+import threading
 from collections import Counter
+from enum import Enum
 from functools import partial
 from textwrap import dedent
-from typing import Any, AsyncGenerator, Awaitable, Generator, Literal
+from typing import (
+    Annotated,
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Generator,
+    Literal,
+)
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 import anyio
 import mcp.types
-from pydantic import BaseModel, Field
-from utils import AnyString, MockModel
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+)
+from pydantic.json_schema import PydanticJsonSchemaWarning
+from pydantic_core import PydanticCustomError
+from utils import (
+    AnyString,
+    MockModel,
+    expected_tool_chunk,
+    expected_tool_results,
+    tool_results,
+)
 
 from agentscope.agent import Agent
 from agentscope.event import ToolResultStartEvent
@@ -193,6 +218,20 @@ class NamedMCPTool(ToolBase):
 def _tool_names(schemas: list[dict]) -> list[str]:
     """Extract tool names in schema order."""
     return [schema["function"]["name"] for schema in schemas]
+
+
+def _aliased_slot(
+    n: Annotated[int, Field(alias="number")] = 5,
+    /,
+    **kwargs: Any,
+) -> list:
+    """Expose an optional positional slot and collect extra keywords."""
+    return [n, kwargs]
+
+
+def _uuid_hex(_agent_state: UUID) -> str:
+    """Read a UUID supplied as an ordinary tool argument."""
+    return _agent_state.hex
 
 
 class ToolkitTest(IsolatedAsyncioTestCase):
@@ -1550,6 +1589,15 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
                     (ToolResultState.RUNNING, [expected]),
                 )
 
+    async def test_restore_inferred_argument_validators(self) -> None:
+        """A restored tool still converts ordinary state-named parameters."""
+        key = UUID(int=1)
+        restored = pickle.loads(pickle.dumps(FunctionTool(_uuid_hex)))
+        self.assertEqual(
+            await tool_results(restored, _agent_state=str(key)),
+            expected_tool_results("1", key.hex),
+        )
+
     async def test_call_after_restoring_cyclic_partial(self) -> None:
         """A partial's bound arguments are restored after its tool."""
         func = partial(operator.add, "prefix:")
@@ -1733,6 +1781,304 @@ class RegisterFunctionTest(IsolatedAsyncioTestCase):
                 ],
             },
         )
+
+
+class FunctionToolInputTest(IsolatedAsyncioTestCase):
+    """Test inferred and explicit input schemas for function tools."""
+
+    async def test_validation_error_names_the_invalid_argument(self) -> None:
+        """The model can distinguish failures for identical annotations."""
+
+        def transfer(source: UUID, destination: UUID) -> str:
+            return "ok"
+
+        tool = FunctionTool(transfer)
+        for name in ("source", "destination"):
+            with self.subTest(name=name):
+                args = {
+                    "source": str(UUID(int=1)),
+                    "destination": str(UUID(int=2)),
+                }
+                args[name] = "bad"
+                self.assertEqual(
+                    await tool_results(tool, **args),
+                    expected_tool_results(
+                        "1",
+                        f"Invalid argument '{name}' [type=uuid_parsing]",
+                        error=True,
+                    ),
+                )
+
+    async def test_nested_validation_error_locations(self) -> None:
+        """Expose the public alias without nested data or custom messages."""
+
+        def check(value: int) -> int:
+            raise PydanticCustomError("blocked", "Blocked {n}", {"n": value})
+
+        class Item(BaseModel):
+            """An item with two independent validation errors."""
+
+            uid: UUID
+            count: Annotated[int, AfterValidator(check)]
+
+        def batch(rows: Annotated[list[Item], Field(alias="items")]) -> str:
+            return "ok"
+
+        results = await tool_results(
+            FunctionTool(batch),
+            items=[{"uid": "bad", "count": 2}],
+        )
+        self.assertEqual(
+            results,
+            expected_tool_results(
+                "1",
+                "Invalid argument 'items' [type=uuid_parsing]",
+                error=True,
+            ),
+        )
+
+    async def test_ambiguous_positional_alias(self) -> None:
+        """Neither base nor forwarding calls may silently use a default."""
+
+        class Forward(FunctionTool):
+            """Forward to the standard Python entry point."""
+
+            async def call(self, **kwargs: Any) -> Any:
+                return await super().call(**kwargs)
+
+        tool = FunctionTool(_aliased_slot)
+        for current in (
+            tool,
+            pickle.loads(pickle.dumps(tool)),
+            Forward(_aliased_slot),
+        ):
+            self.assertEqual(
+                await tool_results(current, number=2),
+                expected_tool_results(
+                    "1",
+                    "Ambiguous positional argument 'number'",
+                    error=True,
+                ),
+            )
+            result = await current.call(n=2)
+            self.assertEqual(
+                result.model_dump(),
+                expected_tool_chunk(json.dumps([5, {"n": 2}])),
+            )
+
+    async def test_alias_choices_bind_to_parameter(self) -> None:
+        """Use the key advertised by the generated JSON schema."""
+
+        def required(
+            n: Annotated[
+                int,
+                Field(validation_alias=AliasChoices("number", "n")),
+            ],
+            m: Annotated[
+                int,
+                Field(
+                    validation_alias=AliasChoices(AliasPath("count"), "m"),
+                ),
+            ],
+        ) -> list[int]:
+            return [n, m]
+
+        self.assertEqual(
+            await tool_results(FunctionTool(required), number=2, count=3),
+            expected_tool_results("1", "[2, 3]"),
+        )
+
+    async def test_omitted_default_is_not_copied(self) -> None:
+        """Only Python should supply an omitted mutable default."""
+        default = {"lock": threading.Lock()}
+
+        # pylint: disable-next=dangerous-default-value
+        def lookup(key: str, cache: Any = default) -> str:
+            self.assertIs(cache, default)
+            return key
+
+        with self.assertWarns(PydanticJsonSchemaWarning):
+            tool = FunctionTool(lookup)
+        self.assertEqual(
+            await tool_results(tool, key="ok"),
+            expected_tool_results("1", "ok"),
+        )
+
+    async def test_python_union_preserves_string(self) -> None:
+        """A string matching another union member is still a Python str."""
+
+        def lookup(key: UUID | str) -> str:
+            return str(key)
+
+        key = "07CB6ECB1FBA4DCC96698F2EF3BF6CB7"
+        result = await FunctionTool(lookup)(key=key)
+        self.assertEqual(result.model_dump(), expected_tool_chunk(key))
+
+    async def test_python_call_preserves_unconverted_inputs(self) -> None:
+        """Only toolkit calls apply inferred validators."""
+
+        def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
+            return type(key).__name__
+
+        tool = FunctionTool(lookup)
+        key = str(UUID(int=1))
+        for entry in (tool.call, tool):
+            result = await entry(key=key)
+            self.assertEqual(result.model_dump(), expected_tool_chunk("str"))
+        self.assertEqual(
+            await tool_results(tool, key=key),
+            expected_tool_results("1", "UUID"),
+        )
+
+    async def test_cyclic_python_argument(self) -> None:
+        """An opaque list element may point back to the list."""
+
+        def count(items: list[Any]) -> int:
+            return len(items)
+
+        items = []
+        items.append(items)
+        result = await FunctionTool(count).call(items=items)
+        self.assertEqual(result.model_dump(), expected_tool_chunk("1"))
+
+    async def test_arguments_are_converted_to_annotated_types(self) -> None:
+        """The schema generated from the signature advertises the
+        annotated types, so the JSON arguments reach the function as
+        instances of those types."""
+
+        class Address(BaseModel):
+            """A postal address."""
+
+            city: str
+            zip_code: str
+
+        class Unit(str, Enum):
+            """A temperature unit."""
+
+            CELSIUS = "celsius"
+            FAHRENHEIT = "fahrenheit"
+
+        received = {}
+
+        def ship(
+            address: Address,
+            unit: Unit = Unit.CELSIUS,
+            stops: list[Address] | None = None,
+            note: Any = None,
+        ) -> str:
+            """Ship a parcel.
+
+            Args:
+                address: The destination.
+                unit: The temperature unit.
+                stops: The stops on the way.
+                note: A free-form note.
+            """
+            received.update(address=address, unit=unit, stops=stops, note=note)
+            return address.city
+
+        tool = FunctionTool(ship)
+        tool_input = {
+            "address": {"city": "Kyoto", "zip_code": "600"},
+            "unit": "fahrenheit",
+            "stops": [{"city": "Osaka", "zip_code": "530"}],
+            "note": {"fragile": True},
+        }
+        chunks = await tool_results(tool, **tool_input)
+
+        self.assertEqual(chunks, expected_tool_results("1", "Kyoto"))
+        self.assertEqual(
+            received,
+            {
+                "address": Address(city="Kyoto", zip_code="600"),
+                "unit": Unit.FAHRENHEIT,
+                "stops": [Address(city="Osaka", zip_code="530")],
+                "note": {"fragile": True},
+            },
+        )
+        self.assertIs(received["unit"], Unit.FAHRENHEIT)
+
+    async def test_strict_json_and_python_arguments(self) -> None:
+        """Strict UUIDs accept JSON strings and preserve Python instances."""
+
+        class Entry(BaseModel):
+            """A strict model containing a UUID."""
+
+            model_config = ConfigDict(strict=True)
+            key: UUID
+
+        received = []
+
+        def lookup(
+            key: Annotated[UUID, Field(strict=True)],
+            entries: list[Entry],
+        ) -> str:
+            received.append((key, entries))
+            return str(entries[0].key)
+
+        key = UUID(int=1)
+        entry = Entry(key=key)
+        tool = FunctionTool(lookup)
+        chunks = await tool_results(
+            tool,
+            key=str(key),
+            entries=[{"key": str(key)}],
+        )
+        self.assertEqual(chunks, expected_tool_results("1", str(key)))
+        self.assertEqual(received, [(key, [entry])])
+
+        result = await tool.call(key=key, entries=[entry])
+        self.assertEqual(result.model_dump(), expected_tool_chunk(str(key)))
+        self.assertEqual(received, [(key, [entry]), (key, [entry])])
+        self.assertIs(received[-1][1][0], entry)
+
+    async def test_annotated_parameter_with_same_name_alias(self) -> None:
+        """An alias matching the public parameter name accepts that key."""
+
+        def first(tags: Annotated[list[str], Field(alias="tags")]) -> str:
+            return tags[0]
+
+        chunks = await tool_results(FunctionTool(first), tags=["a"])
+        self.assertEqual(chunks, expected_tool_results("1", "a"))
+
+    async def test_empty_schema_is_explicit(self) -> None:
+        """An explicit empty schema also opts out of argument conversion."""
+
+        def raw(data: tuple[int, ...]) -> str:
+            return type(data).__name__
+
+        tool = FunctionTool(raw, input_schema={})
+        self.assertEqual(
+            tool.input_schema,
+            {"type": "object", "properties": {}},
+        )
+        self.assertEqual(
+            await tool_results(tool, data=[1, 2]),
+            expected_tool_results("1", "list"),
+        )
+
+    async def test_custom_schema_arguments_are_passed_as_given(self) -> None:
+        """A custom schema may differ from the signature, so its arguments
+        are not converted."""
+
+        received = []
+
+        def count(items: tuple[int, ...]) -> str:
+            """Count the items."""
+            received.append(items)
+            return str(len(items))
+
+        tool = FunctionTool(
+            count,
+            input_schema={
+                "type": "object",
+                "properties": {"items": {"type": "array"}},
+                "required": ["items"],
+            },
+        )
+        chunks = await tool_results(tool, items=[1, 2])
+        self.assertEqual(chunks, expected_tool_results("1", "2"))
+        self.assertEqual(received, [[1, 2]])
 
     async def test_custom_input_schema(self) -> None:
         """Test overriding the auto-extracted schema with a custom one."""

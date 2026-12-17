@@ -6,9 +6,12 @@ import os
 import json
 import base64
 import hashlib
+import io
 import shutil
+import tarfile
 import tempfile
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,7 +41,11 @@ from agentscope.tool import (
     Write,
 )
 from agentscope.permission import PermissionDecision, PermissionBehavior
-from agentscope.workspace import LocalWorkspace, WorkspaceBase
+from agentscope.workspace import (
+    AgentPurgedError,
+    LocalWorkspace,
+    WorkspaceBase,
+)
 from agentscope.workspace._base import MCPPersistenceError
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import (
@@ -57,6 +64,17 @@ from agentscope.message import (
 
 # Probe the temp filesystem rather than assuming case rules from the OS.
 _CASE_INSENSITIVE_FS = os.path.exists(tempfile.gettempdir().swapcase())
+
+
+async def _skill_tar_stream(name: str) -> AsyncIterator[bytes]:
+    """Yield a tar archive holding one ``<name>/SKILL.md`` skill."""
+    data = f"---\nname: {name}\ndescription: d\n---\n\nbody\n".encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo(f"{name}/SKILL.md")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    yield buf.getvalue()
 
 
 class _LongResultTool(ToolBase):
@@ -367,6 +385,33 @@ class TestLocalWorkspaceOffload(IsolatedAsyncioTestCase):
         for line in lines:
             msg = Msg.model_validate_json(line)
             self.assertIsNotNone(msg)
+
+    async def test_offload_context_preserves_history_on_read_error(
+        self,
+    ) -> None:
+        """An unreadable archive must survive a failed append and retry."""
+        first = UserMsg(name="user", content="previous batch")
+        second = UserMsg(name="user", content="new batch")
+        session_id = "read-error"
+        path = Path(await self.workspace.offload_context(session_id, [first]))
+        original = path.read_bytes()
+        backend = self.workspace.get_backend()
+        for error in (PermissionError("busy"), OSError("read failed")):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(backend, "read_file", side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        await self.workspace.offload_context(
+                            session_id,
+                            [second],
+                        )
+                self.assertIs(caught.exception, error)
+                self.assertEqual(path.read_bytes(), original)
+
+        await self.workspace.offload_context(session_id, [second])
+        self.assertEqual(
+            path.read_bytes(),
+            original + second.model_dump_json().encode("utf-8") + b"\n",
+        )
 
     async def test_offload_context_empty_msgs_appends_nothing(self) -> None:
         """Offloading an empty batch must not append a blank JSONL line.
@@ -3195,6 +3240,128 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
 
         self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
         self.assertEqual(await ws.list_skills(agent_id="A"), [])
+        # Listing a deleted agent must not equip its partition again.
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+
+    async def test_purged_agent_cannot_get_skills_back(self) -> None:
+        """Every skill write for a deleted agent is refused."""
+        ws = await self._workspace(
+            skill_paths=[self._make_skill("seeded", "seed-skill")],
+        )
+        await ws.list_skills(agent_id="A")
+        await ws.purge_agent(agent_id="A")
+
+        with self.assertRaises(AgentPurgedError):
+            await ws.add_skill(
+                self._make_skill("late", "late-skill"),
+                agent_id="A",
+            )
+        with self.assertRaises(AgentPurgedError):
+            await ws.add_skill_archive(
+                _skill_tar_stream("late-archive"),
+                "tar",
+                "skill",
+                agent_id="A",
+            )
+        with self.assertRaises(AgentPurgedError):
+            await ws.remove_skill("seed-skill", agent_id="A")
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+        # Another agent is not affected.
+        await ws.add_skill(self._make_skill("other", "b-skill"), agent_id="B")
+        self.assertEqual(
+            sorted(s.name for s in await ws.list_skills(agent_id="B")),
+            ["b-skill", "seed-skill"],
+        )
+
+    async def test_purge_between_equip_and_lock_refuses_install(self) -> None:
+        """An install that equipped before the purge rechecks under lock."""
+        ws = await self._workspace()
+        equip = ws._equip_partition
+
+        async def equip_then_purge(agent_id: str | None) -> str:
+            """Let the purge finish before the install takes the lock."""
+            partition = await equip(agent_id)
+            await ws.purge_agent(agent_id="A")
+            return partition
+
+        with patch.object(ws, "_equip_partition", equip_then_purge):
+            with self.assertRaises(AgentPurgedError):
+                await ws.add_skill(
+                    self._make_skill("racy", "racy-skill"),
+                    agent_id="A",
+                )
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+
+    async def test_purge_during_archive_upload_refuses_install(self) -> None:
+        """A purge while the archive is still arriving wins the race."""
+        ws = await self._workspace()
+        await ws.list_skills(agent_id="A")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        write_stream = ws._backend.write_stream
+
+        async def gated_write(path: str, stream: Any) -> None:
+            """Hold the staging write until the purge has finished."""
+            entered.set()
+            await release.wait()
+            await write_stream(path, stream)
+
+        with patch.object(ws._backend, "write_stream", gated_write):
+            install = asyncio.create_task(
+                ws.add_skill_archive(
+                    _skill_tar_stream("uploaded"),
+                    "tar",
+                    "skill",
+                    agent_id="A",
+                ),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                await asyncio.wait_for(ws.purge_agent(agent_id="A"), 5)
+            finally:
+                release.set()
+            with self.assertRaises(AgentPurgedError):
+                await asyncio.wait_for(install, 5)
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+        self.assertEqual(
+            [p for p in os.listdir(self.temp_dir.name) if "staging" in p],
+            [],
+        )
+
+    async def test_purge_during_copy_removes_the_copied_skill(self) -> None:
+        """A purge issued mid-copy runs after the copy and removes it."""
+        ws = await self._workspace()
+        source = self._make_skill("slow", "slow-skill")
+        entered = threading.Event()
+        release = threading.Event()
+        copytree = shutil.copytree
+
+        def gated_copy(src: str, dst: str, *args: Any, **kwargs: Any) -> Any:
+            """Hold the copy of ``source`` until the test releases it."""
+            if Path(src).resolve() == Path(source).resolve():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("copy gate was not released")
+            return copytree(src, dst, *args, **kwargs)
+
+        with patch("shutil.copytree", gated_copy):
+            install = asyncio.create_task(ws.add_skill(source, agent_id="A"))
+            purge = None
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                purge = asyncio.create_task(ws.purge_agent(agent_id="A"))
+                # Give an unsynchronised purge time to finish first.
+                await asyncio.wait({purge}, timeout=0.2)
+            finally:
+                release.set()
+                await asyncio.wait_for(install, 5)
+                if purge is not None:
+                    await asyncio.wait_for(purge, 5)
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
 
 
 class TestSkillCopyCancellation(IsolatedAsyncioTestCase):
