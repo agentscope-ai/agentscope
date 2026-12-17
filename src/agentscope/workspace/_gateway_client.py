@@ -704,6 +704,18 @@ class GatewayMCPClient(MCPClient):
             f"Tool {name!r} not found in MCP {self.name!r}.",
         )
 
+    def tool_discovery_revision(self) -> tuple[Any, ...]:
+        """Include registration and filter state in the snapshot key."""
+        return (
+            self._registration_generation,
+            self._runtime_headers_generation,
+            id(self._gateway),
+            self.enabled,
+            self._registered_filters,
+            None if self.enable_tools is None else tuple(self.enable_tools),
+            None if self.disable_tools is None else tuple(self.disable_tools),
+        )
+
     # ── helpers ───────────────────────────────────────────────────
 
     def _require_registration(self, generation: int) -> None:
