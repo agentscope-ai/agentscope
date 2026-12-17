@@ -218,8 +218,9 @@ dev = [
     # (aioboto3 comes via full→storage-s3), boto3 seeds/verifies buckets.
     "moto[server,s3]",
     "boto3",
-    # RAG parser tests — used to generate PDF fixtures in-memory
+    # RAG parser tests — generate PDF and XLS fixtures in memory
     "reportlab",
+    "xlwt",
 ]
 
 [project.urls]

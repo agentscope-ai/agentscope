@@ -388,32 +388,43 @@ class ModelCardTest(TestCase):
 
     def test_gpt_6_3_capabilities(self) -> None:
         """Both APIs accept max effort, but only Responses takes audio."""
+        cards = {
+            card.model_class: card
+            for card in OpenAICredential.list_models()
+            if card.name == "gpt-6.3-astra"
+        }
+        inputs = [
+            "text/plain",
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+            "application/pdf",
+        ]
+        with_audio = inputs + ["audio/wav", "audio/mpeg", "audio/mp3"]
         levels = ["low", "medium", "high", "xhigh", "max"]
-        actual = {}
-        for card in OpenAICredential.list_models():
-            if card.name == "gpt-6.3-astra":
+        for api, label, media in (
+            ("openai_chat", "GPT-6.3 Astra", inputs),
+            ("openai_response", "GPT-6.3 Astra (Responses API)", with_audio),
+        ):
+            with self.subTest(api=api):
+                card = cards[api]
                 fields = card.parameter_schema["properties"]
-                actual[card.model_class] = (
-                    card.release_date,
-                    card.context_size,
-                    fields["max_tokens"]["maximum"],
-                    fields["reasoning_effort"]["anyOf"][0]["enum"],
-                    [t for t in card.input_types if t.startswith("audio/")],
+                self.assertEqual(card.label, label)
+                self.assertEqual(card.status, "active")
+                self.assertEqual(card.release_date, date(2026, 12, 11))
+                self.assertEqual(card.context_size, 1_050_000)
+                self.assertEqual(card.output_size, 128_000)
+                self.assertEqual(card.input_types, media)
+                self.assertEqual(card.output_types, ["text/plain"])
+                self.assertNotIn("temperature", fields)
+                self.assertEqual(fields["max_tokens"]["maximum"], 128_000)
+                self.assertEqual(
+                    fields["reasoning_effort"]["anyOf"],
+                    [{"enum": levels, "type": "string"}, {"type": "null"}],
                 )
-        shared = (date(2026, 12, 11), 1050000, 128000, levels)
-        self.assertEqual(
-            actual,
-            {
-                "openai_chat": (*shared, []),
-                "openai_response": (
-                    *shared,
-                    ["audio/wav", "audio/mpeg", "audio/mp3"],
-                ),
-            },
-        )
-        for adapter in (OpenAIChatModel, OpenAIResponseModel):
-            params = adapter.Parameters(reasoning_effort="max")
-            self.assertEqual(params.reasoning_effort, "max")
+        params = OpenAIChatModel.Parameters(reasoning_effort="max")
+        self.assertEqual(params.reasoning_effort, "max")
 
     def test_gpt_6_2_responses_controls(self) -> None:
         """Advertise supported effort levels on the Responses endpoint."""

@@ -2,6 +2,7 @@
 """In-memory fixtures shared by parser and index worker tests."""
 import base64
 import io
+from datetime import date
 from typing import Any
 
 from agentscope.rag import Chunk, Section
@@ -99,6 +100,35 @@ def _make_pptx_with_image(image_bytes: bytes) -> bytes:
     slide.shapes.add_picture(io.BytesIO(image_bytes), 0, 0)
     buffer = io.BytesIO()
     presentation.save(buffer)
+    return buffer.getvalue()
+
+
+def _make_xls_native_values() -> bytes:
+    """Build an XLS with native errors and both boolean/number orderings."""
+    import xlwt
+
+    book = xlwt.Workbook()
+    date_style = xlwt.easyxf(num_format_str="yyyy-mm-dd")
+    for name, values in (
+        ("booleans-first", (True, 1, False, 0)),
+        ("numbers-first", (1, True, 0, False)),
+    ):
+        sheet = book.add_sheet(name)
+        for col, header in enumerate(("value", "error", "control")):
+            sheet.write(0, col, header)
+        for row, value in enumerate((*values, 1.25), start=1):
+            sheet.write(row, 0, value)
+        sheet.write(6, 0, date(2025, 3, 4), date_style)
+        sheet.row(7).set_cell_text(0, "")
+
+        # Use BIFF codes because xlwt maps "#VALUE!" to the "#NUM!" code.
+        for row, code in enumerate((0, 7, 15, 23, 29, 36, 42), start=1):
+            sheet.row(row).set_cell_error(1, code)
+        for row, text in enumerate(("00123", "NA", "#DIV/0!"), start=1):
+            sheet.write(row, 2, text)
+
+    buffer = io.BytesIO()
+    book.save(buffer)
     return buffer.getvalue()
 
 

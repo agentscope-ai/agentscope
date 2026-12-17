@@ -357,11 +357,15 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_astra_audio_input(self) -> None:
-        """Use the Responses audio data URL with the default formatter."""
+    async def test_astra_audio_and_reasoning(self) -> None:
+        """Forward Astra's audio, reasoning effort, and output limit."""
         model = OpenAIResponseModel(
             credential=OpenAICredential(api_key="test"),
             model="gpt-6.3-astra",
+            parameters=OpenAIResponseModel.Parameters(
+                reasoning_effort="max",
+                max_tokens=128_000,
+            ),
             stream=False,
         )
         model.client = self.mock_client
@@ -371,23 +375,16 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
             source=Base64Source(data="YQ==", media_type="audio/wav"),
         )
         await model([UserMsg(name="user", content=[audio])])
-        self.assertEqual(
-            api.call_args.kwargs,
-            {
-                "model": "gpt-6.3-astra",
-                "input": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_audio",
-                                "audio_url": "data:audio/wav;base64,YQ==",
-                            },
-                        ],
-                    },
-                ],
-                "stream": False,
-            },
+        expected_audio = {
+            "type": "input_audio",
+            "audio_url": "data:audio/wav;base64,YQ==",
+        }
+        api.assert_awaited_once_with(
+            model="gpt-6.3-astra",
+            max_output_tokens=128_000,
+            reasoning={"effort": "max"},
+            input=[{"role": "user", "content": [expected_audio]}],
+            stream=False,
         )
 
     async def test_terra_reasoning_effort(self) -> None:
