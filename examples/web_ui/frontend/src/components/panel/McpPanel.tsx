@@ -128,8 +128,9 @@ function McpToolRow({
 	function hover(open: boolean, event: React.PointerEvent<HTMLDivElement>) {
 		const focused = event.currentTarget.ownerDocument.activeElement;
 		const focusOwnsDetails =
-			focused?.closest('[data-mcp-tool-details]') ||
-			focused?.matches('[data-mcp-tool-trigger][aria-expanded="true"]:focus-visible');
+			focused?.matches(':focus-visible') &&
+			(focused.closest('[data-mcp-tool-details]') ||
+				focused.matches('[data-mcp-tool-trigger][aria-expanded="true"]'));
 		if (event.pointerType === 'mouse' && !focusOwnsDetails) {
 			setOpen(open);
 		}

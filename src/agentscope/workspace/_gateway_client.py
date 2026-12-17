@@ -509,20 +509,25 @@ class GatewayMCPClient(MCPClient):
                 f"MCP {self.name!r} is not connected. Call connect() first.",
             )
         assert self._gateway is not None
+        registration = self._registration_generation
         # Preserve the acknowledged map if the caller mutates its dict
         # while the request is in flight. Leave validation to the gateway.
         request_headers = (
             dict(headers) if isinstance(headers, dict) else headers
         )
+        params = {
+            "agent_id": self._agent_id,
+            "session_id": self._session_id,
+        }
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         status, body = await self._gateway.exec_request(
             "PUT",
             f"/mcps/{self.name}/runtime-headers",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
+            params=params,
             body={"headers": request_headers},
         )
+        self._require_registration(registration)
         if status == 404:
             raise RuntimeError(
                 f"gateway has no runtime-headers route, or no live client "

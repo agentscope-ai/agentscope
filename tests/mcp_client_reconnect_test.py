@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests for reconnecting stateful MCP clients."""
+"""Tests for MCP connection cleanup and reconnection."""
 import asyncio
 import json
 import sys
@@ -159,6 +159,18 @@ def _handshake_http_client(
     return httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
 
 
+def _dripping_delete(release: asyncio.Event) -> httpx2.Response:
+    """Keep a DELETE response active without completing it."""
+
+    class _DrippingDelete(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            while not release.is_set():
+                yield b"x"
+                await asyncio.sleep(0.03)
+
+    return httpx2.Response(200, stream=_DrippingDelete())
+
+
 async def _close_then_reconnect(client: MCPClient) -> None:
     """Reconnect as soon as the first close returns."""
     await client.close()
@@ -166,7 +178,7 @@ async def _close_then_reconnect(client: MCPClient) -> None:
 
 
 class MCPClientReconnectTest(IsolatedAsyncioTestCase):
-    """Stateful MCP transports must be recreated for every connection."""
+    """MCP transports must be recreated for every connection."""
 
     async def test_stdio_client_can_reconnect_after_close(self) -> None:
         """A stdio client must get a new transport after close()."""
@@ -639,6 +651,52 @@ server.run(transport="stdio")
                             return_exceptions=True,
                         )
 
+    async def test_cancelled_discovery_bounds_streaming_delete(self) -> None:
+        """A streaming DELETE must not hold the last caller indefinitely."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        deletes: list[str | None] = []
+
+        http = _handshake_http_client(
+            started,
+            deletes,
+            _dripping_delete(release),
+        )
+        client = MCPClient(
+            name="discovery",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://test.invalid", timeout=0.2),
+        )
+        scope = anyio.CancelScope()
+
+        async def discover() -> None:
+            with scope:
+                await client.list_raw_tools()
+
+        with patch(
+            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            return_value=http,
+        ):
+            caller = asyncio.create_task(discover())
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                # pylint: disable-next=protected-access
+                discovery = client._discovery_task
+                assert discovery is not None
+                scope.cancel()
+                _, pending = await asyncio.wait((caller, discovery), timeout=1)
+                self.assertEqual(pending, set())
+                await caller
+                self.assertTrue(scope.cancelled_caught)
+                self.assertEqual(
+                    (deletes, http.is_closed),
+                    (["pending-session"], True),
+                )
+            finally:
+                release.set()
+                scope.cancel()
+                await asyncio.gather(caller, return_exceptions=True)
+
     async def test_streaming_delete_has_total_time_limit(self) -> None:
         """Frequent response chunks cannot keep the old lifecycle alive."""
         for ignore_errors in (False, True):
@@ -659,16 +717,10 @@ server.run(transport="stdio")
         release = asyncio.Event()
         deletes: list[str | None] = []
 
-        class _DrippingDelete(httpx2.AsyncByteStream):
-            async def __aiter__(self) -> AsyncIterator[bytes]:
-                while not release.is_set():
-                    yield b"x"
-                    await asyncio.sleep(0.03)
-
         http = _handshake_http_client(
             reading_body,
             deletes,
-            httpx2.Response(200, stream=_DrippingDelete()),
+            _dripping_delete(release),
         )
         client = MCPClient(
             name="dripping",
