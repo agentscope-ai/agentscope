@@ -26,6 +26,8 @@ _INSTANCE_VALUE_KEYWORDS = frozenset(
     {"default", "const", "enum", "example", "examples"},
 )
 
+_BARE_VALUE = re.compile(r"[A-Za-z_][\w.-]*(?=[ \t\r\n]*[,}\]])")
+
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
 
@@ -93,6 +95,12 @@ def _normalize_local_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _normalize_media_type(media_type: str) -> str:
+    """Lowercase the MIME type and subtype, preserving parameter values."""
+    mime, separator, parameters = media_type.partition(";")
+    return mime.lower() + separator + parameters
+
+
 def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     """Whether any dict in ``repaired`` lost a key it has in ``original``."""
     if isinstance(original, dict) and isinstance(repaired, dict):
@@ -111,6 +119,24 @@ def _has_dropped_keys(original: Any, repaired: Any) -> bool:
             for item, fixed in zip(original, repaired)
         )
     return False
+
+
+def _bare_value_reference(error: json.JSONDecodeError) -> dict | None:
+    """Parse the entire object after quoting just the first invalid value."""
+    if error.msg != "Expecting value":
+        return None
+
+    text = error.doc
+    word = _BARE_VALUE.match(text, error.pos)
+    if not word or word[0].lower() in ("true", "false", "null", "none"):
+        return None
+
+    quoted = f'{text[:error.pos]}"{word[0]}"{text[word.end():]}'
+    try:
+        reference = json.loads(quoted)
+    except (ValueError, RecursionError):
+        return None
+    return reference if isinstance(reference, dict) else None
 
 
 def _json_loads_with_repair(
@@ -147,6 +173,7 @@ def _json_loads_with_repair(
         return {}
 
     parsed = None
+    reference = None
     error_message = "Error: Failed to parse your tool arguments."
     try:
         # Loads directly. A valid dict still goes through the repair below
@@ -172,6 +199,7 @@ def _json_loads_with_repair(
             else:
                 return parsed
     except json.JSONDecodeError as e:
+        reference = _bare_value_reference(e)
         error_message = (
             f"Error: When decoding your tool arguments from JSON format "
             f"to a Python dictionary, a JSONDecodeError was raised with "
@@ -196,6 +224,18 @@ def _json_loads_with_repair(
             res = parsed
 
         if isinstance(res, dict):
+            if reference is not None:
+                # Compare syntax before any schema-guided type conversions.
+                repaired = res
+                if schema is not None:
+                    repaired = repair_json(
+                        json_str,
+                        stream_stable=True,
+                        return_objects=True,
+                    )
+                if repaired != reference:
+                    raise ValueError("Repair changed a bare argument value.")
+
             if isinstance(parsed, dict) and _has_dropped_keys(parsed, res):
                 # Dropping arguments, e.g. under `additionalProperties:
                 # false`, is a rewrite rather than a type repair.

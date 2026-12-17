@@ -47,10 +47,8 @@ async def _get_lazy_knowledge(
 class CollectionPerKbManager(KnowledgeBaseManagerBase):
     """One-collection-per-KB knowledge base manager.
 
-    Each knowledge base maps to one collection in the bound
-    :class:`~agentscope.rag.VectorStoreBase`.  The collection is
-    created at :meth:`create_knowledge_base` time and dropped at
-    :meth:`delete_knowledge_base` time.
+    Uploads and rebuilds share the KB collection. Deleting the KB drops
+    that collection.
     """
 
     async def get_dimension_policy(self) -> DimensionPolicy:
@@ -149,12 +147,14 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        if await self._vector_store.has_collection(
-            record.data.collection_name,
-        ):
-            await self._vector_store.delete_collection(
-                record.data.collection_name,
-            )
+        # Fence delayed writers if collection removal outlives the KB lock.
+        if not record.data.deletion_pending:
+            record.data.deletion_pending = True
+            record.data.reindex_pending = False
+            await self._storage.upsert_knowledge_base(user_id, record)
+        collection = record.data.collection_name
+        if collection and await self._vector_store.has_collection(collection):
+            await self._vector_store.delete_collection(collection)
         return await self._storage.delete_knowledge_base(
             user_id,
             knowledge_base_id,
