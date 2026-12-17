@@ -312,6 +312,67 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
 
+    def test_gpt_63_model_card(self) -> None:
+        """Discover Astra with its supported inputs and parameter limits."""
+        cards = {card.name: card for card in OpenAIResponseModel.list_models()}
+        card = cards["gpt-6.3-astra"]
+        self.assertEqual(card.label, "GPT-6.3 Astra (Responses API)")
+        self.assertEqual(card.model_class, "openai_response")
+        self.assertEqual(card.status, "active")
+        self.assertEqual(str(card.release_date), "2026-12-11")
+        self.assertEqual(card.context_size, 1_050_000)
+        self.assertEqual(card.output_size, 128_000)
+        self.assertEqual(
+            card.input_types,
+            [
+                "text/plain",
+                "image/jpeg",
+                "image/png",
+                "image/gif",
+                "image/webp",
+                "application/pdf",
+            ],
+        )
+        self.assertEqual(card.output_types, ["text/plain"])
+        properties = card.parameter_schema["properties"]
+        self.assertNotIn("temperature", properties)
+        self.assertEqual(properties["max_tokens"]["maximum"], 128_000)
+        self.assertEqual(
+            properties["reasoning_effort"]["anyOf"],
+            [
+                {
+                    "enum": ["low", "medium", "high", "xhigh", "max"],
+                    "type": "string",
+                },
+                {"type": "null"},
+            ],
+        )
+
+    async def test_gpt_63_reasoning_effort(self) -> None:
+        """Send Astra's model ID and fixed effort levels to Responses."""
+        self.model.model = "gpt-6.3-astra"
+        api = AsyncMock(return_value=_mock_completion(text="Hi"))
+        self.mock_client.responses.create = api
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.model.parameters = OpenAIResponseModel.Parameters(
+                    reasoning_effort=effort,
+                    max_tokens=128_000,
+                )
+                result = await self.model([])
+                self.assertEqual(len(result.content), 1)
+                self.assertEqual(result.content[0].text, "Hi")
+                self.assertEqual(
+                    api.call_args.kwargs,
+                    {
+                        "model": "gpt-6.3-astra",
+                        "input": [],
+                        "stream": False,
+                        "max_output_tokens": 128_000,
+                        "reasoning": {"effort": effort},
+                    },
+                )
+
     def test_terra_model_card(self) -> None:
         """Expose Terra's supported effort levels and output limit."""
         cards = {card.name: card for card in OpenAIResponseModel.list_models()}
