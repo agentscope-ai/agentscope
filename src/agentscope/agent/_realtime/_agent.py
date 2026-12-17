@@ -258,6 +258,9 @@ class RealtimeAgent:
         # The agent's open logical reply. Multiple provider responses may
         # belong to it when tools are involved.
         self._reply_id = ""
+        # Provider item ids that belong to the open reply; playback of
+        # any of them counts towards the reply's first-audio metric.
+        self._reply_item_ids: set[str] = set()
         # The user's turn in flight, reported as a reply of its own.
         self._user_turn: _UserTurn | None = None
         self._pending_user_turns: dict[str, _UserTurn] = {}
@@ -871,6 +874,8 @@ class RealtimeAgent:
         """Body of :meth:`_barge_in`, run under the lock."""
         active_reply = self._reply
         if self._transport is not None and self._audio_pending:
+            # Clearing resets the transport's playout counters.
+            self._capture_first_playback()
             await self._transport.clear_audio()
             self._audio_pending = False
 
@@ -962,6 +967,11 @@ class RealtimeAgent:
                     return
                 if self._metrics.backend_first_audio_at is None:
                     self._metrics.backend_first_audio_at = time.monotonic()
+                # Sending a new item resets the transport's per-item
+                # playout counters, so sample the previous item of this
+                # reply first: it may only have started playing while a
+                # tool was running, after its response had closed.
+                self._capture_first_playback()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, rate)
@@ -2187,6 +2197,9 @@ class RealtimeAgent:
             return self._reply
         if item_id == self._finished_item:
             return None
+        # A continuing reply (after tool results) may have started
+        # playing its previous item only after that response closed.
+        self._capture_first_playback()
         if self._reply is not None:
             self._finish_response()
 
@@ -2195,6 +2208,7 @@ class RealtimeAgent:
             # response so that every event of the turn shares one id.
             self._reply_id = item_id
             self.state.reply_id = item_id
+            self._reply_item_ids = set()
             self._metrics = TurnMetrics(
                 user_speech_end_at=self._metrics.user_speech_end_at,
                 turn_committed_at=self._metrics.turn_committed_at,
@@ -2207,6 +2221,7 @@ class RealtimeAgent:
                 ),
             )
         self._reply = _Reply(item_id=item_id, reply_id=self._reply_id)
+        self._reply_item_ids.add(item_id)
         if work := self._background_tools.get(self._reply_id):
             work.model_done = False
         self._emit(
@@ -2217,16 +2232,35 @@ class RealtimeAgent:
         )
         return self._reply
 
+    def _capture_first_playback(self) -> None:
+        """Record the open reply's first playback time, if it has played.
+
+        One reply can span several provider responses (tool calls in
+        between), and an item may only start playing after its response
+        closed. Sampling at every transition that would discard the
+        transport's per-item counters — and never overwriting an
+        earlier sample — keeps the metric at the first actual playback
+        of the whole reply instead of the last response's.
+        """
+        if (
+            not self._reply_id
+            or self._transport is None
+            or self._metrics.first_audio_played_at is not None
+        ):
+            return
+        position = self._transport.playout()
+        if (
+            position.item_id in self._reply_item_ids
+            and position.first_played_at is not None
+        ):
+            self._metrics.first_audio_played_at = position.first_played_at
+
     def _finish_response(self) -> None:
         """Close the open response: its blocks and the model call."""
         reply = self._reply
         if reply is None:
             return
-        position = None
-        if self._transport is not None:
-            position = self._transport.playout()
-            if position.item_id == reply.item_id:
-                self._metrics.first_audio_played_at = position.first_played_at
+        self._capture_first_playback()
         if reply.text_started:
             self._emit(
                 TextBlockEndEvent(
@@ -2254,6 +2288,9 @@ class RealtimeAgent:
     def _finish_reply(self, reason: ReplyFinishedReason) -> None:
         """Close the open reply, if any, response included."""
         self._finish_response()
+        # The last response may have closed before its audio played
+        # (e.g. a tool was running); sample once more before closing.
+        self._capture_first_playback()
         self._pending_tools.clear()
         if not self._reply_id:
             return
@@ -2272,6 +2309,7 @@ class RealtimeAgent:
             message.append_event(event)
         self._emit(event)
         self._reply_id = ""
+        self._reply_item_ids = set()
 
     def _find_reply_message(self, reply_id: str) -> Msg | None:
         """Find a logical reply even after user transcription was appended."""
