@@ -7,6 +7,7 @@ import re
 from ._bash_parser import BashCommandParser
 from .._base import ToolBase, ToolMiddlewareBase
 from .._constants import (
+    DANGEROUS_COMMANDS,
     DEFAULT_DANGEROUS_FILES,
     DEFAULT_DANGEROUS_DIRECTORIES,
 )
@@ -314,14 +315,22 @@ easier to review tool calls and give permission.
             )
 
         # 2. Check for dangerous commands (safety check, bypass-immune)
-        dangerous_pattern = parser.check_dangerous_command(command)
-        if dangerous_pattern:
+        reason = parser.check_dangerous_command(command)
+        if reason:
+            matched = reason in DANGEROUS_COMMANDS
+            message = (
+                f"Command contains dangerous pattern: {reason}"
+                if matched
+                else reason
+            )
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Command contains dangerous "
-                f"pattern: {dangerous_pattern}",
-                decision_reason="Safety check: dangerous command pattern "
-                "detected",
+                message=f"Permission required: {message}",
+                decision_reason=(
+                    "Safety check: dangerous command pattern detected"
+                    if matched
+                    else reason
+                ),
                 bypass_immune=True,
             )
 

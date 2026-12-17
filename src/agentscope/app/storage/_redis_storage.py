@@ -4,14 +4,17 @@
 
 import asyncio
 import warnings
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from random import uniform
 from time import monotonic
 from typing import Any, TYPE_CHECKING, Self
+from uuid import uuid4
 
 from pydantic import BaseModel
 
 from ._base import StorageBase
+from ._model._message_window import MessageWindow
 from ._model._session import _origin_kwargs
 from ._model import (
     AgentRecord,
@@ -924,6 +927,7 @@ class RedisStorage(StorageBase):
         # stateful-mode session) lands at the expected key.
         new_id_kwargs = {"id": session_id} if session_id else {}
         record = SessionRecord(
+            generation=uuid4().hex,
             user_id=user_id,
             agent_id=agent_id,
             config=config,
@@ -1707,6 +1711,59 @@ class RedisStorage(StorageBase):
         raw_list = await self._client.lrange(key, start, end)
         has_more = start > 0
         return [Msg.model_validate_json(raw) for raw in raw_list], has_more
+
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Scan newest first, amortizing LRANGE seeks across older pages."""
+        key = self._message_key(user_id, session_id)
+        length = await self._client.llen(key)
+        # Grow near the tail, but cap each read since rows may contain
+        # inline attachments. Continue to the head even after hitting the cap.
+        batch_limit = min(512, max(page_size, (length + 63) // 64))
+        end = length
+        batch = min(page_size, batch_limit)
+        while end > 0:
+            start = max(0, end - batch)
+            rows = await self._client.lrange(key, start, end - 1)
+            for stop in range(len(rows), 0, -page_size):
+                page = rows[max(0, stop - page_size) : stop]
+                yield [Msg.model_validate_json(raw) for raw in page]
+            end = start
+            batch = min(batch * 2, batch_limit)
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Locate the ID, then read its neighbors in one list range."""
+        session = await self.get_session(user_id, agent_id, session_id)
+        if not session or session.agent_id != agent_id:
+            return None
+        key = self._message_key(user_id, session_id)
+        while True:
+            index = await self._find_message_index(key, anchor)
+            if index is None:
+                return None
+            start = max(0, index - older - 1)
+            raw = await self._client.lrange(key, start, index + newer + 1)
+            page = [Msg.model_validate_json(value) for value in raw]
+            center = index - start
+            # Deleting an earlier item can shift the anchor between reads.
+            if center < len(page) and page[center].id == anchor:
+                return MessageWindow.from_page(page, center, older, newer)
 
     # ------------------------------------------------------------------
     # SOP persistence

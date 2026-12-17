@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { knowledgeBaseApi } from '@/api';
 import type {
@@ -20,18 +20,41 @@ export function useKnowledgeBases() {
 	const [loading, setLoading] = useState(false);
 	const [creating, setCreating] = useState(false);
 	const [error, setError] = useState<Error | null>(null);
+	const requestSeq = useRef(0);
+	// Keep newer per-KB results when an earlier full list arrives late.
+	const refreshes = useRef(new Map<string, { view?: KnowledgeBaseView }>());
 
 	const refetch = useCallback(async () => {
+		const seq = ++requestSeq.current;
+		refreshes.current.clear();
 		setLoading(true);
 		setError(null);
 		try {
 			// The sidebar shows every knowledge base as one flat list,
 			// so drain all pages of the paginated endpoint.
-			setKnowledgeBases(await knowledgeBaseApi.listAll());
+			const list = await knowledgeBaseApi.listAll();
+			if (seq !== requestSeq.current) return;
+			setKnowledgeBases(list.map((kb) => refreshes.current.get(kb.id)?.view ?? kb));
 		} catch (e) {
+			if (seq !== requestSeq.current) return;
 			setError(e as Error);
 		} finally {
-			setLoading(false);
+			if (seq === requestSeq.current) setLoading(false);
+		}
+	}, []);
+
+	const refreshKnowledgeBase = useCallback(async (id: string) => {
+		// Each request replaces the previous one for this ID only.
+		const request = { view: refreshes.current.get(id)?.view };
+		refreshes.current.set(id, request);
+		try {
+			const { knowledge_bases } = await knowledgeBaseApi.list({ id });
+			const updated = knowledge_bases[0];
+			if (refreshes.current.get(id) !== request || updated?.id !== id) return;
+			request.view = updated;
+			setKnowledgeBases((prev) => prev.map((kb) => (kb.id === id ? updated : kb)));
+		} catch {
+			// A failed background refresh must not turn a successful deletion into an error.
 		}
 	}, []);
 
@@ -107,6 +130,7 @@ export function useKnowledgeBases() {
 		creating,
 		error,
 		refetch,
+		refreshKnowledgeBase,
 		create,
 		remove,
 		update,
