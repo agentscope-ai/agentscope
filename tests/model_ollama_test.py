@@ -424,6 +424,85 @@ class TestOllamaFormatTools(unittest.TestCase):
         self.assertEqual(fmt_tools[0]["function"]["name"], "get_weather")
         self.assertIsNone(fmt_choice)
 
+    def test_none_mode_sends_no_tools(self) -> None:
+        """``none`` drops the schemas, so the model cannot call a tool."""
+        fmt_tools, fmt_choice = self.model._format_tools(
+            _FT_TOOLS,
+            ToolChoice(mode="none"),
+        )
+        self.assertIsNone(fmt_tools)
+        self.assertIsNone(fmt_choice)
+
+    def test_named_mode_sends_only_that_tool(self) -> None:
+        """A tool name keeps only that tool's schema."""
+        fmt_tools, fmt_choice = self.model._format_tools(
+            _FT_TOOLS,
+            ToolChoice(mode="get_time"),
+        )
+        self.assertEqual(fmt_tools, [_FT_TOOLS[1]])
+        self.assertIsNone(fmt_choice)
+
+    def test_named_mode_after_tools_filter(self) -> None:
+        """A tool name also applies after ``tools`` filtering."""
+        fmt_tools, _ = self.model._format_tools(
+            _FT_TOOLS,
+            ToolChoice(mode="get_weather", tools=["get_weather", "get_time"]),
+        )
+        self.assertEqual(fmt_tools, [_FT_TOOLS[0]])
+
+    def test_required_mode_warns_and_keeps_tools(self) -> None:
+        """``required`` cannot be enforced: tools are kept, with a warning."""
+        with self.assertLogs("as", level="WARNING") as logs:
+            fmt_tools, _ = self.model._format_tools(
+                _FT_TOOLS,
+                ToolChoice(mode="required"),
+            )
+        self.assertEqual(fmt_tools, _FT_TOOLS)
+        self.assertIn("'required'", logs.output[0])
+
+    def test_auto_mode_does_not_warn(self) -> None:
+        """``auto`` is Ollama's own behavior, so it logs no warning."""
+        with self.assertNoLogs("as", level="WARNING"):
+            fmt_tools, _ = self.model._format_tools(
+                _FT_TOOLS,
+                ToolChoice(mode="auto"),
+            )
+        self.assertEqual(fmt_tools, _FT_TOOLS)
+
+
+class TestOllamaToolChoiceRequest(IsolatedAsyncioTestCase):
+    """The tool schemas sent to ``client.chat`` follow ``tool_choice``."""
+
+    def setUp(self) -> None:
+        self.model = _make_model(stream=False)
+        self.mock_client = MagicMock()
+        self.model.client = self.mock_client
+        self.mock_client.chat = AsyncMock(
+            return_value=_mock_completion(content="Hi"),
+        )
+
+    async def test_none_mode_request_has_no_tools(self) -> None:
+        """A ``none`` call, as the agent makes at ``max_iters``, sends no
+        tools."""
+        await self.model(
+            [UserMsg("user", "Hi")],
+            tools=_FT_TOOLS,
+            tool_choice=ToolChoice(mode="none"),
+        )
+        self.assertNotIn("tools", self.mock_client.chat.await_args.kwargs)
+
+    async def test_auto_mode_request_has_all_tools(self) -> None:
+        """An ``auto`` call sends every tool."""
+        await self.model(
+            [UserMsg("user", "Hi")],
+            tools=_FT_TOOLS,
+            tool_choice=ToolChoice(mode="auto"),
+        )
+        self.assertEqual(
+            self.mock_client.chat.await_args.kwargs["tools"],
+            _FT_TOOLS,
+        )
+
 
 class TestOllamaThinkParameter(IsolatedAsyncioTestCase):
     """The ``think`` option is only sent when explicitly configured."""
