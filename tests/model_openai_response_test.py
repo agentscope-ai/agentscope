@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from utils import AnyString, AnyValue
 
 from agentscope.agent import Agent, ModelConfig
+from agentscope.formatter import OpenAIResponseFormatter
 from agentscope.message import (
     AssistantMsg,
     UserMsg,
@@ -362,6 +363,9 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
         model = OpenAIResponseModel(
             credential=OpenAICredential(api_key="test"),
             model="gpt-6.3-astra",
+            formatter=OpenAIResponseFormatter(
+                input_types=["text/plain", "audio/wav"],
+            ),
             parameters=OpenAIResponseModel.Parameters(
                 reasoning_effort="max",
                 max_tokens=128_000,

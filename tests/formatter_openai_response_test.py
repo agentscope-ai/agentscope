@@ -295,17 +295,19 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
         res = await fmt.format([])
         self.assertListEqual([], res)
 
-    async def test_audio_input_types(self) -> None:
-        """Encode WAV and MP3 by default and honor narrower input types."""
+    async def test_audio_requires_opt_in(self) -> None:
+        """Skip audio by default and encode WAV and MP3 when enabled."""
         text = TextBlock(text="Keep this text.")
         for formatter_cls in (
             OpenAIResponseFormatter,
             OpenAIResponseMultiAgentFormatter,
         ):
             default = formatter_cls()
-            text_only = formatter_cls(input_types=["text/plain"])
+            enabled = formatter_cls(
+                input_types=["text/plain", "audio/*"],
+            )
             text_msg = UserMsg(name="user", content=[text])
-            expected = await text_only.format([text_msg])
+            expected = await default.format([text_msg])
             for media_type, mime in (
                 ("audio/wav", "audio/wav"),
                 ("AUDIO/WAV", "audio/wav"),
@@ -320,15 +322,15 @@ class TestOpenAIResponseFormatter(IsolatedAsyncioTestCase):
                         ),
                     )
                     msg = UserMsg(name="user", content=[text, audio])
-                    self.assertEqual(await text_only.format([msg]), expected)
-                    with_audio = await default.format([text_msg])
+                    self.assertEqual(await default.format([msg]), expected)
+                    with_audio = await enabled.format([text_msg])
                     with_audio[0]["content"].append(
                         {
                             "type": "input_audio",
                             "audio_url": f"data:{mime};base64,YQ==",
                         },
                     )
-                    self.assertEqual(await default.format([msg]), with_audio)
+                    self.assertEqual(await enabled.format([msg]), with_audio)
 
     async def test_chat_formatter_base64_image(self) -> None:
         """Base64-encoded image becomes an input_image item with data URI."""

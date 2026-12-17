@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import Field
 
-from ._openai_formatter import _OPENAI_AUDIO_FORMATS, _OpenAIFormatterBase
+from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
     Msg,
@@ -28,15 +28,10 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
     """
 
     input_types: list[str] = Field(
-        default_factory=lambda: [
-            "text/plain",
-            "image/*",
-            *_OPENAI_AUDIO_FORMATS,
-            "application/pdf",
-        ],
+        default_factory=lambda: ["text/plain", "image/*", "application/pdf"],
         description=(
-            "The supported input types: text, images, WAV, MP3, and PDF. "
-            "Omit audio types for models that do not accept audio."
+            "Defaults to text, images, and PDF. Add WAV or MP3 input types "
+            "to enable audio for compatible models."
         ),
     )
 

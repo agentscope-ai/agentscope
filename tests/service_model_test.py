@@ -285,7 +285,7 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
         return model
 
     async def test_responses_audio_follows_model_card(self) -> None:
-        """Narrow the formatter's audio inputs to the selected model."""
+        """Enable audio only when the selected model card declares it."""
         for name, expected in (
             ("gpt-6.2-astra", []),
             ("gpt-6.3-astra", ["audio/wav", "audio/mpeg", "audio/mp3"]),
