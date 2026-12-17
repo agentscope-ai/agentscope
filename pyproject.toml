@@ -39,8 +39,10 @@ dependencies = [
     "opentelemetry-semantic-conventions>=0.60b0",
     "python-socketio",
     "rich",
+    "markdown-it-py>=2.2.0",
     "shortuuid",
     "python-frontmatter",
+    "PyYAML",
     "jinja2",
     "aiofiles",
     "tree_sitter",
@@ -216,8 +218,9 @@ dev = [
     # (aioboto3 comes via full→storage-s3), boto3 seeds/verifies buckets.
     "moto[server,s3]",
     "boto3",
-    # RAG parser tests — used to generate PDF fixtures in-memory
+    # RAG parser tests — generate PDF and XLS fixtures in memory
     "reportlab",
+    "xlwt",
 ]
 
 [project.urls]

@@ -41,9 +41,12 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
                 AsyncMock(return_value=[Tool(name="read", inputSchema={})]),
             ),
         )
+        self.gateway_state = _State()
         self.remote = await self.enterAsyncContext(
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=_build_app(_State())),
+                transport=httpx.ASGITransport(
+                    app=_build_app(self.gateway_state),
+                ),
                 base_url="http://gateway",
             ),
         )
@@ -829,4 +832,90 @@ class SandboxCatalogRegistrationTest(_SandboxGatewayTestCase):
         self.assertEqual(
             (handle.input_schema, handle.is_read_only),
             ({**new.input_schema, "required": []}, False),
+        )
+
+    async def test_stale_runtime_headers_cannot_leak_to_replacement(
+        self,
+    ) -> None:
+        """A stale handle cannot push runtime headers onto a replacement."""
+        gateway = self.workspace._gateway
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        (listed,) = await gateway.list_mcps(**self.scope)
+        await proxy.close(ignore_errors=False)
+        await proxy.connect()
+
+        with self.assertRaisesRegex(RuntimeError, "409"):
+            await listed.set_runtime_headers(
+                {"Authorization": "Bearer leaked"},
+            )
+        live = self.gateway_state.clients[
+            (self.scope["agent_id"], self.scope["session_id"])
+        ]["files"]
+        self.assertEqual(live._runtime_headers, {})
+
+    async def test_inflight_runtime_headers_cannot_overwrite_reconnect(
+        self,
+    ) -> None:
+        """An in-flight header update must not stick after reconnect."""
+        gateway = self.workspace._gateway
+        relay = gateway.exec_request
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+
+        async def reconnect_before_delivery(
+            method: str,
+            path: str,
+            **kwargs: Any,
+        ) -> tuple[int, bytes]:
+            old_response = await relay(method, path, **kwargs)
+            self.assertEqual(old_response[0], 204)
+            with patch.object(gateway, "exec_request", relay):
+                await proxy.close(ignore_errors=False)
+                await proxy.connect()
+            return old_response
+
+        with patch.object(gateway, "exec_request", reconnect_before_delivery):
+            with self.assertRaisesRegex(RuntimeError, "registration"):
+                await proxy.set_runtime_headers(
+                    {"Authorization": "Bearer stale"},
+                )
+
+        self.assertEqual(proxy._runtime_headers, {})
+        await proxy.close(ignore_errors=False)
+        await proxy.connect()
+        live = self.gateway_state.clients[
+            (self.scope["agent_id"], self.scope["session_id"])
+        ]["files"]
+        self.assertEqual(live._runtime_headers, {})
+
+    async def test_gateway_runtime_headers_route_checks_registration_id(
+        self,
+    ) -> None:
+        """Direct gateway PUT rejects a mismatched registration_id."""
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        stale_id = proxy._registration_id
+        await proxy.close(ignore_errors=False)
+        await proxy.connect()
+        current_id = proxy._registration_id
+
+        stale_res = await self.remote.put(
+            "/mcps/files/runtime-headers",
+            params={**self.scope, "registration_id": stale_id},
+            json={"headers": {"Authorization": "Bearer leaked"}},
+        )
+        live = self.gateway_state.clients[
+            (self.scope["agent_id"], self.scope["session_id"])
+        ]["files"]
+        self.assertEqual(
+            (stale_res.status_code, live._runtime_headers),
+            (409, {}),
+        )
+
+        ok_res = await self.remote.put(
+            "/mcps/files/runtime-headers",
+            params={**self.scope, "registration_id": current_id},
+            json={"headers": {"Authorization": "Bearer fresh"}},
+        )
+        self.assertEqual(
+            (ok_res.status_code, live._runtime_headers),
+            (204, {"Authorization": "Bearer fresh"}),
         )
