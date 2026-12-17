@@ -181,9 +181,10 @@ Usage:
     ) -> PermissionDecision:
         """Check permissions for file reading.
 
-        Read is a read-only tool. In EXPLORE mode the engine already handles
-        the ALLOW via _check_explore_mode, so here we just return PASSTHROUGH
-        to let the engine continue with rule matching.
+        Read is a read-only tool. The engine auto-allows read-only
+        invocations through its read-only fast path (including in EXPLORE
+        mode via ``PermissionEngine._check_explore``), so here we just
+        return PASSTHROUGH to let the engine continue with rule matching.
         """
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,

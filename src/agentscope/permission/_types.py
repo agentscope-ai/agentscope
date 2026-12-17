@@ -25,14 +25,15 @@ class PermissionMode(Enum):
     | Mode          | Behavior                                         | Use Case                       |
     +===============+==================================================+================================+
     | DEFAULT       | Every operation asks for permission unless:      | Default mode, most secure      |
+    |               | - the invocation is read-only (``Read``/         |                                |
+    |               |   ``Glob``/``Grep``, or read-only bash commands  |                                |
+    |               |   such as ``ls``/``git status``), OR             |                                |
     |               | - an allow rule matches, OR                      |                                |
     |               | - the tool's ``check_permissions`` explicitly    |                                |
-    |               |   returns ALLOW for the invocation (currently   |                                |
-    |               |   only ``Bash`` auto-allows recognized          |                                |
-    |               |   read-only commands such as ``ls``/``git       |                                |
-    |               |   status``). Read/Glob/Grep return PASSTHROUGH  |                                |
-    |               |   and fall through to the default ASK unless    |                                |
-    |               |   an allow rule matches.                        |                                |
+    |               |   returns ALLOW for the invocation               |                                |
+    |               | - User-configured DENY or ASK rules and the      |                                |
+    |               |   tool's own refusal take precedence over the    |                                |
+    |               |   read-only auto-allow                           |                                |
     +---------------+--------------------------------------------------+--------------------------------+
     | ACCEPT_EDITS  | - Auto-allow file writes in working directories | User present, rapid iteration  |
     |               | - Auto-allow file reads in working directories  | development                    |
@@ -64,10 +65,11 @@ class PermissionMode(Enum):
     +---------------+--------------------------------------------------+--------------------------------+
 
     Attributes:
-        DEFAULT: Default mode - explicit permission per action. The
-            only auto-allow path is the tool's own ``check_permissions``
-            returning ALLOW (currently just ``Bash`` for recognized
-            read-only commands like ``ls``/``git status``).
+        DEFAULT: Default mode - explicit permission per action, except
+            that read-only invocations (e.g. ``Read``/``Glob``/``Grep`` and
+            read-only bash commands like ``ls``/``git status``) are
+            auto-allowed unless a deny/ask rule matches or the tool's own
+            ``check_permissions`` refuses them.
         ACCEPT_EDITS: Accept edits mode - automatically allows file
             edits within working directories (including filesystem
             bash commands whose every target is in a working dir).
