@@ -65,6 +65,33 @@ def _text_event(text: str, mentions: list[tuple[str, str, str]]) -> Any:
 class FeishuResponseTest(IsolatedAsyncioTestCase):
     """Partial Feishu responses must not interrupt message delivery."""
 
+    async def test_ws_exit_skips_pending_bot_retry(self) -> None:
+        """A thread that exits during sleep must go straight to backoff."""
+        channel = _channel()
+        backoffs = []
+
+        async def tick(seconds: float) -> None:
+            if seconds == 5.0:
+                launch.return_value.is_alive.return_value = False
+                channel.status.state = "retrying"
+                channel.status.last_error = "WS disconnected"
+            else:
+                backoffs.append(
+                    (seconds, channel.status.state, channel.status.last_error),
+                )
+                channel._stop.set()
+
+        with (
+            patch.object(channel, "_refresh_token"),
+            patch.object(channel, "_refresh_bot_id") as refresh,
+            patch.object(channel, "_launch_ws_thread") as launch,
+            patch.object(asyncio, "sleep", side_effect=tick),
+        ):
+            await channel.start_listening(AsyncMock())
+
+        self.assertEqual(backoffs, [(2.0, "retrying", "WS disconnected")])
+        refresh.assert_awaited_once_with()
+
     async def test_bot_identity_recovers_on_live_connection(self) -> None:
         channel = _channel()
         group = _text_event("@_user_1 hello", [_BOT_MENTION])

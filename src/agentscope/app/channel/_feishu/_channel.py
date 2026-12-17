@@ -230,6 +230,11 @@ class FeishuChannel(ChannelBase):
                         not self._stop.is_set() and self._ws_thread.is_alive()
                     ):
                         await asyncio.sleep(5.0)
+                        if (
+                            self._stop.is_set()
+                            or not self._ws_thread.is_alive()
+                        ):
+                            break
                         uptime += 5.0
                         self.status.state = "connected"
                         self.status.last_error = ""
@@ -237,11 +242,7 @@ class FeishuChannel(ChannelBase):
                         attempts = 0
                         # Keep DMs live while group mentions cannot be
                         # verified. Retry once after 5s, then once a minute.
-                        if (
-                            not self._bot_open_id
-                            and uptime >= next_bot_retry
-                            and not self._stop.is_set()
-                        ):
+                        if not self._bot_open_id and uptime >= next_bot_retry:
                             await self._refresh_bot_id()
                             next_bot_retry = uptime + 60.0
                 except Exception as e:  # pylint: disable=broad-except
