@@ -612,6 +612,48 @@ class TestLockPrimitive(IsolatedAsyncioTestCase):
             ["first-in", "first-out", "second-in"],
         )
 
+    async def test_cancelled_local_waiter_skips_redis(self) -> None:
+        """Cancellation leaves the holder and the next waiter intact."""
+        waiting = asyncio.Event()
+
+        async def enter() -> None:
+            waiting.set()
+            async with self.bus.acquire_lock("busy"):
+                self.fail("Cancelled waiter acquired the lock.")
+
+        async with self.bus.acquire_lock("busy"):
+            with patch.object(self.fr, "set", wraps=self.fr.set) as claim:
+                task = asyncio.create_task(enter())
+                await waiting.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                claim.assert_not_called()
+            async with self.bus.acquire_lock_if_available("busy") as got:
+                self.assertFalse(got)
+            async with self.bus.acquire_lock("other"):
+                self.assertTrue(await self.bus.is_locked("busy"))
+        async with self.bus.acquire_lock("busy"):
+            self.assertTrue(await self.bus.is_locked("busy"))
+
+    async def test_first_locked_checks_both_keys_in_one_pipeline(self) -> None:
+        """Return the first blocking key in document-before-guard order."""
+        keys = ("document", "guard")
+        self.assertIsNone(await self.bus.first_locked(*keys))
+        async with self.bus.acquire_lock("guard"):
+            with patch.object(
+                self.fr,
+                "pipeline",
+                wraps=self.fr.pipeline,
+            ) as pipeline:
+                self.assertEqual(await self.bus.first_locked(*keys), "guard")
+                pipeline.assert_called_once_with(transaction=False)
+            async with self.bus.acquire_lock("document"):
+                self.assertEqual(
+                    await self.bus.first_locked(*keys),
+                    "document",
+                )
+
     async def test_timeout_resolves_committed_set_before_returning(
         self,
     ) -> None:

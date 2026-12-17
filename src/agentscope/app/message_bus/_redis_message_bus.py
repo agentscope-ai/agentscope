@@ -5,7 +5,9 @@ import json
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
+from random import uniform
 from typing import Any, Callable, Self, TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from ..._logging import logger
 from ._base import (
@@ -249,6 +251,10 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             raise ValueError("lock_cleanup_timeout_secs must be positive.")
         self._lock_cleanup_timeout_secs = lock_cleanup_timeout_secs
         self._lock_cleanup_tasks: set[asyncio.Task] = set()
+        self._local_locks: WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = WeakValueDictionary()
         self._host = host
         self._port = port
         self._db = db
@@ -989,7 +995,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     # Mode E — distributed lock
     # ------------------------------------------------------------------
 
-    # Poll interval while waiting for a contested lock.
+    # Cap acquisition backoff and start renewal retries at this interval.
     _LOCK_RETRY_DELAY_SECS = 0.1
 
     async def _resolve_cancelled_acquisition(
@@ -1053,9 +1059,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
 
         Implementation:
 
-        - ``SET key <random-token> NX EX ttl_secs`` to claim the
-          lock atomically. Retries every
-          ``_LOCK_RETRY_DELAY_SECS`` until acquired.
+        - Queue local waiters by key. Each holder still claims the lock
+          with ``SET key <random-token> NX EX ttl_secs``. Use jittered
+          backoff when competing with another client.
         - A heartbeat task renews the TTL every ``ttl_secs / 2``
           seconds while the body runs, so a long-running holder
           does not lose the lease.
@@ -1076,7 +1082,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         Yields:
             `None`: while the lock is held.
         """
-        async with self._managed_lock(key, ttl_secs, wait=True):
+        # Holders and waiters keep the local lock alive until the last exit.
+        local = self._local_locks.setdefault(key, asyncio.Lock())
+        async with local, self._managed_lock(key, ttl_secs, wait=True):
             yield
 
     @asynccontextmanager
@@ -1101,6 +1109,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """Acquire, renew and release the same ownership token."""
         token = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
+        backoff = 0.005
         while True:
             started = loop.time()
             attempt = asyncio.create_task(
@@ -1116,7 +1125,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             if not wait:
                 yield False
                 return
-            await asyncio.sleep(self._LOCK_RETRY_DELAY_SECS)
+            await asyncio.sleep(uniform(backoff / 2, backoff))
+            backoff = min(backoff * 2, self._LOCK_RETRY_DELAY_SECS)
 
         deadline = started + ttl_secs
         lease = asyncio.timeout_at(deadline)
@@ -1181,6 +1191,16 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 await self._client.eval(_LOCK_RELEASE_LUA, 1, key, token)
             except Exception:  # pylint: disable=broad-except
                 pass
+
+    async def first_locked(self, *keys: str) -> str | None:
+        """Check independent lock keys in one non-transactional round trip."""
+        if len(keys) < 2:
+            return await super().first_locked(*keys)
+        async with self._client.pipeline(transaction=False) as pipe:
+            for key in keys:
+                pipe.exists(key)
+            held = await pipe.execute()
+        return next((key for key, busy in zip(keys, held) if busy), None)
 
     async def is_locked(self, key: str) -> bool:
         """Return whether ``key`` currently holds a lock.

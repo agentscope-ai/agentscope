@@ -585,6 +585,13 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                     acquired = True
             yield acquired
 
+    async def first_locked(self, *keys: str) -> str | None:
+        """Return the first held key in input order, or None."""
+        for key in keys:
+            if await self.is_locked(key):
+                return key
+        return None
+
     @abstractmethod
     async def is_locked(self, key: str) -> bool:
         """Return whether ``key`` currently holds a lock.

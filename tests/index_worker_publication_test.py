@@ -636,6 +636,45 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 await bus.registry_del(namespace, "worker-attempt")
             await bus.queue_drain(MessageBusKeys.index_tasks_queue())
 
+    async def test_same_kb_uploads_acquire_redis_lock_once_each(self) -> None:
+        """A burst of uploads must not poll each other's Redis lock."""
+        owner, kb = self._kb_key
+        lock = MessageBusKeys.knowledge_base_mutation_lock(owner, kb)
+        start = asyncio.Barrier(4)
+        async with _make_bus(self._redis) as bus:
+            acquire = bus.acquire_lock
+
+            @asynccontextmanager
+            async def together(key: str) -> AsyncIterator[None]:
+                await start.wait()
+                async with acquire(key):
+                    yield
+
+            with (
+                patch.object(self._service, "_bus", bus),
+                patch.object(self._service, "_enable_chunker_updates", False),
+                patch.object(bus, "acquire_lock", together),
+                patch.object(self._redis, "set", wraps=self._redis.set) as put,
+            ):
+                docs = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            self._upload_text(kb, f"{i}.txt", b"abc")
+                            for i in range(4)
+                        ),
+                    ),
+                    timeout=5,
+                )
+            queue = await bus.queue_drain(MessageBusKeys.index_tasks_queue())
+            self.assertCountEqual(
+                [task["document_id"] for _, task in queue],
+                [doc.id for doc in docs],
+            )
+            self.assertEqual(
+                sum(c.args[0] == lock for c in put.call_args_list),
+                len(docs),
+            )
+
     async def test_initial_upload_racing_recovery_appends_once(self) -> None:
         """A sweep sees the persisted row before its first queue append."""
         kb = self._knowledge_base_id

@@ -54,16 +54,15 @@ async def document_mutation_gate(
         kb_id,
         document_id,
     )
+    keys: tuple[str, ...] = (doc_lock,)
+    if wait_for_guard:
+        keys += (MessageBusKeys.knowledge_vector_write_guard(doc_lock),)
     while True:
-        wait_lock = doc_lock
         async with bus.acquire_lock(kb_lock):
-            if not await bus.is_locked(doc_lock):
-                wait_lock = MessageBusKeys.knowledge_vector_write_guard(
-                    doc_lock,
-                )
-                if not wait_for_guard or not await bus.is_locked(wait_lock):
-                    yield doc_lock
-                    return
+            wait_lock = await bus.first_locked(*keys)
+            if wait_lock is None:
+                yield doc_lock
+                return
         # Only a holder of the KB lock can admit a new writer. Waiters
         # release this document lock before trying to enter the KB again.
         async with bus.acquire_lock(wait_lock):
@@ -118,9 +117,7 @@ async def resume_knowledge_base_reindex(
             doc_id,
         )
         guard = MessageBusKeys.knowledge_vector_write_guard(lock)
-        if await message_bus.is_locked(lock) or await message_bus.is_locked(
-            guard,
-        ):
+        if await message_bus.first_locked(lock, guard) is not None:
             return
     documents = await storage.list_knowledge_documents(
         record.user_id,
