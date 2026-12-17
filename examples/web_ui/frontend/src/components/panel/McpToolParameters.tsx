@@ -334,8 +334,9 @@ function objectFields(schema: unknown, root: Schema) {
 		}
 		for (const variants of [node.anyOf, node.oneOf]) {
 			if (!Array.isArray(variants)) continue;
+			// A null branch cannot constrain object fields, even with annotations.
 			const branches = variants
-				.filter((part) => part !== false)
+				.filter((part) => part !== false && !(isObject(part) && part.type === 'null'))
 				.map((part) => visit(part, next));
 			if (
 				variants === node.oneOf &&

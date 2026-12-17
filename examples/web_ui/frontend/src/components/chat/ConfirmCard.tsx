@@ -29,6 +29,7 @@ export function ConfirmCard({
 	const [selected, setSelected] = useState<SelectOption>('yes');
 	const [hasConfirmed, setHasConfirmed] = useState<boolean>(false);
 	const submittingRef = useRef(false);
+	const optionsRef = useRef<HTMLDivElement>(null);
 
 	const handleConfirm = useCallback(
 		async (confirm: boolean, rules?: ToolCallBlock['suggested_rules']) => {
@@ -46,31 +47,38 @@ export function ConfirmCard({
 	);
 
 	useEffect(() => {
-		const handleKeyDown = async (e: KeyboardEvent) => {
-			const currentIndex = options.indexOf(selected);
-			switch (e.key) {
-				case 'ArrowUp':
-					e.preventDefault();
-					setSelected(options[(currentIndex - 1 + options.length) % options.length]);
-					break;
-				case 'ArrowDown':
-					e.preventDefault();
-					setSelected(options[(currentIndex + 1) % options.length]);
-					break;
-				case 'Enter':
-					e.preventDefault();
-					if (selected === 'yes_with_rule') {
-						await handleConfirm(true, [toolCall.suggested_rules![0]]);
-					} else {
-						await handleConfirm(selected === 'yes');
-					}
-					break;
+		const handleKeyDown = (e: KeyboardEvent) => {
+			if (e.defaultPrevented || e.isComposing) return;
+			if (e.key !== 'Enter' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+			const group = optionsRef.current;
+			if (!group) return;
+
+			const buttons = Array.from(group.querySelectorAll('button'));
+			let current = options.indexOf(selected);
+			if (e.target === document.body) {
+				// Page shortcuts need a single unambiguous confirmation target.
+				if (document.querySelectorAll('[data-confirm-options]').length !== 1) return;
+				if (e.key === 'Enter') {
+					if (!e.repeat) buttons[current]?.click();
+					return;
+				}
+			} else {
+				// Leave Enter to the focused control, including our own buttons.
+				if (e.key === 'Enter' || !(e.target instanceof HTMLButtonElement)) return;
+				current = buttons.indexOf(e.target);
+				if (current < 0) return;
 			}
+
+			e.preventDefault();
+			const step = e.key === 'ArrowUp' ? -1 : 1;
+			const next = (current + step + options.length) % options.length;
+			setSelected(options[next]);
+			if (e.target !== document.body) buttons[next]?.focus();
 		};
 
 		window.addEventListener('keydown', handleKeyDown);
 		return () => window.removeEventListener('keydown', handleKeyDown);
-	}, [handleConfirm, selected, options, toolCall.suggested_rules]);
+	}, [selected, options]);
 
 	return (
 		<div className="bg-muted ring ring-border rounded-[28px] w-full px-6 py-5 space-y-4 text-sm overflow-hidden">
@@ -83,7 +91,7 @@ export function ConfirmCard({
 					{renderConfirmBody(toolCall, t)}
 				</div>
 			</div>
-			<div className="flex flex-col">
+			<div ref={optionsRef} data-confirm-options="" className="flex flex-col">
 				<strong className="text-secondary-foreground mb-1">
 					{t('chat.confirmToolCall')}
 				</strong>

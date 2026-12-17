@@ -2,8 +2,10 @@
 # pylint: disable=protected-access
 """Tests for the Docker build context, which needs no Docker daemon."""
 import shutil
+import tempfile
 import unittest
 from collections.abc import AsyncIterator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agentscope.workspace._utils import UV_VERSION
@@ -85,6 +87,25 @@ class DockerGatewayInstallTest(unittest.TestCase):
             "https://astral.sh/uv/0.13.5/install.sh",
             (updated_dir / "Dockerfile").read_text(encoding="utf-8"),
         )
+
+    def test_failed_write_removes_context_dir(self) -> None:
+        """A write that fails midway does not leave the temp dir behind."""
+        for error in (OSError(27, "File too large"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                with tempfile.TemporaryDirectory() as tmp, patch(
+                    "tempfile.tempdir",
+                    tmp,
+                ), patch.object(
+                    Path,
+                    "write_bytes",
+                    side_effect=error,
+                ):
+                    with self.assertRaises(type(error)):
+                        prepare_build_context()
+                    self.assertEqual(
+                        list(Path(tmp).glob("as-ws-build-*")),
+                        [],
+                    )
 
 
 class DockerBuildCompatibilityTest(unittest.IsolatedAsyncioTestCase):

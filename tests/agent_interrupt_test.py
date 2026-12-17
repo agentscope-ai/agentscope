@@ -555,7 +555,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                                 name="write",
                                 input=(
                                     '{"file_path": "/tmp/test.py", '
-                                    '"content": "unfinished'
+                                    '"content": "unfinished, '
                                 ),
                             ),
                         ],
@@ -578,16 +578,14 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             reply_id=agent.state.reply_id,
             session_id=agent.state.session_id,
         )
-        tool_call = agent.state.context[-1].content[0]
+        history_msg = agent.state.context[-1]
+        tool_call = history_msg.content[0]
         self.assertIsInstance(tool_call, ToolCallBlock)
         assert isinstance(tool_call, ToolCallBlock)
-        self.assertDictEqual(
-            json.loads(tool_call.input),
-            {
-                "file_path": "/tmp/test.py",
-                "content": "unfinished",
-            },
-        )
+        expected = {"file_path": "/tmp/test.py", "content": "unfinished, "}
+        self.assertDictEqual(json.loads(tool_call.input), expected)
+        formatted = await AnthropicChatFormatter().format([history_msg])
+        self.assertDictEqual(formatted[0]["content"][0]["input"], expected)
 
     async def test_cancel_before_toolkit_entry(self) -> None:
         """A concurrent call cancelled in acting middleware is not re-run."""
