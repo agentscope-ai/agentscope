@@ -886,6 +886,96 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         self.assertEqual([call.name for call in calls], names)
         return pipe, model, calls
 
+    async def test_rejected_goal_preserves_parked_executor(self) -> None:
+        """Resuming the last attempt must verify the original goal once."""
+
+        async def check() -> str:
+            """Request a result from the caller."""
+            return "checked"
+
+        tool = FunctionTool(
+            check,
+            name="check",
+            permission=PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message="Allowed",
+            ),
+        )
+        tool.is_external_tool = True
+        model = MockModel(context_size=100_000)
+
+        def report(call_id: str) -> ChatResponse:
+            """Return a valid report for one execution attempt."""
+            return ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id=call_id,
+                        name="GenerateStructuredOutput",
+                        input='{"report":"crawler built"}',
+                    ),
+                ],
+                is_last=True,
+            )
+
+        model.set_responses(
+            [
+                report("first"),
+                ChatResponse(
+                    content=[ToolCallBlock(id="c", name="check", input="{}")],
+                    is_last=True,
+                ),
+                report("second"),
+                report("extra"),
+            ],
+        )
+        executor = Agent(
+            name="executor",
+            system_prompt="Work on the goal.",
+            model=model,
+            toolkit=Toolkit(tools=[tool]),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        verifier = StubAgent("verifier", [[_verdict("fail", "Retry")]])
+        pipe = GoalPipeline(executor, verifier, max_iters=2)
+        await self._run(pipe, self.query)
+        reply_id = executor.state.reply_id
+        with self.assertRaises(ValueError):
+            await self._run(pipe, UserMsg("user", "Replacement goal"))
+
+        await self._run(
+            pipe,
+            ExternalExecutionResultEvent(
+                reply_id=reply_id,
+                execution_results=[
+                    ToolResultBlock(
+                        id="c",
+                        name="check",
+                        output="ok",
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(
+            verifier.received[1].get_text_content(),
+            verifier.received[0].get_text_content(),
+        )
+        self.assertEqual(len(verifier.received), 2)
+        self.assertEqual(model.cnt, 3)
+
+    async def test_rejected_goal_skips_executor_while_verifier_waits(
+        self,
+    ) -> None:
+        """Reject a replacement before any new executor work starts."""
+        pipe, _, calls = await self._park_verifier(["check"])
+        with self.assertRaises(ValueError):
+            await self._run(pipe, [UserMsg("user", "Replacement goal")])
+        self.assertEqual(len(pipe.executor.received), 1)
+        self.assertEqual(
+            pipe.verifier.state.get_awaiting_tool_calls("verifier"),
+            calls,
+        )
+
     async def test_interrupt_after_approval_ends_verification(self) -> None:
         """Forward the interruption without starting another reply."""
         pipe, model, calls = await self._park_verifier(["check"])

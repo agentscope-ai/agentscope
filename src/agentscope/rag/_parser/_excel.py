@@ -23,6 +23,14 @@ from .._document import Section
 from ._base import ParserBase
 from ._utils import _format_markdown_table_cell, _guess_image_media_type
 
+EXCEL_MEDIA_TYPES = {
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".xls": "application/vnd.ms-excel",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroenabled.12",
+}
+
 
 def _get_excel_column_name(col_index: int) -> str:
     """Convert a 0-based column index to an Excel column name.
@@ -84,6 +92,31 @@ def _extract_table_data(df: Any) -> list[list[str]]:
     return rows
 
 
+def _restore_xls_values(df: Any, sheet: Any) -> None:
+    """Recover ambiguous pandas values using the original BIFF cell types."""
+    from xlrd import XL_CELL_BOOLEAN, XL_CELL_ERROR, XL_CELL_NUMBER
+    from xlrd.biffh import error_text_from_code
+    import pandas as pd
+
+    # xlrd supports random access. Only look up cells that pandas could
+    # have converted to missing values or conflated with a boolean.
+    candidates = (df.isna() | df.isin([0, 1])).to_numpy()
+    parsed = df.to_numpy(dtype=object, copy=False)
+    for row, mask in enumerate(candidates[: sheet.nrows]):
+        for col in mask[: sheet.row_len(row)].nonzero()[0]:
+            cell = sheet.cell(row, col)
+            value = parsed[row, col]
+            is_bool = pd.api.types.is_bool(value)
+            if cell.ctype == XL_CELL_ERROR and pd.isna(value):
+                text = error_text_from_code.get(cell.value)
+                if text is not None:
+                    df.iat[row, col] = text
+            elif cell.ctype == XL_CELL_BOOLEAN and not is_bool:
+                df.iat[row, col] = bool(cell.value)
+            elif cell.ctype == XL_CELL_NUMBER and is_bool:
+                df.iat[row, col] = int(cell.value)
+
+
 def _restore_native_excel_values(
     df: Any,
     excel_file: Any,
@@ -91,7 +124,7 @@ def _restore_native_excel_values(
 ) -> None:
     """Restore native Excel errors and boolean/numeric cell identities.
 
-    The openpyxl reader maps cells of Excel type ``e`` (``#DIV/0!``,
+    The openpyxl and xlrd readers map native error cells (``#DIV/0!``,
     ``#N/A``, and the other stored error values) to NaN before
     ``dtype=object`` and ``keep_default_na=False`` can preserve them.
     Error values are copied back only into missing cells. Older pandas
@@ -99,7 +132,7 @@ def _restore_native_excel_values(
     False/0 even with dtype=object. Restore boolean and numeric values
     from the workbook pandas already opened, retaining its integer
     normalization. Blanks, text and dates stay as pandas read them.
-    Formulas are not evaluated; ``.xls`` workbooks are left unchanged.
+    Formulas are not evaluated.
 
     Args:
         df (`pandas.DataFrame`):
@@ -114,10 +147,11 @@ def _restore_native_excel_values(
     if df.empty:
         return
 
-    # ``sheetnames`` is openpyxl-only.  xlrd books (``.xls``) are skipped
-    # rather than guessing which NaNs are errors.
     book = getattr(excel_file, "book", None)
     if book is None:
+        return
+    if getattr(excel_file, "engine", None) == "xlrd":
+        _restore_xls_values(df, book.sheet_by_name(sheet_name))
         return
     sheetnames = getattr(book, "sheetnames", None)
     if sheetnames is None or sheet_name not in sheetnames:
@@ -247,16 +281,12 @@ class ExcelParser(ParserBase):
             {"A2": "Alice", "B2": "25", "C2": "New York"}
     """
 
-    supported_media_types: list[str] = [
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.ms-excel",
-        "application/vnd.ms-excel.sheet.macroenabled.12",
-    ]
+    supported_media_types: list[str] = list(EXCEL_MEDIA_TYPES.values())
 
     @classmethod
     def supported_extensions(cls) -> list[str]:
         """Return the supported Excel file extensions."""
-        return [".xls", ".xlsx", ".xlsm"]
+        return sorted(EXCEL_MEDIA_TYPES)
 
     def __init__(
         self,

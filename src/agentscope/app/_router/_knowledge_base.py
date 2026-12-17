@@ -64,7 +64,8 @@ from .._service import (
     ResourceAccessService,
 )
 from ...middleware import RAGMiddleware
-from ...rag import ChunkerBase, ParserBase
+from ...rag import ChunkerBase, ExcelParser, ParserBase
+from ...rag._parser._excel import EXCEL_MEDIA_TYPES
 
 
 knowledge_base_router = APIRouter(
@@ -227,8 +228,7 @@ async def list_supported_content_types(
         get_knowledge_parsers,
     ),
 ) -> ListSupportedContentTypesResponse:
-    """Advertise the union of media types and filename extensions every
-    registered parser accepts.
+    """Advertise upload types enabled by the parser registry.
 
     Used by the front-end to populate the document picker's ``accept``
     attribute and to reject drag-dropped files whose extension lies
@@ -249,12 +249,23 @@ async def list_supported_content_types(
             Deduplicated, sorted unions of ``media_types`` and
             ``extensions``.
     """
-    parser_iter = parsers.values() if isinstance(parsers, dict) else parsers
     media_types: set[str] = set()
     extensions: set[str] = set()
-    for parser in parser_iter:
-        media_types.update(parser.supported_media_types)
-        extensions.update(parser.supported_extensions())
+    if isinstance(parsers, dict):
+        media_types.update(parsers)
+        for media_type, parser in parsers.items():
+            if isinstance(parser, ExcelParser):
+                extensions.update(
+                    ext
+                    for ext in parser.supported_extensions()
+                    if EXCEL_MEDIA_TYPES.get(ext, media_type) == media_type
+                )
+            else:
+                extensions.update(parser.supported_extensions())
+    else:
+        for parser in parsers:
+            media_types.update(parser.supported_media_types)
+            extensions.update(parser.supported_extensions())
     return ListSupportedContentTypesResponse(
         media_types=sorted(media_types),
         extensions=sorted(extensions),
@@ -645,9 +656,9 @@ async def upload_knowledge_document(
     """Register an uploaded document and dispatch it for indexing.
 
     The HTTP connection covers only the upload phase: the request body
-    is streamed into the blob store, a ``pending`` document record is
-    persisted, the indexing task is dispatched, and the response is
-    returned.  Parsing / chunking / embedding happen asynchronously in
+    is streamed into the blob store and a ``pending`` document record is
+    persisted. If the initial dispatch fails, the index sweeper re-enqueues
+    pending documents. Parsing / chunking / embedding happen asynchronously in
     a worker; the client tracks progress via
     :func:`list_knowledge_document_status`.
 
