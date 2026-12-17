@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 import struct
+from collections.abc import Mapping
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+from time import time as unix_time
 from typing import Any, Type
 
 from .._embedding_response import EmbeddingResponse
@@ -74,7 +77,8 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             max_retries (`int`, defaults to ``3``):
                 Number of retries on transient failures.
             retry_delay (`float`, defaults to ``1.0``):
-                Seconds between retry attempts.
+                Seconds between attempts when the service does not
+                supply a retry delay in the range (0, 60] seconds.
         """
         import openai
 
@@ -120,30 +124,25 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             openai.InternalServerError,
         )
 
-    @classmethod
-    def _is_retryable_error(cls, error: Exception) -> bool:
-        """Mirror the OpenAI SDK's own retry decision.
-
-        The SDK client runs with ``max_retries=0`` so this loop is the
-        only retry owner; keep its semantics instead of narrowing
-        them: an ``x-should-retry`` response header wins either way,
-        otherwise 408/409/429 and 5xx statuses (and connection
-        errors) retry within the ``max_retries + 1`` budget.
-        """
+    def _get_retry_delay(self, error: Exception) -> float | None:
+        """Honor OpenAI response hints within the batch retry budget."""
         import openai
 
-        if isinstance(error, openai.APIConnectionError):
-            return True
         if not isinstance(error, openai.APIStatusError):
-            return False
-        should_retry = error.response.headers.get("x-should-retry")
-        if should_retry == "true":
-            return True
+            return super()._get_retry_delay(error)
+
+        headers = error.response.headers
+        should_retry = headers.get("x-should-retry")
         if should_retry == "false":
-            return False
-        return error.status_code in (408, 409, 429) or (
-            error.status_code >= 500
-        )
+            return None
+        if (
+            should_retry == "true"
+            or error.status_code in (408, 409, 429)
+            or error.status_code >= 500
+            or super()._get_retry_delay(error) is not None
+        ):
+            return _retry_after(headers) or self.retry_delay
+        return None
 
     async def _call_api(
         self,
@@ -233,6 +232,26 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 time=time,
             ),
         )
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """Prefer milliseconds, then seconds or an HTTP date, as in the SDK."""
+    for key, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+        value = headers.get(key)
+        if not value:
+            continue
+        try:
+            delay = float(value) / divisor
+        except ValueError:
+            if key == "retry-after-ms":
+                continue
+            try:
+                delay = parsedate_to_datetime(value).timestamp() - unix_time()
+            except (ValueError, OverflowError, OSError):
+                return None
+        if 0 < delay <= 60:
+            return delay
+    return None
 
 
 def _decode_embedding(value: list[float] | str) -> list[float]:

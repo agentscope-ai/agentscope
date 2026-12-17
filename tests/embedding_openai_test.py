@@ -405,7 +405,7 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
             side_effect=[
                 openai.RateLimitError(
                     message="rate limit",
-                    response=MagicMock(status_code=429),
+                    response=MagicMock(status_code=429, headers={}),
                     body=None,
                 ),
                 _make_response([[0.1]], 1),
@@ -423,6 +423,32 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(result["embeddings"], [[0.1]])
         self.assertEqual(mock_client.embeddings.create.await_count, 2)
+
+    @patch("openai.AsyncClient")
+    async def test_subclass_retryable_error(self, client_cls: Any) -> None:
+        """OpenAI-compatible providers can add their own retryable errors."""
+
+        class BusyError(Exception):
+            """The provider is temporarily busy."""
+
+        class CustomModel(OpenAIEmbeddingModel):
+            """Declare an extra provider error."""
+
+            @classmethod
+            def _get_retryable_exceptions(cls) -> tuple[type[Exception], ...]:
+                return (*super()._get_retryable_exceptions(), BusyError)
+
+        create = AsyncMock(side_effect=[BusyError(), _make_response([[0.1]])])
+        client_cls.return_value.embeddings.create = create
+        model = CustomModel(
+            credential=OpenAICredential(api_key="test-key"),
+            model="text-embedding-3-small",
+            dimensions=1,
+            max_retries=1,
+            retry_delay=0,
+        )
+        result = await model(["sample"])
+        self.assertEqual((result.embeddings, create.await_count), ([[0.1]], 2))
 
     async def test_sdk_retries_do_not_multiply_batch_retries(self) -> None:
         """One batch sends exactly ``max_retries + 1`` HTTP requests.
@@ -479,25 +505,26 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
     async def test_sdk_retryable_statuses_recover_within_budget(
         self,
     ) -> None:
-        """408/409 and ``x-should-retry: true`` still retry once.
-
-        Disabling the SDK retries must not narrow which responses
-        retry: with ``max_retries=1`` an error-then-success transport
-        recovers on request 2 for the statuses the SDK retries
-        (408/409) and when the server asks via ``x-should-retry``,
-        while ``x-should-retry: false`` stops even a 429 at once.
-        """
+        """Check retry decisions and delays with one retry available."""
         import httpx
         import openai
 
         cases = [
-            (408, {}, True),
-            (409, {}, True),
-            (400, {"x-should-retry": "true"}, True),
-            (429, {"x-should-retry": "false"}, False),
-            (400, {}, False),
+            (408, {}, 1),
+            (409, {}, 1),
+            (400, {"x-should-retry": "true"}, 1),
+            (429, {"x-should-retry": "false", "Retry-After": "5"}, None),
+            (400, {}, None),
+            (429, {"Retry-After": "5"}, 5),
+            (503, {"retry-after-ms": "250", "Retry-After": "5"}, 0.25),
+            (429, {"retry-after-ms": "bad", "Retry-After": "2"}, 2),
+            (429, {"Retry-After": "Thu, 01 Jan 1970 00:00:05 GMT"}, 5),
+            (429, {"Retry-After": "invalid"}, 1),
+            (429, {"Retry-After": "0"}, 1),
+            (429, {"Retry-After": "60"}, 60),
+            (429, {"Retry-After": "61"}, 1),
         ]
-        for status, headers, recovers in cases:
+        for status, headers, delay in cases:
             with self.subTest(status=status, headers=headers):
                 requests = []
 
@@ -541,7 +568,14 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                     def factory(**kwargs: Any) -> openai.AsyncClient:
                         return real_client(**kwargs, http_client=local)
 
-                    with patch("openai.AsyncClient", side_effect=factory):
+                    with (
+                        patch("openai.AsyncClient", side_effect=factory),
+                        patch("asyncio.sleep") as sleep,
+                        patch(
+                            "agentscope.embedding._openai._model.unix_time",
+                            return_value=0,
+                        ),
+                    ):
                         model = OpenAIEmbeddingModel(
                             credential=OpenAICredential(
                                 api_key="sk-test",
@@ -550,21 +584,20 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                             model="text-embedding-3-small",
                             dimensions=2,
                             max_retries=1,
-                            retry_delay=0,
                         )
-                        if recovers:
+                        if delay is None:
+                            with self.assertRaises(openai.APIStatusError):
+                                await model(["sample"])
+                            sleep.assert_not_awaited()
+                            self.assertEqual(len(requests), 1)
+                        else:
                             result = await model(["sample"])
+                            sleep.assert_awaited_once_with(delay)
                             self.assertEqual(
                                 result["embeddings"],
                                 [[0.1, 0.2]],
                             )
                             self.assertEqual(len(requests), 2)
-                        else:
-                            with self.assertRaises(
-                                openai.APIStatusError,
-                            ):
-                                await model(["sample"])
-                            self.assertEqual(len(requests), 1)
 
     async def test_cache_isolated_by_base_url(self) -> None:
         """Different endpoints do not share cached embedding vectors."""
