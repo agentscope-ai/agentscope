@@ -104,13 +104,9 @@ class _Storage:
 
 
 class _Knowledge:
-    """Capture worker input through the custom insertion path."""
-
-    supports_prepared_writes = False
-    collection = "test"
+    """Expose only the original upload methods of a custom handle."""
 
     def __init__(self) -> None:
-        self.vector_store = AsyncMock()
         self.inserted_chunks: list[Chunk] = []
         self.inserted_metadata: dict[str, object] = {}
         self.embedding_model = SimpleNamespace(supports_multimodal=False)
@@ -118,20 +114,6 @@ class _Knowledge:
     async def delete_document(self, document_id: str) -> None:
         """Accept the worker's cleanup call."""
         del document_id
-
-    async def ensure_document_collection(self) -> None:
-        """The in-memory collection is ready for writes."""
-
-    async def finalize_document_upload(
-        self,
-        document_id: str,
-        count: int,
-        *,
-        refresh: bool,
-    ) -> int:
-        """Report the captured chunks."""
-        del document_id, count, refresh
-        return len(self.inserted_chunks)
 
     async def ensure_collection(self) -> None:
         """The in-memory collection is immediately searchable."""

@@ -763,7 +763,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await self.make_worker().process(owner, kb, doc.id)
             reader = await self._manager.get_knowledge(owner, kb)
             with patch.object(store, "has_collection") as exists:
-                hits = await reader.search(["q"], existing_only=True)
+                hits = await self._service.search(owner, kb, "q")
                 self.assertEqual([hit.document_id for hit in hits], [doc.id])
                 exists.assert_not_awaited()
 

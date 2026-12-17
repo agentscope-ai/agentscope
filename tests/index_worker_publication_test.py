@@ -12,7 +12,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 from unittest import skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from pydantic import (
@@ -56,6 +56,7 @@ from agentscope.rag import (
     ZvecStore,
 )
 from agentscope.message import TextBlock
+from agentscope.middleware._rag import _search_across
 
 
 class _LegacyStatusStorage(RedisStorage):
@@ -216,6 +217,127 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                     (row.status, total, [c.content.text for c in chunks]),
                     ("ready", 1, [content.decode()]),
                 )
+
+    async def test_disabled_edits_preserve_custom_parameters(self) -> None:
+        """Let the custom schema decide how to handle unknown fields."""
+        self._service._enable_chunker_updates = False
+        owner, kb = self._kb_key
+        record = await self._storage.get_knowledge_base(owner, kb)
+        config = ChunkerConfig(
+            type=_AlternateApproxTokenChunker.chunker_type,
+            parameters={"chunk_size": 16, "overlap": 0, "tag": "old"},
+        )
+        created = await self._service.create_knowledge_base(
+            owner,
+            "legacy",
+            "",
+            record.data.embedding_model_config,
+            config,
+        )
+        self.assertEqual(created.data.chunker_config, config)
+
+    async def test_disabled_edits_retry_legacy_store_upload(self) -> None:
+        """Retry after insertion without requiring replacement hooks."""
+        self._service._enable_chunker_updates = False
+        owner, kb = self._kb_key
+        raw = await self._manager.get_knowledge(owner, kb)
+        store = Mock(
+            wraps=raw.vector_store,
+            spec=[
+                "ensure_document_collection",
+                "ensure_search_index",
+                "insert",
+                "delete",
+            ],
+        )
+        doc = await self._upload_text(kb, "note.txt", b"legacy")
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        with self._route_knowledge(_on_store(raw, store)):
+            with patch.object(
+                store,
+                "ensure_search_index",
+                side_effect=RuntimeError("unavailable"),
+            ):
+                await worker.process(*key)
+            failed = await self._storage.get_knowledge_document(*key)
+            self.assertEqual(failed.status, "error")
+            store.insert.assert_called_once()
+            await self._service.retry_document(*key)
+            await worker.process(*key)
+        store.delete.assert_called_once_with(raw.collection, doc.id)
+        page, total = await self._service.list_document_chunks(*key)
+        self.assertEqual(
+            (total, [c.content.text for c in page]),
+            (1, ["legacy"]),
+        )
+
+    async def test_disabled_edits_preserve_custom_reads(self) -> None:
+        """Service and chat reads accept the original method signatures."""
+
+        class LegacyKnowledge(KnowledgeBase):
+            """Delegate reads without accepting new keyword arguments."""
+
+            @wraps(KnowledgeBase.search)
+            async def search(
+                self,
+                queries: list[Any],
+                top_k: int = 5,
+                score_threshold: float | None = None,
+            ) -> list[Any]:
+                return await super().search(queries, top_k, score_threshold)
+
+            @wraps(KnowledgeBase.list_chunks)
+            async def list_chunks(
+                self,
+                document_id: str,
+                *,
+                offset: int = 0,
+                limit: int = 30,
+            ) -> list[Chunk]:
+                return await super().list_chunks(
+                    document_id,
+                    offset=offset,
+                    limit=limit,
+                )
+
+        self._service._enable_chunker_updates = False
+        owner, kb = self._kb_key
+        doc = await self._upload_text(kb, "note.txt", b"legacy")
+        await self.make_worker().process(owner, kb, doc.id)
+        raw = await self._manager.get_knowledge(owner, kb)
+        handle = _on_store(
+            raw,
+            raw.vector_store,
+            knowledge_type=LegacyKnowledge,
+        )
+        with self._route_knowledge(handle), patch.object(
+            raw.vector_store,
+            "ensure_document_collection",
+        ) as create:
+            hits = await self._service.search(owner, kb, "query")
+            page, total = await self._service.list_document_chunks(
+                owner,
+                kb,
+                doc.id,
+            )
+            chat = await _search_across(
+                [handle],
+                ["query"],
+                5,
+                None,
+                existing_collections_only=True,
+            )
+        create.assert_not_awaited()
+        self.assertEqual(
+            (
+                total,
+                [c.content.text for c in page],
+                [h.document_id for h in hits],
+            ),
+            (1, ["legacy"], [doc.id]),
+        )
+        self.assertEqual(chat, hits)
 
     async def test_upload_with_legacy_chunker_parameters(self) -> None:
         """Index and edit a saved config containing an ignored legacy field."""

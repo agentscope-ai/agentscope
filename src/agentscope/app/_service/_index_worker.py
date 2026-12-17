@@ -30,7 +30,12 @@ from typing import Any, TYPE_CHECKING
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import ApproxTokenChunker, MarkdownHeaderChunker
+from ...rag import (
+    ApproxTokenChunker,
+    KnowledgeBase,
+    MarkdownHeaderChunker,
+    VectorStoreBase,
+)
 from ...rag._chunker import BUILTIN_CHUNKERS
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
@@ -49,7 +54,6 @@ if TYPE_CHECKING:
     from ...rag import (
         Chunk,
         ChunkerBase,
-        KnowledgeBase,
         ParserBase,
         Section,
         VectorRecord,
@@ -615,8 +619,13 @@ class IndexWorker:
             "media_type": media_type,
             "size_bytes": data.size,
         }
+        # Legacy upload handles own collection setup and insertion.
+        managed = replacing or (
+            isinstance(knowledge, KnowledgeBase)
+            and isinstance(knowledge.vector_store, VectorStoreBase)
+        )
         records = None
-        if knowledge.supports_prepared_writes:
+        if managed and knowledge.supports_prepared_writes:
             # Keep standard embedding outside the mutation lock. A custom
             # upload hook owns both embedding and insertion in one call.
             records = await knowledge.prepare_document(
@@ -630,14 +639,14 @@ class IndexWorker:
             document_id,
             lease_token,
             data.reindex_id,
-            knowledge,
+            knowledge if managed else None,
         ) as current:
             if current is None:
                 return
             # Only skip cleanup if the status writes consumed the marker.
             # Legacy storage may leave it set across attempts.
             cleanup = not first_upload or current.data.first_upload
-            if cleanup:
+            if cleanup and managed:
                 await finish_write(
                     knowledge.vector_store.prepare_for_replacement(
                         knowledge.collection,
@@ -657,6 +666,7 @@ class IndexWorker:
                     chunks,
                     metadata,
                     records,
+                    managed=managed,
                     replacing=replacing,
                     cleanup=cleanup,
                 )
@@ -775,12 +785,13 @@ class IndexWorker:
 
     @staticmethod
     async def _write_document_chunks(
-        knowledge: "KnowledgeBase",
+        knowledge: KnowledgeBase,
         document_id: str,
         chunks: list["Chunk"],
         metadata: dict,
         records: list["VectorRecord"] | None,
         *,
+        managed: bool,
         replacing: bool,
         cleanup: bool,
     ) -> int:
@@ -797,19 +808,21 @@ class IndexWorker:
             )
         else:
             await finish_write(knowledge.write_document_records(records))
-        count = await finish_write(
-            knowledge.finalize_document_upload(
-                document_id,
-                len(records) if records is not None else len(chunks),
-                refresh=replacing,
-            ),
-        )
+        count = len(records) if records is not None else len(chunks)
+        if managed:
+            count = await finish_write(
+                knowledge.finalize_document_upload(
+                    document_id,
+                    count,
+                    refresh=replacing,
+                ),
+            )
         await finish_write(knowledge.ensure_collection())
         return count
 
     @staticmethod
     async def _count_failed_replacement(
-        knowledge: "KnowledgeBase",
+        knowledge: KnowledgeBase,
         document_id: str,
     ) -> int | None:
         """Count survivors without masking the original indexing error."""
@@ -837,7 +850,7 @@ class IndexWorker:
         document_id: str,
         lease_token: str,
         reindex_id: str | None,
-        knowledge: "KnowledgeBase",
+        knowledge: KnowledgeBase | None,
     ) -> AsyncIterator["KnowledgeDocumentRecord | None"]:
         """Admit under the KB lock and hold the document lock through write."""
         namespace = MessageBusKeys.knowledge_vector_writes(user_id, kb_id)
@@ -891,6 +904,7 @@ class IndexWorker:
                     )
                     if (
                         admitted
+                        and knowledge is not None
                         and current is not None
                         and current.processing_node == lease_token
                     ):

@@ -47,7 +47,7 @@ from ..storage._base import ReindexTransactionRequired
 from ..._logging import logger
 from ...rag import ApproxTokenChunker, Chunk
 from ...rag._chunker import BUILTIN_CHUNKERS
-from ...rag._knowledge import _declares_capability
+from ...rag._knowledge import _declares_capability, _read_existing
 from .._bus_ops import enqueue_index_task
 from ._access import (
     KnowledgeBaseStatusCounts,
@@ -507,10 +507,15 @@ class KnowledgeBaseService:
                 ),
             )
         try:
+            builtin = chunker_cls in BUILTIN_CHUNKERS
+            if not builtin and not self._enable_chunker_updates:
+                chunker_cls.Parameters(**chunker_config.parameters)
+                return chunker_config
+
             schema = _request_parameters(chunker_cls.Parameters)
             parameters = schema.model_validate(chunker_config.parameters)
             # Only built-ins can safely reload their serialized defaults.
-            if chunker_cls in BUILTIN_CHUNKERS:
+            if builtin:
                 return ChunkerConfig(
                     type=chunker_config.type,
                     parameters=parameters.model_dump(mode="json"),
@@ -1098,12 +1103,12 @@ class KnowledgeBaseService:
                 break
             revision = document.data.index_revision
             try:
-                chunks = await knowledge.list_chunks(
-                    document_id,
-                    offset=offset,
-                    limit=page_size,
-                    existing_only=True,
-                )
+                with _read_existing(knowledge):
+                    chunks = await knowledge.list_chunks(
+                        document_id,
+                        offset=offset,
+                        limit=page_size,
+                    )
             except NotImplementedError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_501_NOT_IMPLEMENTED,
@@ -1392,11 +1397,8 @@ class KnowledgeBaseService:
         """
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
         try:
-            hits = await knowledge.search(
-                queries=[query],
-                top_k=top_k,
-                existing_only=True,
-            )
+            with _read_existing(knowledge):
+                hits = await knowledge.search(queries=[query], top_k=top_k)
         except KnowledgeBaseNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

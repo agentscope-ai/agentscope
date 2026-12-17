@@ -31,6 +31,7 @@ service, to the knowledge-base manager) that constructs the
 """
 import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from string import Formatter
 from typing import (
@@ -62,6 +63,7 @@ from ..message import (
     ToolResultState,
 )
 from ..permission import PermissionBehavior, PermissionDecision
+from ..rag._knowledge import _read_existing
 from ..tool import ParamsBase, ToolBase, ToolChunk
 
 if TYPE_CHECKING:
@@ -423,19 +425,23 @@ async def _search_across(
         rerank_candidate_k = top_k
 
     queries_list = list(queries)
-    options = {"existing_only": True} if existing_collections_only else {}
 
     async def _search_one(
         kb: "KnowledgeBase",
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
-            return await kb.search(
-                queries=queries_list,
-                top_k=rerank_candidate_k,
-                score_threshold=score_threshold,
-                **options,
+            scope = (
+                _read_existing(kb)
+                if existing_collections_only
+                else nullcontext()
             )
+            with scope:
+                return await kb.search(
+                    queries=queries_list,
+                    top_k=rerank_candidate_k,
+                    score_threshold=score_threshold,
+                )
         except Exception as error:
             return error
 

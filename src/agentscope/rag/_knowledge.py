@@ -29,7 +29,9 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TypeVar
 
 from ._document import Chunk
@@ -50,6 +52,20 @@ _ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
 
 
 _Result = TypeVar("_Result")
+_read_handle: ContextVar[object | None] = ContextVar(
+    "knowledge_base_read_handle",
+    default=None,
+)
+
+
+@contextmanager
+def _read_existing(handle: object) -> Iterator[None]:
+    """Keep hosted reads non-creating through custom calls to super()."""
+    token = _read_handle.set(handle)
+    try:
+        yield
+    finally:
+        _read_handle.reset(token)
 
 
 def _declares_capability(method: object, name: str) -> bool:
@@ -282,8 +298,6 @@ class KnowledgeBase:
         queries: list[str | TextBlock | DataBlock],
         top_k: int = 5,
         score_threshold: float | None = None,
-        *,
-        existing_only: bool = False,
     ) -> list[VectorSearchResult]:
         """Search the knowledge base with one or more queries.
 
@@ -305,8 +319,6 @@ class KnowledgeBase:
             top_k (`int`, defaults to ``5``):
                 Maximum number of results returned across all queries
                 (after dedup).  Must be at least ``1``.
-            existing_only (bool):
-                Read without creating a missing collection.
             score_threshold (`float | None`, optional):
                 Minimum :attr:`VectorSearchResult.score` for a hit to
                 be retained.  The scale depends on the store's metric —
@@ -337,6 +349,7 @@ class KnowledgeBase:
                 return []
 
         response = await model(queries)
+        existing_only = _read_handle.get() is self
         if not existing_only:
             await self.ensure_collection()
         elif type(self._vector_store) not in (ElasticsearchStore, QdrantStore):
@@ -634,7 +647,6 @@ class KnowledgeBase:
         *,
         offset: int = 0,
         limit: int = 30,
-        existing_only: bool = False,
     ) -> list[Chunk]:
         """List one document's chunks ordered by ``chunk_index``.
 
@@ -647,8 +659,6 @@ class KnowledgeBase:
             offset (`int`, defaults to ``0``):
                 Number of leading chunks to skip; equals the first
                 returned chunk's ``chunk_index``.
-            existing_only (bool):
-                Read without creating a missing collection.
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
 
@@ -662,6 +672,7 @@ class KnowledgeBase:
                 If the configured vector store does not support chunk
                 listing.
         """
+        existing_only = _read_handle.get() is self
         if existing_only:
             if not await self._vector_store.has_collection(self._collection):
                 return []
