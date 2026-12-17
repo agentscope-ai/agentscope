@@ -120,6 +120,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
         self._session_ready = asyncio.Event()
         self._session_setup_error: Exception | None = None
+        self._buffer_generation = 0
         self._buffer_has_audio = False
         self._buffer_has_image = False
         self._next_image_at = 0.0
@@ -230,13 +231,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def push_audio(self, pcm: bytes) -> None:
         """Append PCM16 mono audio at 16 kHz to the input buffer."""
+        generation = self._buffer_generation
         await self._send(
             {
                 "type": "input_audio_buffer.append",
                 "audio": base64.b64encode(pcm).decode("ascii"),
             },
         )
-        if pcm:
+        # Server VAD can commit the buffer while the socket drains.
+        if pcm and generation == self._buffer_generation:
             self._buffer_has_audio = True
 
     @property
@@ -342,10 +345,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             if self._commit is future:
                 self._commit = None
 
-    def _reset_input(self) -> None:
-        """Forget audio readiness and release any pending commit."""
+    def _advance_input_buffer(self) -> None:
+        """Invalidate outstanding work while preserving image pacing."""
+        self._buffer_generation += 1
         self._buffer_has_audio = False
         self._buffer_has_image = False
+
+    def _reset_input(self) -> None:
+        """Forget audio readiness and release any pending commit."""
+        self._advance_input_buffer()
         self._next_image_at = 0.0
         if self._commit is not None and not self._commit.done():
             self._commit.set_exception(
@@ -413,14 +421,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """
         from websockets.exceptions import ConnectionClosed
 
-        if self._ws is None:
+        websocket = self._ws
+        if websocket is None:
             raise ModelDisconnectedError("Not connected.")
         try:
-            await self._ws.send(json.dumps(payload, ensure_ascii=False))
+            await websocket.send(json.dumps(payload, ensure_ascii=False))
         except ConnectionClosed as exc:
-            self._ws = None
-            self._buffer_has_audio = False
-            self._buffer_has_image = False
+            if self._ws is websocket:
+                self._ws = None
+                self._advance_input_buffer()
             raise ModelDisconnectedError(str(exc.rcvd or exc)) from exc
 
     async def _read(
@@ -497,8 +506,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         match kind:
             case "input_audio_buffer.committed":
                 # Server VAD also commits without a local commit waiter.
-                self._buffer_has_audio = False
-                self._buffer_has_image = False
+                self._advance_input_buffer()
                 if self._commit is not None and not self._commit.done():
                     self._commit.set_result(None)
                 return None

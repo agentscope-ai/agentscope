@@ -1419,6 +1419,27 @@ class DashScopeImagesTest(IsolatedAsyncioTestCase):
                 (turn.reply_id, "Hi"),
             )
 
+    async def test_server_commit_during_audio_send(self) -> None:
+        """A send returning after a VAD commit cannot enable a new image."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        send = self.socket.send
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            self.assertIsNone(self.model.image_input_delay)
+
+        with patch.object(self.socket, "send", capture):
+            await self.model.push_audio(bytes(2))
+        self.assertIsNone(self.model.image_input_delay)
+        with self.assertRaises(ValueError):
+            await self.model.push_image(self._jpeg())
+        await self.model.push_audio(b"")
+        self.assertIsNone(self.model.image_input_delay)
+        await self.model.push_audio(bytes(2))
+        self.assertEqual(self.model.image_input_delay, 0)
+
     async def test_server_commit_during_image_send(self) -> None:
         """A delayed image send cannot affect the next audio buffer."""
         await self.model.connect("test")
@@ -1806,6 +1827,27 @@ class DashScopeDisconnectTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_audio_send_outlives_connection(self) -> None:
+        """A delayed old send cannot grant image access on a new socket."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED)
+        old = _OpenSocket()
+        new = _OpenSocket()
+        self.addAsyncCleanup(model.close)
+        connect = AsyncMock(side_effect=[old, new])
+        with patch("websockets.connect", new=connect):
+            await model.connect("test")
+            send = old.send
+
+            async def reconnect(payload: str) -> None:
+                await send(payload)
+                await model.connect("test")
+
+            with patch.object(old, "send", reconnect):
+                await model.push_audio(bytes(2))
+        self.assertTrue(old.closed)
+        self.assertIs(model._ws, new)
+        self.assertIsNone(model.image_input_delay)
+
     async def test_send_on_closed_socket(self) -> None:
         """websockets' ConnectionClosed becomes the realtime-level error
         and the socket reference is dropped."""
@@ -1825,6 +1867,7 @@ class DashScopeDisconnectTest(IsolatedAsyncioTestCase):
 
         with self.assertRaises(ModelDisconnectedError) as ctx:
             await model.push_audio(b"\x00\x00")
+        self.assertIsNone(model.image_input_delay)
         self.assertEqual(
             (str(ctx.exception), model._ws),
             (
