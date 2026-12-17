@@ -20,11 +20,9 @@ The manager is created once at application startup and stored on
 :func:`~agentscope.app.create_app` for the wiring.
 """
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, TypeVar
 
-from ...storage._model._knowledge_base import KnowledgeBaseCleanup
 from ._dimension_policy import DimensionPolicy
-from ._errors import KnowledgeDeletionUnconfirmedError
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -36,6 +34,20 @@ if TYPE_CHECKING:
         StorageBase,
     )
     from ....rag import KnowledgeBase, VectorStoreBase
+
+
+_Update = TypeVar("_Update")
+
+
+def supports_chunker_updates(update: _Update) -> _Update:
+    """Declare that an update writes metadata and a reindex batch atomically.
+
+    Apply to overrides of update_knowledge_base that honor chunker_config,
+    reindex_id and reindex_pending. Mark the concrete implementation.
+    Unmarked overrides and functools.wraps proxies remain metadata-only.
+    """
+    setattr(update, "supports_chunker_updates", True)
+    return update
 
 
 async def _get_ready_knowledge(
@@ -218,6 +230,7 @@ class KnowledgeBaseManagerBase(ABC):
         """
         return await self._storage.list_knowledge_bases(user_id)
 
+    @supports_chunker_updates
     async def update_knowledge_base(
         self,
         user_id: str,
@@ -273,69 +286,6 @@ class KnowledgeBaseManagerBase(ABC):
             record.data.reindex_id = reindex_id
             record.data.reindex_pending = reindex_pending
         return await self._storage.upsert_knowledge_base(user_id, record)
-
-    @property
-    def _metadata_delete_completes_manager(self) -> bool:
-        """Whether the metadata transaction is the manager's final action."""
-        return False
-
-    async def delete_hosted_knowledge_base(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        blob_uris: list[str],
-    ) -> bool | KnowledgeBaseCleanup:
-        """Retain the source file URIs until hosted deletion finishes."""
-        record = await self.get_knowledge_base(user_id, knowledge_base_id)
-        if record is None or record.data.deletion_pending:
-            receipt = await self._storage.get_knowledge_cleanup(
-                user_id,
-                knowledge_base_id,
-            )
-            if receipt and receipt.vector_cleanup_pending:
-                if not self._metadata_delete_completes_manager:
-                    raise KnowledgeDeletionUnconfirmedError
-                # The metadata transaction will commit the completed receipt.
-                receipt.vector_cleanup_pending = False
-                receipt.manager_completed = True
-                with self._storage.resolving_knowledge_cleanup(
-                    knowledge_base_id,
-                ):
-                    return await self._delete_with_receipt(receipt)
-            if record is None:
-                if receipt and not receipt.manager_completed:
-                    raise KnowledgeDeletionUnconfirmedError
-                return receipt or False
-        # An empty KB can still own a collection that needs a delete retry.
-        needs_receipt = (
-            bool(blob_uris) or self._metadata_delete_completes_manager
-        )
-        if not needs_receipt or not self._storage.supports_knowledge_cleanup:
-            return await self.delete_knowledge_base(user_id, knowledge_base_id)
-
-        receipt = KnowledgeBaseCleanup(
-            record=record,
-            blob_uris=blob_uris,
-            manager_completed=self._metadata_delete_completes_manager,
-        )
-        return await self._delete_with_receipt(receipt)
-
-    async def _delete_with_receipt(
-        self,
-        receipt: KnowledgeBaseCleanup,
-    ) -> bool | KnowledgeBaseCleanup:
-        """Commit the manifest with metadata, then confirm manager success."""
-        with self._storage.retain_knowledge_cleanup(receipt):
-            if not await self.delete_knowledge_base(
-                receipt.record.user_id,
-                receipt.record.id,
-            ):
-                return False
-        if not receipt.manager_completed:
-            receipt.manager_completed = True
-            if not await self._storage.update_knowledge_cleanup(receipt):
-                raise KnowledgeDeletionUnconfirmedError
-        return receipt
 
     @abstractmethod
     async def delete_knowledge_base(

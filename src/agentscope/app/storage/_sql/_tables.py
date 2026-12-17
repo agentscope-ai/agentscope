@@ -315,7 +315,7 @@ class KnowledgeBaseRow(_JsonRecordMixin):
 
 
 class KnowledgeReindexRow(_Base):
-    """Dispatch state retained when old APIs replace the parent payload."""
+    """Current batch and dispatch status for a knowledge base."""
 
     __tablename__ = "knowledge_reindex_batches"
     knowledge_base_id: Mapped[str] = mapped_column(
@@ -324,19 +324,6 @@ class KnowledgeReindexRow(_Base):
     )
     batch_id: Mapped[str] = mapped_column(String(_ID_LEN))
     pending: Mapped[bool] = mapped_column(Boolean, index=True)
-    chunker_config: Mapped[dict | None] = mapped_column(JSON)
-
-
-class KnowledgeCleanupRow(_Base):
-    """A deletion receipt which outlives the knowledge base row."""
-
-    __tablename__ = "knowledge_cleanup"
-    knowledge_base_id: Mapped[str] = mapped_column(
-        String(_ID_LEN),
-        primary_key=True,
-    )
-    user_id: Mapped[str] = mapped_column(String(_ID_LEN))
-    payload: Mapped[dict] = mapped_column(JSON)
 
 
 class KnowledgeDocumentRow(_JsonRecordMixin):

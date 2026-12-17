@@ -20,9 +20,20 @@ else:
     ConnectionPool = Any
     Redis = Any
 
-# A disposable hash indexes the stream by each requested identity schema.
-# A cursor tracks legacy XADDs, whose producers do not maintain the index.
-_QUEUE_INDEX_LUA = """
+# Reads and removes a batch in one atomic step. Doing so in two
+# round-trips lets competing consumers on the same key both read an
+# entry before either deletes it, and each dispatch it (#1868).
+_QUEUE_DRAIN_LUA = """
+local entries = redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', ARGV[1])
+for _, entry in ipairs(entries) do
+  redis.call('XDEL', KEYS[1], entry[1])
+end
+return entries
+"""
+
+# Only recovery and batch dispatch need a membership index. Catch up with
+# plain XADDs in bounded pages and verify hits against the live stream.
+_QUEUE_PUSH_MISSING_LUA = """
 local function member(schema, fields, row)
   local values = {}
   for i, field in ipairs(fields) do
@@ -38,84 +49,13 @@ local function payload(entry)
     end
   end
 end
-local function schemas()
-  return cjson.decode(redis.call('HGET', KEYS[2], 'schemas') or '[]')
-end
-"""
-
-_QUEUE_PUSH_LUA = (
-    _QUEUE_INDEX_LUA
-    + """
-local tracked = schemas()
-local tail
-if #tracked > 0 then
-  local last = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
-  tail = last[1] and last[1][1] or '0-0'
-end
-local id = redis.call('XADD', KEYS[1], '*', 'payload', ARGV[1])
-for _, schema in ipairs(tracked) do
-  -- A gap belongs to an older producer. Backfill it before advancing.
-  if redis.call('HGET', KEYS[2], schema) == tail then
-    local key = member(schema, cjson.decode(schema), cjson.decode(ARGV[1]))
-    redis.call('HSET', KEYS[2], key, id, schema, id)
-  end
-end
-if ARGV[2] ~= '' then
-  redis.call('EXPIRE', KEYS[1], ARGV[2])
-  if redis.call('TTL', KEYS[2]) > tonumber(ARGV[2]) then
-    redis.call('EXPIRE', KEYS[2], ARGV[2])
-  end
-end
-return id
-"""
-)
-
-# Reads and removes a batch in one atomic step so competing consumers
-# receive disjoint entries.
-_QUEUE_DRAIN_LUA = (
-    _QUEUE_INDEX_LUA
-    + """
-local entries = redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', ARGV[1])
-local tracked = schemas()
-for _, entry in ipairs(entries) do
-  if #tracked > 0 then
-    local row = payload(entry)
-    if row then
-      for _, schema in ipairs(tracked) do
-        local key = member(schema, cjson.decode(schema), row)
-        if redis.call('HGET', KEYS[2], key) == entry[1] then
-          redis.call('HDEL', KEYS[2], key)
-        end
-      end
-    end
-  end
-  redis.call('XDEL', KEYS[1], entry[1])
-end
-if #tracked > 0 and redis.call('XLEN', KEYS[1]) == 0 then
-  redis.call('UNLINK', KEYS[2])
-end
-return entries
-"""
-)
-
-_QUEUE_PUSH_MISSING_LUA = (
-    _QUEUE_INDEX_LUA
-    + """
 local schema = ARGV[1]
 local fields = cjson.decode(schema)
-local cursor = redis.call('HGET', KEYS[2], schema)
-if not cursor then
-  local tracked = schemas()
-  table.insert(tracked, schema)
-  cursor = '0-0'
-  redis.call('HSET', KEYS[2], 'schemas', cjson.encode(tracked), schema, cursor)
-  -- Old consumers can XDEL without clearing hash fields. Bound their lifetime.
-  if redis.call('PTTL', KEYS[2]) < 0 then
-    local ttl = redis.call('PTTL', KEYS[1])
-    local lifetime = 86400000
-    if ttl >= 0 then lifetime = math.max(1, math.min(ttl, lifetime)) end
-    redis.call('PEXPIRE', KEYS[2], lifetime)
-  end
+local cursor = redis.call('HGET', KEYS[2], schema) or '0-0'
+redis.call('HSET', KEYS[2], schema, cursor)
+-- Draining the stream does not touch the cache. Bound obsolete entries.
+if redis.call('TTL', KEYS[2]) < 0 then
+  redis.call('EXPIRE', KEYS[2], 3600)
 end
 local page = redis.call('XRANGE', KEYS[1], '(' .. cursor, '+', 'COUNT', 256)
 for _, entry in ipairs(page) do
@@ -133,7 +73,6 @@ local added = 0
 for i = 2, #ARGV do
   local key = member(schema, fields, cjson.decode(ARGV[i]))
   local id = redis.call('HGET', KEYS[2], key)
-  -- An old consumer may have removed this entry without touching the index.
   local live = id and redis.call('XRANGE', KEYS[1], id, id)[1]
   local row = live and payload(live)
   if not row or member(schema, fields, row) ~= key then
@@ -145,7 +84,6 @@ end
 redis.call('HSET', KEYS[2], schema, cursor)
 return added
 """
-)
 
 
 # Return only the two IDs across the wire, never the previous audio payload.
@@ -194,7 +132,6 @@ end
 for _, entry_id in ipairs(selected) do
   redis.call('XDEL', KEYS[1], entry_id)
 end
-redis.call('UNLINK', KEYS[2])
 return 1
 """
 
@@ -475,14 +412,12 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             `str`:
                 The Redis Stream entry id assigned by ``XADD``.
         """
-        entry_id = await self._client.eval(
-            _QUEUE_PUSH_LUA,
-            2,
+        entry_id = await self._client.xadd(
             key,
-            _queue_index_key(key),
-            json.dumps(payload, ensure_ascii=False),
-            "" if ttl_secs is None else ttl_secs,
+            {"payload": json.dumps(payload, ensure_ascii=False)},
         )
+        if ttl_secs is not None:
+            await self._client.expire(key, ttl_secs)
         return self._text(entry_id)
 
     async def queue_push_missing(
@@ -491,7 +426,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         payloads: list[dict],
         identity_fields: tuple[str, ...],
     ) -> int:
-        """Index legacy appends in bounded pages, then add missing tasks."""
+        """Index new appends on demand, then add missing tasks atomically."""
         added = 0
         schema = json.dumps(identity_fields)
         if len(payloads) > 256:
@@ -545,13 +480,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 ``(entry_id, payload)`` pairs in arrival order. Empty
                 list when the queue is empty or absent.
         """
-        entries = await self._client.eval(
-            _QUEUE_DRAIN_LUA,
-            2,
-            key,
-            _queue_index_key(key),
-            max_count,
-        )
+        entries = await self._client.eval(_QUEUE_DRAIN_LUA, 1, key, max_count)
 
         # Lua returns each field map as alternating names and values.
         return self._stream_entries(
@@ -597,15 +526,15 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 Fresh Redis Stream ids assigned to the new entries.
         """
         async with self._client.pipeline(transaction=True) as pipe:
-            pipe.delete(key)
-            pipe.unlink(_queue_index_key(key))
+            # Recreating a stream can reuse IDs. Invalidate any cached cursor.
+            pipe.unlink(key, _queue_index_key(key))
             for payload in payloads:
                 pipe.xadd(
                     key,
                     {"payload": json.dumps(payload, ensure_ascii=False)},
                 )
             results = await pipe.execute()
-        return [self._text(entry_id) for entry_id in results[2:]]
+        return [self._text(entry_id) for entry_id in results[1:]]
 
     async def queue_remove_if(
         self,
@@ -617,9 +546,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             return True
         removed = await self._client.eval(
             _QUEUE_REMOVE_IF_LUA,
-            2,
+            1,
             key,
-            _queue_index_key(key),
             json.dumps(matches, ensure_ascii=False),
         )
         return bool(removed)

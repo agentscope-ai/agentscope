@@ -21,12 +21,25 @@ import asyncio
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
-from typing import Any, Awaitable, Callable, Self
+from typing import Any, Awaitable, Callable, Self, TypeVar
 
 from pydantic import BaseModel, Field
 
 from .._document import Chunk
 from ..._logging import logger
+
+
+_Write = TypeVar("_Write")
+
+
+def _preserves_chunk_layout(write: _Write) -> _Write:
+    """Declare one-to-one writes that preserve chunk positions and totals.
+
+    Mark the method so overriding it on a subclass or instance defaults to
+    verifying the stored output. Hooks changing the layout must not opt in.
+    """
+    setattr(write, "preserves_chunk_layout", True)
+    return write
 
 
 async def _rollback_collection(
@@ -273,15 +286,26 @@ class VectorStoreBase(ABC):
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int,
+        chunk_count: int | None,
     ) -> int:
-        """Return the input chunk count for publication.
+        """Return the stored count and repair sparse positions if needed.
 
-        Stores that filter or add chunks can override this method to
-        report the count actually written for the document.
+        On success, stores filtering or adding records must override this
+        method to report the actual output. After an interrupted write the
+        input count is unknown (None). Count the scoped rows without relying
+        on optional chunk pagination or an upper bound on the output.
         """
-        del collection, document_id, metadata_filter
-        return chunk_count
+        if chunk_count is not None:
+            return chunk_count
+        summaries = await self.list_documents(
+            collection,
+            metadata_filter=metadata_filter,
+        )
+        return sum(
+            item.chunk_count
+            for item in summaries
+            if item.document_id == document_id
+        )
 
     async def prepare_for_replacement(self, collection: str) -> None:
         """Make earlier writes visible to deletion in this collection.

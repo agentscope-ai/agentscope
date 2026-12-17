@@ -120,6 +120,20 @@ class TestEnqueueIndexTask(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_direct_push_and_drain_do_not_manage_deduplication(
+        self,
+    ) -> None:
+        """Only explicit recovery uses a second Redis key."""
+        for key in ("ordinary", MessageBusKeys.index_tasks_queue()):
+            with patch.object(self.fr, "eval", wraps=self.fr.eval) as run:
+                entry = await self.bus.queue_push(key, {"id": "one"})
+                run.assert_not_called()
+                self.assertEqual(
+                    await self.bus.queue_drain(key),
+                    [(entry, {"id": "one"})],
+                )
+                self.assertEqual(run.call_args.args[1:3], (1, key))
+
     async def test_single_pending_entry_recovers_a_lost_signal(self) -> None:
         """Retry the wake even if the task is already on the queue."""
         queue = MessageBusKeys.index_tasks_queue()
@@ -194,13 +208,12 @@ class TestEnqueueIndexTask(IsolatedAsyncioTestCase):
                             kb,
                             doc,
                             reindex_id=batch,
-                            requires_new_worker=True,
                         )
                         for owner, kb, doc, batch in jobs * 2
                     ),
                 )
                 entries = await bus.queue_drain(
-                    MessageBusKeys.reindex_tasks_queue(),
+                    MessageBusKeys.index_tasks_queue(),
                 )
                 self.assertCountEqual(
                     [

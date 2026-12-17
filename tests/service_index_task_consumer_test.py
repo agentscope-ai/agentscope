@@ -218,9 +218,6 @@ class _RecordingWorker:
     narrow on purpose.
     """
 
-    supports_configured_uploads = True
-    supports_rebuilds = True
-
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.started = asyncio.Event()
@@ -310,7 +307,7 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
         bus = _FakeBus()
         worker = _RecordingWorker()
         await bus.queue_push(
-            MessageBusKeys.reindex_tasks_queue(),
+            MessageBusKeys.index_tasks_queue(),
             {
                 "user_id": "u",
                 "knowledge_base_id": "kb",

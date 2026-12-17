@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Preserve knowledge base cleanup and reindex dispatch state."""
+"""Preserve knowledge base reindex dispatch state."""
 from alembic import op
 import sqlalchemy as sa
 
@@ -11,7 +11,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    """Create durable storage for cleanup and dispatch state."""
+    """Create durable storage for dispatch state."""
     op.create_table(
         "knowledge_reindex_batches",
         sa.Column(
@@ -22,13 +22,6 @@ def upgrade() -> None:
         ),
         sa.Column("batch_id", sa.String(255), nullable=False),
         sa.Column("pending", sa.Boolean(), nullable=False),
-        sa.Column("chunker_config", sa.JSON()),
-    )
-    op.create_table(
-        "knowledge_cleanup",
-        sa.Column("knowledge_base_id", sa.String(255), primary_key=True),
-        sa.Column("user_id", sa.String(255), nullable=False),
-        sa.Column("payload", sa.JSON(), nullable=False),
     )
     op.create_index(
         "ix_knowledge_reindex_batches_pending",
@@ -38,6 +31,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Remove the dispatch and cleanup tables."""
-    op.drop_table("knowledge_cleanup")
+    """Remove the dispatch table."""
     op.drop_table("knowledge_reindex_batches")

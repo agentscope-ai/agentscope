@@ -46,11 +46,6 @@ class IndexTaskConsumer:
         self._dispatcher: asyncio.Task | None = None
         self._stopping = False
         self._wake = asyncio.Event()
-        self._queues = [MessageBusKeys.index_tasks_queue()]
-        if getattr(worker, "supports_configured_uploads", False):
-            self._queues.append(MessageBusKeys.configured_uploads_queue())
-        if getattr(worker, "supports_rebuilds", False):
-            self._queues.append(MessageBusKeys.reindex_tasks_queue())
         # In-flight ``worker.process`` calls. Tracked so ``__aexit__``
         # can cancel + drain them; otherwise the event-loop teardown
         # would swallow exceptions raised inside the worker.
@@ -152,30 +147,21 @@ class IndexTaskConsumer:
             await self._drain_and_dispatch()
 
     async def _drain_and_dispatch(self) -> None:
-        """Leave work in the shared queues once this worker is full."""
-        for queue in tuple(self._queues):
-            free = self._max_concurrency - len(self._inflight)
-            limit = min(free, self._max_batch)
-            if self._stopping or limit <= 0:
-                return
-            count = await self._drain_queue(queue, limit)
-            if count:
-                # Give the other queues first access to the next free slot.
-                self._queues.remove(queue)
-                self._queues.append(queue)
-                if count == limit:
-                    self._wake.set()
-
-    async def _drain_queue(self, queue: str, limit: int) -> int:
-        """Dispatch valid entries and report how many were removed."""
+        """Leave work in the shared queue once this worker is full."""
+        free = self._max_concurrency - len(self._inflight)
+        limit = min(free, self._max_batch)
+        if self._stopping or limit <= 0:
+            return
         try:
             entries = await self._bus.queue_drain(
-                queue,
+                MessageBusKeys.index_tasks_queue(),
                 max_count=limit,
             )
         except Exception:  # pylint: disable=broad-except
             logger.exception("IndexTaskConsumer: drain failed.")
-            return 0
+            return
+        if len(entries) == limit:
+            self._wake.set()
 
         for _entry_id, payload in entries:
             try:
@@ -194,8 +180,6 @@ class IndexTaskConsumer:
                 knowledge_base_id=knowledge_base_id,
                 document_id=document_id,
             )
-
-        return len(entries)
 
     def _spawn(
         self,

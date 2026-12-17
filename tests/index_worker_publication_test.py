@@ -14,7 +14,6 @@ from typing import Any
 from unittest import skipUnless
 from unittest.mock import patch
 
-import fakeredis.aioredis
 from fastapi import HTTPException
 from pydantic import (
     AliasChoices,
@@ -38,11 +37,13 @@ from service_knowledge_base_update_test import (
 
 from agentscope.app._bus_ops import enqueue_index_task
 from agentscope.app._service._index_worker import IndexWorker
-from agentscope.app._service._knowledge_base import KnowledgeBaseService
 from agentscope.app._service._index_task_consumer import IndexTaskConsumer
 from agentscope.app._service._index_sweeper import IndexSweeper
 from agentscope.app.message_bus import MessageBus, MessageBusKeys
-from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
+from agentscope.app.rag.knowledge_base_manager import (
+    CollectionPerKbManager,
+    supports_chunker_updates,
+)
 from agentscope.app.storage import (
     ChunkerConfig,
     KnowledgeBaseRecord,
@@ -67,31 +68,10 @@ if find_spec("pymongo"):
     from pymongo import ReplaceOne
 
 
-class _LegacyLeaseStorage(RedisStorage):
-    """Forward the original lease contract to Redis."""
-
-    async def acquire_knowledge_document_lease(
-        self,
-        user_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-        processing_node: str,
-        lease_ttl: timedelta,
-        now: datetime | None = None,
-    ) -> bool:
-        """Claim via the original storage signature."""
-        return await super().acquire_knowledge_document_lease(
-            user_id,
-            knowledge_base_id,
-            document_id,
-            processing_node,
-            lease_ttl,
-            now,
-        )
-
-
 class _LegacyStatusStorage(RedisStorage):
-    """Use the original status contract with upgraded Redis leases."""
+    """An upload-only adapter that does not implement fenced status writes."""
+
+    supports_reindex_recovery = False
 
     async def update_knowledge_document_status(
         self,
@@ -284,15 +264,14 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         )
         self.assertIsNone(saved.data.reindex_id)
 
-    async def test_upload_only_worker_leaves_rebuild_for_publisher(
+    async def test_upload_only_storage_rejects_changes_before_save(
         self,
     ) -> None:
-        """A late upload delivery cannot claim a pending replacement."""
-        owner, kb = "user-1", self._knowledge_base_id
+        """Legacy status writes remain usable for ordinary uploads."""
+        owner, kb = self._kb_key
         storage = _LegacyStatusStorage()
         storage._client = self._redis
-
-        rebuilds = MessageBusKeys.reindex_tasks_queue()
+        self._service._storage = storage
         worker = IndexWorker(
             storage,
             self._service._blob_store,
@@ -301,48 +280,42 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             "upload-only",
             message_bus=self._bus,
         )
-        await self._configure_chunk_size(1)
-        doc = await self._upload_text(kb, "note.txt", b"abcd" * 10)
-        upload_queue = MessageBusKeys.configured_uploads_queue()
-        [(_, payload)] = await self._bus.queue_read(upload_queue)
-        key = (owner, kb, doc.id)
-        async with IndexTaskConsumer(self._bus, worker) as first:
-            await asyncio.gather(*first._inflight)
-        original = await self._service.list_document_chunks(*key)
-        self.assertEqual(original[1], 10)
+        original = await storage.get_knowledge_base(owner, kb)
+        with self.assertRaises(HTTPException) as error:
+            await self._configure_chunk_size(1)
+        self.assertEqual(error.exception.status_code, 501)
+        self.assertEqual(await storage.get_knowledge_base(owner, kb), original)
+        doc = await self._upload_text(kb, "note.txt", b"abcd")
+        async with IndexTaskConsumer(self._bus, worker) as consumer:
+            await asyncio.gather(*consumer._inflight)
+        ready = await storage.get_knowledge_document(owner, kb, doc.id)
+        self.assertEqual((ready.status, ready.data.chunk_count), ("ready", 1))
 
+    async def test_stale_upload_and_rebuild_share_one_lease(self) -> None:
+        """Both deliveries resolve the current pass from persisted state."""
+        owner, kb = self._kb_key
+        queue = MessageBusKeys.index_tasks_queue()
+        doc = await self._upload_text(kb, "note.txt", b"abcd" * 10)
+        key = (owner, kb, doc.id)
+        worker = self.make_worker()
+        await worker.process(*key)
         await self._configure_chunk_size(2)
-        pending = await storage.get_knowledge_document(*key)
-        self.assertEqual(pending.status, "pending")
-        queued = await self._bus.queue_read(rebuilds)
+        pending = await self._storage.get_knowledge_document(*key)
+        entries = await self._bus.queue_read(queue)
         self.assertEqual(
-            [p for _, p in queued],
-            [dict(payload, reindex_id=pending.data.reindex_id)],
+            [payload.get("reindex_id") for _, payload in entries],
+            [None, pending.data.reindex_id],
         )
-        await self._bus.queue_push(upload_queue, payload)
-        async with IndexTaskConsumer(self._bus, worker) as first:
-            await asyncio.gather(*first._inflight)
-            self.assertEqual(
-                await storage.get_knowledge_document(*key),
-                pending,
-            )
-            self.assertEqual(await self._bus.queue_read(rebuilds), queued)
-            self.assertEqual(await self._bus.queue_read(upload_queue), [])
-            self.assertEqual(
-                await self._service.list_document_chunks(*key),
-                original,
-            )
-            async with IndexTaskConsumer(
-                self._bus,
-                self.make_worker(),
-            ) as publisher:
-                await asyncio.gather(*publisher._inflight)
-        ready = await storage.get_knowledge_document(*key)
-        _, total = await self._service.list_document_chunks(*key)
-        self.assertEqual(
-            (ready.status, ready.data.chunk_count, total),
-            ("ready", 5, 5),
-        )
+        with patch.object(
+            worker,
+            "_run_pipeline",
+            wraps=worker._run_pipeline,
+        ) as pipeline:
+            async with IndexTaskConsumer(self._bus, worker) as consumer:
+                await asyncio.gather(*consumer._inflight)
+            pipeline.assert_awaited_once()
+        ready = await self._storage.get_knowledge_document(*key)
+        self.assertEqual((ready.status, ready.data.chunk_count), ("ready", 5))
 
     async def test_workers_share_backlog_and_refill_without_signals(
         self,
@@ -350,8 +323,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         """A saturated worker leaves unclaimed tasks on the shared bus."""
         owner, kb = "user-1", self._knowledge_base_id
         uploads = MessageBusKeys.index_tasks_queue()
-        configured = MessageBusKeys.configured_uploads_queue()
-        rebuilds = MessageBusKeys.reindex_tasks_queue()
         starts = asyncio.Queue()
         gates = {str(i): asyncio.Event() for i in range(32)}
 
@@ -373,9 +344,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         async def snapshot() -> tuple[int, int, int]:
             docs = await self._storage.list_knowledge_documents(owner, kb)
             return (
-                len(await self._bus.queue_read(uploads))
-                + len(await self._bus.queue_read(configured))
-                + len(await self._bus.queue_read(rebuilds)),
+                len(await self._bus.queue_read(uploads)),
                 sum(d.processing_node is not None for d in docs),
                 sum(
                     t.get_name().startswith("lease-renew:")
@@ -383,11 +352,10 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 ),
             )
 
-        queues = {"30": configured, "31": rebuilds}
         for key in gates:
             await self._store_document(key, "pending")
             await self._bus.queue_push(
-                queues.get(key, uploads),
+                uploads,
                 {
                     "user_id": owner,
                     "knowledge_base_id": kb,
@@ -407,13 +375,13 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                     active.extend(await started(4))
                     self.assertEqual(await snapshot(), (24, 8, 8))
                     gates[active[0]].set()
-                    self.assertEqual(await started(1), ["30"])
-                    gates["30"].set()
-                    self.assertEqual(await started(1), ["31"])
+                    self.assertEqual(await started(1), ["8"])
+                    gates["8"].set()
+                    self.assertEqual(await started(1), ["9"])
                     for gate in gates.values():
                         gate.set()
                     self.assertCountEqual(
-                        active + ["30", "31"] + await started(22),
+                        active + ["8", "9"] + await started(22),
                         list(gates),
                     )
 
@@ -473,7 +441,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         """Legacy delivery can recover uploads without accepting a batch."""
         owner, kb = "user-1", self._knowledge_base_id
         ordinary = MessageBusKeys.index_tasks_queue()
-        protected = MessageBusKeys.reindex_tasks_queue()
         sweep = IndexSweeper(
             self._storage,
             self._bus,
@@ -516,7 +483,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 await self._storage.get_knowledge_document(owner, kb, doc.id),
                 previous,
             )
-            self.assertEqual(await self._bus.queue_drain(protected), [])
+            self.assertEqual(await self._bus.queue_drain(ordinary), [])
 
     async def test_only_deduplicating_bus_resumes_interrupted_batch(
         self,
@@ -532,7 +499,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertTrue(accepted.data.reindex_pending)
         pending = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual([row.id for row in pending], [kb])
-        queue = MessageBusKeys.reindex_tasks_queue()
+        queue = MessageBusKeys.index_tasks_queue()
         with patch.object(
             type(self._bus),
             "queue_read",
@@ -625,21 +592,15 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await self._storage.upsert_knowledge_base(owner, record)
 
         async def queued() -> list[tuple[str, str, str | None]]:
-            result = []
-            for key in (
-                MessageBusKeys.index_tasks_queue(),
-                MessageBusKeys.configured_uploads_queue(),
-                MessageBusKeys.reindex_tasks_queue(),
-            ):
-                for _, task in await bus.queue_read(key):
-                    result.append(
-                        (
-                            task["knowledge_base_id"],
-                            task["document_id"],
-                            task.get("reindex_id"),
-                        ),
-                    )
-            return result
+            tasks = await bus.queue_read(MessageBusKeys.index_tasks_queue())
+            return [
+                (
+                    task["knowledge_base_id"],
+                    task["document_id"],
+                    task.get("reindex_id"),
+                )
+                for _, task in tasks
+            ]
 
         sweep = IndexSweeper(self._storage, bus)
         lock = MessageBusKeys.knowledge_base_mutation_lock(owner, kb)
@@ -674,8 +635,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             if writing:
                 await bus.registry_del(namespace, "worker-attempt")
             await bus.queue_drain(MessageBusKeys.index_tasks_queue())
-            await bus.queue_drain(MessageBusKeys.configured_uploads_queue())
-            await bus.queue_drain(MessageBusKeys.reindex_tasks_queue())
 
     async def test_initial_upload_racing_recovery_appends_once(self) -> None:
         """A sweep sees the persisted row before its first queue append."""
@@ -715,12 +674,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await sweep._sweep_once()
         dedup.assert_awaited_once()
         entries = await self._bus.queue_read(
-            MessageBusKeys.reindex_tasks_queue(),
-        )
-        entries += await self._bus.queue_read(
-            MessageBusKeys.configured_uploads_queue(),
-        )
-        entries += await self._bus.queue_read(
             MessageBusKeys.index_tasks_queue(),
         )
         self.assertEqual([p["document_id"] for _, p in entries], [doc.id])
@@ -741,11 +694,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             )
         [doc] = await self._storage.list_knowledge_documents(owner, kb)
         self.assertEqual(accepted, doc)
-        queue = (
-            MessageBusKeys.configured_uploads_queue()
-            if doc.data.requires_new_worker
-            else MessageBusKeys.index_tasks_queue()
-        )
+        queue = MessageBusKeys.index_tasks_queue()
         self.assertEqual(
             (doc.status, await self._bus.queue_read(queue)),
             ("pending", []),
@@ -815,8 +764,61 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             ["both", "late", "expired"],
         )
 
-    async def test_rebuild_is_fenced_from_legacy_consumers(self) -> None:
-        """A stale task or an old sweeper cannot hand off the live slot."""
+    async def test_sweeper_recovers_after_enqueue_failure(self) -> None:
+        """Retry pending work when the first recovery enqueue fails."""
+        owner, kb = self._kb_key
+        doc = await self._store_document("old", "pending")
+        key = self._storage._document_key(owner, kb, doc.id)
+        doc.data.reindex_id = "batch"
+        await self._storage.upsert_knowledge_document(owner, doc)
+
+        sweep = IndexSweeper(
+            self._storage,
+            self._bus,
+            pending_grace=timedelta(),
+        )
+        with patch.object(
+            self._bus,
+            "queue_push_missing",
+            side_effect=OSError("temporary outage"),
+        ), self.assertLogs("as", level="ERROR"):
+            await sweep.start()
+        await sweep.stop()
+        await sweep._sweep_once()
+        queue = MessageBusKeys.index_tasks_queue()
+        entries = await self._bus.queue_drain(queue)
+        self.assertEqual(
+            [payload for _, payload in entries],
+            [
+                {
+                    "user_id": owner,
+                    "knowledge_base_id": kb,
+                    "document_id": doc.id,
+                    "reindex_id": "batch",
+                },
+            ],
+        )
+        self.assertTrue(
+            await self._storage.acquire_knowledge_document_lease(
+                owner,
+                kb,
+                doc.id,
+                "current",
+                timedelta(minutes=1),
+            ),
+        )
+        raw = json.loads(await self._redis.get(key))
+        self.assertEqual(
+            (raw["status"], raw["processing_node"]),
+            ("pending", "current"),
+        )
+        self.assertLess(
+            datetime.fromisoformat(raw["lease_expires_at"]),
+            datetime.now() + timedelta(minutes=2),
+        )
+
+    async def test_rebuild_persists_plain_pending_state(self) -> None:
+        """Dispatch, recovery and retries persist the same pending state."""
         owner, kb = "user-1", self._knowledge_base_id
         doc = await self._upload_text(
             kb,
@@ -833,25 +835,20 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         await self._configure_chunk_size(1)
 
         async def check_route() -> None:
-            self.assertEqual(
-                await self._bus.queue_drain(
-                    MessageBusKeys.index_tasks_queue(),
-                ),
-                [],
-            )
             entries = await self._bus.queue_drain(
-                MessageBusKeys.reindex_tasks_queue(),
+                MessageBusKeys.index_tasks_queue(),
             )
             self.assertEqual([p["document_id"] for _, p in entries], [doc.id])
             raw = json.loads(
                 await self._redis.get(self._storage._document_key(*key)),
             )
-            # These are the eligibility checks in the old sweeper and worker.
-            self.assertNotEqual(raw["status"], "pending")
-            self.assertTrue(raw["processing_node"])
-            self.assertGreater(
-                datetime.fromisoformat(raw["lease_expires_at"]),
-                datetime.now(),
+            self.assertEqual(
+                (
+                    raw["status"],
+                    raw["processing_node"],
+                    raw["lease_expires_at"],
+                ),
+                ("pending", None, None),
             )
 
         await check_route()
@@ -940,7 +937,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             worker = self.make_worker()
             await worker.process(*key)
             await self._configure_chunk_size(1)
-            queue = MessageBusKeys.reindex_tasks_queue()
+            queue = MessageBusKeys.index_tasks_queue()
             await self._bus.queue_drain(queue)
             worker._renew_interval = timedelta(milliseconds=5)
             insert = store.insert
@@ -1099,7 +1096,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             self.assertEqual(row.status, "indexing")
             self.assertIsNotNone(row.processing_node)
             self.assertIsNotNone(row.lease_expires_at)
-            queue = MessageBusKeys.reindex_tasks_queue()
+            queue = MessageBusKeys.index_tasks_queue()
             await self._sweeper._sweep_once()
             self.assertEqual(await self._bus.queue_read(queue), [])
             row.lease_expires_at = datetime.now() - timedelta(seconds=1)
@@ -1170,7 +1167,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (["chunking", "error"], "parsing", True),
         )
         sweeper = IndexSweeper(self._storage, self._bus)
-        queue = MessageBusKeys.reindex_tasks_queue()
+        queue = MessageBusKeys.index_tasks_queue()
         await sweeper._sweep_once()
         self.assertEqual(await self._bus.queue_read(queue), [])
 
@@ -1224,17 +1221,17 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 row.status,
                 row.data.chunk_count,
                 await self._bus.queue_read(
-                    MessageBusKeys.reindex_tasks_queue(),
+                    MessageBusKeys.index_tasks_queue(),
                 ),
             ),
             ("ready", 2, []),
         )
 
-    async def test_old_rename_during_interrupted_dispatch(self) -> None:
+    async def test_rename_during_interrupted_dispatch(self) -> None:
         """The sweeper resumes both uploads under the original target."""
         owner, kb = "user-1", self._knowledge_base_id
         worker = self.make_worker()
-        queue = MessageBusKeys.reindex_tasks_queue()
+        queue = MessageBusKeys.index_tasks_queue()
         ids = []
         for filename in ("first.txt", "second.txt"):
             doc = await self._upload_text(
@@ -1256,24 +1253,6 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 1,
             )
         await self._bus.queue_drain(MessageBusKeys.index_tasks_queue())
-        key = self._storage._key(
-            self._storage.key_config.knowledge_base,
-            user_id=owner,
-            knowledge_base_id=kb,
-        )
-        # A slow old rename can also write the pre-PATCH chunker back.
-        legacy = json.loads(await self._redis.get(key))
-        legacy["data"] = {
-            k: legacy["data"][k]
-            for k in (
-                "name",
-                "description",
-                "embedding_model_config",
-                "collection_name",
-                "chunker_config",
-            )
-        }
-        legacy["data"]["name"] = "renamed"
         target = _token_config(1)
         with patch.object(
             self._storage,
@@ -1286,22 +1265,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 chunker_config=target,
             )
         self.assertTrue(accepted.data.reindex_pending)
-        documents.assert_awaited_once_with(owner, kb)
-        await self._redis.set(key, json.dumps(legacy))
+        documents.assert_not_awaited()
+        await self._service.update_knowledge_base(owner, kb, name="renamed")
         pending = await self._storage.list_pending_knowledge_base_reindexes()
         self.assertEqual(len(pending), 1)
         batch = pending[0].data.reindex_id
         self.assertIsNotNone(batch)
-        legacy_storage = _LegacyLeaseStorage()
-        legacy_storage._client = self._redis
-        legacy_sweeper = IndexSweeper(legacy_storage, self._bus)
-        await legacy_sweeper._sweep_once()
-        self.assertEqual(
-            await self._storage.list_pending_knowledge_base_reindexes(),
-            pending,
-        )
-        self.assertEqual(await self._bus.queue_drain(queue), [])
-        self.assertEqual(await legacy_sweeper._resume_reindexes(), set())
         sweeper = IndexSweeper(self._storage, self._bus)
         with patch.object(
             self._storage,
@@ -1342,91 +1311,81 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         )
 
     async def test_rollout_uploads_use_ordinary_queue(self) -> None:
-        """Unchanged built-in configurations work with either lease API."""
+        """Ordinary uploads and retries work with either flag value."""
         owner = "user-1"
         kb = await self._storage.get_knowledge_base(
             owner,
             self._knowledge_base_id,
         )
-        legacy = _LegacyLeaseStorage()
-        legacy._client = self._redis
         content = b"0123456789" * 4
         ordinary = MessageBusKeys.index_tasks_queue()
-        protected = MessageBusKeys.reindex_tasks_queue()
-        for storage in (self._storage, legacy):
-            self._storage: RedisStorage = storage
-            self._service._storage = storage
-            self._manager._storage = storage
-            for enabled, kind, params, expected in [
-                (True, "approx_token", {}, [content.decode()]),
-                (False, "approx_token", {}, [content.decode()]),
-                (
-                    False,
-                    "approx_token",
-                    {"chunk_size": 8, "overlap": 0},
-                    [content[:32].decode(), content[32:].decode()],
+        storage = self._storage
+        for enabled, kind, params, expected in [
+            (True, "approx_token", {}, [content.decode()]),
+            (False, "approx_token", {}, [content.decode()]),
+            (
+                False,
+                "approx_token",
+                {"chunk_size": 8, "overlap": 0},
+                [content[:32].decode(), content[32:].decode()],
+            ),
+            (
+                False,
+                _AlternateApproxTokenChunker.chunker_type,
+                {"chunk_size": 8, "overlap": 0},
+                [content[:32].decode(), content[32:].decode()],
+            ),
+        ]:
+            self._service._enable_chunker_updates = enabled
+            created = await self._service.create_knowledge_base(
+                owner,
+                "unchanged",
+                "",
+                kb.data.embedding_model_config,
+                ChunkerConfig(type=kind, parameters=params),
+            )
+            doc = await self._upload_text(created.id, "note.txt", content)
+            key = (owner, created.id, doc.id)
+            payload = {
+                "user_id": owner,
+                "knowledge_base_id": created.id,
+                "document_id": doc.id,
+            }
+            for recover in (False, True):
+                if recover:
+                    await IndexSweeper(
+                        storage,
+                        self._bus,
+                        pending_grace=timedelta(0),
+                    )._sweep_once()
+                tasks = await self._bus.queue_drain(ordinary)
+                self.assertEqual([task for _, task in tasks], [payload])
+            self.assertTrue(
+                await storage.acquire_knowledge_document_lease(
+                    *key,
+                    "legacy",
+                    timedelta(minutes=1),
                 ),
+            )
+            await storage.release_knowledge_document_lease(*key, "legacy")
+            worker = self.make_worker(
+                [ApproxTokenChunker, _AlternateApproxTokenChunker],
+            )
+            await worker.process(*key)
+            row = await storage.get_knowledge_document(*key)
+            page, total = await self._service.list_document_chunks(*key)
+            self.assertEqual(
                 (
-                    False,
-                    _AlternateApproxTokenChunker.chunker_type,
-                    {"chunk_size": 8, "overlap": 0},
-                    [content[:32].decode(), content[32:].decode()],
+                    row.status,
+                    row.data.chunk_count,
+                    total,
+                    [c.content.text for c in page],
                 ),
-            ]:
-                self._service._enable_chunker_updates = enabled
-                created = await self._service.create_knowledge_base(
-                    owner,
-                    "unchanged",
-                    "",
-                    kb.data.embedding_model_config,
-                    ChunkerConfig(type=kind, parameters=params),
-                )
-                doc = await self._upload_text(created.id, "note.txt", content)
-                key = (owner, created.id, doc.id)
-                payload = {
-                    "user_id": owner,
-                    "knowledge_base_id": created.id,
-                    "document_id": doc.id,
-                }
-                for recover in (False, True):
-                    if recover:
-                        await IndexSweeper(
-                            storage,
-                            self._bus,
-                            pending_grace=timedelta(0),
-                        )._sweep_once()
-                    self.assertEqual(
-                        await self._bus.queue_drain(protected),
-                        [],
-                    )
-                    tasks = await self._bus.queue_drain(ordinary)
-                    self.assertEqual([task for _, task in tasks], [payload])
-                self.assertTrue(
-                    await storage.acquire_knowledge_document_lease(
-                        *key,
-                        "legacy",
-                        timedelta(minutes=1),
-                    ),
-                )
-                await storage.release_knowledge_document_lease(*key, "legacy")
-                worker = self.make_worker(
-                    [ApproxTokenChunker, _AlternateApproxTokenChunker],
-                )
-                await worker.process(*key)
-                row = await storage.get_knowledge_document(*key)
-                page, total = await self._service.list_document_chunks(*key)
-                self.assertEqual(
-                    (
-                        row.status,
-                        row.data.chunk_count,
-                        total,
-                        [c.content.text for c in page],
-                    ),
-                    ("ready", len(expected), len(expected), expected),
-                )
+                ("ready", len(expected), len(expected), expected),
+            )
 
-    async def test_consumers_claim_only_supported_uploads(self) -> None:
-        """An old-signature worker leaves protected uploads for its peer."""
+    async def test_disabling_edits_preserves_configured_uploads(self) -> None:
+        """The last saved chunker still applies when edits are disabled."""
         owner, kb = "user-1", self._knowledge_base_id
         record = await self._storage.get_knowledge_base(owner, kb)
         other = await self._service.create_knowledge_base(
@@ -1449,27 +1408,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await self._upload_text(target, "note.txt", b"abcdefgh")
             for target in (other.id, kb)
         ]
-        capable = self.make_worker()
-        legacy = _LegacyLeaseStorage()
-        legacy._client = self._redis
-        old = IndexWorker(
-            legacy,
-            self._service._blob_store,
-            self._manager,
-            [TextParser()],
-            "old-wrapper",
-            message_bus=self._bus,
-        )
-        queue = MessageBusKeys.configured_uploads_queue()
-        async with IndexTaskConsumer(self._bus, old) as first:
-            await asyncio.gather(*first._inflight)
-            entries = await self._bus.queue_read(queue)
-            self.assertEqual(
-                [p["document_id"] for _, p in entries],
-                [protected.id],
-            )
-            async with IndexTaskConsumer(self._bus, capable) as second:
-                await asyncio.gather(*second._inflight)
+        async with IndexTaskConsumer(self._bus, self.make_worker()) as worker:
+            await asyncio.gather(*worker._inflight)
         result = []
         for doc in (ordinary, protected):
             row = await self._storage.get_knowledge_document(
@@ -1480,24 +1420,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             result.append((row.status, row.data.chunk_count))
         self.assertEqual(result, [("ready", 1), ("ready", 2)])
 
-    async def _check_upload_route(self, owner: str, kb: str, doc: str) -> None:
-        """Check stale deliveries as well as initial and orphan routing."""
-        key = (owner, kb, doc)
-        self.assertFalse(
-            await self._storage.acquire_knowledge_document_lease(
-                *key,
-                "legacy",
-                timedelta(minutes=1),
-            ),
-        )
-        raw = json.loads(
-            await self._redis.get(self._storage._document_key(*key)),
-        )
-        self.assertNotEqual(raw["status"], "pending")
-        self.assertGreater(
-            datetime.fromisoformat(raw["lease_expires_at"]),
-            datetime.now(),
-        )
+    async def _check_upload_route(self, doc: str) -> None:
+        """Check both initial submission and orphan recovery."""
         for recover in (False, True):
             if recover:
                 await IndexSweeper(
@@ -1505,14 +1429,8 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                     self._bus,
                     pending_grace=timedelta(0),
                 )._sweep_once()
-            self.assertEqual(
-                await self._bus.queue_drain(
-                    MessageBusKeys.index_tasks_queue(),
-                ),
-                [],
-            )
             tasks = await self._bus.queue_drain(
-                MessageBusKeys.configured_uploads_queue(),
+                MessageBusKeys.index_tasks_queue(),
             )
             self.assertIn(doc, [task["document_id"] for _, task in tasks])
 
@@ -1732,6 +1650,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         write = store.insert
         seen = []
 
+        @wraps(write)
         async def keep_last(collection: str, records: list) -> None:
             seen.append([r.chunk.chunk_index for r in records])
             await write(collection, records[-1:])
@@ -1863,17 +1782,26 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         owner, kb = "user-1", self._knowledge_base_id
         await self._store_document("existing", "ready")
         original = await self._storage.get_knowledge_base(owner, kb)
+        calls = []
+
+        @supports_chunker_updates
+        async def ignore_batch(**kwargs: Any) -> KnowledgeBaseRecord:
+            calls.append(kwargs)
+            return original
+
         with patch.object(
             self._manager,
             "update_knowledge_base",
-            return_value=original,
+            ignore_batch,
         ), self.assertRaises(HTTPException) as failed:
             await self._configure_chunk_size(3)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["reindex_pending"])
         self.assertEqual(failed.exception.status_code, 501)
         row = await self._storage.get_knowledge_document(owner, kb, "existing")
         self.assertEqual(row.status, "ready")
         self.assertEqual(
-            await self._bus.queue_read(MessageBusKeys.reindex_tasks_queue()),
+            await self._bus.queue_read(MessageBusKeys.index_tasks_queue()),
             [],
         )
 
@@ -1883,6 +1811,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         update = self._manager.update_knowledge_base
         calls = []
 
+        @wraps(update)
         async def metadata_only(
             user_id: str,
             knowledge_base_id: str,
@@ -1920,28 +1849,10 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
                 calls,
                 await self._storage.get_knowledge_base(owner, kb),
                 await self._bus.queue_read(
-                    MessageBusKeys.reindex_tasks_queue(),
+                    MessageBusKeys.index_tasks_queue(),
                 ),
             ),
             (501, [], previous, []),
-        )
-
-    def _fresh_deletion_service(self) -> KnowledgeBaseService:
-        """Give the manager its own connection to the same Redis database."""
-        client = fakeredis.aioredis.FakeRedis(
-            host=self._redis.connection_pool.connection_kwargs["host"],
-            decode_responses=True,
-        )
-        self.addAsyncCleanup(client.aclose)
-        storage = RedisStorage()
-        storage._client = client
-        manager = type(self._manager)(storage, self._manager._vector_store)
-        return KnowledgeBaseService(
-            self._storage,
-            manager,
-            self._service._blob_store,
-            self._bus,
-            self._service._access,
         )
 
     async def _publish_two_chunks(self) -> str:
@@ -1954,144 +1865,47 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         await worker.process(owner, kb, doc.id)
         return doc.id
 
-    async def test_builtin_delete_recovers_after_lost_commit_reply(
-        self,
-    ) -> None:
-        """Recover the manifest after KB expiry and a lost commit reply."""
-        owner, kb = "user-1", self._knowledge_base_id
+    async def test_cancelled_kb_delete_finishes_under_lock(self) -> None:
+        """Cancellation must keep the KB lock until deletion completes."""
+        owner, kb = self._kb_key
         doc = await self._publish_two_chunks()
-        row = await self._storage.get_knowledge_base(owner, kb)
-        document = await self._storage.get_knowledge_document(owner, kb, doc)
-        uri = document.data.blob_uri
+        row = await self._storage.get_knowledge_document(owner, kb, doc)
         store = self._manager._vector_store
-        native = CollectionPerKbManager(self._storage, store)
-        delete = self._storage.delete_knowledge_base
+        delete = store.delete_collection
+        started, release = asyncio.Event(), asyncio.Event()
 
-        async def lose_reply(user: str, target: str) -> bool:
-            parent_key = self._storage._key(
-                self._storage.key_config.knowledge_base,
-                user_id=user,
-                knowledge_base_id=target,
+        async def pause(name: str) -> None:
+            started.set()
+            await release.wait()
+            await delete(name)
+
+        with patch.object(store, "delete_collection", pause):
+            task = asyncio.create_task(
+                self._service.delete_knowledge_base(owner, kb),
             )
-            self.assertTrue(await self._redis.pexpire(parent_key, 0))
-            self.assertTrue(await delete(user, target))
-            raise OSError("lost commit reply")
-
-        with patch.object(self._service, "_manager", native), patch.object(
-            self._storage,
-            "delete_knowledge_base",
-            lose_reply,
-        ), self.assertRaisesRegex(OSError, "lost commit reply"):
-            await self._service.delete_knowledge_base(owner, kb)
-        receipt = await self._storage.get_knowledge_cleanup(owner, kb)
-        blobs = self._service._blob_store
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(
+                    await self._bus.is_locked(
+                        MessageBusKeys.knowledge_base_mutation_lock(owner, kb),
+                    ),
+                )
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
         self.assertEqual(
             (
                 await self._storage.get_knowledge_base(owner, kb),
-                await store.has_collection(row.data.collection_name),
-                receipt.manager_completed,
-                receipt.blob_uris,
-                await blobs.exists(uri),
+                await self._storage.list_knowledge_documents(owner, kb),
+                await self._service._blob_store.exists(row.data.blob_uri),
             ),
-            (None, False, True, [uri], True),
-        )
-        with patch.object(self, "_manager", native):
-            await self._fresh_deletion_service().delete_knowledge_base(
-                owner,
-                kb,
-            )
-        self.assertEqual(
-            (
-                await blobs.exists(uri),
-                await self._storage.get_knowledge_cleanup(owner, kb),
-            ),
-            (False, None),
+            (None, [], False),
         )
 
-    async def test_empty_kb_retries_vector_delete_after_expiry(self) -> None:
-        """A failed vector delete leaves an empty collection to clean up."""
-        template = await self._storage.get_knowledge_base(*self._kb_key)
-        manager = CollectionPerKbManager(
-            self._storage,
-            self._manager._vector_store,
-        )
-        empty = await manager.create_knowledge_base(
-            template.user_id,
-            "empty",
-            "",
-            template.data.embedding_model_config,
-        )
-        await self._check_vector_delete_retry(empty, lost_reply=False)
-
-    async def test_expired_kb_retries_interrupted_vector_delete(self) -> None:
-        """A lost delete reply preserves the manifest even if a doc expires."""
-        owner, kb = self._kb_key
-        await self._publish_two_chunks()
-        await self._upload_text(kb, "second.txt", b"another file")
-        record = await self._storage.get_knowledge_base(owner, kb)
-        await self._check_vector_delete_retry(record, lost_reply=True)
-
-    async def _check_vector_delete_retry(
-        self,
-        record: KnowledgeBaseRecord,
-        *,
-        lost_reply: bool,
-    ) -> None:
-        key = (record.user_id, record.id)
-        documents = await self._storage.list_knowledge_documents(*key)
-        uris = [doc.data.blob_uri for doc in documents]
-        store = self._manager._vector_store
-        delete = store.delete_collection
-        blobs = self._service._blob_store
-        collection = record.data.collection_name
-        parent = self._storage._key(
-            self._storage.key_config.knowledge_base,
-            user_id=record.user_id,
-            knowledge_base_id=record.id,
-        )
-
-        async def interrupt(name: str) -> None:
-            if lost_reply:
-                await delete(name)
-            self.assertTrue(await self._redis.pexpire(parent, 0))
-            raise OSError("interrupted vector delete")
-
-        manager = CollectionPerKbManager(self._storage, store)
-        with patch.object(self, "_manager", manager):
-            service = self._fresh_deletion_service()
-            with patch.object(store, "delete_collection", interrupt):
-                with self.assertRaisesRegex(OSError, "vector delete"):
-                    await service.delete_knowledge_base(*key)
-            receipt = await self._storage.get_knowledge_cleanup(*key)
-            self.assertCountEqual(receipt.blob_uris, uris)
-            self.assertEqual(
-                (
-                    receipt.vector_cleanup_pending,
-                    await store.has_collection(collection),
-                ),
-                (True, not lost_reply),
-            )
-            if lost_reply:
-                self.assertEqual(
-                    [await blobs.exists(u) for u in uris],
-                    [True, True],
-                )
-                await self._redis.pexpire(
-                    self._storage._document_key(*key, documents[-1].id),
-                    0,
-                )
-            await self._fresh_deletion_service().delete_knowledge_base(*key)
-        self.assertEqual(
-            (
-                await self._storage.get_knowledge_cleanup(*key),
-                await self._storage.list_knowledge_documents(*key),
-                await store.has_collection(collection),
-                [uri for uri in uris if await blobs.exists(uri)],
-            ),
-            (None, [], False, []),
-        )
-
-    async def test_redis_cascade_failure_preserves_blob_manifest(self) -> None:
+    async def test_redis_cascade_failure_preserves_documents(self) -> None:
         """A failed KB delete can retry cleanup of every uploaded file."""
         owner, kb = self._kb_key
         docs = [
@@ -2126,13 +1940,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             (
                 {row.id for row in remaining},
                 [await blobs.exists(doc.data.blob_uri) for doc in docs],
-                await self._storage.get_knowledge_cleanup(owner, kb),
             ),
-            ({doc.id for doc in docs}, [False, False], None),
+            ({doc.id for doc in docs}, [False, False]),
         )
 
-    async def test_retry_blob_cleanup_after_rebuild(self) -> None:
-        """Resume blob cleanup in a fresh service after a partial deletion."""
+    async def test_best_effort_blob_cleanup_after_rebuild(self) -> None:
+        """Try every blob even if the first deletion fails."""
         await self._publish_two_chunks()
         owner, kb = "user-1", self._knowledge_base_id
         blobs = self._service._blob_store
@@ -2140,41 +1953,31 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             await self._upload_text(kb, f"{word}.txt", word.encode())
         docs = await self._storage.list_knowledge_documents(owner, kb)
         uris = [d.data.blob_uri for d in docs]
-        failed = uris[-1]
+        attempts = []
         delete = blobs.delete
 
-        async def fail_last(uri: str) -> None:
-            if uri == failed:
+        async def fail_one(uri: str) -> None:
+            attempts.append(uri)
+            if len(attempts) == 1:
                 raise OSError("blob storage unavailable")
             await delete(uri)
 
-        with patch.object(blobs, "delete", fail_last), self.assertRaises(
-            HTTPException,
-        ) as transient:
-            await self._service.delete_knowledge_base(owner, kb)
-        receipt = await self._storage.get_knowledge_cleanup(owner, kb)
-        self.assertEqual(
-            (
-                transient.exception.status_code,
-                set(receipt.blob_uris),
-                [uri for uri in uris if await blobs.exists(uri)],
-            ),
-            (503, set(uris), [failed]),
-        )
-        retry = self._fresh_deletion_service()
-        with patch.object(
-            self._manager._vector_store,
-            "has_collection",
-            side_effect=AssertionError("Vector cleanup already finished"),
+        with patch.object(blobs, "delete", fail_one), self.assertLogs(
+            "as",
+            level="ERROR",
         ):
-            await retry.delete_knowledge_base(owner, kb)
+            await self._service.delete_knowledge_base(owner, kb)
+        self.assertCountEqual(attempts, uris)
         self.assertEqual(
             (
-                await self._storage.get_knowledge_cleanup(owner, kb),
+                await self._storage.get_knowledge_base(owner, kb),
                 [uri for uri in uris if await blobs.exists(uri)],
             ),
-            (None, []),
+            (None, [attempts[0]]),
         )
+        with self.assertRaises(HTTPException) as missing:
+            await self._service.delete_knowledge_base(owner, kb)
+        self.assertEqual(missing.exception.status_code, 404)
 
     async def test_mongodb_upload_counts_only_hook_output(self) -> None:
         """Renumber native MongoDB hook output before publishing ready."""
@@ -2458,6 +2261,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
 
             fail = False
 
+            @wraps(KnowledgeBase.insert_document)
             async def insert_document(
                 self,
                 chunks: list[Chunk],
@@ -2488,7 +2292,7 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
             content = b"abcd" * 10
             doc = await self._upload_text(kb, name, content, "text/plain")
             self.assertIsNone(doc.data.reindex_id)
-            self.assertEqual(doc.data.requires_new_worker, changed)
+            self.assertEqual(doc.data.requires_configured_chunker, changed)
             await worker.process(owner, kb, doc.id)
             return doc.id
 
@@ -2783,15 +2587,12 @@ class IndexWorkerPublicationTest(_KnowledgeBaseServiceTestCase):
         self.assertIsNotNone(updated.data.reindex_id)
         self.assertFalse(updated.data.reindex_pending)
         self.assertEqual(updated.data.chunker_config, config)
-        for queue in (
-            MessageBusKeys.index_tasks_queue(),
-            MessageBusKeys.reindex_tasks_queue(),
-        ):
-            self.assertEqual(await self._bus.queue_read(queue), [])
+        queue = MessageBusKeys.index_tasks_queue()
+        self.assertEqual(await self._bus.queue_read(queue), [])
         content = b"abcd" * 10
         doc = await self._upload_text(kb, "a.txt", content, "text/plain")
         key = (owner, kb, doc.id)
-        await self._check_upload_route(*key)
+        await self._check_upload_route(doc.id)
         await self.make_worker().process(*key)
         row = await self._storage.get_knowledge_document(*key)
         self.assertEqual((row.status, row.data.chunk_count), ("error", 0))

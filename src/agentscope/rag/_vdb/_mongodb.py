@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Literal
 from uuid import uuid4
 
 from ._vector_store import (
+    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -377,6 +378,7 @@ class MongoDBStore(VectorStoreBase):
         """
         return f"{document_id}_{chunk.chunk_index}"
 
+    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -419,7 +421,7 @@ class MongoDBStore(VectorStoreBase):
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int,
+        chunk_count: int | None,
     ) -> int:
         """Renumber hook output while preserving SDK upsert keys."""
         from pymongo import ReplaceOne

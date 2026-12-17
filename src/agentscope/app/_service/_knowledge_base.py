@@ -18,7 +18,6 @@ project's stance is that a knowledge base is managed end-to-end in one
 mode.
 """
 import asyncio
-import inspect
 import uuid
 from collections import Counter
 from collections.abc import Callable
@@ -33,24 +32,21 @@ from pydantic_core import PydanticUndefined
 
 from ..access import ResourceKind
 from ..message_bus import MessageBusKeys
-from ..rag.knowledge_base_manager._errors import (
-    KnowledgeDeletionUnconfirmedError,
-)
 from ..rag.knowledge_base_manager import (
     DimensionPolicyError,
     KnowledgeBaseNotFoundError,
 )
 from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
-from ..storage._base import DocumentUpload
-from ..storage._model._knowledge_base import KnowledgeBaseCleanup
 from ..storage import (
     ChunkerConfig,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
+    StorageBase,
 )
 from ..._logging import logger
 from ...rag import ApproxTokenChunker, Chunk
 from ...rag._chunker import BUILTIN_CHUNKERS
+from ...rag._knowledge import _declares_capability
 from .._bus_ops import enqueue_index_task
 from ._access import (
     KnowledgeBaseStatusCounts,
@@ -60,8 +56,6 @@ from ._access import (
 from ._knowledge_reindex import (
     document_mutation_gate,
     finish_write,
-    supports_rebuilds,
-    supports_reindex_leases,
     wait_for_document_writes,
 )
 
@@ -80,7 +74,6 @@ if TYPE_CHECKING:
     from ..storage import (
         EmbeddingModelConfig,
         KnowledgeBaseRecord,
-        StorageBase,
     )
     from ...rag import ChunkerBase, VectorSearchResult
 
@@ -407,7 +400,7 @@ class KnowledgeBaseService:
     ) -> "tuple[KnowledgeBaseRecord, bool]":
         """Return the updated record and whether this call accepted a batch."""
         reindex_id = None
-        documents = None
+        has_documents = False
         current = await self._get_mutable_knowledge_base(
             owner_id,
             knowledge_base_id,
@@ -424,7 +417,7 @@ class KnowledgeBaseService:
                         status.HTTP_409_CONFLICT,
                         detail="Chunker updates are disabled.",
                     )
-                self._require_protected_upload()
+                self._require_reindex_support()
                 if current.data.reindex_pending:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -432,66 +425,41 @@ class KnowledgeBaseService:
                             "The previous reindex is still being dispatched."
                         ),
                     )
-                documents = await self._storage.list_knowledge_documents(
+                counts = await self._storage.knowledge_document_status_counts(
                     owner_id,
                     knowledge_base_id,
                 )
-                in_flight = [
-                    document
-                    for document in documents
-                    if document.status in _IN_FLIGHT_DOCUMENT_STATUSES
-                ]
+                has_documents = bool(counts)
+                in_flight = sum(
+                    counts.get(state, 0)
+                    for state in _IN_FLIGHT_DOCUMENT_STATUSES
+                )
                 if in_flight:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail=(
                             "Cannot change the chunker while "
-                            f"{len(in_flight)} document(s) are being indexed."
+                            f"{in_flight} document(s) are being indexed."
                         ),
                     )
-                if documents:
-                    self._require_recoverable_reindex()
                 reindex_id = uuid.uuid4().hex
 
+        update = self._manager.update_knowledge_base
         options = {}
-        if chunker_config is not None:
-            options["chunker_config"] = chunker_config
-        if reindex_id is not None:
-            options["reindex_id"] = reindex_id
-            if not documents:
-                options["reindex_pending"] = False
-        if options:
-            try:
-                signature = inspect.signature(
-                    self._manager.update_knowledge_base,
-                )
-                signature.bind_partial(**options)
-                if reindex_id is not None and (
-                    name is not None or description is not None
-                ):
-                    # A legacy metadata writer may silently discard **kwargs.
-                    # Mixed patches need an explicit batch-write contract.
-                    keywords = {
-                        p.name
-                        for p in signature.parameters.values()
-                        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
-                    }
-                    required = set(options)
-                    if name is not None:
-                        required.add("name")
-                    if description is not None:
-                        required.add("description")
-                    if not required <= keywords:
-                        raise TypeError("Missing explicit reindex parameters.")
-            except (TypeError, ValueError) as exc:
-                if reindex_id is not None:
-                    raise HTTPException(
-                        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                        detail="This manager cannot update the chunker.",
-                    ) from exc
-                options.clear()
+        if _declares_capability(update, "supports_chunker_updates"):
+            if chunker_config is not None:
+                options["chunker_config"] = chunker_config
+            if reindex_id is not None:
+                options["reindex_id"] = reindex_id
+                options["reindex_pending"] = has_documents
+        elif reindex_id is not None:
+            # Refuse mixed patches before a metadata-only writer can rename.
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="This manager cannot update the chunker.",
+            )
         record = await finish_write(
-            self._manager.update_knowledge_base(
+            update(
                 user_id=owner_id,
                 knowledge_base_id=knowledge_base_id,
                 name=name,
@@ -507,7 +475,7 @@ class KnowledgeBaseService:
 
         if reindex_id is not None and (
             record.data.reindex_id != reindex_id
-            or record.data.reindex_pending != bool(documents)
+            or record.data.reindex_pending != has_documents
             or record.data.chunker_config != chunker_config
         ):
             raise HTTPException(
@@ -516,23 +484,6 @@ class KnowledgeBaseService:
             )
 
         return record, reindex_id is not None and record.data.reindex_pending
-
-    def _require_rebuild_worker(self) -> None:
-        """Reject a rebuild before any configuration or document changes."""
-        if not supports_rebuilds(self._storage):
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail="Storage cannot fence rebuild writes.",
-            )
-
-    def _require_recoverable_reindex(self) -> None:
-        """Check worker ownership and crash recovery before saving a batch."""
-        self._require_rebuild_worker()
-        if not self._storage.supports_reindex_recovery:
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail="Storage cannot recover reindex batches.",
-            )
 
     def _validate_chunker_config(
         self,
@@ -617,12 +568,12 @@ class KnowledgeBaseService:
             return False
         return current_parameters == requested_parameters
 
-    def _require_protected_upload(self) -> None:
-        """Require a claimable, recoverable route after a chunker change."""
-        if not supports_reindex_leases(self._storage):
+    def _require_reindex_support(self) -> None:
+        """Require fenced writes and recovery before changing the chunker."""
+        if not self._storage.supports_reindex_recovery:
             raise HTTPException(
-                status.HTTP_501_NOT_IMPLEMENTED,
-                detail="Storage cannot reserve uploads for this chunker.",
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Storage cannot recover reindex batches.",
             )
         if not self._bus.supports_queue_deduplication:
             raise HTTPException(
@@ -649,17 +600,18 @@ class KnowledgeBaseService:
         deletes the collection and record, so a failed deletion leaves
         the original files available for retry or recovery.
         """
-        with self._storage.resolving_knowledge_cleanup(knowledge_base_id):
-            owner_id = await self._require_edit(user_id, knowledge_base_id)
+        owner_id = await self._require_edit(user_id, knowledge_base_id)
         async with self._bus.acquire_lock(
             MessageBusKeys.knowledge_base_mutation_lock(
                 owner_id,
                 knowledge_base_id,
             ),
         ):
-            await self._delete_knowledge_base_locked(
-                owner_id,
-                knowledge_base_id,
+            await finish_write(
+                self._delete_knowledge_base_locked(
+                    owner_id,
+                    knowledge_base_id,
+                ),
             )
 
     async def _delete_knowledge_base_locked(
@@ -683,44 +635,17 @@ class KnowledgeBaseService:
             knowledge_base_id,
             [doc for doc in documents if doc.id in writing_ids],
         )
-        blob_uris = [doc.data.blob_uri for doc in documents]
-        try:
-            deleted = await self._manager.delete_hosted_knowledge_base(
-                owner_id,
-                knowledge_base_id,
-                blob_uris,
-            )
-        except KnowledgeDeletionUnconfirmedError as exc:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                detail=(
-                    "Metadata was deleted, but manager completion is "
-                    "unconfirmed. Verify the manager's cleanup before "
-                    "continuing."
-                ),
-            ) from exc
+        deleted = await self._manager.delete_knowledge_base(
+            owner_id,
+            knowledge_base_id,
+        )
         if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Knowledge base {knowledge_base_id!r} not found.",
             )
-        if isinstance(deleted, KnowledgeBaseCleanup):
-            for uri in deleted.blob_uris:
-                try:
-                    await self._blob_store.delete(uri)
-                except Exception as exc:
-                    logger.exception("Failed to delete blob %s", uri)
-                    raise HTTPException(
-                        status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="File cleanup failed. Retry DELETE.",
-                    ) from exc
-            await self._storage.finish_knowledge_cleanup(
-                owner_id,
-                knowledge_base_id,
-            )
-        else:
-            for uri in blob_uris:
-                await self._delete_blob_quietly(uri)
+        for document in documents:
+            await self._delete_blob_quietly(document.data.blob_uri)
         # Retire markers left by processes that exited during vector writes.
         try:
             await self._bus.registry_drop(
@@ -807,7 +732,24 @@ class KnowledgeBaseService:
                 pending_since=datetime.now(timezone.utc),
             ),
         )
-        upload = DocumentUpload(record)
+        # A negative read cannot rule out a delayed remote commit.
+        keep_blob = False
+
+        async def persist() -> KnowledgeDocumentRecord:
+            nonlocal keep_blob
+            keep_blob = True
+            try:
+                return await self._storage.upsert_knowledge_document(
+                    owner_id,
+                    record,
+                )
+            except Exception as exc:
+                keep_blob = not StorageBase.document_write_aborted(
+                    exc,
+                    document_id,
+                )
+                raise
+
         try:
             async with self._bus.acquire_lock(
                 MessageBusKeys.knowledge_base_mutation_lock(
@@ -821,20 +763,15 @@ class KnowledgeBaseService:
                 )
                 batch = knowledge_base.data.reindex_id
                 if batch is not None:
-                    self._require_protected_upload()
+                    self._require_reindex_support()
                     record.data.requires_configured_chunker = True
-                if (
-                    batch
-                    and knowledge_base.data.reindex_pending
-                    and supports_rebuilds(self._storage)
-                ):
+                if knowledge_base.data.pending_batch_id() is not None:
                     # Recovery must not reset uploads made during dispatch.
                     record.data.reindex_id = batch
-                stored = await finish_write(upload.persist(self._storage))
+                stored = await finish_write(persist())
                 await self._dispatch_for_indexing(stored, first_upload=True)
         except (Exception, asyncio.CancelledError):
-            # Once dispatched, a lost reply can precede the remote commit.
-            if not upload.keep_blob:
+            if not keep_blob:
                 await self._delete_blob_quietly(blob_uri)
             raise
         return stored
@@ -852,7 +789,6 @@ class KnowledgeBaseService:
                 user_id=record.user_id,
                 knowledge_base_id=record.knowledge_base_id,
                 document_id=record.id,
-                requires_new_worker=record.data.requires_new_worker,
                 reindex_id=record.data.reindex_id,
                 first_upload=first_upload,
             )
@@ -906,32 +842,13 @@ class KnowledgeBaseService:
                 knowledge_base_id,
             )
             batch = kb.data.pending_batch_id() or record.data.reindex_id
-            configured = kb.data.reindex_id is not None
-            if configured or record.data.requires_new_worker:
-                self._require_protected_upload()
-            if batch is not None:
-                self._require_rebuild_worker()
+            if kb.data.reindex_id is not None or batch is not None:
+                self._require_reindex_support()
             args = (owner_id, knowledge_base_id, document_id)
             try:
                 retry = self._storage.retry_knowledge_document
-                if batch != record.data.reindex_id or (
-                    configured and not record.data.requires_new_worker
-                ):
-                    try:
-                        inspect.signature(retry).bind(
-                            *args,
-                            reindex_id=batch,
-                            requires_configured_chunker=configured,
-                        )
-                    except TypeError as exc:
-                        raise NotImplementedError(
-                            "Storage cannot reserve this retry.",
-                        ) from exc
-                    changed = await retry(
-                        *args,
-                        reindex_id=batch,
-                        requires_configured_chunker=configured,
-                    )
+                if batch != record.data.reindex_id:
+                    changed = await retry(*args, reindex_id=batch)
                 else:
                     changed = await retry(*args)
             except NotImplementedError as exc:
@@ -1549,12 +1466,7 @@ class KnowledgeBaseService:
             ) from exc
 
     async def _delete_blob_quietly(self, blob_uri: str) -> None:
-        """Best-effort blob delete — swallow backend errors.
-
-        Treated as cleanup: if the blob store is unavailable the
-        record/vector-store state is still consistent and a future
-        sweep can reclaim the disk space.  Surface only via logs.
-        """
+        """Log blob deletion failures and continue with remaining files."""
 
         async def _delete() -> None:
             try:

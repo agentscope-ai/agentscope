@@ -27,10 +27,6 @@ class KnowledgeBaseNotFoundError(KnowledgeBaseError):
     """
 
 
-class KnowledgeDeletionUnconfirmedError(KnowledgeBaseError):
-    """The metadata was removed without confirmation of manager completion."""
-
-
 class DimensionPolicyError(KnowledgeBaseError):
     """Raised when a create-time embedding model violates the manager's
     dimension policy.

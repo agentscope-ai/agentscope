@@ -22,15 +22,9 @@ from typing import TYPE_CHECKING, Any, Self
 
 import sqlalchemy as sa
 
-from .._base import DocumentUpload, StorageBase
-from .._model._knowledge_base import KnowledgeBaseCleanup
+from .._base import StorageBase
 from .._model._message_window import MessageWindow
 from .._model._session import _origin_kwargs
-from .._model._knowledge_document import (
-    REINDEX_LEASE,
-    RESERVED_DEADLINE,
-    reindex_holder,
-)
 from .._model._session_list import SessionListItem
 from .._model import (
     AgentRecord,
@@ -59,7 +53,6 @@ from ._tables import (
     ChannelRow,
     CredentialRow,
     KnowledgeBaseRow,
-    KnowledgeCleanupRow,
     KnowledgeDocumentRow,
     KnowledgeReindexRow,
     MCPRow,
@@ -123,6 +116,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
     ``__aenter__`` builds the engine and (optionally) provisions the
     schema; ``aclose`` disposes the engine.
     """
+
+    supports_reindex_recovery = True
 
     def __init__(
         self,
@@ -420,32 +415,30 @@ class AsyncSQLAlchemyStorage(StorageBase):
         update_cols = ("updated_at", "payload") + indexed
         update_cols += tuple(extra or ())
 
-        upload = (
-            DocumentUpload.preparing(record)
-            if row_cls is KnowledgeDocumentRow
-            else None
-        )
         async with self._session() as sess:
-            if upload is not None and self._may_autocommit:
-                await sess.connection()
-                upload.mark_dispatched()
-                upload = None
-            await sess.execute(
-                self._upsert_stmt(row_cls, values, ["id"], update_cols),
-            )
-            if isinstance(record, KnowledgeBaseRecord):
-                await self._save_reindex_batch(sess, record)
-            if preserve_created_at:
-                # Return both timestamps with the database's stored precision.
-                record.created_at, record.updated_at = (
-                    await sess.execute(
-                        select(row_cls.created_at, row_cls.updated_at).where(
-                            row_cls.id == record.id,
-                        ),
-                    )
-                ).one()
-            if upload is not None:
-                upload.mark_dispatched()
+            can_abort = row_cls is KnowledgeDocumentRow
+            try:
+                if can_abort and self._may_autocommit:
+                    # A connection failure precedes even an autocommit write.
+                    await sess.connection()
+                    can_abort = False
+                await sess.execute(
+                    self._upsert_stmt(row_cls, values, ["id"], update_cols),
+                )
+                if isinstance(record, KnowledgeBaseRecord):
+                    await self._save_reindex_batch(sess, record)
+                if preserve_created_at:
+                    timestamps = select(
+                        row_cls.created_at,
+                        row_cls.updated_at,
+                    ).where(row_cls.id == record.id)
+                    record.created_at, record.updated_at = (
+                        await sess.execute(timestamps)
+                    ).one()
+            except Exception as exc:
+                if can_abort:
+                    self.mark_document_write_aborted(exc, record.id)
+                raise
             await sess.commit()
         return record
 
@@ -2173,7 +2166,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         """Write the dispatch target in the parent record's transaction."""
         data = record.data
         if data.reindex_id:
-            config = data.chunker_config
             await session.execute(
                 self._upsert_stmt(
                     KnowledgeReindexRow,
@@ -2181,12 +2173,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         "knowledge_base_id": record.id,
                         "batch_id": data.reindex_id,
                         "pending": data.reindex_pending,
-                        "chunker_config": config.model_dump(mode="json")
-                        if config
-                        else None,
                     },
                     ["knowledge_base_id"],
-                    ("batch_id", "pending", "chunker_config"),
+                    ("batch_id", "pending"),
                 ),
             )
         else:
@@ -2219,10 +2208,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         async with self._session() as sess:
             row = await sess.get(KnowledgeBaseRow, knowledge_base_id)
         if row is None or row.user_id != user_id:
-            return await self._deleted_knowledge_base(
-                user_id,
-                knowledge_base_id,
-            )
+            return None
         return _to_record(row, KnowledgeBaseRecord)
 
     async def list_knowledge_bases(
@@ -2343,57 +2329,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeBaseRow.user_id == user_id,
                 ),
             )
-            receipt = self._cleanup_for_delete(user_id, knowledge_base_id)
-            if receipt and result.rowcount > 0:
-                sess.add(
-                    KnowledgeCleanupRow(
-                        knowledge_base_id=knowledge_base_id,
-                        user_id=user_id,
-                        payload=receipt.model_dump(mode="json"),
-                    ),
-                )
             await sess.commit()
         return result.rowcount > 0
-
-    async def get_knowledge_cleanup(
-        self,
-        owner: str,
-        kb: str,
-    ) -> KnowledgeBaseCleanup | None:
-        """Read the owner's deletion receipt."""
-        async with self._session() as sess:
-            row = await sess.get(KnowledgeCleanupRow, kb)
-            if row and row.user_id == owner:
-                return KnowledgeBaseCleanup.model_validate(row.payload)
-        return None
-
-    async def update_knowledge_cleanup(
-        self,
-        receipt: KnowledgeBaseCleanup,
-    ) -> bool:
-        """Persist the manager's acknowledgement on the existing receipt."""
-        async with self._session() as sess:
-            result = await sess.execute(
-                sa.update(KnowledgeCleanupRow)
-                .where(
-                    KnowledgeCleanupRow.knowledge_base_id == receipt.record.id,
-                    KnowledgeCleanupRow.user_id == receipt.record.user_id,
-                )
-                .values(payload=receipt.model_dump(mode="json")),
-            )
-            await sess.commit()
-        return result.rowcount > 0
-
-    async def finish_knowledge_cleanup(self, owner: str, kb: str) -> None:
-        """Remove a completed deletion receipt."""
-        async with self._session() as sess:
-            await sess.execute(
-                sa.delete(KnowledgeCleanupRow).where(
-                    KnowledgeCleanupRow.knowledge_base_id == kb,
-                    KnowledgeCleanupRow.user_id == owner,
-                ),
-            )
-            await sess.commit()
 
     # ------------------------------------------------------------------
     # Knowledge documents
@@ -2464,6 +2401,24 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     _to_record(row, KnowledgeDocumentRecord) for row in result
                 )
         return rows
+
+    async def knowledge_document_status_counts(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Count statuses without fetching document payloads."""
+        row = KnowledgeDocumentRow
+        async with self._session() as session:
+            counts = await session.execute(
+                sa.select(row.status, sa.func.count())
+                .where(
+                    row.user_id == user_id,
+                    row.knowledge_base_id == knowledge_base_id,
+                )
+                .group_by(row.status),
+            )
+            return dict(counts.tuples().all())
 
     async def list_knowledge_documents(
         self,
@@ -2555,7 +2510,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
             )
             if expected_lease_token is not None:
                 statement = statement.where(
-                    self._lease_holder_matches(expected_lease_token),
+                    KnowledgeDocumentRow.processing_node
+                    == expected_lease_token,
                 )
             result = await sess.execute(
                 statement.values(
@@ -2567,39 +2523,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
             await sess.commit()
             return result.rowcount > 0
 
-    @staticmethod
-    def _lease_columns(token: str | None, deadline: datetime | None) -> dict:
-        """Keep a legacy-visible reservation throughout a rebuild lease."""
-        reserved = KnowledgeDocumentRow.lease_expires_at == RESERVED_DEADLINE
-        holder = (
-            reindex_holder(deadline, token)
-            if token and deadline
-            else REINDEX_LEASE
-        )
-        return {
-            "processing_node": sa.case((reserved, holder), else_=token),
-            "lease_expires_at": sa.case(
-                (reserved, RESERVED_DEADLINE),
-                else_=deadline,
-            ),
-        }
-
-    @staticmethod
-    def _lease_holder_matches(token: str) -> Any:
-        """Match the current attempt in a regular or reserved lease."""
-        row = KnowledgeDocumentRow
-        return sa.or_(
-            row.processing_node == token,
-            sa.and_(
-                row.lease_expires_at == RESERVED_DEADLINE,
-                sa.func.substr(
-                    row.processing_node,
-                    len(reindex_holder(datetime.min, "")) + 1,
-                )
-                == token,
-            ),
-        )
-
     async def retry_knowledge_document(
         self,
         user_id: str,
@@ -2607,7 +2530,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         document_id: str,
         *,
         reindex_id: str | None = None,
-        requires_configured_chunker: bool = False,
     ) -> bool:
         """Reset an unchanged error row with a free or expired lease."""
         from sqlalchemy import update
@@ -2625,11 +2547,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
             if not record.can_start_retry(now.replace(tzinfo=timezone.utc)):
                 return False
             previous_updated_at = row.updated_at
-            record.start_retry(
-                now,
-                reindex_id,
-                requires_configured_chunker,
-            )
+            record.start_retry(now, reindex_id)
             new_row = _from_record(KnowledgeDocumentRow, record)
             result = await sess.execute(
                 update(KnowledgeDocumentRow)
@@ -2672,8 +2590,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         processing_node: str,
         lease_ttl: timedelta,
         now: datetime | None = None,
-        *,
-        allow_reindex: bool = False,
     ) -> bool:
         """Conditional UPDATE — atomic on every supported dialect."""
         from sqlalchemy import or_, update
@@ -2681,7 +2597,8 @@ class AsyncSQLAlchemyStorage(StorageBase):
         now = _to_naive_utc(now) if now is not None else _utcnow()
         deadline = now + lease_ttl
         row = KnowledgeDocumentRow
-        ordinary = row.lease_expires_at.is_distinct_from(RESERVED_DEADLINE)
+        data = row.payload["data"]
+        strict = data["requires_configured_chunker"].as_boolean()
         retry_start = row.payload["retry_started_at"].as_string()
 
         async with self._session() as sess:
@@ -2697,23 +2614,19 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         sa.and_(
                             row.status == "error",
                             retry_start.is_(None),
-                            ordinary,
+                            data["reindex_id"].as_string().is_(None),
+                            sa.func.coalesce(strict, sa.false()) == sa.false(),
                         ),
                     ),
-                    or_(allow_reindex, ordinary),
                     or_(
                         KnowledgeDocumentRow.processing_node.is_(None),
                         KnowledgeDocumentRow.lease_expires_at.is_(None),
                         KnowledgeDocumentRow.lease_expires_at < now,
-                        sa.and_(
-                            allow_reindex,
-                            row.lease_expires_at == RESERVED_DEADLINE,
-                            row.processing_node < reindex_holder(now, ""),
-                        ),
                     ),
                 )
                 .values(
-                    **self._lease_columns(processing_node, deadline),
+                    processing_node=processing_node,
+                    lease_expires_at=deadline,
                     updated_at=now,
                 ),
             )
@@ -2743,10 +2656,10 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
-                    self._lease_holder_matches(processing_node),
+                    KnowledgeDocumentRow.processing_node == processing_node,
                 )
                 .values(
-                    **self._lease_columns(processing_node, deadline),
+                    lease_expires_at=deadline,
                     updated_at=now,
                 ),
             )
@@ -2772,10 +2685,11 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     KnowledgeDocumentRow.user_id == user_id,
                     KnowledgeDocumentRow.knowledge_base_id
                     == knowledge_base_id,
-                    self._lease_holder_matches(processing_node),
+                    KnowledgeDocumentRow.processing_node == processing_node,
                 )
                 .values(
-                    **self._lease_columns(None, None),
+                    processing_node=None,
+                    lease_expires_at=None,
                     updated_at=now,
                 ),
             )
@@ -2798,17 +2712,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                             KnowledgeDocumentRow.status.notin_(terminal),
                             KnowledgeDocumentRow.processing_node.is_not(None),
                             KnowledgeDocumentRow.lease_expires_at.is_not(None),
-                            sa.or_(
-                                KnowledgeDocumentRow.lease_expires_at < now,
-                                sa.and_(
-                                    KnowledgeDocumentRow.lease_expires_at
-                                    == RESERVED_DEADLINE,
-                                    KnowledgeDocumentRow.processing_node
-                                    != REINDEX_LEASE,
-                                    KnowledgeDocumentRow.processing_node
-                                    < reindex_holder(now, ""),
-                                ),
-                            ),
+                            KnowledgeDocumentRow.lease_expires_at < now,
                         ),
                     )
                 )
@@ -2830,14 +2734,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 (
                     await sess.execute(
                         select(KnowledgeDocumentRow).where(
-                            sa.or_(
-                                KnowledgeDocumentRow.status == "pending",
-                                sa.and_(
-                                    KnowledgeDocumentRow.status == "indexing",
-                                    KnowledgeDocumentRow.processing_node
-                                    == REINDEX_LEASE,
-                                ),
-                            ),
+                            KnowledgeDocumentRow.status == "pending",
                             KnowledgeDocumentRow.created_at < threshold,
                         ),
                     )

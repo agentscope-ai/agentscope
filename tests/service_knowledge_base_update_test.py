@@ -2,6 +2,7 @@
 # pylint: disable=protected-access
 """Unit tests for knowledge-base chunker configuration updates."""
 import asyncio
+import json
 import tempfile
 import uuid
 from contextlib import AbstractContextManager, asynccontextmanager
@@ -33,6 +34,7 @@ from agentscope.app._service._index_worker import IndexWorker
 from agentscope.app.access import DenyAllResourceAccessPolicy
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app.rag.blob_store import LocalBlobStore
+from agentscope.app.rag.knowledge_base_manager import supports_chunker_updates
 from agentscope.app.storage import (
     ChunkerConfig,
     EmbeddingModelConfig,
@@ -993,7 +995,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                             "next",
                             timedelta(minutes=1),
                             now=now,
-                            allow_reindex=True,
                         ),
                     )
                     await update(*key, "parsing", expected_lease_token="next")
@@ -1079,7 +1080,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             payloads: list[dict],
             identity_fields: tuple[str, ...],
         ) -> int:
-            self.assertEqual(key, MessageBusKeys.reindex_tasks_queue())
+            self.assertEqual(key, MessageBusKeys.index_tasks_queue())
             await assert_reset(payloads[0]["reindex_id"])
             return await push(key, payloads, identity_fields)
 
@@ -1116,6 +1117,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         original_update = self._manager.update_knowledge_base
         original_write_stream = self._service._blob_store.write_stream
 
+        @supports_chunker_updates
         async def blocking_update(
             **kwargs: Any,
         ) -> KnowledgeBaseRecord | None:
@@ -1164,7 +1166,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             await update_task
             uploaded = await upload_task
 
-        self.assertTrue(uploaded.data.requires_new_worker)
+        self.assertTrue(uploaded.data.requires_configured_chunker)
         await self._sweeper._resume_reindexes()
         documents = await self._storage.list_knowledge_documents(*self._kb_key)
         self.assertCountEqual(
@@ -1652,7 +1654,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                         *key,
                         "replacement",
                         timedelta(minutes=5),
-                        allow_reindex=True,
                     ),
                     True,
                 )
@@ -1900,12 +1901,6 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         queued = await self._bus.queue_drain(
             MessageBusKeys.index_tasks_queue(),
         )
-        queued += await self._bus.queue_drain(
-            MessageBusKeys.configured_uploads_queue(),
-        )
-        queued += await self._bus.queue_drain(
-            MessageBusKeys.reindex_tasks_queue(),
-        )
         expected = []
         for document_id in document_ids:
             payload = {
@@ -2051,7 +2046,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         self.assertIsNotNone(accepted.data.reindex_id)
 
         self.assertEqual(
-            await self._bus.queue_read(MessageBusKeys.reindex_tasks_queue()),
+            await self._bus.queue_read(MessageBusKeys.index_tasks_queue()),
             [],
         )
         [intent] = await self._storage.list_pending_knowledge_base_reindexes()
@@ -2080,7 +2075,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         self.assertTrue(accepted.data.reindex_pending)
         self.assertIsNotNone(accepted.data.reindex_id)
         [intent] = await self._storage.list_pending_knowledge_base_reindexes()
-        queue = MessageBusKeys.reindex_tasks_queue()
+        queue = MessageBusKeys.index_tasks_queue()
         entries = await self._bus.queue_read(queue)
         self.assertCountEqual(
             [(p["document_id"], p["reindex_id"]) for _, p in entries],
@@ -2123,6 +2118,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
         release = asyncio.Event()
         original = self._manager.update_knowledge_base
 
+        @supports_chunker_updates
         async def blocking_update(**kwargs: Any) -> KnowledgeBaseRecord:
             entered.set()
             await release.wait()
@@ -2215,7 +2211,7 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
             )
             await self._sweeper._resume_reindexes()
         self.assertTrue(accepted.data.reindex_pending)
-        await self._bus.queue_drain(MessageBusKeys.reindex_tasks_queue())
+        await self._bus.queue_drain(MessageBusKeys.index_tasks_queue())
         await self._storage.update_knowledge_document_status(
             *self._kb_key,
             "doc-ready",
@@ -2370,25 +2366,74 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                     (committed, committed),
                 )
 
-    async def test_unknown_upload_commit_keeps_source(self) -> None:
-        """A negative read cannot disprove a delayed remote commit."""
+    async def test_cancelled_upload_with_confirmed_abort(self) -> None:
+        """A rollback after request cancellation still releases the blob."""
+        owner, kb = self._kb_key
+        started, release = asyncio.Event(), asyncio.Event()
+        upsert = self._storage.upsert_knowledge_document
+
+        async def fail_read(key: str) -> None:
+            started.set()
+            await release.wait()
+            raise ConnectionError(key)
+
+        async def persist(user: str, doc: KnowledgeDocumentRecord) -> None:
+            with patch.object(self._redis, "get", side_effect=fail_read):
+                await upsert(user, doc)
+
         with patch.object(
             self._storage,
             "upsert_knowledge_document",
-            side_effect=ConnectionError("commit outcome unknown"),
+            side_effect=persist,
         ) as write:
-            with self.assertRaises(ConnectionError):
-                await self._upload_text(self._knowledge_base_id, "x", b"abc")
-        _, record = write.await_args.args
+            task = asyncio.create_task(self._upload_text(kb, "x", b"abc"))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                task.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        _, doc = write.await_args.args
         self.assertEqual(
             (
-                await self._storage.get_knowledge_document(
-                    *self._kb_key,
-                    record.id,
-                ),
-                await self._service._blob_store.size(record.data.blob_uri),
+                await self._storage.get_knowledge_document(owner, kb, doc.id),
+                await self._service._blob_store.exists(doc.data.blob_uri),
             ),
-            (None, 3),
+            (None, False),
+        )
+
+    async def test_unknown_upload_commit_keeps_source(self) -> None:
+        """A negative read cannot disprove a delayed remote commit."""
+        upsert = self._storage.upsert_knowledge_document
+        release = asyncio.Event()
+
+        async def delayed(owner: str, doc: KnowledgeDocumentRecord) -> None:
+            await release.wait()
+            await upsert(owner, doc)
+
+        async def lose_reply(owner: str, doc: KnowledgeDocumentRecord) -> None:
+            pending.append(asyncio.create_task(delayed(owner, doc)))
+            raise ConnectionError("commit outcome unknown")
+
+        pending = []
+        try:
+            with patch.object(
+                self._storage,
+                "upsert_knowledge_document",
+                side_effect=lose_reply,
+            ) as write, self.assertRaises(ConnectionError):
+                await self._upload_text(self._knowledge_base_id, "x", b"abc")
+            _, record = write.await_args.args
+            key = (*self._kb_key, record.id)
+            self.assertIsNone(await self._storage.get_knowledge_document(*key))
+        finally:
+            release.set()
+            await asyncio.gather(*pending)
+        saved = await self._storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (saved, await self._service._blob_store.size(saved.data.blob_uri)),
+            (record, 3),
         )
 
     async def test_cancelled_upload_waiting_for_kb_lock_cleans_blob(
@@ -2451,6 +2496,44 @@ class KnowledgeBaseChunkerUpdateTest(_KnowledgeBaseServiceTestCase):
                 ),
             ),
             ([], False, []),
+        )
+
+    async def test_patch_counts_live_documents_in_batches(self) -> None:
+        """Count legacy and current rows, skipping expired index entries."""
+        owner, kb = self._kb_key
+        index = self._storage._document_index_key(owner, kb)
+        await self._redis.sadd(index, *(f"gone-{i}" for i in range(256)))
+        await self._store_document("ready", "ready")
+        await self._store_document("queued", "pending")
+        old = await self._store_document("old", "parsing")
+        raw = old.model_dump(mode="json")
+        raw["data"]["status"] = raw.pop("status")
+        await self._redis.set(
+            self._storage._document_key(owner, kb, old.id),
+            json.dumps(raw),
+        )
+        with patch.object(
+            self._redis,
+            "mget",
+            wraps=self._redis.mget,
+        ) as read, self.assertRaises(HTTPException) as conflict:
+            await self._service.update_knowledge_base(
+                owner,
+                kb,
+                chunker_config=_token_config(1),
+            )
+        self.assertEqual(
+            (
+                [len(call.args[0]) for call in read.call_args_list],
+                conflict.exception.status_code,
+                conflict.exception.detail,
+            ),
+            (
+                [256, 3],
+                409,
+                "Cannot change the chunker while "
+                "2 document(s) are being indexed.",
+            ),
         )
 
     async def test_in_flight_document_rejects_changed_chunker(self) -> None:

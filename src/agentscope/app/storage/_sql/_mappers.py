@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING, TypeVar
 from ._tables import KnowledgeBaseRow
 from .._model._knowledge_base import KnowledgeBaseRecord
 from .._model._base import _RecordBase
-from .._model._knowledge_document import KnowledgeDocumentRecord
 
 if TYPE_CHECKING:
     from ._tables import _JsonRecordMixin
@@ -76,17 +75,11 @@ def _from_record(
             column together carry every field of the record with no
             duplication.
     """
-    if (
-        isinstance(record, KnowledgeDocumentRecord)
-        and record.data.requires_new_worker
-    ):
-        if record.lease_expires_at and record.lease_expires_at.tzinfo:
-            deadline = record.lease_expires_at.astimezone(timezone.utc)
-            record = record.model_copy(
-                update={"lease_expires_at": deadline.replace(tzinfo=None)},
-            )
-        record = record.for_storage()
     dump = record.model_dump(mode="json")
+    if isinstance(record, KnowledgeBaseRecord):
+        # Dispatch state lives only in the batch table.
+        dump["data"].pop("reindex_id", None)
+        dump["data"].pop("reindex_pending", None)
     for field in _ENVELOPE_FIELDS:
         dump.pop(field, None)
     column_values: dict = {}
@@ -94,6 +87,11 @@ def _from_record(
         value = dump.pop(field, None)
         # A ``DateTime`` column rejects the ISO string ``mode="json"`` dumps.
         original = getattr(record, field, None)
+        if field == "lease_expires_at" and isinstance(original, datetime):
+            if original.tzinfo is not None:
+                original = original.astimezone(timezone.utc).replace(
+                    tzinfo=None,
+                )
         column_values[field] = (
             original if isinstance(original, datetime) else value
         )
@@ -151,9 +149,6 @@ def _to_record(
     if isinstance(row, KnowledgeBaseRow):
         assert isinstance(record, KnowledgeBaseRecord)
         if row.dispatch is not None:
-            record.data.restore_dispatch(
-                row.dispatch.batch_id,
-                row.dispatch.pending,
-                row.dispatch.chunker_config,
-            )
+            record.data.reindex_id = row.dispatch.batch_id
+            record.data.reindex_pending = row.dispatch.pending
     return record

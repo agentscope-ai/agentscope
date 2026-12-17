@@ -3,10 +3,8 @@
 """The storage base class."""
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Self
 
@@ -28,63 +26,12 @@ from ._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
-from ._model._knowledge_base import KnowledgeBaseCleanup
 from ._model._session_list import SessionListItem
 from ._model._message_window import MessageWindow
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
-
-
-_pending_cleanup: ContextVar[KnowledgeBaseCleanup | None] = ContextVar(
-    "pending_knowledge_cleanup",
-    default=None,
-)
-_cleanup_lookup: ContextVar[str | None] = ContextVar(
-    "knowledge_cleanup_lookup",
-    default=None,
-)
-
-
-_pending_upload: ContextVar["DocumentUpload | None"] = ContextVar(
-    "pending_document_upload",
-    default=None,
-)
-
-
-@dataclass
-class DocumentUpload:
-    """Track a single registration across cancellation and lost replies."""
-
-    record: KnowledgeDocumentRecord
-    keep_blob: bool = False
-
-    async def persist(self, storage: "StorageBase") -> KnowledgeDocumentRecord:
-        """Assume unknown adapters can commit as soon as they are called."""
-        self.keep_blob = True
-        token = _pending_upload.set(self)
-        try:
-            return await storage.upsert_knowledge_document(
-                self.record.user_id,
-                self.record,
-            )
-        finally:
-            _pending_upload.reset(token)
-
-    @staticmethod
-    def preparing(record: KnowledgeDocumentRecord) -> "DocumentUpload | None":
-        """Allow cleanup until the backend reaches its commit boundary."""
-        upload = _pending_upload.get()
-        if upload is not None and upload.record is record:
-            upload.keep_blob = False
-            return upload
-        return None
-
-    def mark_dispatched(self) -> None:
-        """No subsequent failure or retry can disprove this commit."""
-        self.keep_blob = True
-        _pending_upload.set(None)
 
 
 class StorageBase(ABC):
@@ -1305,17 +1252,13 @@ class StorageBase(ABC):
                 All knowledge base records belonging to the user.
         """
 
-    @property
-    def supports_reindex_recovery(self) -> bool:
-        """Whether this backend can safely resume a pending batch."""
-        return (
-            type(self).list_pending_knowledge_base_reindexes
-            is not StorageBase.list_pending_knowledge_base_reindexes
-            and type(self).reset_document_for_reindex
-            is not StorageBase.reset_document_for_reindex
-            and type(self).complete_reindex_batch
-            is not StorageBase.complete_reindex_batch
-        )
+    supports_reindex_recovery: bool = False
+    """Opt into atomic lease-checked status updates and batch recovery.
+
+    Implement reset, completion, pending-batch discovery and reindex retry.
+    Status writes must enforce expected_lease_token and begin_replacement.
+    Upload-only backends may retain the original status API.
+    """
 
     async def reset_document_for_reindex(
         self,
@@ -1352,97 +1295,6 @@ class StorageBase(ABC):
         """
         raise NotImplementedError
 
-    @property
-    def supports_knowledge_cleanup(self) -> bool:
-        """Whether a hosted deletion receipt can survive metadata removal."""
-        return (
-            type(self).get_knowledge_cleanup
-            is not StorageBase.get_knowledge_cleanup
-            and type(self).update_knowledge_cleanup
-            is not StorageBase.update_knowledge_cleanup
-            and type(self).finish_knowledge_cleanup
-            is not StorageBase.finish_knowledge_cleanup
-        )
-
-    @contextmanager
-    def retain_knowledge_cleanup(
-        self,
-        cleanup: KnowledgeBaseCleanup,
-    ) -> Iterator[None]:
-        """Attach a receipt to the custom manager's metadata deletion.
-
-        Backends supporting this extension persist the result of
-        ``_cleanup_for_delete`` alongside the actual delete. Implement
-        the read, update and finish operations on the retained receipt.
-        On a missing KB, the owner-scoped lookup must
-        consult ``_deleted_knowledge_base`` for DELETE authorization and
-        custom store routing.
-        """
-        if not self.supports_knowledge_cleanup:
-            raise NotImplementedError(
-                "Blob cleanup requires durable deletion receipts.",
-            )
-        token = _pending_cleanup.set(cleanup)
-        try:
-            yield
-        finally:
-            _pending_cleanup.reset(token)
-
-    def _cleanup_for_delete(
-        self,
-        owner: str,
-        kb: str,
-    ) -> KnowledgeBaseCleanup | None:
-        receipt = _pending_cleanup.get()
-        if (
-            receipt
-            and receipt.record.user_id == owner
-            and receipt.record.id == kb
-        ):
-            return receipt
-        return None
-
-    @staticmethod
-    @contextmanager
-    def resolving_knowledge_cleanup(kb: str) -> Iterator[None]:
-        """Allow DELETE authorization and store routing to read its receipt."""
-        token = _cleanup_lookup.set(kb)
-        try:
-            yield
-        finally:
-            _cleanup_lookup.reset(token)
-
-    async def _deleted_knowledge_base(
-        self,
-        owner: str,
-        kb: str,
-    ) -> KnowledgeBaseRecord | None:
-        if _cleanup_lookup.get() == kb:
-            receipt = await self.get_knowledge_cleanup(owner, kb)
-            if receipt:
-                return receipt.record
-        return None
-
-    async def get_knowledge_cleanup(
-        self,
-        owner: str,
-        kb: str,
-    ) -> KnowledgeBaseCleanup | None:
-        """Read unfinished cleanup for a previously deleted knowledge base."""
-        del owner, kb
-        return None
-
-    async def update_knowledge_cleanup(
-        self,
-        receipt: KnowledgeBaseCleanup,
-    ) -> bool:
-        """Update an existing owner-scoped receipt after manager success."""
-        raise NotImplementedError
-
-    async def finish_knowledge_cleanup(self, owner: str, kb: str) -> None:
-        """Remove a receipt retained by the metadata deletion transaction."""
-        raise NotImplementedError
-
     @abstractmethod
     async def delete_knowledge_base(
         self,
@@ -1471,6 +1323,19 @@ class StorageBase(ABC):
     # Knowledge document persistence
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def mark_document_write_aborted(
+        error: Exception,
+        document_id: str,
+    ) -> None:
+        """Preserve the original exception and identify the aborted upload."""
+        vars(error)["_agentscope_aborted_document"] = document_id
+
+    @staticmethod
+    def document_write_aborted(error: Exception, document_id: str) -> bool:
+        """Only trust an explicit abort for this upload's unique ID."""
+        return vars(error).get("_agentscope_aborted_document") == document_id
+
     @abstractmethod
     async def upsert_knowledge_document(
         self,
@@ -1484,6 +1349,10 @@ class StorageBase(ABC):
         need to overwrite the full record.  Phase transitions during
         indexing should go through :meth:`update_knowledge_document_status`
         instead, which is cheaper and atomic w.r.t. the lease fields.
+
+        Call :meth:`mark_document_write_aborted` before re-raising only
+        when the write cannot commit. For an uncertain outcome the caller
+        must preserve the source file.
 
         Args:
             user_id (`str`):
@@ -1532,6 +1401,18 @@ class StorageBase(ABC):
             ),
         )
         return [row for row in rows if row is not None]
+
+    async def knowledge_document_status_counts(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Return counts by status, omitting statuses with no documents."""
+        documents = await self.list_knowledge_documents(
+            user_id,
+            knowledge_base_id,
+        )
+        return Counter(doc.status for doc in documents)
 
     @abstractmethod
     async def list_knowledge_documents(
@@ -1641,7 +1522,6 @@ class StorageBase(ABC):
         document_id: str,
         *,
         reindex_id: str | None = None,
-        requires_configured_chunker: bool = False,
     ) -> bool:
         """Atomically move a failed document with a free or expired lease
         back to pending.
@@ -1654,7 +1534,7 @@ class StorageBase(ABC):
         for the caller that performs the transition; return False for missing,
         held or non-error records. Never implement this as an unguarded upsert.
 
-        When supplied, join reindex_id and reserve the protected lease.
+        When supplied, join reindex_id in the same atomic update.
         Set retry_started_at in the same write and retain it through
         subsequent status changes to guard against late redeliveries.
 
@@ -1677,12 +1557,9 @@ class StorageBase(ABC):
         processing_node: str,
         lease_ttl: timedelta,
         now: datetime | None = None,
-        *,
-        allow_reindex: bool = False,
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
 
-        Only workers supporting fenced rebuilds opt into these leases.
         A redelivery can claim an ordinary failed upload until its first
         manual retry. Other terminal documents must first be reset to
         ``pending`` to start another pass. Acquisition succeeds

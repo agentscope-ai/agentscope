@@ -12,6 +12,7 @@ import os
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._vector_store import (
+    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -230,6 +231,7 @@ class MilvusLiteStore(VectorStoreBase):
     # Data operations
     # ------------------------------------------------------------------
 
+    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -304,7 +306,7 @@ class MilvusLiteStore(VectorStoreBase):
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int,
+        chunk_count: int | None,
     ) -> int:
         """Publish the scoped hook output in contiguous chunk order."""
         client = self.get_client()

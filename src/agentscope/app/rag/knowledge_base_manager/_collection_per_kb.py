@@ -122,14 +122,6 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
             await _rollback_collection(collection, rollback)
             raise
 
-    @property
-    def _metadata_delete_completes_manager(self) -> bool:
-        """A delete override may still have external cleanup after commit."""
-        return (
-            getattr(self.delete_knowledge_base, "__func__", None)
-            is CollectionPerKbManager.delete_knowledge_base
-        )
-
     async def delete_knowledge_base(
         self,
         user_id: str,
@@ -155,13 +147,8 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        # A previous direct delete may have marked the KB without a manifest.
-        if not record.data.deletion_pending or not (
-            await self._storage.get_knowledge_cleanup(
-                user_id,
-                knowledge_base_id,
-            )
-        ):
+        # Fence delayed writers if collection removal outlives the KB lock.
+        if not record.data.deletion_pending:
             record.data.deletion_pending = True
             record.data.reindex_pending = False
             await self._storage.upsert_knowledge_base(user_id, record)

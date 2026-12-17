@@ -1900,15 +1900,6 @@ async def abandon_inbox_consumer(
 # ── enqueue_index_task ─────────────────────────────────────────────────
 
 
-def index_task_queue(requires_new_worker: bool, reindex_id: str | None) -> str:
-    """Route each task to workers able to finish its publication."""
-    if reindex_id is not None:
-        return MessageBusKeys.reindex_tasks_queue()
-    if requires_new_worker:
-        return MessageBusKeys.configured_uploads_queue()
-    return MessageBusKeys.index_tasks_queue()
-
-
 def _index_payload(
     owner: str,
     kb: str,
@@ -1927,15 +1918,13 @@ async def enqueue_index_task(
     knowledge_base_id: str,
     document_id: str,
     *,
-    requires_new_worker: bool = False,
     reindex_id: str | None = None,
     first_upload: bool = False,
 ) -> None:
     """Append a fresh upload directly; check for duplicates on recovery."""
-    queue = index_task_queue(requires_new_worker, reindex_id)
     if first_upload:
         await bus.queue_push(
-            queue,
+            MessageBusKeys.index_tasks_queue(),
             _index_payload(
                 user_id,
                 knowledge_base_id,
@@ -1948,26 +1937,24 @@ async def enqueue_index_task(
     await enqueue_index_tasks(
         bus,
         [(user_id, knowledge_base_id, document_id, reindex_id)],
-        queue=queue,
     )
 
 
 async def enqueue_index_tasks(
     bus: "MessageBus",
     tasks: list[tuple[str, str, str, str | None]],
-    *,
-    queue: str,
 ) -> int:
     """Append missing tasks in order and retry the wake even on duplicates."""
+    queue = MessageBusKeys.index_tasks_queue()
     if bus.supports_queue_deduplication:
         added = await bus.queue_push_missing(
             queue,
             [_index_payload(*task) for task in tasks],
             ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
         )
-    elif queue != MessageBusKeys.index_tasks_queue():
+    elif any(batch is not None for _, _, _, batch in tasks):
         raise NotImplementedError(
-            "Protected tasks require queue deduplication.",
+            "Rebuilds require queue deduplication.",
         )
     else:
         # Ordinary uploads retain at-least-once recovery on write-only buses.

@@ -20,6 +20,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ._vector_store import (
+    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -204,6 +205,7 @@ class QdrantStore(VectorStoreBase):
     # Data operations
     # ------------------------------------------------------------------
 
+    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -323,7 +325,7 @@ class QdrantStore(VectorStoreBase):
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int,
+        chunk_count: int | None,
     ) -> int:
         """Compact the points left by a native hook before publishing ready."""
         client = self.get_client()

@@ -225,7 +225,9 @@ def create_app(
         enable_chunker_updates (`bool`, defaults to ``False``):
             Allow changing an existing knowledge base's chunker. Enable
             after its indexing workers, read and write traffic, and chat
-            retrieval have moved to upgraded instances.
+            retrieval have moved to upgraded instances. Once a chunker has
+            changed, all instances must continue to support reindexing,
+            even if further edits are disabled.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an

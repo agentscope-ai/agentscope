@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Unit tests for the knowledge base persistence layer of RedisStorage."""
-from datetime import datetime, timedelta
+import json
 from unittest.async_case import IsolatedAsyncioTestCase
 
 import fakeredis.aioredis
@@ -12,7 +12,6 @@ from agentscope.app.storage import (
     KnowledgeBaseRecord,
     RedisStorage,
 )
-from agentscope.app.storage._model._knowledge_base import KnowledgeBaseCleanup
 
 
 def make_storage() -> RedisStorage:
@@ -45,46 +44,6 @@ def make_record(user_id: str, name: str = "kb") -> KnowledgeBaseRecord:
 class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
     """Tests for the KnowledgeBaseRecord CRUD methods on RedisStorage."""
 
-    async def test_sidecars_are_isolated_from_custom_kb_ids(self) -> None:
-        """Saving, reindexing and deleting foo must preserve both peers."""
-        storage = make_storage()
-        self.addAsyncCleanup(storage._client.aclose)
-        owner = "user-1"
-        kb, dispatch, cleanup = [
-            make_record(owner).model_copy(update={"id": kb_id})
-            for kb_id in ("foo", "foo:dispatch", "foo:cleanup")
-        ]
-        for record in (dispatch, cleanup, kb):
-            await storage.upsert_knowledge_base(owner, record)
-        self.assertEqual(
-            await storage.get_knowledge_base(owner, dispatch.id),
-            dispatch,
-        )
-        self.assertIsNone(await storage.get_knowledge_cleanup(owner, kb.id))
-
-        kb.data.reindex_id = "batch"
-        kb.data.reindex_pending = True
-        await storage.upsert_knowledge_base(owner, kb)
-        self.assertEqual(
-            await storage.list_pending_knowledge_base_reindexes(),
-            [kb],
-        )
-        receipt = KnowledgeBaseCleanup(record=kb, blob_uris=["local://source"])
-        with storage.retain_knowledge_cleanup(receipt):
-            await storage.delete_knowledge_base(owner, kb.id)
-        self.assertEqual(
-            await storage.get_knowledge_cleanup(owner, kb.id),
-            receipt,
-        )
-        await storage.finish_knowledge_cleanup(owner, kb.id)
-        self.assertEqual(
-            [
-                await storage.get_knowledge_base(owner, r.id)
-                for r in (dispatch, cleanup)
-            ],
-            [dispatch, cleanup],
-        )
-
     async def test_conditional_completion_preserves_live_kb(self) -> None:
         """An older batch cannot consume a new dispatch or extend its TTL."""
         storage = make_storage()
@@ -99,7 +58,9 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
             user_id="owner",
             knowledge_base_id=kb.id,
         )
-        await storage._client.expire(key, 15)
+        raw = json.loads(await storage._client.get(key))
+        raw["extra"] = {"items": [], "value": 12345678901234567890}
+        await storage._client.set(key, json.dumps(raw), ex=15)
         complete = storage.complete_reindex_batch
         self.assertFalse(await complete("other", kb.id, "current"))
         self.assertFalse(await complete("owner", kb.id, "stale"))
@@ -109,6 +70,8 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
         )
         self.assertTrue(await complete("owner", kb.id, "current"))
         self.assertFalse(await complete("owner", kb.id, "current"))
+        raw["data"]["reindex_pending"] = False
+        self.assertEqual(json.loads(await storage._client.get(key)), raw)
         kb.data.reindex_pending = False
         self.assertEqual(
             (
@@ -149,61 +112,32 @@ class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
         finally:
             await storage._client.aclose()
 
-    async def test_sidecars_follow_parent_expiry_after_rename(self) -> None:
-        """A sweep preserves old-writer renewals and reclaims expired state."""
+    async def test_expired_parent_cannot_complete_dispatch(self) -> None:
+        """An expired parent leaves only a removable index entry."""
         storage = make_storage()
         redis = storage._client
         self.addAsyncCleanup(redis.aclose)
-        storage.key_ttl = 60
-        storage.key_config.knowledge_base_dispatch_prefix = "test:dispatch:"
-        row = make_record("user-1")
-        row.data.reindex_id = "batch"
-        owner, kb = row.user_id, row.id
-        await storage.upsert_knowledge_base(owner, row)
+        kb = make_record("owner")
+        kb.data.reindex_pending = True
+        kb.data.reindex_id = "batch"
+        await storage.upsert_knowledge_base("owner", kb)
         key = storage._key(
             storage.key_config.knowledge_base,
-            user_id=owner,
-            knowledge_base_id=kb,
+            user_id="owner",
+            knowledge_base_id=kb.id,
         )
-        index = storage.key_config.knowledge_base_expiry_index
-        first_due = await redis.zscore(index, key)
-        # The old API replaces the KB JSON and renews only its TTL.
-        row.data.name = "renamed"
-        legacy = row.model_dump_json(
-            exclude={
-                "data": {
-                    "reindex_id",
-                    "reindex_pending",
-                },
-            },
+        index = storage.key_config.knowledge_base_reindex_index
+        await redis.expire(key, 0)
+        self.assertFalse(
+            await storage.complete_reindex_batch("owner", kb.id, "batch"),
         )
-        await redis.set(key, legacy, ex=120)
-        due = datetime.fromtimestamp(first_due / 1000) + timedelta(seconds=1)
-        await storage.list_index_recovery_candidates(due, due)
-        renewed = await storage.get_knowledge_base(owner, kb)
         self.assertEqual(
             (
-                renewed.data.name,
-                renewed.data.reindex_id,
+                await storage.list_pending_knowledge_base_reindexes(),
+                await redis.exists(key),
+                await redis.scard(index),
             ),
-            ("renamed", "batch"),
-        )
-        next_due = await redis.zscore(index, key)
-        self.assertGreater(next_due, first_due)
-        peer = make_record(owner).model_copy(update={"id": f"{kb}:dispatch"})
-        await storage.upsert_knowledge_base(owner, peer)
-        await redis.pexpire(key, 0)
-        # A sweeper with different local TTL settings can still reclaim it.
-        storage.key_ttl = None
-        due = datetime.fromtimestamp(next_due / 1000) + timedelta(seconds=1)
-        await storage.list_index_recovery_candidates(due, due)
-        self.assertEqual(
-            (
-                await redis.get(storage._kb_dispatch_key(key)),
-                await storage.get_knowledge_base(owner, peer.id),
-                await redis.zscore(index, key),
-            ),
-            (None, peer, None),
+            ([], 0, 0),
         )
 
     async def test_upsert_get_list_delete(self) -> None:

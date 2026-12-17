@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .._document import Chunk
 from ._vector_store import (
+    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -125,6 +126,7 @@ class ElasticsearchStore(VectorStoreBase):
         """Return whether an Elasticsearch index exists."""
         return bool(await self.get_client().indices.exists(index=name))
 
+    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -190,7 +192,7 @@ class ElasticsearchStore(VectorStoreBase):
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int,
+        chunk_count: int | None,
     ) -> int:
         """Compact surviving rows and preserve vectors and custom fields."""
         if self._refresh is False:

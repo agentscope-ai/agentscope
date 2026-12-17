@@ -34,6 +34,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._vector_store import (
+    _preserves_chunk_layout,
     DocumentSummary,
     VectorRecord,
     VectorSearchResult,
@@ -446,6 +447,7 @@ class ZvecStore(VectorStoreBase):
     # Data operations
     # ------------------------------------------------------------------
 
+    @_preserves_chunk_layout
     async def insert(
         self,
         collection: str,
@@ -540,7 +542,7 @@ class ZvecStore(VectorStoreBase):
         collection: str,
         document_id: str,
         metadata_filter: dict | None,
-        chunk_count: int,
+        chunk_count: int | None,
     ) -> int:
         """Compact the actual scoped output of a custom write."""
         handle = await self._get_collection(collection)
@@ -549,7 +551,7 @@ class ZvecStore(VectorStoreBase):
             self._uploaded_ids,
             handle,
             keys,
-            chunk_count,
+            chunk_count or 0,
         )
         return await asyncio.to_thread(
             self._in_native_call,

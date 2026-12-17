@@ -101,21 +101,6 @@ class KnowledgeBaseData(BaseModel):
             raise ValueError("Pending reindex requires a batch ID.")
         return self.reindex_id
 
-    def restore_dispatch(
-        self,
-        reindex_id: str | None,
-        reindex_pending: bool,
-        chunker_config: dict | None,
-    ) -> None:
-        """Restore the batch target after reading a legacy KB payload."""
-        self.reindex_id = reindex_id
-        self.reindex_pending = reindex_pending
-        self.chunker_config = (
-            ChunkerConfig.model_validate(chunker_config)
-            if chunker_config is not None
-            else None
-        )
-
 
 class KnowledgeBaseRecord(_RecordBase):
     """A persisted knowledge base record.
@@ -175,12 +160,3 @@ class KnowledgeBaseRecord(_RecordBase):
         remainder = {k: v for k, v in obj.items() if k not in legacy_keys}
         remainder["data"] = {k: obj[k] for k in legacy_keys if k in obj}
         return remainder
-
-
-class KnowledgeBaseCleanup(BaseModel):
-    """Resources needed to finish a hosted delete after metadata removal."""
-
-    record: KnowledgeBaseRecord
-    blob_uris: list[str]
-    manager_completed: bool = False
-    vector_cleanup_pending: bool = False

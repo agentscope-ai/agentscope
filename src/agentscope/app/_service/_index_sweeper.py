@@ -22,12 +22,9 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ..._logging import logger
-from .._bus_ops import enqueue_index_tasks, index_task_queue
+from .._bus_ops import enqueue_index_tasks
 from ..message_bus import MessageBusKeys
-from ._knowledge_reindex import (
-    resume_knowledge_base_reindex,
-    supports_rebuilds,
-)
+from ._knowledge_reindex import resume_knowledge_base_reindex
 
 if TYPE_CHECKING:
     from ..message_bus import MessageBus
@@ -140,49 +137,34 @@ class IndexSweeper:
             threshold=pending_threshold,
         )
         # A fresh pending row is visible before its uploader appends the task.
-        # Defer busy KBs to the next sweep so other queues can recover now.
+        # Defer busy KBs to the next sweep so other KBs can recover now.
         owners = {(r.user_id, r.knowledge_base_id) for r in orphans}
         for owner, kb in owners - skip_pending:
             lock = MessageBusKeys.knowledge_base_mutation_lock(owner, kb)
             if await self._bus.is_locked(lock):
                 skip_pending.add((owner, kb))
 
-        queues: dict[str, list[tuple[str, str, str, str | None]]] = {}
-        for record in (*stuck, *orphans):
-            if (
-                record.status == "pending"
-                and (record.user_id, record.knowledge_base_id) in skip_pending
-            ):
+        tasks = []
+        for doc in (*stuck, *orphans):
+            owner = doc.user_id
+            kb = doc.knowledge_base_id
+            if doc.status == "pending" and (owner, kb) in skip_pending:
                 continue
-            queue = index_task_queue(
-                record.data.requires_new_worker,
-                record.data.reindex_id,
-            )
-            queues.setdefault(queue, []).append(
-                (
-                    record.user_id,
-                    record.knowledge_base_id,
-                    record.id,
-                    record.data.reindex_id,
-                ),
-            )
-        added = 0
-        for queue, tasks in queues.items():
+            batch = doc.data.reindex_id
             if (
-                queue != MessageBusKeys.index_tasks_queue()
+                batch is not None
                 and not self._bus.supports_queue_deduplication
             ):
                 continue
+            tasks.append((owner, kb, doc.id, batch))
+        if tasks:
             try:
-                added += await enqueue_index_tasks(
-                    self._bus,
-                    tasks,
-                    queue=queue,
-                )
-            except Exception:  # noqa: BLE001 — continue with the other queue
+                added = await enqueue_index_tasks(self._bus, tasks)
+            except Exception:  # Retry on the next sweep, even at startup.
                 logger.exception("Failed to recover queued index tasks.")
-        if added:
-            logger.info("Re-enqueued %d stuck document(s)", added)
+                return
+            if added:
+                logger.info("Re-enqueued %d stuck document(s)", added)
 
     async def _resume_reindexes(self) -> set[tuple[str, str]]:
         """Return KBs whose pending rows were dispatched or deferred."""
@@ -190,7 +172,6 @@ class IndexSweeper:
         if not (
             self._storage.supports_reindex_recovery
             and self._bus.supports_queue_deduplication
-            and supports_rebuilds(self._storage)
         ):
             return skip_pending
         try:

@@ -26,31 +26,16 @@ import uuid
 from collections.abc import AsyncIterator
 from concurrent.futures import ProcessPoolExecutor
 from datetime import timedelta
-from typing import Any, TYPE_CHECKING, TypedDict
+from typing import Any, TYPE_CHECKING
 
 from ..._logging import logger
 from ...message import DataBlock
-from ...rag import (
-    ApproxTokenChunker,
-    ElasticsearchStore,
-    KnowledgeBase,
-    MarkdownHeaderChunker,
-    MilvusLiteStore,
-    MongoDBStore,
-    QdrantStore,
-    ZvecStore,
-)
+from ...rag import ApproxTokenChunker, KnowledgeBase, MarkdownHeaderChunker
 from ...rag._chunker import BUILTIN_CHUNKERS
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..rag.knowledge_base_manager._collection_per_kb import _get_lazy_knowledge
-from ._knowledge_reindex import (
-    document_mutation_gate,
-    finish_write,
-    status_update_keywords,
-    supports_rebuilds,
-    supports_reindex_leases,
-)
+from ._knowledge_reindex import document_mutation_gate, finish_write
 
 if TYPE_CHECKING:
     from ..message_bus import MessageBus
@@ -64,40 +49,8 @@ if TYPE_CHECKING:
     from ...rag import Chunk, ChunkerBase, ParserBase, Section, VectorRecord
 
 
-# These implementations upsert every prepared chunk at its original index.
-_NATIVE_INSERTS = {
-    store: store.insert
-    for store in (
-        ElasticsearchStore,
-        MilvusLiteStore,
-        MongoDBStore,
-        QdrantStore,
-        ZvecStore,
-    )
-}
-
-
-def _writes_prepared_chunks_unchanged(knowledge: KnowledgeBase) -> bool:
-    """Recognize built-in writes that preserve chunk positions and count."""
-    store = knowledge.vector_store
-    return (
-        getattr(store.insert, "__func__", store.insert)
-        is _NATIVE_INSERTS.get(type(store))
-        and getattr(knowledge.prepare_document, "__func__", None)
-        is KnowledgeBase.prepare_document
-        and getattr(knowledge.write_document_records, "__func__", None)
-        is KnowledgeBase.write_document_records
-    )
-
-
 class _RebuildRecoveryRequired(Exception):
     """Leave the indexing lease intact when publication is uncertain."""
-
-
-class _LeaseOptions(TypedDict, total=False):
-    """Keywords supported by leases that fence reindex tasks."""
-
-    allow_reindex: bool
 
 
 # Read blob bytes in chunks bounded so the worker never holds the whole
@@ -314,14 +267,9 @@ class IndexWorker:
         self._renew_interval = lease_ttl / 2
 
     @property
-    def supports_configured_uploads(self) -> bool:
-        """Whether this worker can explicitly claim protected leases."""
-        return supports_reindex_leases(self._storage)
-
-    @property
     def supports_rebuilds(self) -> bool:
-        """Whether this worker can safely overwrite a document in place."""
-        return supports_rebuilds(self._storage)
+        """Upload-only adapters may lack the reindex storage contract."""
+        return getattr(self._storage, "supports_reindex_recovery", False)
 
     @property
     def max_concurrency(self) -> int:
@@ -371,37 +319,13 @@ class IndexWorker:
     ) -> None:
         """Hold the lease and heartbeat for one admitted document."""
         lease_token = uuid.uuid4().hex
-        configured = self.supports_configured_uploads
-        options: _LeaseOptions = {"allow_reindex": True} if configured else {}
-        upload_only = configured and not self.supports_rebuilds
-        # A delayed upload can now refer to a rebuild. Serialize the check
-        # and lease claim with the API that assigns the document's batch.
-        async with (
-            self._bus.acquire_lock(
-                MessageBusKeys.knowledge_base_mutation_lock(
-                    user_id,
-                    knowledge_base_id,
-                ),
-            )
-            if upload_only
-            else contextlib.nullcontext()
-        ):
-            if upload_only:
-                record = await self._storage.get_knowledge_document(
-                    user_id,
-                    knowledge_base_id,
-                    document_id,
-                )
-                if record is None or record.data.reindex_id is not None:
-                    return
-            acquired = await self._storage.acquire_knowledge_document_lease(
-                user_id=user_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                processing_node=lease_token,
-                lease_ttl=self._lease_ttl,
-                **options,
-            )
+        acquired = await self._storage.acquire_knowledge_document_lease(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            processing_node=lease_token,
+            lease_ttl=self._lease_ttl,
+        )
         if not acquired:
             logger.debug(
                 "Skipping %s — document is not eligible for processing.",
@@ -538,12 +462,12 @@ class IndexWorker:
         first_upload = data.first_upload and not replacing
         chunker = self._resolve_chunker_from_record(
             kb_record,
-            strict=data.requires_new_worker,
+            strict=replacing or data.requires_configured_chunker,
         )
         if replacing and not self.supports_rebuilds:
             raise RuntimeError("Storage cannot fence rebuild writes.")
         status_options: dict[str, Any] = {}
-        if "expected_lease_token" in status_update_keywords(self._storage):
+        if self.supports_rebuilds:
             status_options["expected_lease_token"] = lease_token
         media_type = data.content_type or None
         if media_type:
@@ -685,8 +609,10 @@ class IndexWorker:
             "size_bytes": data.size,
         }
         records = None
-        insert = knowledge.insert_document
-        if getattr(insert, "__func__", None) is KnowledgeBase.insert_document:
+        if (
+            isinstance(knowledge, KnowledgeBase)
+            and knowledge.supports_prepared_writes
+        ):
             # Keep standard embedding outside the mutation lock. A custom
             # upload hook owns both embedding and insertion in one call.
             records = await knowledge.prepare_document(
@@ -751,7 +677,6 @@ class IndexWorker:
                     chunk_count = await self._count_failed_replacement(
                         knowledge,
                         document_id,
-                        max(len(chunks), data.chunk_count),
                     )
                 if chunk_count is None or not await self._mark_error(
                     user_id,
@@ -784,7 +709,7 @@ class IndexWorker:
                 processing_node=lease_token,
                 lease_ttl=self._lease_ttl,
             )
-            confirmed = renewed
+            confirmed: bool | None = renewed
             if renewed and begin_replacement:
                 confirmed = await finish_write(
                     self._storage.update_knowledge_document_status(
@@ -828,20 +753,13 @@ class IndexWorker:
             await finish_write(knowledge.write_document_records(records))
         count = len(chunks)
         if isinstance(knowledge, KnowledgeBase):
-            store = knowledge.vector_store
-            if records is None or not _writes_prepared_chunks_unchanged(
-                knowledge,
-            ):
-                count = await finish_write(
-                    store.finalize_document_upload(
-                        knowledge.collection,
-                        document_id,
-                        knowledge.metadata_filter,
-                        count,
-                    ),
-                )
-            if replacing:
-                await finish_write(store.refresh_search(knowledge.collection))
+            count = await finish_write(
+                knowledge.finalize_document_upload(
+                    document_id,
+                    count,
+                    refresh=replacing,
+                ),
+            )
         await finish_write(knowledge.ensure_collection())
         return count
 
@@ -849,29 +767,15 @@ class IndexWorker:
     async def _count_failed_replacement(
         knowledge: KnowledgeBase,
         document_id: str,
-        expected: int | None,
     ) -> int | None:
         """Count survivors without masking the original indexing error."""
-        store = knowledge.vector_store
         try:
-            if isinstance(store, tuple(_NATIVE_INSERTS)):
-                # Built-in stores compact sparse indices for pagination.
-                count = await finish_write(
-                    store.finalize_document_upload(
-                        knowledge.collection,
-                        document_id,
-                        knowledge.metadata_filter,
-                        expected or 0,
-                    ),
-                )
-                await finish_write(store.refresh_search(knowledge.collection))
-                return count
-            # Custom stores can expand the input and omit list_chunks().
-            summaries = await knowledge.list_documents()
-            return sum(
-                item.chunk_count
-                for item in summaries
-                if item.document_id == document_id
+            return await finish_write(
+                knowledge.finalize_document_upload(
+                    document_id,
+                    None,
+                    refresh=True,
+                ),
             )
         except Exception:
             logger.warning(
@@ -1123,11 +1027,7 @@ class IndexWorker:
                 lease_token,
                 begin_replacement=False,
             )
-            return await self._count_failed_replacement(
-                knowledge,
-                document_id,
-                None,
-            )
+            return await self._count_failed_replacement(knowledge, document_id)
 
     async def _mark_error(
         self,
@@ -1174,8 +1074,7 @@ class IndexWorker:
         for _ in range(attempts):
             try:
                 status_options: dict[str, Any] = {}
-                keywords = status_update_keywords(self._storage)
-                if "expected_lease_token" in keywords:
+                if self.supports_rebuilds:
                     status_options["expected_lease_token"] = lease_token
                 elif not await self._storage.renew_knowledge_document_lease(
                     user_id=user_id,

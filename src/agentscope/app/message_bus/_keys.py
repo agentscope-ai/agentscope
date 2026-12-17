@@ -585,16 +585,6 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         return cls._INDEX_TASKS_QUEUE
 
     @classmethod
-    def configured_uploads_queue(cls) -> str:
-        """Uploads that require a worker with configured-chunker leases."""
-        return "agentscope:index:configured_uploads"
-
-    @classmethod
-    def reindex_tasks_queue(cls) -> str:
-        """Rebuilds requiring fenced writes and strict chunker resolution."""
-        return "agentscope:index:rebuilds"
-
-    @classmethod
     def index_tasks_signal(cls) -> str:
         """Shared pub/sub channel that nudges every running index-task
         consumer to drain the queue.

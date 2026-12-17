@@ -33,7 +33,6 @@ from sqlalchemy.sql.dml import Insert
 
 from utils import AnyString
 
-from agentscope.app.storage._model._knowledge_base import KnowledgeBaseCleanup
 from agentscope.app.storage._sql._mappers import _to_record
 from agentscope.app.storage._sql import _storage as sql_storage
 from agentscope.app.storage._sql._tables import AgentRow, SOPRunRow, SessionRow
@@ -1294,6 +1293,25 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             (kb, []),
         )
 
+    async def test_document_status_counts_are_scoped(self) -> None:
+        """Count only documents in the target owner's knowledge base."""
+        owner = "user-1"
+        kb, other = _kb_record(owner), _kb_record(owner)
+        for parent in (kb, other):
+            await self.storage.upsert_knowledge_base(owner, parent)
+        counts = self.storage.knowledge_document_status_counts
+        self.assertEqual(await counts(owner, kb.id), {})
+        for parent in (kb, kb, other):
+            doc = _kd_record(owner, parent.id)
+            await self.storage.upsert_knowledge_document(owner, doc)
+        ready = _kd_record(owner, kb.id)
+        ready.status = "ready"
+        await self.storage.upsert_knowledge_document(owner, ready)
+        self.assertEqual(
+            (await counts(owner, kb.id), await counts("user-2", kb.id)),
+            ({"pending": 2, "ready": 1}, {}),
+        )
+
     async def test_pending_reindex_query_and_document_batch(self) -> None:
         """JSON batch markers survive SQL writes and status transitions."""
         kb = _kb_record("user-1")
@@ -1311,25 +1329,21 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         other = _kb_record("user-2")
         await self.storage.upsert_knowledge_base("user-1", kb)
         await self.storage.upsert_knowledge_base("user-2", other)
-        # Legacy SQL replaces the parent JSON while the queue is offline.
-        legacy = {
-            "data": kb.data.model_dump(
-                mode="json",
-                exclude={
-                    "reindex_id",
-                    "reindex_pending",
-                },
-            ),
-        }
-        legacy["data"].update(name="renamed", chunker_config=None)
-        async with self.storage._session() as session:
-            await session.execute(
-                sa.update(KnowledgeBaseRow)
-                .where(KnowledgeBaseRow.id == kb.id)
-                .values(payload=legacy),
-            )
-            await session.commit()
         kb.data.name = "renamed"
+        await self.storage.upsert_knowledge_base("user-1", kb)
+        async with self.storage._session() as session:
+            payload = await session.scalar(
+                sa.select(KnowledgeBaseRow.payload).where(
+                    KnowledgeBaseRow.id == kb.id,
+                ),
+            )
+        self.assertEqual(
+            payload["data"],
+            kb.data.model_dump(
+                mode="json",
+                exclude={"reindex_id", "reindex_pending"},
+            ),
+        )
         self.assertEqual(
             await self.storage.get_knowledge_base("user-1", kb.id),
             kb,
@@ -1524,10 +1538,10 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertIsNone(fetched.processing_node)
         self.assertIsNone(fetched.lease_expires_at)
 
-    async def test_expired_rebuild_lease_only_allows_versioned_takeover(
+    async def test_expired_rebuild_lease_allows_takeover(
         self,
     ) -> None:
-        """Keep the legacy lease reserved across expiry, release and retry."""
+        """Use the same token and deadline for uploads and rebuilds."""
         owner = "user-1"
         kb = _kb_record(owner)
         await self.storage.upsert_knowledge_base(owner, kb)
@@ -1538,21 +1552,12 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         now = datetime.now(timezone.utc)
         ttl = timedelta(minutes=1)
         later = now + ttl + ttl
-        self.assertFalse(
-            await self.storage.acquire_knowledge_document_lease(
-                *key,
-                "legacy",
-                ttl,
-                now,
-            ),
-        )
         self.assertTrue(
             await self.storage.acquire_knowledge_document_lease(
                 *key,
                 "first",
                 ttl,
                 now,
-                allow_reindex=True,
             ),
         )
         self.assertFalse(
@@ -1561,7 +1566,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 "second",
                 ttl,
                 now,
-                allow_reindex=True,
             ),
         )
         expired = (
@@ -1573,21 +1577,12 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             [(r.id, r.processing_node) for r in expired],
             [(doc.id, "first")],
         )
-        self.assertFalse(
-            await self.storage.acquire_knowledge_document_lease(
-                *key,
-                "legacy",
-                ttl,
-                later,
-            ),
-        )
         self.assertTrue(
             await self.storage.acquire_knowledge_document_lease(
                 *key,
                 "second",
                 ttl,
                 later,
-                allow_reindex=True,
             ),
         )
         await self.storage.release_knowledge_document_lease(*key, "first")
@@ -1612,77 +1607,6 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             (row.status, row.processing_node),
             ("ready", None),
-        )
-
-    async def test_configured_upload_requires_new_worker(self) -> None:
-        """Fence an explicitly configured first upload without a batch ID."""
-        owner = "user-1"
-        kb = _kb_record(owner)
-        await self.storage.upsert_knowledge_base(owner, kb)
-        doc = _kd_record(owner, kb.id)
-        doc.data.requires_configured_chunker = True
-        await self.storage.upsert_knowledge_document(owner, doc)
-        args = (owner, kb.id, doc.id, "worker", timedelta(minutes=1))
-        self.assertFalse(
-            await self.storage.acquire_knowledge_document_lease(*args),
-        )
-        self.assertTrue(
-            await self.storage.acquire_knowledge_document_lease(
-                *args,
-                allow_reindex=True,
-            ),
-        )
-
-    async def test_delete_retains_owner_scoped_cleanup(self) -> None:
-        """Metadata disappears before the durable receipt is acknowledged."""
-        owner = "user-1"
-        kb = _kb_record(owner)
-        await self.storage.upsert_knowledge_base(owner, kb)
-        receipt = KnowledgeBaseCleanup(
-            record=kb,
-            blob_uris=["local://file"],
-        )
-        with self.storage.retain_knowledge_cleanup(receipt):
-            self.assertFalse(
-                await self.storage.delete_knowledge_base("other", kb.id),
-            )
-            self.assertTrue(
-                await self.storage.delete_knowledge_base(owner, kb.id),
-            )
-        self.assertEqual(
-            (
-                await self.storage.get_knowledge_base(owner, kb.id),
-                await self.storage.get_knowledge_cleanup("other", kb.id),
-                await self.storage.get_knowledge_cleanup(owner, kb.id),
-            ),
-            (None, None, receipt),
-        )
-        with self.storage.resolving_knowledge_cleanup(kb.id):
-            self.assertEqual(
-                await self.storage.get_knowledge_base(owner, kb.id),
-                kb,
-            )
-        confirmed = receipt.model_copy(update={"manager_completed": True})
-        wrong_owner = confirmed.model_copy(deep=True)
-        wrong_owner.record.user_id = "other"
-        self.assertFalse(
-            await self.storage.update_knowledge_cleanup(wrong_owner),
-        )
-        self.assertEqual(
-            await self.storage.get_knowledge_cleanup(owner, kb.id),
-            receipt,
-        )
-        self.assertTrue(await self.storage.update_knowledge_cleanup(confirmed))
-        self.assertEqual(
-            await self.storage.get_knowledge_cleanup(owner, kb.id),
-            confirmed,
-        )
-        await self.storage.finish_knowledge_cleanup(owner, kb.id)
-        self.assertFalse(
-            await self.storage.update_knowledge_cleanup(confirmed),
-        )
-        self.assertIsNone(
-            await self.storage.get_knowledge_cleanup(owner, kb.id),
         )
 
     async def test_upsert_leased_document(self) -> None:
@@ -2143,7 +2067,7 @@ class KnowledgeIndexMigrationTest(TestCase):
     """Upgrade the formal 0006 schema and preserve its knowledge bases."""
 
     def test_upgrade_and_downgrade_0007(self) -> None:
-        """Upgrading from 0006 creates empty binding and batch tables."""
+        """Upgrading from 0006 creates an empty reindex batch table."""
         with ExitStack() as stack:
             directory = stack.enter_context(TemporaryDirectory())
             path = str(Path(directory) / "migration.db")
@@ -2182,6 +2106,19 @@ class KnowledgeIndexMigrationTest(TestCase):
             batches = KnowledgeReindexRow.__table__
             for _ in range(2):
                 command.upgrade(config, revision)
+                self.assertNotIn(
+                    "knowledge_cleanup",
+                    sa.inspect(engine).get_table_names(),
+                )
+                self.assertEqual(
+                    [
+                        column["name"]
+                        for column in sa.inspect(engine).get_columns(
+                            batches.name,
+                        )
+                    ],
+                    ["knowledge_base_id", "batch_id", "pending"],
+                )
                 with engine.connect() as conn:
                     self.assertEqual(
                         conn.scalar(sa.select(KnowledgeBaseRow.payload)),
@@ -2193,9 +2130,7 @@ class KnowledgeIndexMigrationTest(TestCase):
                     )
                 command.downgrade(config, previous)
                 tables = sa.inspect(engine).get_table_names()
-                self.assertTrue(
-                    {"knowledge_cleanup", batches.name}.isdisjoint(tables),
-                )
+                self.assertNotIn(batches.name, tables)
 
 
 class ChannelTimestampPrecisionTest(TestCase):

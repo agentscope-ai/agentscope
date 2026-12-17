@@ -5,6 +5,7 @@
 import asyncio
 import json
 import warnings
+from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from itertools import islice
@@ -14,15 +15,13 @@ from typing import Any, Iterator, TYPE_CHECKING, Self
 
 from pydantic import BaseModel
 
-from ._base import DocumentUpload, StorageBase
-from ._model._knowledge_base import KnowledgeBaseCleanup
+from ._base import StorageBase
 from ._model._message_window import MessageWindow
 from ._model._session import _origin_kwargs
 from ._model import (
     AgentRecord,
     ChannelRecord,
     CredentialRecord,
-    KnowledgeBaseData,
     KnowledgeBaseRecord,
     KnowledgeDocumentRecord,
     KnowledgeDocumentStatus,
@@ -53,34 +52,14 @@ else:
 
 
 _RESET_REINDEX_DOCUMENT = """
-local raw = redis.call('GET', KEYS[2])
-if not raw or redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-local batch = cjson.decode(raw)
-if not batch.reindex_pending or batch.reindex_id ~= ARGV[1] then
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local data = cjson.decode(raw).data
+if not data or not data.reindex_pending or data.reindex_id ~= ARGV[1] then
     return 0
 end
-if redis.call('SET', KEYS[3], ARGV[2], 'XX', 'KEEPTTL') then return 1 end
+if redis.call('SET', KEYS[2], ARGV[2], 'XX', 'KEEPTTL') then return 1 end
 return 0
-"""
-
-
-# Old writers renew only the parent. Check its actual TTL atomically before
-# retiring dispatch state, and reschedule live keys without a global scan.
-_REAP_KB_SIDECARS = """
-local now = tonumber(ARGV[1])
-local keys = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 256)
-for _, key in ipairs(keys) do
-    local ttl = redis.call('PTTL', key)
-    if ttl == -2 then
-        redis.call('DEL', ARGV[2] .. key)
-        redis.call('SREM', KEYS[2], key)
-        redis.call('ZREM', KEYS[1], key)
-    else
-        local delay = ttl == -1 and 3600000 or math.max(ttl, 1)
-        redis.call('ZADD', KEYS[1], now + delay, key)
-    end
-end
-return #keys
 """
 
 
@@ -181,12 +160,7 @@ class RedisStorage(StorageBase):
             "agentscope:user:{user_id}:knowledge_base:{knowledge_base_id}"
         )
         knowledge_base_index: str = "agentscope:user:{user_id}:knowledge_bases"
-        # Prefix the full parent key to keep arbitrary KB IDs out of these
-        # namespaces. Use the same parent key for expiry and recovery.
-        knowledge_base_dispatch_prefix: str = "agentscope:kb_dispatch:"
-        knowledge_base_cleanup_prefix: str = "agentscope:kb_cleanup:"
         knowledge_base_reindex_index: str = "agentscope:kb_reindexes"
-        knowledge_base_expiry_index: str = "agentscope:kb_sidecar_expiries"
 
         # Knowledge document keys
         knowledge_document: str = (
@@ -206,6 +180,8 @@ class RedisStorage(StorageBase):
         # Global index of every document key as ``user_id:kb_id:doc_id``;
         # used by the lease sweeper, never by per-user listing.
         knowledge_document_global_index: str = "agentscope:knowledge_documents"
+
+    supports_reindex_recovery = True
 
     def __init__(
         self,
@@ -2213,38 +2189,6 @@ class RedisStorage(StorageBase):
     # Knowledge base persistence
     # ------------------------------------------------------------------
 
-    def _kb_dispatch_key(self, parent: str) -> str:
-        return f"{self.key_config.knowledge_base_dispatch_prefix}{parent}"
-
-    def _kb_cleanup_key(self, parent: str) -> str:
-        return f"{self.key_config.knowledge_base_cleanup_prefix}{parent}"
-
-    def _save_dispatch(
-        self,
-        pipe: Any,
-        key: str,
-        data: KnowledgeBaseData,
-    ) -> None:
-        """Commit the target configuration and dispatch index together."""
-        if data.reindex_id:
-            pipe.set(
-                self._kb_dispatch_key(key),
-                data.model_dump_json(
-                    include={
-                        "reindex_id",
-                        "reindex_pending",
-                        "chunker_config",
-                    },
-                ),
-            )
-        else:
-            pipe.delete(self._kb_dispatch_key(key))
-        index = self.key_config.knowledge_base_reindex_index
-        if data.reindex_pending:
-            pipe.sadd(index, key)
-        else:
-            pipe.srem(index, key)
-
     async def upsert_knowledge_base(
         self,
         user_id: str,
@@ -2289,30 +2233,11 @@ class RedisStorage(StorageBase):
         async with self._client.pipeline(transaction=True) as pipe:
             pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
             pipe.sadd(index_key, record.id)
-            self._save_dispatch(pipe, key, record.data)
-            if record.data.deletion_pending:
-                receipt = self._cleanup_for_delete(user_id, record.id)
-                if receipt and receipt.manager_completed:
-                    # The built-in manager can retry its collection delete.
-                    # Its route and manifest must outlive the parent key.
-                    intent = receipt.model_copy(
-                        update={
-                            "record": record,
-                            "manager_completed": False,
-                            "vector_cleanup_pending": True,
-                        },
-                    )
-                    pipe.set(
-                        self._kb_cleanup_key(key),
-                        intent.model_dump_json(),
-                        nx=True,
-                    )
-            if self.key_ttl and record.data.reindex_id:
-                deadline = record.updated_at.timestamp() + self.key_ttl
-                pipe.zadd(
-                    self.key_config.knowledge_base_expiry_index,
-                    {key: int(deadline * 1000)},
-                )
+            pending = self.key_config.knowledge_base_reindex_index
+            if record.data.reindex_pending:
+                pipe.sadd(pending, key)
+            else:
+                pipe.srem(pending, key)
             await pipe.execute()
         return record
 
@@ -2338,27 +2263,15 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             knowledge_base_id=knowledge_base_id,
         )
-        record = await self._read_knowledge_base(key)
-        return record or await self._deleted_knowledge_base(
-            user_id,
-            knowledge_base_id,
-        )
+        return await self._read_knowledge_base(key)
 
     async def _read_knowledge_base(
         self,
         key: str,
     ) -> KnowledgeBaseRecord | None:
-        """Hydrate state that older writers omit when replacing KB JSON."""
-        raw, dispatch = await self._client.mget(
-            key,
-            self._kb_dispatch_key(key),
-        )
-        if not raw:
-            return None
-        record = KnowledgeBaseRecord.model_validate_json(raw)
-        if dispatch:
-            record.data.restore_dispatch(**json.loads(dispatch))
-        return record
+        """Read the knowledge base and its current dispatch state together."""
+        raw = await self._client.get(key)
+        return KnowledgeBaseRecord.model_validate_json(raw) if raw else None
 
     async def list_knowledge_bases(
         self,
@@ -2412,12 +2325,11 @@ class RedisStorage(StorageBase):
         return bool(
             await self._client.eval(
                 _RESET_REINDEX_DOCUMENT,
-                3,
+                2,
                 key,
-                self._kb_dispatch_key(key),
                 self._document_key(user_id, kb, record.id),
                 batch,
-                record.for_storage().model_dump_json(),
+                record.model_dump_json(),
             ),
         )
 
@@ -2427,27 +2339,31 @@ class RedisStorage(StorageBase):
         knowledge_base_id: str,
         reindex_id: str,
     ) -> bool:
-        """Complete the authoritative dispatch sidecar without renewing TTL."""
+        """Clear the matching live batch without renewing the parent TTL."""
         key = self._key(
             self.key_config.knowledge_base,
             user_id=user_id,
             knowledge_base_id=knowledge_base_id,
         )
-        dispatch = self._kb_dispatch_key(key)
         async with self._client.pipeline(transaction=True) as pipe:
-            await pipe.watch(key, dispatch)
-            raw, state = await pipe.mget(key, dispatch)
-            if not raw or not state:
+            await pipe.watch(key)
+            raw = await pipe.get(key)
+            if not raw:
                 return False
-            data = json.loads(state)
-            if not data["reindex_pending"] or data["reindex_id"] != reindex_id:
+            # Lua cjson would change empty lists and large JSON integers.
+            record = json.loads(raw)
+            data = record.get("data", {})
+            if (
+                not data.get("reindex_pending")
+                or data.get("reindex_id") != reindex_id
+            ):
                 return False
             data["reindex_pending"] = False
             pipe.multi()
-            pipe.set(dispatch, json.dumps(data), xx=True)
+            pipe.set(key, json.dumps(record), xx=True, keepttl=True)
             pipe.srem(self.key_config.knowledge_base_reindex_index, key)
-            await pipe.execute()
-            return True
+            updated, _ = await pipe.execute()
+            return bool(updated)
 
     async def list_pending_knowledge_base_reindexes(
         self,
@@ -2485,8 +2401,7 @@ class RedisStorage(StorageBase):
 
         Returns:
             `bool`:
-                ``True`` if the record was deleted or its authorized cleanup
-                receipt was saved after expiry. Otherwise ``False``.
+                Whether the knowledge base record was deleted.
         """
         index = self._document_index_key(user_id, knowledge_base_id)
         key = self._key(
@@ -2499,22 +2414,13 @@ class RedisStorage(StorageBase):
             user_id=user_id,
         )
         async with self._client.pipeline(transaction=True) as pipe:
-            # An interrupted cascade must retain either the documents or
-            # the complete receipt used to retry source file cleanup.
+            # Keep document references intact if the cascade is interrupted.
             await pipe.watch(index)
             document_ids = [
                 _index_member(member) for member in await pipe.smembers(index)
             ]
             pipe.multi()
-            receipt = self._cleanup_for_delete(user_id, knowledge_base_id)
             pipe.delete(key)
-            if receipt is not None:
-                # The manager authorized deletion before vector cleanup.
-                # Keep the manifest even if the parent expired meanwhile.
-                pipe.set(
-                    self._kb_cleanup_key(key),
-                    receipt.model_dump_json(),
-                )
             for start in range(0, len(document_ids), 256):
                 batch = document_ids[start : start + 256]
                 pipe.delete(
@@ -2534,53 +2440,11 @@ class RedisStorage(StorageBase):
                         for doc in batch
                     ],
                 )
-            pipe.delete(index, self._kb_dispatch_key(key))
-            pipe.zrem(self.key_config.knowledge_base_expiry_index, key)
+            pipe.delete(index)
             pipe.srem(index_key, knowledge_base_id)
             pipe.srem(self.key_config.knowledge_base_reindex_index, key)
             deleted = (await pipe.execute())[0]
-        return deleted > 0 or receipt is not None
-
-    async def get_knowledge_cleanup(
-        self,
-        owner: str,
-        kb: str,
-    ) -> KnowledgeBaseCleanup | None:
-        """Read the receipt retained by metadata deletion."""
-        key = self._key(
-            self.key_config.knowledge_base,
-            user_id=owner,
-            knowledge_base_id=kb,
-        )
-        raw = await self._client.get(self._kb_cleanup_key(key))
-        return KnowledgeBaseCleanup.model_validate_json(raw) if raw else None
-
-    async def update_knowledge_cleanup(
-        self,
-        receipt: KnowledgeBaseCleanup,
-    ) -> bool:
-        """Persist the manager's acknowledgement on the existing receipt."""
-        key = self._key(
-            self.key_config.knowledge_base,
-            user_id=receipt.record.user_id,
-            knowledge_base_id=receipt.record.id,
-        )
-        return bool(
-            await self._client.set(
-                self._kb_cleanup_key(key),
-                receipt.model_dump_json(),
-                xx=True,
-            ),
-        )
-
-    async def finish_knowledge_cleanup(self, owner: str, kb: str) -> None:
-        """Forget the receipt after vector and blob cleanup."""
-        key = self._key(
-            self.key_config.knowledge_base,
-            user_id=owner,
-            knowledge_base_id=kb,
-        )
-        await self._client.delete(self._kb_cleanup_key(key))
+        return deleted > 0
 
     # ------------------------------------------------------------------
     # Knowledge document persistence
@@ -2652,29 +2516,26 @@ class RedisStorage(StorageBase):
             record.knowledge_base_id,
             record.id,
         )
-        upload = DocumentUpload.preparing(record)
-        existing_raw = await self._client.get(key)
-        if existing_raw:
-            existing = KnowledgeDocumentRecord.model_validate_json(
-                existing_raw,
-            )
-            record.created_at = existing.created_at
-        record.updated_at = datetime.now()
-
         kb = record.knowledge_base_id
         async with self._client.pipeline(transaction=True) as pipe:
-            pipe.set(
-                key,
-                record.for_storage().model_dump_json(),
-                ex=self.key_ttl,
-            )
-            pipe.sadd(self._document_index_key(user_id, kb), record.id)
-            pipe.sadd(
-                self.key_config.knowledge_document_global_index,
-                self._document_global_token(user_id, kb, record.id),
-            )
-            if upload is not None:
-                upload.mark_dispatched()
+            try:
+                existing_raw = await self._client.get(key)
+                if existing_raw:
+                    existing = KnowledgeDocumentRecord.model_validate_json(
+                        existing_raw,
+                    )
+                    record.created_at = existing.created_at
+                record.updated_at = datetime.now()
+                pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
+                pipe.sadd(self._document_index_key(user_id, kb), record.id)
+                pipe.sadd(
+                    self.key_config.knowledge_document_global_index,
+                    self._document_global_token(user_id, kb, record.id),
+                )
+            except Exception as exc:
+                # No command can persist until EXEC is issued.
+                self.mark_document_write_aborted(exc, record.id)
+                raise
             await pipe.execute()
         return record
 
@@ -2691,6 +2552,30 @@ class RedisStorage(StorageBase):
         return (
             KnowledgeDocumentRecord.model_validate_json(raw) if raw else None
         )
+
+    async def knowledge_document_status_counts(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Count live documents in bounded batches, including legacy rows."""
+        index = self._document_index_key(user_id, knowledge_base_id)
+        keys = (
+            self._document_key(
+                user_id,
+                knowledge_base_id,
+                _index_member(doc_id),
+            )
+            for doc_id in await self._client.smembers(index)
+        )
+        counts: Counter[str] = Counter()
+        while batch := list(islice(keys, 256)):
+            for raw in await self._client.mget(batch):
+                if raw:
+                    doc = json.loads(raw)
+                    status = doc.get("status") or doc["data"].get("status")
+                    counts[status or "pending"] += 1
+        return counts
 
     async def list_knowledge_documents(
         self,
@@ -2815,7 +2700,7 @@ class RedisStorage(StorageBase):
                         return False
                     record.updated_at = datetime.now()
                     pipe.multi()
-                    pipe.set(key, record.for_storage().model_dump_json())
+                    pipe.set(key, record.model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                     await pipe.execute()
@@ -2832,7 +2717,6 @@ class RedisStorage(StorageBase):
         document_id: str,
         *,
         reindex_id: str | None = None,
-        requires_configured_chunker: bool = False,
     ) -> bool:
         """WATCH the exact error record so only one retry can reset it."""
         key = self._document_key(user_id, knowledge_base_id, document_id)
@@ -2856,10 +2740,9 @@ class RedisStorage(StorageBase):
                     record.start_retry(
                         now.replace(tzinfo=None),
                         reindex_id,
-                        requires_configured_chunker,
                     )
                     pipe.multi()
-                    pipe.set(key, record.for_storage().model_dump_json())
+                    pipe.set(key, record.model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                     await pipe.execute()
@@ -2876,8 +2759,6 @@ class RedisStorage(StorageBase):
         processing_node: str,
         lease_ttl: timedelta,
         now: datetime | None = None,
-        *,
-        allow_reindex: bool = False,
     ) -> bool:
         """Compare-and-swap acquisition of the processing lease.
 
@@ -2913,12 +2794,12 @@ class RedisStorage(StorageBase):
                         and deadline > now
                     )
                     needs_manual_retry = record.status == "error" and (
-                        record.data.requires_new_worker
+                        record.data.requires_configured_chunker
+                        or record.data.reindex_id is not None
                         or record.retry_started_at is not None
                     )
                     if (
-                        (record.data.requires_new_worker and not allow_reindex)
-                        or record.status == "ready"
+                        record.status == "ready"
                         or needs_manual_retry
                         or lease_active
                     ):
@@ -2928,7 +2809,7 @@ class RedisStorage(StorageBase):
                     record.lease_expires_at = new_deadline
                     record.updated_at = now
                     pipe.multi()
-                    pipe.set(key, record.for_storage().model_dump_json())
+                    pipe.set(key, record.model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                     await pipe.execute()
@@ -2972,7 +2853,7 @@ class RedisStorage(StorageBase):
                     record.lease_expires_at = new_deadline
                     record.updated_at = now
                     pipe.multi()
-                    pipe.set(key, record.for_storage().model_dump_json())
+                    pipe.set(key, record.model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                     await pipe.execute()
@@ -3010,7 +2891,7 @@ class RedisStorage(StorageBase):
                     record.lease_expires_at = None
                     record.updated_at = datetime.now()
                     pipe.multi()
-                    pipe.set(key, record.for_storage().model_dump_json())
+                    pipe.set(key, record.model_dump_json())
                     if self.key_ttl is not None:
                         pipe.expire(key, self.key_ttl)
                     await pipe.execute()
@@ -3024,16 +2905,6 @@ class RedisStorage(StorageBase):
         threshold: datetime,
     ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
         """Classify both recovery reasons during one batched Redis scan."""
-        expiry_index = self.key_config.knowledge_base_expiry_index
-        if self.key_ttl or await self._client.exists(expiry_index):
-            await self._client.eval(
-                _REAP_KB_SIDECARS,
-                2,
-                expiry_index,
-                self.key_config.knowledge_base_reindex_index,
-                int(now.timestamp() * 1000),
-                self.key_config.knowledge_base_dispatch_prefix,
-            )
         cls = type(self)
         if (
             cls.list_knowledge_documents_with_expired_lease

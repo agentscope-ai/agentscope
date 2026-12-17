@@ -42,6 +42,7 @@ from ._vdb import (
     VectorSearchResult,
     VectorStoreBase,
 )
+from ._vdb._vector_store import _preserves_chunk_layout
 from .._logging import logger
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
@@ -55,6 +56,20 @@ _read_handle: ContextVar["KnowledgeBase | None"] = ContextVar(
     "knowledge_base_read_handle",
     default=None,
 )
+
+
+def _declares_capability(method: object, name: str) -> bool:
+    """Ignore flags copied by functools.wraps onto unrelated overrides."""
+    return (
+        not hasattr(method, "__wrapped__")
+        and getattr(method, name, False) is True
+    )
+
+
+def _supports_prepared_writes(insert: _Result) -> _Result:
+    """Allow the worker to separate embedding from the locked write."""
+    setattr(insert, "supports_prepared_writes", True)
+    return insert
 
 
 class _MissingCollection(Exception):
@@ -421,6 +436,15 @@ class KnowledgeBase:
     # Document management
     # ------------------------------------------------------------------
 
+    @property
+    def supports_prepared_writes(self) -> bool:
+        """Custom insert hooks own both embedding and insertion."""
+        return _declares_capability(
+            self.insert_document,
+            "supports_prepared_writes",
+        )
+
+    @_supports_prepared_writes
     async def insert_document(
         self,
         chunks: list[Chunk],
@@ -476,6 +500,7 @@ class KnowledgeBase:
         await self.write_document_records(records)
         return document_id
 
+    @_preserves_chunk_layout
     async def prepare_document(
         self,
         chunks: list[Chunk],
@@ -527,6 +552,7 @@ class KnowledgeBase:
             for vector, chunk in zip(response.embeddings, chunks)
         ]
 
+    @_preserves_chunk_layout
     async def write_document_records(
         self,
         records: list[VectorRecord],
@@ -555,6 +581,38 @@ class KnowledgeBase:
                     exc,
                 )
         await self._vector_store.insert(self._collection, records)
+
+    async def finalize_document_upload(
+        self,
+        document_id: str,
+        chunk_count: int | None,
+        *,
+        refresh: bool,
+    ) -> int:
+        """Confirm the stored count after a write or failed replacement."""
+        if (
+            chunk_count is not None
+            and self.supports_prepared_writes
+            and all(
+                _declares_capability(write, "preserves_chunk_layout")
+                for write in (
+                    self.prepare_document,
+                    self.write_document_records,
+                    self._vector_store.insert,
+                )
+            )
+        ):
+            count = chunk_count
+        else:
+            count = await self._vector_store.finalize_document_upload(
+                self._collection,
+                document_id,
+                self._metadata_filter,
+                chunk_count,
+            )
+        if refresh:
+            await self._vector_store.refresh_search(self._collection)
+        return count
 
     async def delete_document(self, document_id: str) -> None:
         """Remove every record for one source document within this scope.

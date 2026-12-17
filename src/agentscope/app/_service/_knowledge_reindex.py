@@ -3,7 +3,6 @@
 
 import asyncio
 import contextlib
-import inspect
 from collections.abc import AsyncIterator, Coroutine
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -94,43 +93,6 @@ async def wait_for_document_writes(
     return document_ids
 
 
-def status_update_keywords(storage: "StorageBase") -> set[str]:
-    """Read the explicitly declared status-update contract of a backend."""
-    try:
-        params = inspect.signature(
-            storage.update_knowledge_document_status,
-        ).parameters
-    except (TypeError, ValueError):
-        return set()
-    return {
-        p.name
-        for p in params.values()
-        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
-    }
-
-
-def supports_reindex_leases(storage: "StorageBase") -> bool:
-    """A compatible store fences rebuilds unless the claimant opts in."""
-    try:
-        parameter = inspect.signature(
-            storage.acquire_knowledge_document_lease,
-        ).parameters.get("allow_reindex")
-        return parameter is not None and parameter.kind in (
-            parameter.POSITIONAL_OR_KEYWORD,
-            parameter.KEYWORD_ONLY,
-        )
-    except (AttributeError, TypeError, ValueError):
-        return False
-
-
-def supports_rebuilds(storage: "StorageBase") -> bool:
-    """Require a reserved lease and ownership-checked status updates."""
-    return supports_reindex_leases(storage) and (
-        {"expected_lease_token", "begin_replacement"}
-        <= status_update_keywords(storage)
-    )
-
-
 async def resume_knowledge_base_reindex(
     storage: "StorageBase",
     message_bus: "MessageBus",
@@ -180,11 +142,7 @@ async def resume_knowledge_base_reindex(
         if document.status == "pending":
             tasks.append((record.user_id, record.id, document.id, batch))
     if tasks:
-        await enqueue_index_tasks(
-            message_bus,
-            tasks,
-            queue=MessageBusKeys.reindex_tasks_queue(),
-        )
+        await enqueue_index_tasks(message_bus, tasks)
     await finish_write(
         storage.complete_reindex_batch(record.user_id, record.id, batch),
     )

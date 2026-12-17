@@ -119,9 +119,7 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
                 )
                 self.assertEqual(pending, [expected])
 
-    async def test_retry_keeps_rebuild_reserved_for_capable_workers(
-        self,
-    ) -> None:
+    async def test_retry_joins_rebuild_batch(self) -> None:
         """An interrupted dispatch can promote an ordinary failed upload."""
         args = ("owner", "kb", "doc")
         for store in self.stores:
@@ -133,9 +131,6 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
                     ),
                 )
                 lease = (*args, "worker", timedelta(minutes=1))
-                self.assertFalse(
-                    await store.acquire_knowledge_document_lease(*lease),
-                )
                 record = await store.get_knowledge_document(*args)
                 self.assertEqual(
                     (
@@ -146,10 +141,7 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
                     ("pending", "batch", 3),
                 )
                 self.assertTrue(
-                    await store.acquire_knowledge_document_lease(
-                        *lease,
-                        allow_reindex=True,
-                    ),
+                    await store.acquire_knowledge_document_lease(*lease),
                 )
 
     async def test_retry_can_resume_after_lease_expiry(self) -> None:
@@ -243,7 +235,6 @@ class DocumentRetryStorageTest(RetryDatabaseTestCase):
                             "doc",
                             "worker",
                             timedelta(minutes=1),
-                            allow_reindex=True,
                         ),
                     )
 
