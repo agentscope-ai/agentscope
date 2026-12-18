@@ -2,6 +2,7 @@
 # pylint: disable=protected-access,unused-argument
 """Unit tests for DashScopeEmbeddingModel."""
 import asyncio
+import os
 import tempfile
 from dataclasses import asdict
 from tempfile import TemporaryDirectory
@@ -703,6 +704,153 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
                 for invocation in sdk.call_args_list
             ),
         )
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_multimodal_rejects_malformed_indices_without_caching(
+        self,
+        sdk: Any,
+    ) -> None:
+        """Reject incomplete, duplicate, or invalid indexed responses."""
+        malformed = {
+            "short": [
+                {"index": 0, "embedding": [1.0, 0.0]},
+            ],
+            "short-without-index": [
+                {"embedding": [1.0, 0.0]},
+            ],
+            "duplicate": [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": 0, "embedding": [0.0, 1.0]},
+            ],
+            "out-of-range": [
+                {"index": 2, "embedding": [1.0, 0.0]},
+                {"index": 1, "embedding": [0.0, 1.0]},
+            ],
+            "negative": [
+                {"index": -1, "embedding": [1.0, 0.0]},
+                {"index": 0, "embedding": [0.0, 1.0]},
+            ],
+            "mixed": [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"embedding": [0.0, 1.0]},
+            ],
+            "non-int": [
+                {"index": "0", "embedding": [1.0, 0.0]},
+                {"index": 1, "embedding": [0.0, 1.0]},
+            ],
+        }
+        valid = SimpleNamespace(
+            status_code=200,
+            output={
+                "embeddings": [
+                    {"index": 1, "embedding": [0.0, 1.0]},
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                ],
+            },
+            usage={"input_tokens": 2},
+        )
+        for name, malformed_rows in malformed.items():
+            with (
+                self.subTest(case=name),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                model = _multimodal_model(
+                    2,
+                    "qwen3-vl-embedding",
+                    cache=FileEmbeddingCache(cache_dir=folder),
+                )
+                sdk.reset_mock()
+                sdk.side_effect = [
+                    SimpleNamespace(
+                        status_code=200,
+                        output={"embeddings": malformed_rows},
+                        usage={"input_tokens": 2},
+                    ),
+                    valid,
+                ]
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "multimodal embedding",
+                ):
+                    await model(["first", "second"])
+                self.assertEqual(os.listdir(folder), [])
+                self.assertEqual(sdk.call_count, 1)
+
+                result = await model(["first", "second"])
+                self.assertEqual(
+                    result.embeddings,
+                    [[1.0, 0.0], [0.0, 1.0]],
+                )
+                self.assertEqual(result.source, "api")
+                self.assertEqual(sdk.call_count, 2)
+                self.assertEqual(len(os.listdir(folder)), 1)
+
+                sdk.side_effect = None
+                cached = await model(["first", "second"])
+                self.assertEqual(cached.source, "cache")
+                self.assertEqual(cached.embeddings, result.embeddings)
+                self.assertEqual(sdk.call_count, 2)
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_multimodal_ignores_short_cached_batch(
+        self,
+        sdk: Any,
+    ) -> None:
+        """Do not return a short legacy cache entry for the same batch."""
+        with tempfile.TemporaryDirectory() as folder:
+            cache = FileEmbeddingCache(cache_dir=folder)
+            await cache.store(
+                identifier={
+                    "input": [{"text": "first"}, {"text": "second"}],
+                    "model": "qwen3-vl-embedding",
+                    "dimension": 2,
+                },
+                embeddings=[[0.5, 0.5]],
+            )
+            model = _multimodal_model(2, "qwen3-vl-embedding", cache=cache)
+            sdk.return_value = SimpleNamespace(
+                status_code=200,
+                output={
+                    "embeddings": [
+                        {"index": 1, "embedding": [0.0, 1.0]},
+                        {"index": 0, "embedding": [1.0, 0.0]},
+                    ],
+                },
+                usage={"input_tokens": 2},
+            )
+
+            result = await model(["first", "second"])
+            self.assertEqual(result.embeddings, [[1.0, 0.0], [0.0, 1.0]])
+            self.assertEqual(result.source, "api")
+            self.assertEqual(sdk.call_count, 1)
+
+            cached = await model(["first", "second"])
+            self.assertEqual(cached.embeddings, result.embeddings)
+            self.assertEqual(cached.source, "cache")
+            self.assertEqual(sdk.call_count, 1)
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_multimodal_without_indices_keeps_positional_order(
+        self,
+        sdk: Any,
+    ) -> None:
+        """Keep response order when the provider omits indices."""
+        model = _multimodal_model(2, "qwen3-vl-embedding")
+        sdk.return_value = SimpleNamespace(
+            status_code=200,
+            output={
+                "embeddings": [
+                    {"embedding": [1.0, 0.0]},
+                    {"embedding": [0.0, 1.0]},
+                ],
+            },
+            usage={"input_tokens": 2},
+        )
+
+        result = await model(["first", "second"])
+
+        self.assertEqual(result.embeddings, [[1.0, 0.0], [0.0, 1.0]])
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_multimodal_text_and_image(self, sdk: Any) -> None:
