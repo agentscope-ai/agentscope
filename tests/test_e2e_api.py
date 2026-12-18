@@ -55,6 +55,15 @@ class TestPerAgentMCPAPI(IsolatedAsyncioTestCase):
                 trust_env=False,
             ),
         )
+        self.addAsyncCleanup(self._clear_mcp_library)
+
+    async def _clear_mcp_library(self) -> None:
+        """Workspace registrations also persist in this test user's library."""
+        library = await self.client.get("/mcp")
+        self.assertEqual(library.status_code, 200, library.text)
+        for record in library.json():
+            response = await self.client.delete(f"/mcp/{record['id']}")
+            self.assertEqual(response.status_code, 204, response.text)
 
     async def _delete_agent(self, agent_id: str) -> None:
         """Deleting the agent also removes its sessions."""
