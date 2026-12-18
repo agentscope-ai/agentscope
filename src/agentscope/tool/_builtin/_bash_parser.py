@@ -63,6 +63,14 @@ _FILE_COMMANDS = {
     "tee",
     "mkdir",
     "rmdir",
+    # Destructive synonyms of rm/cp that reach the same sensitive paths.
+    # They used to be invisible to the sensitive-path guard: with an allow
+    # rule for Bash, ``rm ~/.bashrc`` still asked while ``truncate -s 0
+    # ~/.bashrc`` and ``shred -u ~/.ssh/id_rsa`` were allowed silently.
+    "truncate",
+    "shred",
+    "unlink",
+    "install",
 }
 
 # Options that preserve direct command invocation, grouped by value arity.
