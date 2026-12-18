@@ -220,6 +220,7 @@ class OpenAIChatModel(ChatModelBase):
 
         import openai
 
+        self.client: openai.AsyncClient
         if isinstance(credential, ChatOAuthCredential):
             self.allow_agent_recovery = False
             self.max_retries = 0
@@ -227,11 +228,17 @@ class OpenAIChatModel(ChatModelBase):
             self.client = client_for(credential, self.client_kwargs)
             return
 
+        # ChatModelBase owns the retry budget; disable the SDK's own
+        # retries unless client_kwargs explicitly overrides it.
+        client_options: dict[str, Any] = {
+            "max_retries": 0,
+            **self.client_kwargs,
+        }
         self.client = openai.AsyncClient(
             api_key=self.credential.api_key.get_secret_value(),
             organization=self.credential.organization,
             base_url=self.credential.base_url,
-            **self.client_kwargs,
+            **client_options,
         )
         if self._provider == "openai":
             self._provider = _openai_provider(str(self.client.base_url))
