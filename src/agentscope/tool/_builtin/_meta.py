@@ -10,6 +10,7 @@ from ...permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
+    PermissionRule,
 )
 from .._response import ToolChunk
 from .._base import ToolBase, ToolMiddlewareBase
@@ -76,35 +77,97 @@ class ResetTools(ToolBase):
         schema = model.model_json_schema()
         return schema
 
+    def _activating_groups(self, tool_input: dict[str, Any]) -> List[str]:
+        """Names of non-basic groups this input would activate."""
+        return [
+            group.name
+            for group in self.groups
+            if group.name != "basic" and tool_input.get(group.name) is True
+        ]
+
     async def check_permissions(
         self,
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Gate activations of non-basic tool groups behind the permission
-        engine; deactivations (and the basic group) stay allowed.
+        """Gate non-basic group activations behind the permission engine.
 
-        Meta tools are the *permission surface itself*: without this gate,
-        a default-mode deployment has zero interception on group activation,
-        so the surface that protects operations was outside its own rules.
-        Allow rules may still convert the ASK for trusted deployments."""
-        activating = [
-            g.name
-            for g in self.groups
-            if g.name != "basic" and tool_input.get(g.name) is True
-        ]
-        if activating:
+        Activations fall through (``PASSTHROUGH``) so allow rules and the
+        mode fallback govern them like any other operation; pure
+        deactivations (and the basic group) stay ``ALLOW`` — tightening
+        the permission surface is not an escalation.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input data for this invocation.
+            context (`PermissionContext`):
+                The permission context for this invocation.
+
+        Returns:
+            `PermissionDecision`:
+                ``PASSTHROUGH`` if any non-basic group is being activated,
+                ``ALLOW`` otherwise.
+        """
+        if self._activating_groups(tool_input):
             return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=(
-                    "Activating tool group(s) %s changes the permission "
-                    "surface itself and requires approval." % ", ".join(activating)
-                ),
+                behavior=PermissionBehavior.PASSTHROUGH,
+                message="ResetTools requests group activation.",
             )
         return PermissionDecision(
             behavior=PermissionBehavior.ALLOW,
-            message="The meta tool call does not activate any non-basic tool group.",
+            message=(
+                "The meta tool call does not activate any "
+                "non-basic tool group."
+            ),
         )
+
+    def get_permission_inputs(
+        self,
+        tool_input: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Split activations into per-group inputs.
+
+        Each activated non-basic group becomes one input, so allow rules
+        must cover every activated group while deny/ask rules match any
+        of them (mirrors how ``Bash`` splits compound commands).
+        """
+        activations = self._activating_groups(tool_input)
+        if not activations:
+            return [tool_input]
+        return [{name: True} for name in activations]
+
+    async def match_rule(
+        self,
+        rule_content: str | None,
+        tool_input: dict[str, Any],
+    ) -> bool:
+        """Match tool-name-level rules and per-group rules.
+
+        ``None`` matches every invocation; otherwise the rule content
+        must name a group being activated by this input.
+        """
+        if rule_content is None:
+            return True
+        return rule_content in self._activating_groups(tool_input)
+
+    async def generate_suggestions(
+        self,
+        tool_input: dict[str, Any],
+    ) -> List[PermissionRule]:
+        """Suggest one per-group allow rule per activated group.
+
+        Group-granular suggestions avoid the tool-wide wildcard that
+        would silently allow activating every other non-basic group.
+        """
+        return [
+            PermissionRule(
+                tool_name=self.name,
+                rule_content=name,
+                behavior=PermissionBehavior.ALLOW,
+                source="suggested",
+            )
+            for name in self._activating_groups(tool_input)
+        ]
 
     async def call(
         self,
