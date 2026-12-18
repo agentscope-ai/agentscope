@@ -1,17 +1,48 @@
 # -*- coding: utf-8 -*-
 """Request / response schemas for the schedule router."""
-from pydantic import AwareDatetime, BaseModel, Field
+from datetime import datetime
+from typing import Any, Self
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    ModelWrapValidatorHandler,
+    model_validator,
+)
 
 from ...storage import (
-    ScheduleRecord,
-    SessionRecord,
+    ScheduleSource,
     ChatModelConfig,
 )
 from ....permission import PermissionMode
+from ...storage._model._base import _RecordBase
+from ...storage._model._permission import AccessSettings, PermissionPatch
 
 
-class CreateScheduleRequest(BaseModel):
+class CreateScheduleRequest(AccessSettings):
     """Request body for creating a new schedule."""
+
+    _legacy_read_only: bool = False
+
+    @property
+    def legacy_permission_limit(self) -> str | None:
+        """Return the restriction a future legacy switch can lift."""
+        return "read_only" if self._legacy_read_only else None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _track_explore(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler[Self],
+    ) -> Self:
+        """Remember whether the old mode supplied the initial restriction."""
+        request = handler(data)
+        if isinstance(data, dict) and data.get("permission_mode") == "explore":
+            # pylint: disable-next=protected-access
+            request._legacy_read_only = data.get("read_only") is not True
+        return request
 
     name: str = Field(description="Display name of the schedule.")
 
@@ -61,7 +92,7 @@ class CreateScheduleRequest(BaseModel):
     )
 
     permission_mode: PermissionMode = Field(
-        default=PermissionMode.DONT_ASK,
+        default=PermissionMode.AUTO,
         description="Permission level for the agent during "
         "scheduled execution.",
     )
@@ -75,7 +106,7 @@ class CreateScheduleResponse(BaseModel):
     )
 
 
-class UpdateScheduleRequest(BaseModel):
+class UpdateScheduleRequest(PermissionPatch):
     """Request body for partially updating a schedule.
 
     Omit any field to keep its current value.  Changing ``cron_expression``
@@ -111,23 +142,49 @@ class UpdateScheduleRequest(BaseModel):
         description="Change whether executions share session context.",
     )
 
-    permission_mode: PermissionMode | None = Field(
-        default=None,
-        description="New permission mode.",
-    )
+
+class ListedScheduleData(AccessSettings):
+    """Public configuration used by the task list and its detail drawer."""
+
+    name: str
+    description: str
+    enabled: bool
+    timezone: str
+    cron_expression: str
+    started_at: datetime
+    ended_at: datetime | None
+    chat_model_config: ChatModelConfig
+    stateful: bool
+    source: ScheduleSource
+    source_session_id: str
+
+
+class ListedSchedule(_RecordBase):
+    """Schedule metadata returned to the task list."""
+
+    user_id: str
+    agent_id: str
+    data: ListedScheduleData
 
 
 class ListSchedulesResponse(BaseModel):
     """Response body for listing schedules."""
 
-    schedules: list[ScheduleRecord] = Field(description="Schedule records.")
+    schedules: list[ListedSchedule] = Field(description="Schedule records.")
     total: int = Field(description="Total number of schedules.")
+
+
+class ScheduleSessionSummary(BaseModel):
+    """Link to an execution in the schedule history."""
+
+    id: str
+    created_at: datetime
 
 
 class ScheduleSessionsResponse(BaseModel):
     """Response body for listing execution sessions of a schedule."""
 
-    sessions: list[SessionRecord] = Field(
+    sessions: list[ScheduleSessionSummary] = Field(
         description="Sessions triggered by this schedule.",
     )
     total: int = Field(description="Total number of execution sessions.")

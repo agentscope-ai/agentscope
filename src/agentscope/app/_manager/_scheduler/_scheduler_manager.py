@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfoNotFoundError
 from typing import Literal, Self, TYPE_CHECKING
 
 from ....message import HintBlock
-from ....permission import PermissionContext
 from ....state import AgentState
 from ....tool import ToolBase
 from ...._logging import logger
@@ -17,7 +16,7 @@ from ...._utils._common import _generate_id
 from ._tools import ScheduleCreate, ScheduleDelete, ScheduleList, ScheduleView
 from ...message_bus import MessageBus, MessageBusKeys
 from ...workspace_manager import WorkspaceManagerBase
-from ..._bus_ops import deliver_to_inbox
+from ..._bus_ops import SCHEDULE_POLICY_ID, deliver_to_inbox
 from ...storage import (
     StorageBase,
     ScheduleRecord,
@@ -258,9 +257,7 @@ class SchedulerManager:
                             record.data.name,
                         )
                         state = AgentState()
-                        state.permission_context = PermissionContext(
-                            mode=record.data.permission_mode,
-                        )
+                        record.apply_to_session(state, new_session=True)
                         session_config = SessionConfig(
                             workspace_id=(
                                 await workspace_manager.assign_workspace_id(
@@ -295,9 +292,7 @@ class SchedulerManager:
                         record.data.name,
                     )
                     state = AgentState()
-                    state.permission_context = PermissionContext(
-                        mode=record.data.permission_mode,
-                    )
+                    record.apply_to_session(state, new_session=True)
                     session = await storage.upsert_session(
                         user_id=record.user_id,
                         agent_id=record.agent_id,
@@ -346,7 +341,10 @@ class SchedulerManager:
                     user_id=record.user_id,
                     session_id=session.id,
                     agent_id=record.agent_id,
-                    payload=hint.model_dump(mode="json"),
+                    payload={
+                        **hint.model_dump(mode="json"),
+                        SCHEDULE_POLICY_ID: record.policy_id(),
+                    },
                 )
 
                 logger.info(

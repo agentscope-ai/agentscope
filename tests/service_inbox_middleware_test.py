@@ -223,6 +223,7 @@ def _make_agent(
     return SimpleNamespace(
         name=name,
         state=SimpleNamespace(
+            _schedule_policy_id=None,
             session_id=session_id,
             reply_id=reply_id,
             context=context,
@@ -336,6 +337,7 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
                         "created_at": AnyString(),
                         "finished_at": AnyString(),
                         "source": "tester",
+                        "source_role": None,
                     },
                 ],
                 "metadata": {},
@@ -359,6 +361,7 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
                     "reply_id": agent.state.reply_id,
                     "block_id": hint.id,
                     "source": "tester",
+                    "source_role": None,
                     "hint": "poke",
                 },
             ],
@@ -399,6 +402,7 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
                         "created_at": AnyString(),
                         "finished_at": AnyString(),
                         "source": "x",
+                        "source_role": None,
                     },
                 ],
                 "metadata": {},
@@ -442,6 +446,7 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
                         "created_at": AnyString(),
                         "finished_at": AnyString(),
                         "source": "x",
+                        "source_role": None,
                     },
                 ],
                 "metadata": {},
@@ -489,6 +494,7 @@ class TestInboxMiddlewareYieldsHintBlockEvents(IsolatedAsyncioTestCase):
                     "reply_id": "rid-evt",
                     "block_id": h1.id,
                     "source": "alice",
+                    "source_role": None,
                     "hint": "a",
                 },
                 {
@@ -499,6 +505,7 @@ class TestInboxMiddlewareYieldsHintBlockEvents(IsolatedAsyncioTestCase):
                     "reply_id": "rid-evt",
                     "block_id": h2.id,
                     "source": "bob",
+                    "source_role": None,
                     "hint": "b",
                 },
             ],
@@ -540,6 +547,7 @@ class TestInboxMiddlewareDelegatesDownstream(IsolatedAsyncioTestCase):
                 "reply_id": "rid",
                 "block_id": hint.id,
                 "source": "x",
+                "source_role": None,
                 "hint": "hi",
             },
         )

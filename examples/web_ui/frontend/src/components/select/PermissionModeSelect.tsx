@@ -1,40 +1,61 @@
 import { ChevronDown, UserRoundKey } from 'lucide-react';
 
-import type { PermissionMode } from '@/api/types';
+import type { PermissionConstraints, PermissionMode } from '@/api/types';
 import { Button } from '@/components/ui/button';
 import {
 	DropdownMenu,
+	DropdownMenuCheckboxItem,
 	DropdownMenuContent,
 	DropdownMenuGroup,
 	DropdownMenuItem,
 	DropdownMenuLabel,
+	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useTranslation } from '@/i18n/useI18n.ts';
 import { cn } from '@/lib/utils.ts';
 
-const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
-	{ value: 'default', label: 'Default' },
-	{ value: 'accept_edits', label: 'Accept Edits' },
-	{ value: 'explore', label: 'Explore' },
-	{ value: 'bypass', label: 'Bypass' },
-	{ value: 'dont_ask', label: "Don't Ask" },
-];
+const PERMISSION_MODES: PermissionMode[] = ['ask', 'auto', 'bypass'];
 
 interface Props extends Omit<React.ComponentPropsWithoutRef<typeof Button>, 'onChange' | 'value'> {
 	className?: string;
 	value?: PermissionMode;
 	disabled?: boolean;
 	onChange?: (value: PermissionMode) => void;
+	constraints?: PermissionConstraints;
+	onConstraintsChange?: (updates: PermissionConstraints) => void;
+	unattended?: boolean;
 }
 
-export function PermissionModeSelect({ className, value, disabled, onChange, ...props }: Props) {
+export function PermissionModeSelect({
+	className,
+	value,
+	disabled,
+	onChange,
+	constraints,
+	onConstraintsChange,
+	unattended = false,
+	...props
+}: Props) {
 	const { t } = useTranslation();
 
+	const cannotAsk = unattended || constraints?.interactive === false;
+	const modeKey = (mode: PermissionMode) =>
+		mode === 'ask' && cannotAsk ? 'ask-unattended' : mode;
 	const displayLabel = value
-		? (PERMISSION_MODES.find((m) => m.value === value)?.label ?? value)
+		? t(`permission-mode.${modeKey(value)}`)
 		: t('permission-mode.placeholder');
+
+	const options = [
+		{ field: 'read_only', label: 'read-only', inactive: false },
+		{
+			field: 'allow_workspace_edits',
+			label: 'workspace-edits',
+			inactive: constraints?.read_only,
+		},
+		{ field: 'interactive', label: 'interactive', inactive: value === 'bypass' },
+	] as const;
 
 	return (
 		<DropdownMenu>
@@ -54,22 +75,56 @@ export function PermissionModeSelect({ className, value, disabled, onChange, ...
 					<ChevronDown className="size-3.5 text-muted-foreground" />
 				</Button>
 			</DropdownMenuTrigger>
-			<DropdownMenuContent align="start" className="min-w-48">
+			<DropdownMenuContent
+				align="start"
+				className="w-max min-w-48 max-w-(--radix-dropdown-menu-content-available-width)"
+			>
 				<DropdownMenuGroup>
 					<DropdownMenuLabel>{t('permission-mode.label')}</DropdownMenuLabel>
 					{PERMISSION_MODES.map((mode) => (
-						<Tooltip key={mode.value}>
+						<Tooltip key={mode}>
 							<TooltipTrigger asChild>
-								<DropdownMenuItem onSelect={() => onChange?.(mode.value)}>
-									{mode.label}
+								<DropdownMenuItem onSelect={() => onChange?.(mode)}>
+									{t(`permission-mode.${modeKey(mode)}`)}
 								</DropdownMenuItem>
 							</TooltipTrigger>
 							<TooltipContent side="right">
-								{t(`permission-mode.${mode.value}-tooltip`)}
+								{t(`permission-mode.${modeKey(mode)}-tooltip`)}
 							</TooltipContent>
 						</Tooltip>
 					))}
 				</DropdownMenuGroup>
+				{onConstraintsChange && (
+					<>
+						<DropdownMenuSeparator />
+						<DropdownMenuLabel>{t('permission-mode.constraints')}</DropdownMenuLabel>
+						{options.map(({ field, label, inactive }) => {
+							if (unattended && field === 'interactive') return null;
+							const checked = constraints?.[field] ?? field === 'interactive';
+							return (
+								<Tooltip key={field}>
+									<TooltipTrigger asChild>
+										<DropdownMenuCheckboxItem
+											className="data-disabled:pointer-events-auto"
+											checked={!inactive && checked}
+											disabled={disabled || inactive}
+											onCheckedChange={(next) =>
+												onConstraintsChange({ [field]: next })
+											}
+										>
+											{t(`permission-mode.${label}`)}
+										</DropdownMenuCheckboxItem>
+									</TooltipTrigger>
+									<TooltipContent side="right">
+										{t(
+											`permission-mode.${label}${inactive ? '-disabled' : ''}-tooltip`,
+										)}
+									</TooltipContent>
+								</Tooltip>
+							);
+						})}
+					</>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	);

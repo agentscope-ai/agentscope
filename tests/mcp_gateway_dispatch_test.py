@@ -41,13 +41,23 @@ from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
 )
 
 
+def _listing(*names: str) -> bytes:
+    """Encode a bound gateway catalog for the requested tools."""
+    return json.dumps(
+        {
+            "tools": [{"name": n, "inputSchema": {}} for n in names],
+            "bindings": {n: f"binding-{n}" for n in names},
+        },
+    ).encode()
+
+
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
     """Check the name and arguments received by the upstream SDK."""
 
     async def test_reusing_proxy_does_not_revive_old_tool(self) -> None:
         """A handle survives a failed close and expires on deregistration."""
         request = AsyncMock(
-            return_value=(200, b'[{"name":"read","inputSchema":{}}]'),
+            return_value=(200, _listing("read")),
         )
         proxy = GatewayMCPClient(
             name="files",
@@ -84,6 +94,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         ]
         state = _State()
         state.clients[("agent", "session")] = {"files": client}
+        state.registration_ids["agent", "session", "files"] = "files-id"
         app = _build_app(state)
         http = await self.enterAsyncContext(
             httpx.AsyncClient(
@@ -105,7 +116,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         )
         with patch.object(
             MCPClient,
-            "_discover_tools",
+            "list_all_raw_tools",
             AsyncMock(return_value=raw),
         ):
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
@@ -116,7 +127,10 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             self.assertEqual(await proxy.list_all_raw_tools(), raw)
             proxy.set_tool_enabled("write", True)
             self.assertEqual(await proxy.list_raw_tools(), raw)
-            legacy = Mock(spec=["list_raw_tools"])
+            legacy = Mock(
+                spec=["list_raw_tools", "_runtime_headers_generation"],
+                _runtime_headers_generation=0,
+            )
             legacy.list_raw_tools = AsyncMock(return_value=raw[:1])
             state.clients[("agent", "session")]["files"] = legacy
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
@@ -166,7 +180,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             body = kwargs.pop("body", None)
             response = await http.request(method, path, json=body, **kwargs)
             if method == "GET":
-                sizes.append(len(response.json()))
+                sizes.append(len(response.json()["tools"]))
             return response.status_code, response.content
 
         proxy = GatewayMCPClient(
@@ -220,12 +234,9 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         ) -> tuple[int, bytes]:
             queries.append(params.get("include_disabled"))
             if "include_disabled" in params:
-                return 200, (
-                    b'[{"name":"read","inputSchema":{}},'
-                    b'{"name":"write","inputSchema":{}}]'
-                )
+                return 200, _listing("read", "write")
             proxy.set_tool_enabled("write", True)
-            return 200, b'[{"name":"read","inputSchema":{}}]'
+            return 200, _listing("read")
 
         proxy.attach(Mock(exec_request=relay), connected=True)
         proxy.set_tool_enabled("read", False)
@@ -425,7 +436,7 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
     """Check permission rules after gateway tools receive aliases."""
 
     async def test_gateway_legacy_permission_rules(self) -> None:
-        """Old restrictions outrank new grants, even in BYPASS."""
+        """Legacy ASK overrides grants and DENY also survives BYPASS."""
         raw = mcp.types.Tool(name="read.file", inputSchema={})
         tool = GatewayMCPTool("files", raw, gateway=Mock())
         old = "mcp__files__read.file"
@@ -448,7 +459,7 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
                     behavior=behavior,
                 ),
             )
-            if behavior != allow:
+            if behavior == deny:
                 context.mode = PermissionMode.BYPASS
             with self.subTest(name=name, behavior=behavior):
                 decision = await engine.check_permission(tool, {})
