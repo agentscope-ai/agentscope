@@ -1,8 +1,15 @@
 # -*- coding: utf-8 -*-
 """Request / response schemas for the schedule router."""
 from datetime import datetime
+from typing import Any, Self
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    ModelWrapValidatorHandler,
+    model_validator,
+)
 
 from ...storage import (
     ScheduleSource,
@@ -10,11 +17,32 @@ from ...storage import (
 )
 from ....permission import PermissionMode
 from ...storage._model._base import _RecordBase
-from ...storage._model._permission import AccessSettings
+from ...storage._model._permission import AccessSettings, PermissionPatch
 
 
 class CreateScheduleRequest(AccessSettings):
     """Request body for creating a new schedule."""
+
+    _legacy_read_only: bool = False
+
+    @property
+    def legacy_permission_limit(self) -> str | None:
+        """Return the restriction a future legacy switch can lift."""
+        return "read_only" if self._legacy_read_only else None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _track_explore(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler[Self],
+    ) -> Self:
+        """Remember whether the old mode supplied the initial restriction."""
+        request = handler(data)
+        if isinstance(data, dict) and data.get("permission_mode") == "explore":
+            # pylint: disable-next=protected-access
+            request._legacy_read_only = data.get("read_only") is not True
+        return request
 
     name: str = Field(description="Display name of the schedule.")
 
@@ -78,7 +106,7 @@ class CreateScheduleResponse(BaseModel):
     )
 
 
-class UpdateScheduleRequest(BaseModel):
+class UpdateScheduleRequest(PermissionPatch):
     """Request body for partially updating a schedule.
 
     Omit any field to keep its current value.  Changing ``cron_expression``
@@ -112,19 +140,6 @@ class UpdateScheduleRequest(BaseModel):
     stateful: bool | None = Field(
         default=None,
         description="Change whether executions share session context.",
-    )
-
-    permission_mode: PermissionMode | None = Field(
-        default=None,
-        description="New permission mode.",
-    )
-    read_only: bool | None = Field(
-        default=None,
-        description="Restrict execution to read-only operations.",
-    )
-    allow_workspace_edits: bool | None = Field(
-        default=None,
-        description="Grant edits within authorized working directories.",
     )
 
 

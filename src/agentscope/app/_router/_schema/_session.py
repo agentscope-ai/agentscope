@@ -2,9 +2,10 @@
 """Request / response schemas for the session router."""
 from pydantic import BaseModel, Field
 
-from ....permission import PermissionContext, PermissionMode
+from ....permission import PermissionContext
 from ....state import TaskContext
 from ...storage._model._base import _RecordBase
+from ...storage._model._permission import PermissionPatch
 from ...storage import (
     ASRModelConfig,
     PipelineVoiceConfig,
@@ -121,7 +122,7 @@ class CreateSessionResponse(BaseModel):
     session_id: str = Field(description="Server-assigned session identifier.")
 
 
-class UpdateSessionRequest(BaseModel):
+class UpdateSessionRequest(PermissionPatch):
     """Request body for updating an existing session.
 
     Omit any field to keep its current value.
@@ -168,18 +169,6 @@ class UpdateSessionRequest(BaseModel):
             "New knowledge base attachment + middleware parameters. "
             "Pass null to clear; omit to leave unchanged."
         ),
-    )
-    permission_mode: PermissionMode | None = Field(
-        default=None,
-        description="New permission mode for the session.",
-    )
-    read_only: bool | None = Field(
-        default=None,
-        description="Restrict the session to read-only operations.",
-    )
-    allow_workspace_edits: bool | None = Field(
-        default=None,
-        description="Grant edits within authorized working directories.",
     )
     interactive: bool | None = Field(
         default=None,

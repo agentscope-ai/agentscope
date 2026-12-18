@@ -102,6 +102,12 @@ class ScheduleData(AccessSettings):
         "review is used by default; unresolved approvals are denied.",
     )
 
+    legacy_permission_limit: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Read-only restriction owned by the legacy explore preset."""
+
     deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     """Hard prohibitions inherited from the creating session."""
 

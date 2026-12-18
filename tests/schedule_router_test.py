@@ -168,6 +168,43 @@ class ScheduleHttpEndTimeTest(TestCase):
         )
         self.client = self.enterContext(TestClient(app))
 
+    def test_legacy_schedule_patches(self) -> None:
+        """Legacy modes switch grants without lifting independent limits."""
+        payload = _request("0 9 * * *").model_dump(exclude_unset=True)
+        response = self.client.post(
+            "/schedule/",
+            json={**payload, "permission_mode": "explore"},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        record = self.storage.upserted[-1]
+        self.assertTrue(record.data.read_only)
+        for patch, expected in (
+            ({"permission_mode": "default"}, (False, False)),
+            ({"permission_mode": "accept_edits"}, (False, True)),
+            ({"permission_mode": "explore"}, (True, False)),
+            ({"name": "renamed", "permission_mode": None}, (True, False)),
+            ({"permission_mode": "dont_ask"}, (False, True)),
+            ({"read_only": True}, (True, True)),
+            ({"permission_mode": "explore"}, (True, False)),
+            ({"permission_mode": "default"}, (True, False)),
+        ):
+            self.storage.existing = ScheduleRecord.model_validate_json(
+                record.model_dump_json(),
+            )
+            response = self.client.patch(f"/schedule/{record.id}", json=patch)
+            self.assertEqual(response.status_code, 200, response.text)
+            record = self.storage.upserted[-1]
+            data = response.json()["data"]
+            self.assertEqual(
+                (
+                    data["permission_mode"],
+                    data["read_only"],
+                    data["allow_workspace_edits"],
+                    data.get("interactive"),
+                ),
+                ("ask", *expected, None),
+            )
+
     def test_create_exposes_only_configurable_permissions(self) -> None:
         """Modern and legacy requests always schedule unattended runs."""
         schemas = self.client.get("/openapi.json").json()["components"][

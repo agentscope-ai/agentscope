@@ -542,6 +542,12 @@ class AgentState(BaseModel):
     """Local permission settings. Use effective_permission_context to check
     a tool or pass permissions to another agent."""
 
+    legacy_permission_limit: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Local restriction owned by a legacy permission preset."""
+
     schedule_session_limits: ScheduleSessionLimits | None = Field(
         default=None,
         exclude_if=lambda value: value is None,

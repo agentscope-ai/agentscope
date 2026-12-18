@@ -743,7 +743,15 @@ async def _apply_session_patch(
         if getattr(body, source) is not None
     }
     if permission_updates:
-        updated_ctx = existing.state.permission_context.model_copy(
+        current = existing.state.permission_context
+        limits = existing.state.schedule_session_limits
+        legacy_limit = body.resolve_limits(
+            permission_updates,
+            existing.state.legacy_permission_limit,
+            read_only=limits.read_only if limits else current.read_only,
+            interactive=current.interactive,
+        )
+        updated_ctx = current.model_copy(
             update=permission_updates,
             deep=True,
         )
@@ -751,6 +759,7 @@ async def _apply_session_patch(
         updated_state = existing.state.model_copy(
             update={
                 "permission_context": updated_ctx,
+                "legacy_permission_limit": legacy_limit,
             },
         )
 
