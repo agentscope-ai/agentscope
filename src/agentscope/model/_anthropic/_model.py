@@ -201,10 +201,30 @@ class AnthropicChatModel(ChatModelBase):
 
         import anthropic
 
+        # Anthropic-compatible gateways (e.g. Zhipu GLM) authenticate via
+        # ``Authorization: Bearer`` instead of ``x-api-key``. The SDK forbids
+        # ``auth_token`` next to ``api_key`` (anthropic>=2.0 raises at client
+        # init), so carry the Bearer in ``default_headers`` instead: every
+        # SDK version accepts it, endpoints that only read ``x-api-key``
+        # ignore it, and an explicit caller-provided header still wins.
+        # HTTP header names are case-insensitive, so the "already provided"
+        # check must be too — a lowercase ``authorization`` from the caller
+        # would otherwise be shadowed by the injected ``Authorization``.
+        client_kwargs = dict(self.client_kwargs)
+        if self.credential.base_url:
+            default_headers = dict(client_kwargs.get("default_headers") or {})
+            if not any(
+                key.lower() == "authorization" for key in default_headers
+            ):
+                default_headers[
+                    "Authorization"
+                ] = f"Bearer {self.credential.api_key.get_secret_value()}"
+            client_kwargs["default_headers"] = default_headers
+
         self.client: anthropic.AsyncAnthropic = anthropic.AsyncAnthropic(
             api_key=self.credential.api_key.get_secret_value(),
             base_url=self.credential.base_url,
-            **self.client_kwargs,
+            **client_kwargs,
         )
 
     @classmethod
