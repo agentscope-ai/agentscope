@@ -5,8 +5,7 @@ The image is keyed by content hash of the Dockerfile text plus all
 files COPYed into it. If the tag already exists locally the build is
 skipped; otherwise the caller builds with the prepared context.
 
-The container installs the same ``agentscope`` version as the host via
-``uv pip install --no-deps`` inside the gateway venv.
+The gateway script and its client come from the same installed distribution.
 
 Public functions:
 
@@ -21,12 +20,13 @@ Public functions:
 
 import hashlib
 import importlib.resources as _res
+import shutil
 import tempfile
 from pathlib import Path
 
 from .._utils import (
+    UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
-    _read_gateway_script_bytes,
     _read_glob_helper_bytes,
 )
 
@@ -74,7 +74,7 @@ def render_dockerfile(
         container_workdir: Container-side workdir; bind-mounted from
             the host when the workspace's ``workdir`` is set, else
             an empty in-image directory.
-        node_version: When given (e.g. ``"20"``) a ``node`` and ``npm``
+        node_version: When given (e.g. ``"22.23.4"``) a ``node`` and ``npm``
             of that version are copied from the official Node slim
             image. ``None`` skips Node installation.
         install_agentscope_block: Pre-rendered block (no surrounding
@@ -99,6 +99,7 @@ def render_dockerfile(
         node_copy_block = ""
 
     return _read_template(_DOCKERFILE_TEMPLATE).format(
+        uv_version=UV_VERSION,
         base_image=base_image,
         gateway_home=gateway_home,
         container_workdir=container_workdir,
@@ -151,7 +152,8 @@ def prepare_build_context(
 
     Writes Dockerfile, ``requirements.txt`` and helper scripts into a
     fresh temp dir. The caller is responsible for removing the directory
-    after the build completes.
+    after the build completes. If a write fails, the directory is removed
+    before the error propagates.
 
     Returns:
         ``(ctx_dir, tag, copy_files)`` — ``ctx_dir`` holds the
@@ -176,22 +178,23 @@ def prepare_build_context(
     # Read helper scripts once — we both hash them into the image tag
     # (so edits invalidate the image cache) and write them into the
     # build context so the Dockerfile can ``COPY`` them.
-    gateway_script_bytes = _read_gateway_script_bytes()
     glob_helper_bytes = _read_glob_helper_bytes()
 
     copy_files: dict[str, bytes] = {
         "requirements.txt": requirements_text.encode("utf-8"),
-        "_mcp_gateway_app.py": gateway_script_bytes,
         "_glob_helper.py": glob_helper_bytes,
     }
     tag = compute_image_tag(dockerfile_text, copy_files)
 
     ctx_dir = Path(tempfile.mkdtemp(prefix="as-ws-build-"))
-    (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
-    (ctx_dir / "requirements.txt").write_bytes(
-        copy_files["requirements.txt"],
-    )
-    (ctx_dir / "_mcp_gateway_app.py").write_bytes(gateway_script_bytes)
-    (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+    try:
+        (ctx_dir / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+        (ctx_dir / "requirements.txt").write_bytes(
+            copy_files["requirements.txt"],
+        )
+        (ctx_dir / "_glob_helper.py").write_bytes(glob_helper_bytes)
+    except BaseException:
+        shutil.rmtree(ctx_dir, ignore_errors=True)
+        raise
 
     return ctx_dir, tag, copy_files

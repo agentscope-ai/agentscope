@@ -12,6 +12,7 @@ from typing import AsyncIterator, Literal, TypedDict
 
 import frontmatter
 
+from ._purge import AgentPurgedError
 from ._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from .._logging import logger
 from .._utils._common import _generate_id, _normalize_local_path
@@ -74,6 +75,8 @@ class LocalWorkspace(WorkspaceBase):
         └── sessions/     # per-session context and tool-result files
     """
 
+    is_alive: bool
+
     def __init__(
         self,
         *,
@@ -124,7 +127,7 @@ class LocalWorkspace(WorkspaceBase):
         )
 
         # ── runtime state ───────────────────────────────────────
-        self._backend = LocalBackend()
+        self._backend = LocalBackend(workdir=self.workdir)
 
         self._skill_lock = asyncio.Lock()
         self._mcp_lock = asyncio.Lock()
@@ -223,7 +226,9 @@ class LocalWorkspace(WorkspaceBase):
             base_dir = _sanitize_dir_name(raw_name)
             dir_name = base_dir
             counter = 1
-            while dir_name in existing_dir_names:
+            while dir_name in existing_dir_names or os.path.exists(
+                os.path.join(skills_dir, dir_name),
+            ):
                 dir_name = f"{base_dir}_{counter}"
                 counter += 1
 
@@ -356,7 +361,8 @@ class LocalWorkspace(WorkspaceBase):
 
             # Read and parse SKILL.md
             raw = await self._backend.read_file(skill_md_path)
-            content_str = raw.decode("utf-8")
+            # Strip an optional UTF-8 BOM before parsing front matter.
+            content_str = raw.decode("utf-8-sig")
 
             # Parse frontmatter
             content = frontmatter.loads(content_str)
@@ -418,7 +424,8 @@ class LocalWorkspace(WorkspaceBase):
         closed explicitly. Stateless HTTP MCPs are skipped — they
         spin up an ad-hoc session per call and have nothing to close.
         """
-        async with self._mcp_lock:
+        self._mcp_listing_scopes.clear()
+        async with self._mcp_lock, self._mcp_config_lock:
             await self._close_all_mcp_instances()
         self.is_alive = False
 
@@ -431,9 +438,11 @@ class LocalWorkspace(WorkspaceBase):
         with ``.mcp`` gone, every agent/session is "never configured"
         again and inherits the defaults on its next ``list_mcps``.
         """
-        async with self._mcp_lock:
+        self._mcp_listing_scopes.clear()
+        async with self._mcp_lock, self._mcp_config_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
+            self._mcp_catalogs.clear()
             mcp_file = os.path.join(self.workdir, ".mcp")
             await self._backend.delete_path(mcp_file)
 
@@ -467,7 +476,10 @@ class LocalWorkspace(WorkspaceBase):
             `list[Skill]`:
                 A list of Skill objects found in the workspace.
         """
-        partition = await self._equip_partition(agent_id)
+        try:
+            partition = await self._equip_partition(agent_id)
+        except AgentPurgedError:
+            return []
         async with self._skill_lock:
             return await self._list_partition_skills(partition)
 
@@ -650,7 +662,8 @@ class LocalWorkspace(WorkspaceBase):
                 updated_at = 0.0
 
             raw = await self._backend.read_file(skill_md_path)
-            content_str = raw.decode("utf-8")
+            # Strip an optional UTF-8 BOM before parsing front matter.
+            content_str = raw.decode("utf-8-sig")
             content = frontmatter.loads(content_str)
 
             description = content.get("description")
@@ -696,7 +709,8 @@ class LocalWorkspace(WorkspaceBase):
 
         Returns:
             `MCPClient`:
-                The input client, which is stored and used directly.
+                The session client. An already owned client is copied so
+                each session can change its own settings.
 
         Raises:
             `ValueError`:
@@ -705,25 +719,37 @@ class LocalWorkspace(WorkspaceBase):
                 tool name ``mcp__{name}__{tool}``.
         """
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
+        async with self._mcp_lookup_lock(None, (agent_id, session_id)):
             specs = self._declared_specs(agent_id, session_id)
             if any(m.name == mcp_client.name for m in specs):
                 raise ValueError(
                     f"MCP {mcp_client.name!r} already exists for "
                     f"agent={agent_id!r} session={session_id!r}.",
                 )
+            if any(m is mcp_client for m in self.default_mcps) or any(
+                clients.get(mcp_client.name) is mcp_client
+                for clients in self._mcp_instances.values()
+            ):
+                mcp_client = mcp_client.copy_for_session()
             live = self._mcp_instances.setdefault(
                 (agent_id, session_id),
                 {},
             )
-            await self._enforce_mcp_capacity(agent_id, session_id, mcp_client)
-            if mcp_client.is_stateful and not mcp_client.is_connected:
-                await mcp_client.connect()
+            if mcp_client.enabled or mcp_client.is_connected:
+                await self._enforce_mcp_capacity(
+                    agent_id,
+                    session_id,
+                    mcp_client,
+                )
+                if mcp_client.is_stateful and not mcp_client.is_connected:
+                    await mcp_client.connect()
             live[mcp_client.name] = mcp_client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
-            self._mcp_specs[(agent_id, session_id)] = [*specs, mcp_client]
-            await self._save_mcp_file()
+            declaration = MCPClient.model_validate(
+                mcp_client.model_dump(mode="json"),
+            )
+            await self._append_mcp_spec((agent_id, session_id), declaration)
             return mcp_client
 
     async def remove_mcp(
@@ -744,7 +770,7 @@ class LocalWorkspace(WorkspaceBase):
                 The owning session. ``None`` means the legacy ``""``.
         """
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             specs = self._declared_specs(agent_id, session_id)
             if not any(m.name == name for m in specs):
                 logger.warning(
@@ -760,6 +786,7 @@ class LocalWorkspace(WorkspaceBase):
             ).pop(name, None)
             if instance is not None:
                 await self._close_mcp_instance(instance)
+            self._mcp_catalogs.get((agent_id, session_id), {}).pop(name, None)
             self._mcp_specs[(agent_id, session_id)] = [
                 m for m in specs if m.name != name
             ]
@@ -791,10 +818,13 @@ class LocalWorkspace(WorkspaceBase):
         Raises:
             ValueError: If the skill at ``skill_path`` is invalid (missing or
                 malformed ``SKILL.md``).
+            AgentPurgedError: If the agent has been purged, including
+                while this install was under way.
         """
         skill_path = _normalize_local_path(skill_path)
         skills_dir = await self._equip_partition(agent_id)
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             os.makedirs(skills_dir, exist_ok=True)
 
             result = await self._validate_and_hash_skill(skill_path)
@@ -834,7 +864,9 @@ class LocalWorkspace(WorkspaceBase):
             base_dir = _sanitize_dir_name(raw_name)
             dir_name = base_dir
             counter = 1
-            while dir_name in existing_dir_names:
+            while dir_name in existing_dir_names or os.path.exists(
+                os.path.join(skills_dir, dir_name),
+            ):
                 dir_name = f"{base_dir}_{counter}"
                 counter += 1
 
@@ -847,12 +879,36 @@ class LocalWorkspace(WorkspaceBase):
                     f"Skill path {skill_path!r} resolves outside skills_dir.",
                 )
 
-            await asyncio.to_thread(
-                shutil.copytree,
-                skill_path,
-                dest_path,
-                dirs_exist_ok=False,
+            # Reserve this destination so cancellation can safely roll it back.
+            # The worker outlives cancellation of its asyncio waiter.
+            os.mkdir(dest_path)
+            copy_task = asyncio.create_task(
+                asyncio.to_thread(
+                    shutil.copytree,
+                    skill_path,
+                    dest_path,
+                    dirs_exist_ok=True,
+                ),
             )
+            try:
+                await asyncio.shield(copy_task)
+            except asyncio.CancelledError:
+
+                async def rollback() -> None:
+                    """Finish writing before removing this install's files."""
+                    await asyncio.gather(copy_task, return_exceptions=True)
+                    await self._backend.delete_path(dest_path)
+
+                cleanup = asyncio.create_task(rollback())
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # Repeated cancellation must not release _skill_lock
+                        # while the worker or its rollback can still write.
+                        continue
+                cleanup.result()
+                raise
 
             logger.info(
                 "Copied skill '%s' (agent name: '%s') from %s to %s",
@@ -960,6 +1016,7 @@ class LocalWorkspace(WorkspaceBase):
         """
         skills_dir = await self._equip_partition(agent_id)
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             skills_file = await self._load_skills_file(skills_dir)
             existing: dict[str, _SkillEntry] = skills_file["skills"]
 

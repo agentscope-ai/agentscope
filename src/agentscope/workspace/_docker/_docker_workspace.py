@@ -80,7 +80,7 @@ class DockerWorkspace(SandboxedWorkspaceBase):
                 Host directory bind-mounted to ``/workspace``. ``None``
                 makes the workspace ephemeral.
             node_version (`str | None`, optional):
-                Major Node.js version to bake into the image.
+                Node.js image version to bake into the image.
             extra_pip (`list[str] | None`, optional):
                 Extra Python packages installed into the gateway venv
                 at image-build time.
@@ -140,7 +140,13 @@ class DockerWorkspace(SandboxedWorkspaceBase):
 
     async def _provision_backend(self) -> None:
         """Build / reuse the image and start the container."""
-        import aiodocker
+        try:
+            import aiodocker
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "DockerWorkspace requires aiodocker. "
+                'Install it with: pip install "agentscope[workspace-docker]"',
+            ) from error
 
         self._client = aiodocker.Docker()
         await self._build_or_reuse_image()

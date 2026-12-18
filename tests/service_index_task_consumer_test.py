@@ -24,12 +24,13 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from agentscope.app._service import IndexTaskConsumer
 from agentscope.app.message_bus import MessageBus, MessageBusKeys
 
 
-class _FakeBus(MessageBus):
+class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
     """In-memory bus with just enough behaviour for the consumer.
 
     Implements the primitives the consumer actually uses
@@ -70,6 +71,25 @@ class _FakeBus(MessageBus):
         entries = self.queues.get(key, [])[:max_count]
         self.queues[key] = self.queues.get(key, [])[max_count:]
         return entries
+
+    async def queue_read(
+        self,
+        key: str,
+        max_count: int = 100,
+    ) -> list[tuple[str, dict]]:
+        return list(self.queues.get(key, [])[:max_count])
+
+    async def queue_replace(
+        self,
+        key: str,
+        payloads: list[dict],
+    ) -> list[str]:
+        entries = []
+        for payload in payloads:
+            self._next += 1
+            entries.append((str(self._next), payload))
+        self.queues[key] = entries
+        return [entry_id for entry_id, _payload in entries]
 
     async def queue_delete(self, key: str) -> None:
         self.queues.pop(key, None)
@@ -200,6 +220,7 @@ class _RecordingWorker:
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.started = asyncio.Event()
         self.notify = asyncio.Event()
         self.fail_on_doc: str | None = None
         self.process_delay = 0.0
@@ -227,6 +248,7 @@ class _RecordingWorker:
                 When ``fail_on_doc`` matches ``document_id`` — used by
                 the consumer-resilience tests.
         """
+        self.started.set()
         if self.process_delay:
             await asyncio.sleep(self.process_delay)
         self.calls.append(
@@ -379,6 +401,69 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
 class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
     """Tests covering the ``__aenter__`` / ``__aexit__`` ACM behaviour."""
 
+    async def test_reconnect_drains_missed_work(self) -> None:
+        """Resume a broken subscription even without a new publication."""
+        bus = _FakeBus()
+        worker = _RecordingWorker()
+        subscribe = bus.subscribe
+        disconnect = asyncio.Event()
+        job = {"user_id": "u", "knowledge_base_id": "kb", "document_id": "d"}
+
+        async def flaky(
+            key: str,
+            *,
+            on_ready: Callable[[], None],
+        ) -> AsyncGenerator[dict, None]:
+            if not disconnect.is_set():
+                on_ready()
+                await disconnect.wait()
+                raise ConnectionError("lost subscription")
+            async for signal in subscribe(key, on_ready=on_ready):
+                yield signal
+
+        with patch.object(bus, "subscribe", flaky):
+            async with IndexTaskConsumer(bus, worker):
+                await bus.queue_push(MessageBusKeys.index_tasks_queue(), job)
+                disconnect.set()
+                await asyncio.wait_for(worker.notify.wait(), 2)
+                self.assertEqual(worker.calls, [job])
+
+    async def test_missing_wakeup_does_not_strand_work(self) -> None:
+        """A successful enqueue may be followed by a failed publish."""
+        bus = _FakeBus()
+        worker = _RecordingWorker()
+        job = {"user_id": "u", "knowledge_base_id": "kb", "document_id": "d"}
+        with patch.object(IndexTaskConsumer, "_POLL_INTERVAL", 0.01):
+            async with IndexTaskConsumer(bus, worker):
+                await bus.queue_push(MessageBusKeys.index_tasks_queue(), job)
+                await asyncio.wait_for(worker.notify.wait(), 2)
+                self.assertEqual(worker.calls, [job])
+
+    async def test_exit_when_queue_drain_returns_after_cancel(self) -> None:
+        """A completed Redis command may return despite cancellation."""
+        bus = _FakeBus()
+        consumer = IndexTaskConsumer(bus, _RecordingWorker())
+        draining = asyncio.Event()
+
+        async def finish_drain(*_args: object, **_kwargs: object) -> list:
+            if not draining.is_set():
+                draining.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    pass
+            return []
+
+        async with asyncio.timeout(2):
+            async with consumer:
+                drain = self.enterContext(
+                    patch.object(bus, "queue_drain", side_effect=finish_drain),
+                )
+                await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+                await draining.wait()
+
+        self.assertEqual(drain.await_count, 1)
+
     async def test_exit_cancels_loop_cleanly(self) -> None:
         """``__aexit__`` cancels the consumer's loop task and returns
         without re-raising the cancellation."""
@@ -420,8 +505,7 @@ class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
             },
         )
         await bus.publish(MessageBusKeys.index_tasks_signal(), {})
-        # Give the loop a tick to start the worker task.
-        await asyncio.sleep(0)
+        await asyncio.wait_for(worker.started.wait(), timeout=2.0)
         self.assertGreaterEqual(len(consumer._inflight), 1)
 
         await consumer.__aexit__(None, None, None)
