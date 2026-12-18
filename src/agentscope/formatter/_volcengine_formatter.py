@@ -1,15 +1,12 @@
 # -*- coding: utf-8 -*-
 """The Volcengine Ark formatter module."""
 
-import base64
-from fnmatch import fnmatch
-from pathlib import Path
+import asyncio
 from typing import Any
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from pydantic import Field
 
+from ._formatter_base import _read_local_file_as_base64, file_url_to_path
 from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
@@ -37,7 +34,7 @@ _AUDIO_FORMATS = {
 class _VolcengineFormatterBase(_OpenAIFormatterBase):
     """Base formatter with shared Ark multimodal conversion logic."""
 
-    def _format_volcengine_data_block(
+    async def _format_volcengine_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
@@ -51,10 +48,10 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
             `dict[str, Any] | None`:
                 The formatted content block, or ``None`` when unsupported.
         """
-        if not any(
-            fnmatch(block.source.media_type, pattern)
-            for pattern in self.supported_input_media_types
-        ):
+        # Normalize the MIME type (lowercase, matched case-insensitively)
+        # before the checks below and the payload built from it.
+        supported = self._get_supported_tool_result_block(block)
+        if supported is None:
             logger.warning(
                 "Unsupported media type %s for Volcengine Ark API. "
                 "Supported types: %s. This block will be skipped.",
@@ -62,14 +59,21 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
                 ", ".join(self.supported_input_media_types),
             )
             return None
+        block = supported
 
         main_type = block.source.media_type.split("/")[0]
         if main_type == "image":
-            return self._format_image_source(block.source)
+            return await self._format_image_source(
+                block.source,
+                block.model_extra,
+            )
         if main_type == "video":
-            return self._format_video_source(block.source)
+            return await self._format_video_source(
+                block.source,
+                block.model_extra,
+            )
         if main_type == "audio":
-            return self._format_ark_audio_source(block.source)
+            return await self._format_ark_audio_source(block.source)
 
         logger.warning(
             "Unsupported main media type %s for Volcengine Ark API. "
@@ -79,40 +83,44 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
         return None
 
     @staticmethod
-    def _format_ark_audio_source(
+    async def _format_ark_audio_source(
         source: URLSource | Base64Source,
-    ) -> dict[str, Any]:
-        """Convert audio to Ark's URL or raw base64 input_audio payload.
+    ) -> dict[str, Any] | None:
+        """Return an Ark input_audio block or None for unsupported formats.
 
         Remote URLs are passed through. Local file URIs are decoded using
         the platform's path conversion, including Windows drive/UNC paths.
         """
-        if source.media_type not in _AUDIO_FORMATS:
-            raise TypeError(
-                f"Unsupported audio media type: {source.media_type}. "
-                "Ark supports MP3, WAV, AAC, and M4A audio.",
+        audio_format = _AUDIO_FORMATS.get(source.media_type)
+        if audio_format is None:
+            logger.warning(
+                "Unsupported audio media type %s for Volcengine Ark "
+                "API. Supported audio types: %s. This block will be "
+                "skipped.",
+                source.media_type,
+                ", ".join(sorted(_AUDIO_FORMATS)),
             )
+            return None
 
-        payload = {"format": _AUDIO_FORMATS[source.media_type]}
+        payload = {"format": audio_format}
         if isinstance(source, Base64Source):
             payload["data"] = source.data
         else:
             url = str(source.url)
-            parsed = urlsplit(url)
-            if parsed.scheme == "file":
-                path = parsed.path
-                if parsed.netloc and parsed.netloc != "localhost":
-                    path = "//" + parsed.netloc + path
-                data = Path(url2pathname(path)).read_bytes()
-                payload["data"] = base64.b64encode(data).decode("ascii")
+            if url.startswith("file://"):
+                payload["data"] = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url),
+                )
             else:
                 payload["url"] = url
 
         return {"type": "input_audio", "input_audio": payload}
 
-    def _format_video_source(
+    async def _format_video_source(
         self,
         source: URLSource | Base64Source,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Convert a video source to Ark's ``video_url`` format. Ark takes
         the same URL / base64 data URI as images, so reuse that conversion.
@@ -120,15 +128,16 @@ class _VolcengineFormatterBase(_OpenAIFormatterBase):
         Args:
             source (`URLSource | Base64Source`):
                 A remote, local, or base64-encoded video source.
+            extra (`dict[str, Any] | None`, optional):
+                Provider-specific video parameters to merge into the nested
+                ``video_url`` object.
 
         Returns:
             `dict[str, Any]`:
                 A video content block accepted by the Ark Chat API.
         """
-        return {
-            "type": "video_url",
-            "video_url": self._format_image_source(source)["image_url"],
-        }
+        image_block = await self._format_image_source(source, extra)
+        return {"type": "video_url", "video_url": image_block["image_url"]}
 
 
 class VolcengineChatFormatter(_VolcengineFormatterBase):
@@ -185,7 +194,7 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                     content_blocks.append({"type": "text", "text": block.text})
 
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_volcengine_data_block(block)
+                    formatted = await self._format_volcengine_data_block(block)
                     if formatted is not None:
                         content_blocks.append(formatted)
 
@@ -234,7 +243,9 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                                 )
                             elif isinstance(sub, DataBlock):
                                 formatted_sub = (
-                                    self._format_volcengine_data_block(sub)
+                                    await self._format_volcengine_data_block(
+                                        sub,
+                                    )
                                 )
                                 if formatted_sub is not None:
                                     hint_parts.append(formatted_sub)
@@ -301,7 +312,9 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                                 )
                             elif isinstance(item, DataBlock):
                                 formatted_item = (
-                                    self._format_volcengine_data_block(item)
+                                    await self._format_volcengine_data_block(
+                                        item,
+                                    )
                                 )
                                 if formatted_item is not None:
                                     promoted_content.append(formatted_item)
@@ -458,7 +471,7 @@ class VolcengineMultiAgentFormatter(_VolcengineFormatterBase):
                 if isinstance(block, TextBlock):
                     accumulated_text.append(f"{msg.name}: {block.text}")
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_volcengine_data_block(block)
+                    formatted = await self._format_volcengine_data_block(block)
                     if formatted is not None:
                         media_blocks.append(formatted)
 

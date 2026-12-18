@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """The Anthropic formatter module."""
-import base64
-import fnmatch
+import asyncio
 from abc import ABC
 from typing import Any
-from urllib.request import url2pathname
 
-import requests
 from pydantic import Field
 
-from ._formatter_base import FormatterBase
+from ._formatter_base import (
+    FormatterBase,
+    _download_as_base64,
+    _parse_tool_call_dict,
+    _read_local_file_as_base64,
+    file_url_to_path,
+)
 from .._logging import logger
-from .._utils._common import _json_loads_with_repair
 from ..message import (
     Msg,
     TextBlock,
@@ -140,7 +142,9 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                                     )
                             elif isinstance(sub, DataBlock):
                                 formatted_sub = (
-                                    self._format_anthropic_data_block(sub)
+                                    await self._format_anthropic_data_block(
+                                        sub,
+                                    )
                                 )
                                 if formatted_sub:
                                     hint_parts.append(formatted_sub)
@@ -158,7 +162,9 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                         )
 
                 elif isinstance(block, DataBlock):
-                    formatted_block = self._format_anthropic_data_block(block)
+                    formatted_block = await self._format_anthropic_data_block(
+                        block,
+                    )
                     if formatted_block:
                         content_blocks.append(formatted_block)
 
@@ -173,9 +179,7 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                             # truncated input (from interrupted streaming or
                             # context compression) degrades to {} instead of
                             # raising JSONDecodeError.
-                            "input": _json_loads_with_repair(
-                                block.input or "{}",
-                            ),
+                            "input": _parse_tool_call_dict(block.input),
                         },
                     )
 
@@ -214,8 +218,10 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                                         },
                                     )
                             elif isinstance(out_block, DataBlock):
-                                fmt_block = self._format_anthropic_data_block(
-                                    out_block,
+                                fmt_block = (
+                                    await self._format_anthropic_data_block(
+                                        out_block,
+                                    )
                                 )
                                 if fmt_block:
                                     tool_result_content.append(fmt_block)
@@ -275,7 +281,7 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
 
         return messages
 
-    def _format_anthropic_data_block(
+    async def _format_anthropic_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
@@ -291,29 +297,28 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                 ``type`` and ``source``, or None if the media type is not
                 supported.
         """
+        # Normalize the MIME type (lowercase, matched case-insensitively)
+        # before deciding what the block is.
+        supported = self._get_supported_tool_result_block(block)
+        if supported is None:
+            logger.warning(
+                "Media type %s is not supported, skipped.",
+                block.source.media_type,
+            )
+            return None
+        block = supported
         source = block.source
         media_type = source.media_type
 
-        # Check if media type is supported
-        if not any(
-            fnmatch.fnmatch(media_type, pattern)
-            for pattern in self.supported_input_media_types
-        ):
-            logger.warning(
-                "Media type %s is not supported, skipped.",
-                media_type,
-            )
-            return None
-
         # Anthropic supports images and PDF documents
         if media_type.startswith("image/"):
-            return self._format_source(
+            return await self._format_source(
                 source,
                 "image",
                 block.model_extra,
             )
         if media_type == "application/pdf":
-            return self._format_source(
+            return await self._format_source(
                 source,
                 "document",
                 block.model_extra,
@@ -326,7 +331,7 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
         return None
 
     @staticmethod
-    def _format_source(
+    async def _format_source(
         source: URLSource | Base64Source,
         block_type: str,
         extra: dict[str, Any] | None = None,
@@ -357,15 +362,12 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
         elif isinstance(source, URLSource):
             url = str(source.url)
             if url.startswith("file://"):
-                with open(
-                    url2pathname(url.removeprefix("file://")),
-                    "rb",
-                ) as f:
-                    data = base64.b64encode(f.read()).decode("utf-8")
+                data = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url),
+                )
             else:
-                response = requests.get(url, timeout=30)
-                response.raise_for_status()
-                data = base64.b64encode(response.content).decode("utf-8")
+                data = await asyncio.to_thread(_download_as_base64, url)
         else:
             raise ValueError(f"Unsupported source type: {type(source)}")
 
@@ -449,9 +451,11 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
         formatted_msgs = []
         start_index = 0
         if len(msgs) > 0 and msgs[0].role == "system":
-            formatted_msgs.append(
-                await self._format_system_message(msgs[0]),
-            )
+            system_msg = await self._format_system_message(msgs[0])
+            # Anthropic rejects empty text blocks with a 400, so drop an
+            # empty system prompt as the chat formatter does.
+            if system_msg["content"][0]["text"]:
+                formatted_msgs.append(system_msg)
             start_index = 1
 
         is_first_agent_message = True
@@ -511,7 +515,9 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
                 if isinstance(block, TextBlock):
                     agent_text_parts.append(block.text)
                 elif isinstance(block, DataBlock):
-                    formatted_block = self._format_anthropic_data_block(block)
+                    formatted_block = await self._format_anthropic_data_block(
+                        block,
+                    )
                     if formatted_block:
                         # Commit this message's pending text first, so a
                         # media part never precedes the caption that

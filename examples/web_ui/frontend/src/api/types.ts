@@ -36,6 +36,12 @@ export interface RealtimeModelConfig {
 	parameters: Record<string, unknown>;
 }
 
+export interface PipelineVoiceConfig {
+	chat_model_config?: ChatModelConfig | null;
+	asr_model_config: ASRModelConfig | null;
+	tts_model_config: TTSModelConfig | null;
+}
+
 export interface ContextConfig {
 	trigger_ratio?: number;
 	reserve_ratio?: number;
@@ -168,6 +174,7 @@ export interface SessionConfig {
 	tts_model_config: TTSModelConfig | null;
 	/** ASR model configuration. null means speech input is not enabled. */
 	asr_model_config: ASRModelConfig | null;
+	pipeline_voice_config?: PipelineVoiceConfig | null;
 	/** Realtime voice model configuration. null disables voice mode. */
 	realtime_model_config: RealtimeModelConfig | null;
 	/** Knowledge bases attached to this session + KB middleware parameters. */
@@ -209,6 +216,7 @@ export interface CreateSessionRequest {
 	tts_model_config?: TTSModelConfig | null;
 	/** Optional ASR model. Omit (or pass null) for no speech input. */
 	asr_model_config?: ASRModelConfig | null;
+	pipeline_voice_config?: PipelineVoiceConfig | null;
 	/** Optional realtime voice model. Omit (or pass null) for none. */
 	realtime_model_config?: RealtimeModelConfig | null;
 	/** Optional knowledge base attachment. Omit (or null) for none. */
@@ -242,6 +250,7 @@ export interface UpdateSessionRequest {
 	tts_model_config?: TTSModelConfig | null;
 	/** New ASR model, or null to disable speech input. */
 	asr_model_config?: ASRModelConfig | null;
+	pipeline_voice_config?: Partial<PipelineVoiceConfig> | null;
 	/** New realtime voice model, or null to disable voice mode. */
 	realtime_model_config?: RealtimeModelConfig | null;
 	/**
@@ -446,12 +455,15 @@ export interface ListBackgroundTasksResponse {
  * hint we add via `json_schema_extra` for multi-line strings.
  */
 export interface JSONSchemaProperty {
+	/** Pydantic lookup order for a field that accepts nested input. */
+	'x-input-paths'?: (string | number)[][];
 	type?: string;
+	items?: JSONSchemaProperty;
 	format?: string;
 	description?: string;
 	default?: unknown;
 	const?: unknown;
-	anyOf?: Array<{ type: string }>;
+	anyOf?: JSONSchemaProperty[];
 	enum?: unknown[];
 	title?: string;
 	writeOnly?: boolean;
@@ -459,12 +471,15 @@ export interface JSONSchemaProperty {
 	maximum?: number;
 	exclusiveMinimum?: number;
 	exclusiveMaximum?: number;
+	minItems?: number;
+	maxItems?: number;
 }
 
 export interface JSONSchema {
 	title?: string;
 	type?: string;
 	properties: Record<string, JSONSchemaProperty>;
+	additionalProperties?: boolean | Record<string, unknown>;
 	required?: string[];
 }
 
@@ -526,10 +541,22 @@ import type {
 } from '@agentscope-ai/agentscope/event';
 import type { Msg } from '@agentscope-ai/agentscope/message';
 
+export interface ClientExternalToolDefinition {
+	name: string;
+	description: string;
+	read_only: boolean;
+	input_schema: Record<string, unknown>;
+}
+
 export interface ChatRequest {
+	mode?: 'chat' | 'pipeline_voice';
+	client_request_id?: string;
+	submission_id?: string;
 	agent_id: string;
 	session_id: string;
 	input: Msg | Msg[] | UserConfirmResultEvent | ExternalExecutionResultEvent | null;
+	client_external_tools?: ClientExternalToolDefinition[];
+	client_builtin_tools?: Array<'AskUser'>;
 }
 
 // ─── MCP ──────────────────────────────────────────────────────────────────────
@@ -556,15 +583,23 @@ export interface MCPClient {
 	/** Opt in to tool progress streaming; omitted means false. */
 	stream_progress?: boolean;
 	mcp_config: StdioMCPConfig | HttpMCPConfig;
+	enable_tools?: string[] | null;
+	disable_tools?: string[] | null;
 }
 
 export interface ToolInfo {
 	name: string;
+	raw_name: string;
 	description?: string | null;
+	input_schema?: Record<string, unknown>;
+	enabled: boolean;
 }
 
 export interface MCPClientStatus extends MCPClient {
-	is_healthy: boolean;
+	enabled: boolean;
+	is_healthy: boolean | null;
+	tool_catalog_read_only?: boolean;
+	tool_catalog_available: boolean;
 	tools: ToolInfo[];
 	/**
 	 * Why listing this MCP's tools failed. `null` when healthy — a red dot
@@ -858,6 +893,7 @@ export interface ModelCard {
 	label: string;
 	status: 'active' | 'deprecated' | 'sunset';
 	deprecated_at: string | null;
+	release_date: string | null;
 	input_types: string[];
 	output_types: string[];
 	context_size: number;
@@ -978,6 +1014,7 @@ export interface ChunkerInfo {
 }
 
 export interface ListChunkersResponse {
+	chunker_updates_enabled?: boolean;
 	chunkers: ChunkerInfo[];
 }
 
@@ -993,6 +1030,9 @@ export interface KnowledgeBaseView {
 	description: string;
 	embedding_model_config: EmbeddingModelConfig;
 	chunker_config?: ChunkerConfig;
+	editable_chunker_parameters?: Record<string, unknown> | null;
+	reindex_id?: string | null;
+	reindex_pending?: boolean;
 	created_at: string;
 	updated_at: string;
 	/**
@@ -1059,13 +1099,14 @@ export interface CreateKnowledgeBaseResponse {
 }
 
 /**
- * Body for `PATCH /knowledge_bases/{id}`. Only mutable fields can be
- * sent; the embedding model is pinned at creation time and cannot
- * change because the underlying collection is sized to its dimension.
+ * Body for `PATCH /knowledge_bases/{id}`. Changing the chunker rebuilds
+ * every existing document. The embedding model remains pinned because
+ * the underlying collection is sized to its dimension.
  */
 export interface UpdateKnowledgeBaseRequest {
 	name?: string;
 	description?: string;
+	chunker_config?: ChunkerConfig;
 }
 
 /**
@@ -1384,6 +1425,7 @@ export interface TTSModelCard {
 	label: string;
 	status: 'active' | 'deprecated' | 'sunset';
 	deprecated_at: string | null;
+	release_date: string | null;
 	input_types: string[];
 	output_types: string[];
 	realtime: boolean;

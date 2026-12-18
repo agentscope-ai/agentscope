@@ -6,6 +6,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TYPE_CHECKING
@@ -107,6 +108,7 @@ class _UserTurn:
     item_id: str = ""
     open: bool = True
     speech_ended: bool = False
+    partial_transcription: bool = False
 
 
 @dataclass
@@ -115,6 +117,15 @@ class _QueuedEvent:
 
     event: AgentEvent
     checkpoint: AgentState | None = None
+
+
+@dataclass
+class _BackgroundTools:
+    """Work that must settle before a logical reply can complete."""
+
+    pending: int = 0
+    model_done: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -247,12 +258,17 @@ class RealtimeAgent:
         # The agent's open logical reply. Multiple provider responses may
         # belong to it when tools are involved.
         self._reply_id = ""
+        # Provider item ids that belong to the open reply; playback of
+        # any of them counts towards the reply's first-audio metric.
+        self._reply_item_ids: set[str] = set()
         # The user's turn in flight, reported as a reply of its own.
         self._user_turn: _UserTurn | None = None
         self._pending_user_turns: dict[str, _UserTurn] = {}
         self._metrics = TurnMetrics()
         self._pending_tools: dict[str, ToolCallBlock] = {}
         self._confirmations: dict[str, asyncio.Future[ConfirmResult]] = {}
+        self._confirmation_replies: dict[str, str] = {}
+        self._background_tools: dict[str, _BackgroundTools] = {}
         self._tasks: set[asyncio.Task] = set()
         self._barge_lock = asyncio.Lock()
         self._live_session_id = ""
@@ -436,6 +452,7 @@ class RealtimeAgent:
         self._delegation_queue.clear()
         self._delegated_tool_calls.clear()
         self._active_delegation_id = None
+        self._reset_user_turns()
         self._connected = False
         self._connected_event.clear()
         await self.model.close()
@@ -445,6 +462,7 @@ class RealtimeAgent:
         """Surface a crashed downlink instead of a silently dead session."""
         if task.cancelled() or task.exception() is None:
             return
+        self._downlink = None
         self._connected = False
         self._connected_event.clear()
         logger.error(
@@ -640,8 +658,21 @@ class RealtimeAgent:
                     return
                 for result in inputs.confirm_results:
                     future = self._confirmations.get(result.tool_call.id)
-                    if future and not future.done():
-                        future.set_result(result)
+                    if future is None or future.done():
+                        continue
+                    expected_reply = self._confirmation_replies.get(
+                        result.tool_call.id,
+                    )
+                    if expected_reply != inputs.reply_id:
+                        logger.warning(
+                            "RealtimeAgent: ignored confirmation for tool %s "
+                            "from reply %s; expected reply %s",
+                            result.tool_call.id,
+                            inputs.reply_id,
+                            expected_reply,
+                        )
+                        continue
+                    future.set_result(result)
 
             case ExternalExecutionResultEvent():
                 tool_call_ids = [
@@ -746,6 +777,7 @@ class RealtimeAgent:
 
         if speech is SpeechTransition.STARTED:
             self._start_user_turn()
+            await self.model.start_turn()
             await self._barge_in()
         elif speech is SpeechTransition.ENDED:
             if self._user_turn is not None:
@@ -764,14 +796,41 @@ class RealtimeAgent:
             await self.model.push_audio(pcm)
 
     async def _on_control(self, frame: ControlFrame) -> None:
-        """Translate one upstream control frame into :meth:`send`."""
+        """Translate one upstream control frame into :meth:`send`.
+
+        The transport is an untrusted input boundary, so a malformed
+        remote frame is dropped with a warning rather than allowed to
+        fail the uplink and end the voice session with it.
+        """
         match frame.type:
             case ControlFrameType.TEXT:
-                await self.send(frame.data.get("text", ""))
+                text = frame.data.get("text")
+                if not isinstance(text, str) or not text:
+                    logger.warning(
+                        "RealtimeAgent: ignored a text frame with no text.",
+                    )
+                    return
+                await self.send(text)
             case ControlFrameType.USER_CONFIRM:
-                await self.send(UserConfirmResultEvent(**frame.data))
+                try:
+                    event = UserConfirmResultEvent(**frame.data)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "RealtimeAgent: ignored a malformed confirmation "
+                        "frame.",
+                    )
+                    return
+                await self.send(event)
             case ControlFrameType.EXTERNAL_EXECUTION_RESULT:
-                await self.send(ExternalExecutionResultEvent(**frame.data))
+                try:
+                    event = ExternalExecutionResultEvent(**frame.data)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "RealtimeAgent: ignored a malformed external "
+                        "result frame.",
+                    )
+                    return
+                await self.send(event)
             case ControlFrameType.INTERRUPT:
                 await self.send(UserInterruptEvent(reply_id=self._reply_id))
             case _:
@@ -815,10 +874,15 @@ class RealtimeAgent:
         """Body of :meth:`_barge_in`, run under the lock."""
         active_reply = self._reply
         if self._transport is not None and self._audio_pending:
+            # Clearing resets the transport's playout counters.
+            self._capture_first_playback()
             await self._transport.clear_audio()
             self._audio_pending = False
 
-        if active_reply is not None and self._connected:
+        if self._connected and (
+            active_reply is not None
+            or self._reply_id in self._background_tools
+        ):
             await self.model.cancel_response()
 
         if self._reply_id:
@@ -883,6 +947,9 @@ class RealtimeAgent:
             case me.InputTranscriptionEvent():
                 self._on_transcription(event)
 
+            case me.InputTranscriptionDeltaEvent():
+                self._on_transcription_delta(event)
+
             case me.InputTranscriptionFailedEvent():
                 self._finish_transcription(
                     self._find_user_turn(event.item_id),
@@ -898,12 +965,16 @@ class RealtimeAgent:
                 reply = self._start_reply(event.item_id)
                 if reply is None:
                     return
+                if self._metrics.backend_first_audio_at is None:
+                    self._metrics.backend_first_audio_at = time.monotonic()
+                # Sending a new item resets the transport's per-item
+                # playout counters, so sample the previous item of this
+                # reply first: it may only have started playing while a
+                # tool was running, after its response had closed.
+                self._capture_first_playback()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, rate)
-                self._metrics.backend_first_audio_at = (
-                    self._metrics.backend_first_audio_at or time.monotonic()
-                )
 
             case me.TranscriptDeltaEvent():
                 reply = self._start_reply(event.item_id)
@@ -918,28 +989,48 @@ class RealtimeAgent:
                         self._reply_id,
                         event.tool_call,
                     )
+                    if event.non_blocking:
+                        self._schedule_tools(
+                            self._reply_id,
+                            request_response=False,
+                        )
 
-            case me.ResponseDoneEvent():
+            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent() as done,
+            ):
                 async with self._barge_lock:
                     reply = self._reply
-                    if reply is None or reply.item_id != event.item_id:
+                    if reply is None or reply.item_id != done.item_id:
                         return
-                    self._metrics.input_tokens = event.input_tokens
-                    self._metrics.output_tokens = event.output_tokens
+                    self._metrics.input_tokens = done.input_tokens
+                    self._metrics.output_tokens = done.output_tokens
                     message = self._find_reply_message(self._reply_id)
                     if message is not None:
                         message.append_usage(
                             Usage(
-                                input_tokens=event.input_tokens,
-                                output_tokens=event.output_tokens,
+                                input_tokens=done.input_tokens,
+                                output_tokens=done.output_tokens,
                             ),
                         )
-                    if self._pending_tools and self.toolkit is not None:
+                    if isinstance(event, me.ModelErrorEvent):
+                        logger.error(
+                            "RealtimeAgent: response %s failed (%s): %s",
+                            done.item_id,
+                            event.code,
+                            event.message,
+                        )
+                        self._finish_reply(ReplyFinishedReason.ERROR)
+                    elif self._pending_tools and self.toolkit is not None:
                         # The reply goes on: tools run, then the next
                         # response answers with their results.
                         reply_id = reply.reply_id
                         self._finish_response()
                         self._schedule_tools(reply_id)
+                    elif work := self._background_tools.get(reply.reply_id):
+                        self._finish_response()
+                        work.model_done = True
+                        if not work.pending:
+                            self._finish_reply(ReplyFinishedReason.COMPLETED)
                     else:
                         self._finish_reply(ReplyFinishedReason.COMPLETED)
 
@@ -1928,18 +2019,31 @@ class RealtimeAgent:
         """Retire only the turn whose transcript succeeded or failed."""
         if turn is None:
             return
+        self._discard_partial_transcription(turn)
         self._end_user_turn(turn)
         self._pending_user_turns.pop(turn.reply_id, None)
         if self._user_turn is turn:
             self._user_turn = None
 
     def _reset_user_turns(self) -> None:
-        """Discard pending identities when their model session ends."""
-        for turn in list(self._pending_user_turns.values()):
+        """Discard unfinished input before closing its model session."""
+        turns = list(self._pending_user_turns.values())
+        if self._user_turn is not None and self._user_turn not in turns:
+            turns.append(self._user_turn)
+        for turn in turns:
+            self._discard_partial_transcription(turn)
+        for turn in turns:
             self._end_user_turn(turn)
-        self._end_user_turn()
         self._pending_user_turns.clear()
         self._user_turn = None
+
+    def _discard_partial_transcription(self, turn: _UserTurn) -> None:
+        """Remove a provisional message without touching accepted input."""
+        if turn.partial_transcription:
+            message = self._find_user_message(turn.reply_id)
+            if message is not None:
+                self.state.context.remove(message)
+            turn.partial_transcription = False
 
     def _retire_unbound_user_turns(self) -> None:
         """End pending user turns when their transport goes, keeping only
@@ -1958,6 +2062,9 @@ class RealtimeAgent:
         if self._user_turn is not None and self._user_turn not in turns:
             turns.append(self._user_turn)
         for turn in turns:
+            if not turn.item_id and not turn.speech_ended:
+                self._discard_partial_transcription(turn)
+        for turn in turns:
             self._end_user_turn(turn)
         for turn in turns:
             if not turn.item_id and not turn.speech_ended:
@@ -1965,13 +2072,60 @@ class RealtimeAgent:
                 if self._user_turn is turn:
                     self._user_turn = None
 
+    def _on_transcription_delta(
+        self,
+        event: me.InputTranscriptionDeltaEvent,
+    ) -> None:
+        """Keep input fragments in one message before their response."""
+        turn = self._find_user_turn(event.item_id)
+        if turn is None:
+            turn = self._new_user_turn(event.item_id)
+        turn.partial_transcription = True
+        message = self._find_user_message(turn.reply_id)
+        if message is not None:
+            text = message.get_text_content()
+            message.content = [TextBlock(text=f"{text}{event.delta}")]
+            return
+        response_id = event.response_id
+        if self._reply is not None and self._reply.item_id == response_id:
+            response_id = self._reply.reply_id
+        context = self.state.context
+        position = next(
+            (
+                i
+                for i, msg in enumerate(context)
+                if msg.id == response_id and msg.role == "assistant"
+            ),
+            len(context),
+        )
+        context.insert(
+            position,
+            UserMsg(name="user", content=event.delta, id=turn.reply_id),
+        )
+
+    def _find_user_message(self, reply_id: str) -> Msg | None:
+        """Find an input turn already reserved by transcription fragments."""
+        return next(
+            (
+                msg
+                for msg in self.state.context
+                if msg.id == reply_id and msg.role == "user"
+            ),
+            None,
+        )
+
     def _on_transcription(self, event: me.InputTranscriptionEvent) -> None:
         """Record a settled user turn, merging a split one back together,
         and report its text on the user's reply."""
         turn = self.aggregator.take(event.text)
         user_turn = self._find_user_turn(event.item_id)
+        message = self._find_user_message(
+            user_turn.reply_id if user_turn else event.item_id,
+        )
         if turn is None:
             logger.debug("RealtimeAgent: dropping %r", event.text)
+            if message is not None:
+                self.state.context.remove(message)
             self._finish_transcription(user_turn)
             return
 
@@ -1990,15 +2144,20 @@ class RealtimeAgent:
         )
         self._emit(TextBlockEndEvent(reply_id=reply_id, block_id=block_id))
 
-        if not (
-            self.aggregator.merges_with_previous() and self._merge_user(turn)
-        ):
+        merged = self.aggregator.merges_with_previous() and self._merge_user(
+            turn,
+            message,
+        )
+        if not merged and message is not None:
+            message.content = [TextBlock(id=block_id, text=turn)]
+        elif not merged:
             self.state.context.append(
                 UserMsg(name="user", content=turn, id=reply_id),
             )
+        user_turn.partial_transcription = False
         self._finish_transcription(user_turn)
 
-    def _merge_user(self, text: str) -> bool:
+    def _merge_user(self, text: str, reserved: Msg | None = None) -> bool:
         """Append *text* to the previous user turn that endpointing split.
 
         The stub assistant message between the two halves is dropped: it
@@ -2006,16 +2165,25 @@ class RealtimeAgent:
         answers half a question nobody finished asking.
         """
         context = self.state.context
-        if context and context[-1].role == "assistant":
-            tail = context[-1]
+        position = (
+            context.index(reserved) if reserved is not None else len(context)
+        )
+        if position and context[position - 1].role == "assistant":
+            tail = context[position - 1]
             if not tail.get_text_content().strip() and all(
                 isinstance(b, TextBlock) for b in tail.content
             ):
-                context.pop()
-        if not context or context[-1].role != "user":
+                context.pop(position - 1)
+                position -= 1
+        if not position or context[position - 1].role != "user":
             return False
-        previous = context[-1].get_text_content()
-        context[-1].content = [TextBlock(text=f"{previous}{text}")]
+        previous_turn = self._pending_user_turns.get(context[position - 1].id)
+        if previous_turn is not None and previous_turn.partial_transcription:
+            return False
+        previous = context[position - 1].get_text_content()
+        context[position - 1].content = [TextBlock(text=f"{previous}{text}")]
+        if reserved is not None:
+            context.remove(reserved)
         return True
 
     def _start_reply(self, item_id: str) -> _Reply | None:
@@ -2029,6 +2197,9 @@ class RealtimeAgent:
             return self._reply
         if item_id == self._finished_item:
             return None
+        # A continuing reply (after tool results) may have started
+        # playing its previous item only after that response closed.
+        self._capture_first_playback()
         if self._reply is not None:
             self._finish_response()
 
@@ -2037,6 +2208,7 @@ class RealtimeAgent:
             # response so that every event of the turn shares one id.
             self._reply_id = item_id
             self.state.reply_id = item_id
+            self._reply_item_ids = set()
             self._metrics = TurnMetrics(
                 user_speech_end_at=self._metrics.user_speech_end_at,
                 turn_committed_at=self._metrics.turn_committed_at,
@@ -2049,6 +2221,9 @@ class RealtimeAgent:
                 ),
             )
         self._reply = _Reply(item_id=item_id, reply_id=self._reply_id)
+        self._reply_item_ids.add(item_id)
+        if work := self._background_tools.get(self._reply_id):
+            work.model_done = False
         self._emit(
             ModelCallStartEvent(
                 reply_id=self._reply_id,
@@ -2057,16 +2232,35 @@ class RealtimeAgent:
         )
         return self._reply
 
+    def _capture_first_playback(self) -> None:
+        """Record the open reply's first playback time, if it has played.
+
+        One reply can span several provider responses (tool calls in
+        between), and an item may only start playing after its response
+        closed. Sampling at every transition that would discard the
+        transport's per-item counters — and never overwriting an
+        earlier sample — keeps the metric at the first actual playback
+        of the whole reply instead of the last response's.
+        """
+        if (
+            not self._reply_id
+            or self._transport is None
+            or self._metrics.first_audio_played_at is not None
+        ):
+            return
+        position = self._transport.playout()
+        if (
+            position.item_id in self._reply_item_ids
+            and position.first_played_at is not None
+        ):
+            self._metrics.first_audio_played_at = position.first_played_at
+
     def _finish_response(self) -> None:
         """Close the open response: its blocks and the model call."""
         reply = self._reply
         if reply is None:
             return
-        position = None
-        if self._transport is not None:
-            position = self._transport.playout()
-            if position.item_id == reply.item_id:
-                self._metrics.first_audio_played_at = position.first_played_at
+        self._capture_first_playback()
         if reply.text_started:
             self._emit(
                 TextBlockEndEvent(
@@ -2094,9 +2288,17 @@ class RealtimeAgent:
     def _finish_reply(self, reason: ReplyFinishedReason) -> None:
         """Close the open reply, if any, response included."""
         self._finish_response()
+        # The last response may have closed before its audio played
+        # (e.g. a tool was running); sample once more before closing.
+        self._capture_first_playback()
         self._pending_tools.clear()
         if not self._reply_id:
             return
+        self._background_tools.pop(self._reply_id, None)
+        if reason != ReplyFinishedReason.COMPLETED:
+            for call_id, future in self._confirmations.items():
+                if self._confirmation_replies.get(call_id) == self._reply_id:
+                    future.cancel()
         event = ReplyEndEvent(
             session_id=self.state.session_id,
             reply_id=self._reply_id,
@@ -2107,6 +2309,7 @@ class RealtimeAgent:
             message.append_event(event)
         self._emit(event)
         self._reply_id = ""
+        self._reply_item_ids = set()
 
     def _find_reply_message(self, reply_id: str) -> Msg | None:
         """Find a logical reply even after user transcription was appended."""
@@ -2142,6 +2345,22 @@ class RealtimeAgent:
 
     def _emit_text(self, reply: _Reply, delta: str) -> None:
         """Emit a transcript delta, opening the block on first use."""
+        message = self._find_reply_message(reply.reply_id)
+        blocks = message.content if message is not None else None
+        if (
+            reply.text_started
+            and blocks
+            and not isinstance(blocks[-1], TextBlock)
+        ):
+            # Background tools can separate speech within one response.
+            self._emit(
+                TextBlockEndEvent(
+                    reply_id=reply.reply_id,
+                    block_id=reply.text_block_id,
+                ),
+            )
+            reply.text_started = False
+            reply.text_block_id = uuid.uuid4().hex
         if not reply.text_started:
             reply.text_started = True
             self._emit(
@@ -2152,8 +2371,6 @@ class RealtimeAgent:
             )
         # Grow the tail text block rather than appending one per delta,
         # or the context ends up as dozens of one-word blocks.
-        message = self._find_reply_message(reply.reply_id)
-        blocks = message.content if message is not None else None
         if (
             isinstance(blocks, list)
             and blocks
@@ -2212,6 +2429,17 @@ class RealtimeAgent:
             ),
         ):
             snapshot = self.state.model_copy(deep=True)
+            partial_ids = {
+                turn.reply_id
+                for turn in self._pending_user_turns.values()
+                if turn.partial_transcription
+            }
+            if partial_ids:
+                snapshot.context = [
+                    msg
+                    for msg in snapshot.context
+                    if msg.role != "user" or msg.id not in partial_ids
+                ]
         self._out.put_nowait(_QueuedEvent(event, snapshot))
 
     def checkpoint_snapshot(self, event: AgentEvent) -> AgentState | None:
@@ -2225,14 +2453,25 @@ class RealtimeAgent:
     # Tools
     # ------------------------------------------------------------------
 
-    def _schedule_tools(self, reply_id: str) -> None:
-        """Run the tool calls of the finished reply, then ask for more."""
+    def _schedule_tools(
+        self,
+        reply_id: str,
+        *,
+        request_response: bool = True,
+    ) -> None:
+        """Run pending tools without blocking the model event stream."""
         if not reply_id or not self._pending_tools or self.toolkit is None:
             return
         calls = list(self._pending_tools.values())
         self._pending_tools.clear()
+        if not request_response:
+            work = self._background_tools.setdefault(
+                reply_id,
+                _BackgroundTools(),
+            )
+            work.pending += 1
         task = asyncio.create_task(
-            self._run_tools(reply_id, calls),
+            self._run_tools(reply_id, calls, request_response),
             name="rt-tools",
         )
         self._tasks.add(task)
@@ -2242,23 +2481,52 @@ class RealtimeAgent:
         self,
         reply_id: str,
         calls: list[ToolCallBlock],
+        request_response: bool = True,
     ) -> None:
-        """Execute *calls* in order, then trigger the follow-up response."""
+        """Execute tools serially, optionally requesting a follow-up."""
         try:
-            for call in calls:
-                async with self._barge_lock:
-                    if self._reply_id != reply_id:
-                        return
-                await self._run_tool(reply_id, call)
+            work = self._background_tools.get(reply_id)
+            lock = work.lock if work is not None else nullcontext()
+            async with lock:
+                for call in calls:
+                    async with self._barge_lock:
+                        interrupted = (
+                            self._closing or self._reply_id != reply_id
+                        )
+                    if interrupted:
+                        await self._report_tool(
+                            reply_id,
+                            call,
+                            "Reply interrupted before tool execution.",
+                            state=ToolResultState.INTERRUPTED,
+                        )
+                        continue
+                    await self._run_tool(reply_id, call)
             # Unless the user cut the reply short while the tools ran.
             async with self._barge_lock:
-                if self._reply_id == reply_id:
+                if (
+                    request_response
+                    and not self._closing
+                    and self._reply_id == reply_id
+                ):
                     await self.model.request_response()
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool execution failed")
             async with self._barge_lock:
-                if self._reply_id == reply_id:
+                if not self._closing and self._reply_id == reply_id:
                     self._finish_reply(ReplyFinishedReason.ERROR)
+        finally:
+            if not request_response:
+                async with self._barge_lock:
+                    work = self._background_tools.get(reply_id)
+                    if work is not None:
+                        work.pending -= 1
+                        if (
+                            not work.pending
+                            and work.model_done
+                            and self._reply_id == reply_id
+                        ):
+                            self._finish_reply(ReplyFinishedReason.COMPLETED)
 
     async def _run_tool(self, reply_id: str, call: ToolCallBlock) -> None:
         """Check permission for one call, run it, and report the result."""
@@ -2292,11 +2560,31 @@ class RealtimeAgent:
             return
 
         decision = await self._engine.check_permission(tool, tool_input)
+        if self._closing or self._reply_id != reply_id:
+            await self._report_tool(
+                reply_id,
+                call,
+                "Reply interrupted before tool execution.",
+                state=(
+                    ToolResultState.INTERRUPTED
+                    if self._closing
+                    else ToolResultState.DENIED
+                ),
+            )
+            return
         if decision.behavior in (
             PermissionBehavior.ASK,
             PermissionBehavior.PASSTHROUGH,
         ):
             confirmed = await self._ask_user(reply_id, call, decision)
+            if self._closing:
+                await self._report_tool(
+                    reply_id,
+                    call,
+                    "Reply interrupted before tool execution.",
+                    state=ToolResultState.INTERRUPTED,
+                )
+                return
             if not confirmed:
                 await self._report_tool(
                     reply_id,
@@ -2384,13 +2672,17 @@ class RealtimeAgent:
             ConfirmResult
         ] = asyncio.get_running_loop().create_future()
         self._confirmations[call.id] = future
+        self._confirmation_replies[call.id] = reply_id
         try:
             result = await asyncio.wait_for(future, timeout=300)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             return False
         finally:
             self._confirmations.pop(call.id, None)
+            self._confirmation_replies.pop(call.id, None)
 
+        if self._closing or self._reply_id != reply_id:
+            return False
         for rule in result.rules or []:
             self._engine.add_rule(rule)
         call.state = (
@@ -2441,4 +2733,13 @@ class RealtimeAgent:
                 state=state,
             ),
         )
-        await self.model.push_tool_result(block)
+        # An IDLE preceding this result cannot acknowledge it, even if close
+        # skips the send. Preserve any completion received during the send.
+        if work := self._background_tools.get(reply_id):
+            work.model_done = False
+        if self._closing:
+            return
+        if self._reply_id == reply_id:
+            await self.model.push_tool_result(block)
+        else:
+            await self.model.push_tool_result_silently(block)

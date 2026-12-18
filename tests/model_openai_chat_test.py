@@ -112,6 +112,7 @@ def _make_stream_chunk(
     usage: dict | None = None,
     has_choices: bool = True,
     delta_audio: dict | None = None,
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
@@ -133,6 +134,8 @@ def _make_stream_chunk(
         delta.audio = delta_audio
         delta.tool_calls = tool_calls
         choice = MagicMock()
+        choice.index = 0
+        choice.finish_reason = finish_reason
         choice.delta = delta
         chunk.choices = [choice]
     else:
@@ -248,6 +251,32 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(result.id, "resp-1")
+
+    async def test_refusal_only_fills_missing_content(self) -> None:
+        """Prefer content when compatible providers also supply refusal."""
+        for content in ("Cannot help.", "Primary answer.", None, ""):
+            with self.subTest(content=content):
+                response = _mock_completion(text=content)
+                response.choices[0].message.refusal = "Cannot help."
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=response,
+                )
+
+                result = await self.model([])
+
+                self.assertEqual(
+                    (result.is_last, result.content),
+                    (
+                        True,
+                        [
+                            TextBlock.model_construct(
+                                id=A,
+                                created_at=A,
+                                text=content or "Cannot help.",
+                            ),
+                        ],
+                    ),
+                )
 
     async def test_default_thinking_enable_not_forwarded(
         self,
@@ -643,6 +672,28 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
 
+    async def test_first_stream_eof_does_not_emit_a_final_response(
+        self,
+    ) -> None:
+        """Reject incomplete streams before reporting success."""
+        create = AsyncMock(
+            return_value=_MockAsyncStream(
+                [
+                    _make_stream_chunk(delta_text="prefix"),
+                ],
+            ),
+        )
+        self.mock_client.chat.completions.create = create
+        stream = await self.model([])
+        first = await anext(stream)
+        self.assertEqual(
+            (first.is_last, first.content[0].text),
+            (False, "prefix"),
+        )
+        with self.assertRaisesRegex(EOFError, "finish_reason"):
+            await anext(stream)
+        self.assertEqual(create.await_count, 1)
+
     async def test_stream_text_response(
         self,
     ) -> None:
@@ -651,7 +702,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         chunks = [
             _make_stream_chunk(delta_text="Hello"),
             _make_stream_chunk(delta_text=" world"),
-            _make_stream_chunk(delta_text="!"),
+            _make_stream_chunk(delta_text="!", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 3},
@@ -704,6 +755,43 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         )
         self.assertEqual(responses[-1].id, "resp-1")
 
+    async def test_stream_refusal_only_fills_missing_content(self) -> None:
+        """Do not duplicate refusal text in deltas or the final response."""
+        for content in ("Cannot help.", "Primary answer.", None, ""):
+            with self.subTest(content=content):
+                chunk = _make_stream_chunk(
+                    delta_text=content,
+                    finish_reason="stop",
+                )
+                chunk.choices[0].delta.refusal = "Cannot help."
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_MockAsyncStream([chunk]),
+                )
+
+                responses = [
+                    response async for response in await self.model([])
+                ]
+
+                self.assertEqual(
+                    [
+                        (response.is_last, response.content)
+                        for response in responses
+                    ],
+                    [
+                        (
+                            is_last,
+                            [
+                                TextBlock.model_construct(
+                                    id=A,
+                                    created_at=A,
+                                    text=content or "Cannot help.",
+                                ),
+                            ],
+                        )
+                        for is_last in (False, True)
+                    ],
+                )
+
     async def test_stream_thinking_and_text(
         self,
     ) -> None:
@@ -711,7 +799,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         chunks = [
             _make_stream_chunk(delta_reasoning="Think"),
             _make_stream_chunk(delta_reasoning="ing..."),
-            _make_stream_chunk(delta_text="Answer"),
+            _make_stream_chunk(delta_text="Answer", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 8},
@@ -788,6 +876,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     _make_tool_call_delta(0, None, None, 'ty":"BJ"}'),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -839,12 +928,43 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_stream_tool_call_name_arriving_after_the_opening_delta(
+        self,
+    ) -> None:
+        """A late tool name replaces the placeholder recorded earlier."""
+        chunks = [
+            _make_stream_chunk(
+                tool_calls=[
+                    _make_tool_call_delta(0, "call-1", None, '{"ci'),
+                ],
+            ),
+            _make_stream_chunk(
+                tool_calls=[
+                    _make_tool_call_delta(0, None, "get_weather", 'ty":"BJ"}'),
+                ],
+                finish_reason="tool_calls",
+            ),
+            _make_stream_chunk(
+                has_choices=False,
+                usage={"prompt_tokens": 10, "completion_tokens": 5},
+            ),
+        ]
+        mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
+        self.mock_client.chat.completions.create = mock_create
+
+        gen = await self.model([])
+        responses = [r async for r in gen]
+
+        final_block = responses[-1].content[0]
+        self.assertEqual(final_block.name, "get_weather")
+        self.assertEqual(final_block.input, '{"city":"BJ"}')
+
     async def test_stream_usage_in_final(
         self,
     ) -> None:
         """Usage information is captured and present in final response."""
         chunks = [
-            _make_stream_chunk(delta_text="Hi"),
+            _make_stream_chunk(delta_text="Hi", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 100, "completion_tokens": 20},
@@ -904,6 +1024,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                     "data": base64.b64encode(pcm3).decode(),
                     "transcript": "!",
                 },
+                finish_reason="stop",
             ),
             _make_stream_chunk(
                 has_choices=False,
