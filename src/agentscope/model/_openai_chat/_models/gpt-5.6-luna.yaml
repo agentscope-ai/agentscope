@@ -1,6 +1,8 @@
 name: gpt-5.6-luna
 label: GPT-5.6 Luna
 status: active
+# Release date source: https://developers.openai.com/api/docs/changelog
+release_date: 2026-07-09
 
 input_types:
   - text/plain
@@ -17,6 +19,11 @@ context_size: 1050000
 output_size: 128000
 
 parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [none, minimal, low, medium, high, xhigh]
+        type: string
+      - type: "null"
   max_tokens:
     maximum: 128000
   # Reasoning happens internally and is never returned as content, so the

@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Test cases for LocalWorkspace."""
+import asyncio
 import os
 import json
 import base64
 import hashlib
+import io
+import shutil
+import tarfile
 import tempfile
+import threading
+from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import skipUnless
@@ -15,6 +22,7 @@ from dataclasses import asdict
 from urllib.parse import urlparse
 
 import aiofiles
+from mcp.types import CallToolResult, Tool
 from utils import AnyString, MockModel
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.model import ChatResponse, StructuredResponse
@@ -33,7 +41,12 @@ from agentscope.tool import (
     Write,
 )
 from agentscope.permission import PermissionDecision, PermissionBehavior
-from agentscope.workspace import LocalWorkspace, WorkspaceBase
+from agentscope.workspace import (
+    AgentPurgedError,
+    LocalWorkspace,
+    WorkspaceBase,
+)
+from agentscope.workspace._base import MCPPersistenceError
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import (
     Msg,
@@ -51,6 +64,17 @@ from agentscope.message import (
 
 # Probe the temp filesystem rather than assuming case rules from the OS.
 _CASE_INSENSITIVE_FS = os.path.exists(tempfile.gettempdir().swapcase())
+
+
+async def _skill_tar_stream(name: str) -> AsyncIterator[bytes]:
+    """Yield a tar archive holding one ``<name>/SKILL.md`` skill."""
+    data = f"---\nname: {name}\ndescription: d\n---\n\nbody\n".encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo(f"{name}/SKILL.md")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    yield buf.getvalue()
 
 
 class _LongResultTool(ToolBase):
@@ -100,6 +124,101 @@ class _LongResultTool(ToolBase):
 
 class TestLocalWorkspaceTools(IsolatedAsyncioTestCase):
     """Test cases for LocalWorkspace builtin tools."""
+
+    async def _assert_search_result(
+        self,
+        workspace: LocalWorkspace,
+        expected: Path,
+        path: str | None = None,
+    ) -> None:
+        """Both search tools find the same file in the requested directory."""
+        tools = await workspace.list_tools()
+        for tool in tools:
+            if isinstance(tool, (Glob, Grep)):
+                pattern = "**/*.txt" if isinstance(tool, Glob) else "needle"
+                result = await tool(pattern=pattern, path=path)
+                self.assertEqual(result.content[0].text, str(expected))
+
+    async def test_search_defaults_to_each_workspace(self) -> None:
+        """Independent workspaces search their own roots without chdir."""
+        process_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("first", "second"):
+                workdir = Path(root) / name
+                workdir.mkdir()
+                expected = workdir / "match.txt"
+                expected.write_text("needle\n", encoding="utf-8")
+                workspace = LocalWorkspace(workdir=str(workdir))
+                await self._assert_search_result(workspace, expected)
+                tools = await workspace.list_tools()
+                for tool in tools:
+                    if isinstance(tool, (Glob, Grep)):
+                        suggestions = await tool.generate_suggestions({})
+                        self.assertEqual(
+                            suggestions[0].rule_content,
+                            str(workdir).rstrip("/\\") + "/**",
+                        )
+                self.assertEqual(os.getcwd(), process_cwd)
+
+    async def test_search_paths_resolve_from_workspace(self) -> None:
+        """Dot and nested paths use the workspace; absolute paths override."""
+        with tempfile.TemporaryDirectory() as root:
+            workdir = Path(root) / "project"
+            source = workdir / "src"
+            source.mkdir(parents=True)
+            expected = source / "match.txt"
+            expected.write_text("needle\n", encoding="utf-8")
+            external_dir = Path(root) / "external"
+            external_dir.mkdir()
+            external = external_dir / "match.txt"
+            external.write_text("needle\n", encoding="utf-8")
+            workspace = LocalWorkspace(workdir=str(workdir))
+            await self._assert_search_result(workspace, expected, ".")
+            await self._assert_search_result(workspace, expected, "src")
+            await self._assert_search_result(
+                workspace,
+                external,
+                str(external_dir),
+            )
+
+    async def test_search_preserves_symlink_parent_paths(self) -> None:
+        """Preserve native filesystem semantics for symlink parent paths."""
+        with tempfile.TemporaryDirectory() as root:
+            workdir = Path(root) / "project"
+            workdir.mkdir()
+            external = Path(root) / "external"
+            target = external / "nested"
+            target.mkdir(parents=True)
+            link = workdir / "link"
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Creating symlinks requires privileges.")
+                raise
+            (workdir / "wrong.txt").write_text("needle\n", encoding="utf-8")
+            (external / "match.txt").write_text("needle\n", encoding="utf-8")
+            workspace = LocalWorkspace(workdir=str(workdir))
+            tools = await workspace.list_tools()
+            expected = [
+                str(entry)
+                for entry in (link / "..").iterdir()
+                if entry.suffix == ".txt"
+            ]
+            for path in (os.path.join("link", ".."), str(link / "..")):
+                for tool in tools:
+                    if isinstance(tool, (Glob, Grep)):
+                        with self.subTest(path=path, tool=tool.name):
+                            pattern = (
+                                "**/*.txt"
+                                if isinstance(tool, Glob)
+                                else "needle"
+                            )
+                            result = await tool(pattern=pattern, path=path)
+                            self.assertEqual(
+                                [block.text for block in result.content],
+                                expected,
+                            )
 
     async def test_list_tools_builtin_posix_uses_bash(self) -> None:
         """A POSIX local workspace returns Bash and filesystem tools."""
@@ -266,6 +385,33 @@ class TestLocalWorkspaceOffload(IsolatedAsyncioTestCase):
         for line in lines:
             msg = Msg.model_validate_json(line)
             self.assertIsNotNone(msg)
+
+    async def test_offload_context_preserves_history_on_read_error(
+        self,
+    ) -> None:
+        """An unreadable archive must survive a failed append and retry."""
+        first = UserMsg(name="user", content="previous batch")
+        second = UserMsg(name="user", content="new batch")
+        session_id = "read-error"
+        path = Path(await self.workspace.offload_context(session_id, [first]))
+        original = path.read_bytes()
+        backend = self.workspace.get_backend()
+        for error in (PermissionError("busy"), OSError("read failed")):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(backend, "read_file", side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        await self.workspace.offload_context(
+                            session_id,
+                            [second],
+                        )
+                self.assertIs(caught.exception, error)
+                self.assertEqual(path.read_bytes(), original)
+
+        await self.workspace.offload_context(session_id, [second])
+        self.assertEqual(
+            path.read_bytes(),
+            original + second.model_dump_json().encode("utf-8") + b"\n",
+        )
 
     async def test_offload_context_empty_msgs_appends_nothing(self) -> None:
         """Offloading an empty batch must not append a blank JSONL line.
@@ -768,7 +914,7 @@ This skill is seeded through a tilde path.
                 env["HOMEDRIVE"] = drive
                 env["HOMEPATH"] = tail
 
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 workspace = LocalWorkspace(
                     workdir=self.temp_dir.name,
                     skill_paths=[os.path.join("~", "tilde_skill")],
@@ -815,7 +961,7 @@ This skill is added through a tilde path.
 
             workspace = LocalWorkspace(workdir=self.temp_dir.name)
             await workspace.initialize()
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 await workspace.add_skill(os.path.join("~", "tilde_skill"))
 
         skill_target = os.path.join(
@@ -1066,6 +1212,136 @@ This skill is added through a tilde path.
 
         # Verify empty list is returned
         self.assertListEqual(skills, [])
+
+    async def test_add_skill_with_utf8_bom(self) -> None:
+        """Test installing and listing a skill with a UTF-8 BOM."""
+        skill_dir = self._create_test_skill(
+            "bom_skill",
+            "Installed despite the BOM",
+        )
+        skill_md_path = os.path.join(skill_dir, "SKILL.md")
+        with open(skill_md_path, "rb") as f:
+            content = f.read()
+        with open(skill_md_path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + content)
+
+        workspace = LocalWorkspace(workdir=self.temp_dir.name)
+        await workspace.initialize()
+        await workspace.add_skill(skill_dir)
+
+        installed_dir = os.path.join(
+            self.temp_dir.name,
+            "skills",
+            "default",
+            "bom_skill",
+        )
+        skills = await workspace.list_skills()
+        self.assertListEqual(
+            [asdict(skill) for skill in skills],
+            [
+                {
+                    "name": "bom_skill",
+                    "description": "Installed despite the BOM",
+                    "dir": installed_dir,
+                    "markdown": "# bom_skill\n\nInstalled despite the BOM",
+                    "updated_at": os.path.getmtime(
+                        os.path.join(installed_dir, "SKILL.md"),
+                    ),
+                },
+            ],
+        )
+
+    async def test_list_skills_reconciles_utf8_bom_skill(self) -> None:
+        """Test indexing a manually added skill with a UTF-8 BOM."""
+        workspace = LocalWorkspace(workdir=self.temp_dir.name)
+        await workspace.initialize()
+
+        skill_dir = os.path.join(
+            self.temp_dir.name,
+            "skills",
+            "default",
+            "dropped_skill",
+        )
+        os.makedirs(skill_dir)
+        with open(os.path.join(skill_dir, "SKILL.md"), "wb") as f:
+            f.write(
+                b"\xef\xbb\xbf---\n"
+                b"name: dropped_skill\n"
+                b"description: Dropped with a BOM\n"
+                b"---\n\nBody.\n",
+            )
+
+        skills = await workspace.list_skills()
+        self.assertListEqual(
+            [asdict(skill) for skill in skills],
+            [
+                {
+                    "name": "dropped_skill",
+                    "description": "Dropped with a BOM",
+                    "dir": skill_dir,
+                    "markdown": "Body.",
+                    "updated_at": os.path.getmtime(
+                        os.path.join(skill_dir, "SKILL.md"),
+                    ),
+                },
+            ],
+        )
+
+
+class _UnindexedWorkspace(WorkspaceBase):  # pylint: disable=abstract-method
+    """Use a local backend to test the base skill listing implementation."""
+
+    def __init__(self, workdir: str) -> None:
+        """Bind a local backend over ``workdir``."""
+        super().__init__()
+        self.workdir = workdir
+        self._backend = LocalBackend()
+
+    async def initialize(self) -> None:
+        """Nothing to provision for this workspace."""
+
+    async def close(self) -> None:
+        """Nothing to release for this workspace."""
+
+    async def _equip_partition(self, agent_id: str | None) -> str:
+        """Return the partition without copying the seed template."""
+        partition = self._skill_partition(agent_id)
+        os.makedirs(partition, exist_ok=True)
+        return partition
+
+
+class TestWorkspaceBaseListSkills(IsolatedAsyncioTestCase):
+    """Front-matter parsing in the default ``WorkspaceBase.list_skills``."""
+
+    async def test_list_skills_with_utf8_bom(self) -> None:
+        """A BOM-prefixed SKILL.md is listed, not silently dropped."""
+        with tempfile.TemporaryDirectory() as workdir:
+            workspace = _UnindexedWorkspace(workdir)
+            partition = await workspace._equip_partition(None)
+            skill_dir = os.path.join(partition, "bom_skill")
+            os.makedirs(skill_dir)
+            with open(os.path.join(skill_dir, "SKILL.md"), "wb") as f:
+                f.write(
+                    b"\xef\xbb\xbf---\n"
+                    b"name: bom_skill\n"
+                    b"description: Listed despite the BOM\n"
+                    b"---\n\nBody.\n",
+                )
+
+            skills = await workspace.list_skills()
+
+        self.assertListEqual(
+            [asdict(skill) for skill in skills],
+            [
+                {
+                    "name": "bom_skill",
+                    "description": "Listed despite the BOM",
+                    "dir": skill_dir,
+                    "markdown": "Body.",
+                    "updated_at": 0.0,
+                },
+            ],
+        )
 
 
 class TestLocalWorkspaceWithAgent(IsolatedAsyncioTestCase):
@@ -1632,6 +1908,7 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
 
 
 class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
+    # pylint: disable=too-many-public-methods
     """Per-``(agent_id, session_id)`` MCP scoping in LocalWorkspace.
 
     Covers:
@@ -1642,6 +1919,7 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
       with an empty list
     - ``purge_session`` drops declarations, instances and offload files
     - the live-stateful cap never evicts the requesting scope
+    - an explicit live-stateful cap of 0 is honored
     """
 
     async def asyncSetUp(self) -> None:
@@ -1702,6 +1980,619 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
 
         # A scope that only read defaults leaves no trace on disk.
         self.assertFalse(os.path.exists(self.mcp_file))
+
+    async def test_declaration_snapshot_copies_each_spec_once(self) -> None:
+        """Snapshots isolate nested settings and preserve empty sessions."""
+        seed = self._make_mcp("seed")
+        seed.disable_tools = ["hidden"]
+        ws = await self._workspace(default_mcps=[seed])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                if stored:
+                    ws._mcp_specs[("agent", "session")] = [seed]
+                with patch.object(
+                    MCPClient,
+                    "model_validate",
+                    wraps=MCPClient.model_validate,
+                ) as validate:
+                    (snapshot,) = ws.list_mcp_specs(**scope)
+                self.assertEqual(snapshot.model_dump(), seed.model_dump())
+                validate.assert_called_once()
+                snapshot.disable_tools.append("other")
+                self.assertEqual(seed.disable_tools, ["hidden"])
+        ws._mcp_specs[("agent", "session")] = []
+        self.assertEqual(ws.list_mcp_specs(**scope), [])
+
+    async def test_tool_state_update_is_scoped_and_persistent(self) -> None:
+        """A tool toggle materializes only its session declaration."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        current = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+
+        await ws.set_mcp_tool_enabled(
+            "seed",
+            "hidden-tool",
+            False,
+            agent_id="agent-A",
+            session_id="sess-1",
+        )
+
+        updated = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+        untouched = (
+            await ws.list_mcps(agent_id="agent-A", session_id="sess-2")
+        )[0]
+        self.assertIs(updated, current)
+        self.assertEqual(
+            {
+                "updated": updated.model_dump(mode="json"),
+                "untouched": untouched.model_dump(mode="json"),
+                "persisted": self._read_mcp_file(),
+            },
+            {
+                "updated": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enabled": True,
+                    "enable_tools": None,
+                    "disable_tools": ["hidden-tool"],
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "untouched": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enabled": True,
+                    "enable_tools": None,
+                    "disable_tools": None,
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "persisted": {
+                    "version": 2,
+                    "mcps": {
+                        "agent-A": {
+                            "sess-1": [
+                                {
+                                    "name": "seed",
+                                    "is_stateful": False,
+                                    "mcp_config": {
+                                        "type": "http_mcp",
+                                        "url": ("http://127.0.0.1:1/seed"),
+                                        "headers": None,
+                                        "timeout": 30.0,
+                                    },
+                                    "enabled": True,
+                                    "enable_tools": None,
+                                    "disable_tools": ["hidden-tool"],
+                                    "execution_timeout": None,
+                                    "stream_progress": False,
+                                    "trust_annotations": True,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        )
+
+        await ws.close()
+        ws2 = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        restored = (
+            await ws2.list_mcps(agent_id="agent-A", session_id="sess-1")
+        )[0]
+        self.assertEqual(
+            restored.model_dump(mode="json"),
+            {
+                "name": "seed",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "http://127.0.0.1:1/seed",
+                    "headers": None,
+                    "timeout": 30.0,
+                },
+                "enabled": True,
+                "enable_tools": None,
+                "disable_tools": ["hidden-tool"],
+                "execution_timeout": None,
+                "stream_progress": False,
+                "trust_annotations": True,
+            },
+        )
+
+    async def test_server_toggle_restores_selection_after_restart(
+        self,
+    ) -> None:
+        """A paused server keeps its filters and skips cold connections."""
+        seed = self._make_mcp("files")
+        seed.disable_tools = ["write"]
+        other = self._make_mcp("search")
+        scope = {"agent_id": "agent", "session_id": "chat"}
+        ws = await self._workspace(default_mcps=[seed, other])
+        await ws.set_mcp_enabled("files", False, **scope)
+        restored = await self._workspace(default_mcps=[seed, other])
+        with patch.object(
+            restored,
+            "_connect_mcp",
+            wraps=restored._connect_mcp,
+        ) as connect:
+            visible = await restored.list_mcps(**scope)
+            self.assertEqual([c.name for c in visible], ["search"])
+            self.assertEqual(connect.await_count, 1)
+        specs = restored.list_mcp_specs(**scope)
+        self.assertEqual(
+            [(s.name, s.enabled, s.disable_tools) for s in specs],
+            [("files", False, ["write"]), ("search", True, None)],
+        )
+        for agent, session in (("other", "chat"), ("agent", "other")):
+            clients = await restored.list_mcps(
+                agent_id=agent,
+                session_id=session,
+            )
+            self.assertEqual([c.name for c in clients], ["files", "search"])
+        await restored.set_mcp_enabled("files", True, **scope)
+        files, search = await restored.list_mcps(**scope)
+        self.assertEqual(
+            (files.enabled, files.disable_tools, search.name),
+            (True, ["write"], "search"),
+        )
+
+    async def test_management_lookups_recheck_concurrent_changes(self) -> None:
+        """Queued lookups cannot connect removed or newly paused servers."""
+        ws = await self._workspace(
+            default_mcps=[self._make_mcp(n) for n in ("a", "b", "c")],
+        )
+        scope = {"agent_id": "agent", "session_id": "session"}
+        async with ws._mcp_lock:
+            remove = asyncio.create_task(ws.remove_mcp("a", **scope))
+            pause = asyncio.create_task(
+                ws.set_mcp_enabled("b", False, **scope),
+            )
+            lookup = asyncio.create_task(
+                ws.list_mcp_status_clients(**scope, fallback_timeout=3),
+            )
+            await asyncio.sleep(0)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            _, _, rows = await asyncio.gather(remove, pause, lookup)
+        self.assertEqual(
+            [
+                (client.name, client.enabled, str(error) if error else None)
+                for client, error in rows
+            ],
+            [
+                ("b", False, None),
+                ("c", True, None),
+            ],
+        )
+        self.assertEqual(
+            [call.args[0].name for call in start.await_args_list],
+            ["c"],
+        )
+
+    async def test_listing_stops_after_workspace_close(self) -> None:
+        """Closing a workspace retires the entire in-flight list."""
+        await self._check_listing_teardown(purge=False)
+
+    async def test_listing_stops_after_session_purge(self) -> None:
+        """A purged list cannot start connections in a new session."""
+        await self._check_listing_teardown(purge=True)
+
+    async def test_purge_invalidates_only_old_management_lookups(self) -> None:
+        """Delayed management queries cannot attach to a recreated session."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        scope = {"agent_id": "agent", "session_id": "reset"}
+        async with ws._mcp_lock:
+            old = asyncio.create_task(
+                ws.list_mcp_status_clients(**scope, fallback_timeout=2),
+            )
+            other = asyncio.create_task(
+                ws.list_mcps(agent_id="agent", session_id="other"),
+            )
+            await asyncio.sleep(0)
+            purge = asyncio.create_task(ws.purge_session(**scope))
+            await asyncio.sleep(0)
+        with patch.object(ws, "_connect_mcp", wraps=ws._connect_mcp) as start:
+            self.assertEqual(await old, [])
+            await purge
+            fresh = await ws.list_mcp_status_clients(
+                **scope,
+                fallback_timeout=2,
+            )
+            self.assertEqual(
+                (
+                    [c.name for c in await other],
+                    [(c.name, e) for c, e in fresh],
+                ),
+                (["files"], [("files", None)]),
+            )
+            self.assertEqual(
+                [call.args[2] for call in start.await_args_list],
+                ["other", "reset"],
+            )
+
+    async def _check_listing_teardown(self, *, purge: bool) -> None:
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp(n) for n in ("ready", "slow", "last")
+            ],
+        )
+        scope = {"agent_id": "agent", "session_id": "session"}
+        entered, release = asyncio.Event(), asyncio.Event()
+        names = []
+
+        async def connect(spec: MCPClient, *_args: str) -> MCPClient:
+            names.append(spec.name)
+            if spec.name == "slow":
+                entered.set()
+                await asyncio.wait_for(release.wait(), 2)
+            return spec.copy_for_session()
+
+        with patch.object(ws, "_connect_mcp", side_effect=connect):
+            listing = asyncio.create_task(ws.list_mcps(**scope))
+            await asyncio.wait_for(entered.wait(), 2)
+            cleanup = asyncio.create_task(
+                ws.purge_session(**scope) if purge else ws.close(),
+            )
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(cleanup, 2)
+            self.assertEqual(
+                (await asyncio.wait_for(listing, 2), names, ws._mcp_instances),
+                ([], ["ready", "slow"], {}),
+            )
+        if purge:
+            self.assertEqual(
+                [client.name for client in await ws.list_mcps(**scope)],
+                ["ready", "slow", "last"],
+            )
+
+    async def test_same_client_added_to_two_sessions(self) -> None:
+        """Pausing one registration leaves the other live handle enabled."""
+        ws = await self._workspace()
+        seed = self._make_mcp("files")
+        await seed.set_runtime_headers({"X-Tenant": "first"})
+        first = await ws.add_mcp(seed, session_id="first")
+        second = await ws.add_mcp(seed, session_id="second")
+        self.assertEqual(second._runtime_headers, {"X-Tenant": "first"})
+        self.assertIsNot(first._runtime_headers, second._runtime_headers)
+        await second.set_runtime_headers({"X-Tenant": "second"})
+        self.assertEqual(
+            (first._runtime_headers, second._runtime_headers),
+            ({"X-Tenant": "first"}, {"X-Tenant": "second"}),
+        )
+        await ws.set_mcp_enabled("files", False, session_id="first")
+        self.assertEqual((first.enabled, second.enabled), (False, True))
+        self.assertEqual(await ws.list_mcps(session_id="second"), [second])
+        self.assertNotIn(
+            "X-Tenant",
+            Path(self.mcp_file).read_text(encoding="utf-8"),
+        )
+
+    async def test_pause_commits_during_handshake(self) -> None:
+        """Pause both the connecting client and its queued peer."""
+        ws = await self._workspace(
+            default_mcps=[self._make_mcp(n) for n in ("files", "search")],
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        scope = {"agent_id": "agent", "session_id": "session"}
+
+        async def connect(spec: MCPClient, *_args: str) -> MCPClient:
+            entered.set()
+            await release.wait()
+            return spec.copy_for_session()
+
+        with patch.object(ws, "_connect_mcp", side_effect=connect) as start:
+            listing = asyncio.create_task(ws.list_mcps(**scope))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        ws.set_mcp_enabled("files", False, **scope),
+                        ws.set_mcp_enabled("search", False, **scope),
+                    ),
+                    1,
+                )
+                disk = self._read_mcp_file()["mcps"]["agent"]["session"]
+                self.assertEqual(
+                    [(m["name"], m["enabled"]) for m in disk],
+                    [("files", False), ("search", False)],
+                )
+                self.assertFalse(listing.done())
+            finally:
+                release.set()
+                visible = await listing
+            self.assertEqual(visible, [])
+            start.assert_awaited_once()
+            with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                await ws.get_mcp_client("files", **scope)
+            await ws.set_mcp_enabled("files", True, **scope)
+            self.assertEqual(
+                [m.name for m in await ws.list_mcps(**scope)],
+                ["files"],
+            )
+            start.assert_awaited_once()
+
+    async def test_pause_write_overlaps_completed_handshake(self) -> None:
+        """A pause updates a handle published while persistence is busy."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        writing, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_write(path: str, data: bytes) -> None:
+            writing.set()
+            await release.wait()
+            await write(path, data)
+
+        with patch.object(backend, "write_file_atomic", delayed_write):
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                live = await asyncio.wait_for(ws.get_mcp_client("files"), 1)
+                self.assertTrue(live.enabled)
+            finally:
+                release.set()
+                await pause
+        self.assertFalse(live.enabled)
+        self.assertEqual(await ws.list_mcps(), [])
+
+    async def test_registration_keeps_concurrent_pause_on_cancel(self) -> None:
+        """A completed registration and a concurrent pause both reach disk."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("files")])
+        client = self._make_mcp("extra")
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        writing, release = asyncio.Event(), asyncio.Event()
+        registering = asyncio.Event()
+        append = ws._append_mcp_spec
+
+        async def delayed_write(path: str, data: bytes) -> None:
+            writing.set()
+            await release.wait()
+            await write(path, data)
+
+        async def append_spec(scope: tuple[str, str], spec: MCPClient) -> None:
+            registering.set()
+            await append(scope, spec)
+
+        with (
+            patch.object(backend, "write_file_atomic", delayed_write),
+            patch.object(ws, "_append_mcp_spec", append_spec),
+        ):
+            pause = asyncio.create_task(ws.set_mcp_enabled("files", False))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                add = asyncio.create_task(ws.add_mcp(client))
+                await asyncio.wait_for(registering.wait(), 2)
+                add.cancel()
+            finally:
+                release.set()
+                await pause
+            with self.assertRaises(asyncio.CancelledError):
+                await add
+        self.assertEqual(await ws.list_mcps(), [client])
+        self.assertEqual(
+            [
+                (m["name"], m["enabled"])
+                for m in self._read_mcp_file()["mcps"][""][""]
+            ],
+            [("files", False), ("extra", True)],
+        )
+
+    async def test_pause_allows_dispatched_call_to_finish(self) -> None:
+        """A running call finishes, but retained tools reject new calls."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        (client,) = await ws.list_mcps()
+        toolkit = Toolkit(mcps=[client])
+        client._cached_tools = [Tool(name="read", inputSchema={})]
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def call(*_args: Any, **_kwargs: Any) -> CallToolResult:
+            started.set()
+            await finish.wait()
+            return CallToolResult(content=[])
+
+        transport = AsyncMock()
+        transport.__aenter__.return_value.call_tool.side_effect = call
+        with patch.object(
+            MCPClient,
+            "_get_client_gen",
+            return_value=transport,
+        ):
+            tool = await client.get_tool("read")
+            running = asyncio.create_task(tool())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await ws.set_mcp_enabled("seed", False)
+                with self.assertRaisesRegex(RuntimeError, "is disabled"):
+                    await tool()
+                self.assertEqual(await client.list_tools(), [])
+                self.assertEqual(await toolkit.get_tool_schemas(), [])
+                self.assertIsNone(await toolkit.get_tool(tool.name))
+            finally:
+                finish.set()
+                result = await running
+        self.assertEqual(
+            (result.is_last, result.content, transport.__aenter__.await_count),
+            (True, [], 1),
+        )
+
+    async def test_toggle_reuses_other_session_declarations(self) -> None:
+        """Only the target declaration in an existing session is replaced."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("first")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        await ws.add_mcp(self._make_mcp("second"), **scope)
+        before = ws._declared_specs(**scope)
+        await ws.set_mcp_tool_enabled("second", "read", False, **scope)
+        after = ws._declared_specs(**scope)
+        self.assertIs(after[0], before[0])
+        self.assertIsNot(after[1], before[1])
+        self.assertEqual(
+            [(spec.name, spec.disable_tools) for spec in after],
+            [("first", None), ("second", ["read"])],
+        )
+
+    async def test_cancel_after_replace_commits_tool_state(self) -> None:
+        """A cancelled writer finishes its commit before releasing the lock."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        scope = {"agent_id": "agent", "session_id": "session"}
+        (live,) = await ws.list_mcps(**scope)
+        backend = ws.get_backend()
+        write = backend.write_file_atomic
+        replaced = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+
+        async def write_then_clean(path: str, data: bytes) -> None:
+            await write(path, data)
+            replaced.set()
+            await finish_cleanup.wait()
+
+        with patch.object(backend, "write_file_atomic", write_then_clean):
+            update = asyncio.create_task(
+                ws.set_mcp_tool_enabled("seed", "read", False, **scope),
+            )
+            try:
+                await asyncio.wait_for(replaced.wait(), timeout=5)
+                update.cancel()
+                await asyncio.sleep(0)
+                update.cancel()
+                reader = asyncio.create_task(ws.list_mcps(**scope))
+                await asyncio.sleep(0)
+                self.assertFalse(reader.done())
+            finally:
+                finish_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await update
+
+        (visible,) = await reader
+        self.assertIs(visible, live)
+        (declared,) = ws._declared_specs(**scope)
+        (disk,) = self._read_mcp_file()["mcps"]["agent"]["session"]
+        expected = self._make_mcp("seed").model_dump(mode="json")
+        expected["disable_tools"] = ["read"]
+        self.assertEqual(
+            (
+                live.model_dump(mode="json"),
+                declared.model_dump(mode="json"),
+                disk,
+            ),
+            (expected, expected, expected),
+        )
+
+    async def test_add_remove_warn_on_persistence_failure(self) -> None:
+        """Add and remove log a warning when persistence fails."""
+        ws = await self._workspace()
+        with patch.object(
+            ws.get_backend(),
+            "write_file",
+            side_effect=OSError("write failed"),
+        ), self.assertLogs("as", level="WARNING") as logs:
+            await ws.add_mcp(self._make_mcp("seed"))
+            await ws.remove_mcp("seed")
+
+        warning = f"Failed to save MCP file at {self.mcp_file}: write failed"
+        self.assertEqual(
+            logs.output,
+            [f"WARNING:as:{warning}", f"WARNING:as:{warning}"],
+        )
+
+    async def test_tool_state_persistence_failure_does_not_commit(
+        self,
+    ) -> None:
+        """A strict write failure leaves declarations and live state old."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        live = (await ws.list_mcps(agent_id="agent-A", session_id="sess-1"))[0]
+        backend = ws.get_backend()
+
+        persistence = AsyncMock(side_effect=OSError("replace failed"))
+        with patch.object(
+            backend,
+            "write_file_atomic",
+            persistence,
+        ):
+            with self.assertRaises(MCPPersistenceError):
+                await ws.set_mcp_tool_enabled(
+                    "seed",
+                    "hidden-tool",
+                    False,
+                    agent_id="agent-A",
+                    session_id="sess-1",
+                )
+
+        self.assertEqual(
+            {
+                "live": live.model_dump(mode="json"),
+                "specs": ws._mcp_specs,
+                "file_exists": os.path.exists(self.mcp_file),
+                "write_path": persistence.await_args.args[0],
+                "candidate": json.loads(persistence.await_args.args[1]),
+            },
+            {
+                "live": {
+                    "name": "seed",
+                    "is_stateful": False,
+                    "mcp_config": {
+                        "type": "http_mcp",
+                        "url": "http://127.0.0.1:1/seed",
+                        "headers": None,
+                        "timeout": 30.0,
+                    },
+                    "enabled": True,
+                    "enable_tools": None,
+                    "disable_tools": None,
+                    "execution_timeout": None,
+                    "stream_progress": False,
+                    "trust_annotations": True,
+                },
+                "specs": {},
+                "file_exists": False,
+                "write_path": self.mcp_file,
+                "candidate": {
+                    "version": 2,
+                    "mcps": {
+                        "agent-A": {
+                            "sess-1": [
+                                {
+                                    "name": "seed",
+                                    "is_stateful": False,
+                                    "mcp_config": {
+                                        "type": "http_mcp",
+                                        "url": ("http://127.0.0.1:1/seed"),
+                                        "headers": None,
+                                        "timeout": 30.0,
+                                    },
+                                    "enabled": True,
+                                    "enable_tools": None,
+                                    "disable_tools": ["hidden-tool"],
+                                    "execution_timeout": None,
+                                    "stream_progress": False,
+                                    "trust_annotations": True,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        )
 
     async def test_add_and_remove_are_scoped(self) -> None:
         """``add_mcp`` / ``remove_mcp`` touch only the calling scope."""
@@ -1956,6 +2847,205 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             self.assertEqual([m.name for m in again], ["a", "b"])
             self.assertEqual(len(connected), 6)
 
+    @staticmethod
+    def _make_stateful_mcp(name: str) -> MCPClient:
+        """Return a stateful spec whose transport is never opened."""
+        return MCPClient(
+            name=name,
+            is_stateful=True,
+            mcp_config={
+                "type": "http_mcp",
+                "url": f"http://127.0.0.1:1/{name}",
+            },
+        )
+
+    async def test_zero_stateful_cap_is_not_treated_as_unset(
+        self,
+    ) -> None:
+        """``max_live_stateful_mcps=0`` is kept, not replaced."""
+        defaults = [
+            self._make_stateful_mcp("a"),
+            self._make_stateful_mcp("b"),
+        ]
+
+        effective = {}
+        for cap in (0, 1, None):
+            ws = await self._workspace(
+                default_mcps=defaults,
+                max_live_stateful_mcps=cap,
+            )
+            effective[f"cap={cap}"] = ws.max_live_stateful_mcps
+
+        # Only ``None`` derives the ``max(40, 2 * n)`` default; every
+        # explicit value, 0 included, is used as given.
+        self.assertEqual(
+            effective,
+            {"cap=0": 0, "cap=1": 1, "cap=None": 40},
+        )
+
+    async def test_timed_out_lookup_leaves_live_session_alone(self) -> None:
+        """An expired waiter cannot evict the connection it waited for."""
+        ws = await self._workspace(
+            default_mcps=[
+                MCPClient(
+                    name="files",
+                    is_stateful=True,
+                    mcp_config={"type": "stdio_mcp", "command": "unused"},
+                ),
+            ],
+            max_live_stateful_mcps=1,
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def connect(client: MCPClient) -> None:
+            events.append("connect")
+            entered.set()
+            await release.wait()
+            client._is_connected = True
+
+        async def close(client: MCPClient, **_kwargs: bool) -> None:
+            events.append("close")
+            client._is_connected = False
+
+        with (
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "close", close),
+        ):
+            first = asyncio.create_task(
+                ws.get_mcp_client("files", session_id="a"),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                with self.assertRaises(TimeoutError):
+                    await ws.get_mcp_client(
+                        "files",
+                        session_id="b",
+                        fallback_timeout=0.02,
+                    )
+            finally:
+                release.set()
+                client = await asyncio.wait_for(first, 2)
+            await asyncio.sleep(0)
+            self.assertEqual(
+                (events, client.is_connected, ws._mcp_instances),
+                (["connect"], True, {("", "a"): {"files": client}}),
+            )
+            await ws.close()
+
+    async def test_stateful_capacity_before_opening_transport(self) -> None:
+        """Count both handshakes and connected transports at their peak."""
+        # Each subtest drains its tasks before the next iteration.
+        # pylint: disable=cell-var-from-loop
+        for cap, explicit, same_session in (
+            (1, False, False),
+            (2, False, False),
+            (1, True, False),
+            (1, False, True),
+        ):
+            with self.subTest(cap=cap, add=explicit, same=same_session):
+                first = self._make_stateful_mcp("first")
+                second = self._make_stateful_mcp("second")
+                defaults = [first, self._make_mcp("stateless")]
+                if not explicit:
+                    defaults.append(second)
+                ws = await self._workspace(
+                    default_mcps=defaults,
+                    max_live_stateful_mcps=cap,
+                )
+                entered, release = asyncio.Event(), asyncio.Event()
+                active: set[str] = set()
+                peaks = []
+
+                async def connect(client: MCPClient) -> None:
+                    active.add(client.name)
+                    peaks.append(len(active))
+                    if client.name == "first":
+                        entered.set()
+                        await release.wait()
+                    client._is_connected = True
+
+                async def close(client: MCPClient, **_kwargs: bool) -> None:
+                    active.remove(client.name)
+                    client._is_connected = False
+
+                with (
+                    patch.object(MCPClient, "connect", connect),
+                    patch.object(MCPClient, "close", close),
+                ):
+                    one = asyncio.create_task(
+                        ws.get_mcp_client("first", session_id="one"),
+                    )
+                    await asyncio.wait_for(entered.wait(), 2)
+                    scope = {"session_id": "one" if same_session else "two"}
+                    two = asyncio.create_task(
+                        ws.add_mcp(second, **scope)
+                        if explicit
+                        else ws.get_mcp_client("second", **scope),
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(active, {"first"})
+                    release.set()
+                    await asyncio.wait_for(asyncio.gather(one, two), 2)
+                    self.assertEqual(
+                        (peaks, active),
+                        ([1, 2], {"first", "second"})
+                        if cap == 2 or same_session
+                        else ([1, 1], {"second"}),
+                    )
+                    await ws.close()
+
+    async def test_waiting_session_recovers_after_aborted_handshake(
+        self,
+    ) -> None:
+        """Failure or cancellation releases the slot for a queued session."""
+        # pylint: disable=cell-var-from-loop
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                ws = await self._workspace(
+                    default_mcps=[
+                        self._make_stateful_mcp("blocked"),
+                        self._make_stateful_mcp("healthy"),
+                        self._make_mcp("stateless"),
+                    ],
+                    max_live_stateful_mcps=1,
+                )
+                entered, release = asyncio.Event(), asyncio.Event()
+                calls = []
+
+                async def connect(client: MCPClient) -> None:
+                    calls.append(client.name)
+                    if client.name == "blocked":
+                        entered.set()
+                        await release.wait()
+                        raise RuntimeError("Handshake failed")
+
+                with patch.object(MCPClient, "connect", connect):
+                    first = asyncio.create_task(
+                        ws.get_mcp_client("blocked", session_id="first"),
+                    )
+                    await asyncio.wait_for(entered.wait(), 2)
+                    second = asyncio.create_task(
+                        ws.get_mcp_client("healthy", session_id="second"),
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(calls, ["blocked"])
+                    if cancel:
+                        first.cancel()
+                    release.set()
+                    error, client = await asyncio.wait_for(
+                        asyncio.gather(first, second, return_exceptions=True),
+                        2,
+                    )
+                    self.assertIsInstance(
+                        error,
+                        asyncio.CancelledError if cancel else RuntimeError,
+                    )
+                    self.assertEqual(
+                        (calls, client.name),
+                        (["blocked", "healthy"], "healthy"),
+                    )
+
 
 class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
     """Per-agent skill partitions under ``skills/``.
@@ -2150,3 +3240,229 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
 
         self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
         self.assertEqual(await ws.list_skills(agent_id="A"), [])
+        # Listing a deleted agent must not equip its partition again.
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+
+    async def test_purged_agent_cannot_get_skills_back(self) -> None:
+        """Every skill write for a deleted agent is refused."""
+        ws = await self._workspace(
+            skill_paths=[self._make_skill("seeded", "seed-skill")],
+        )
+        await ws.list_skills(agent_id="A")
+        await ws.purge_agent(agent_id="A")
+
+        with self.assertRaises(AgentPurgedError):
+            await ws.add_skill(
+                self._make_skill("late", "late-skill"),
+                agent_id="A",
+            )
+        with self.assertRaises(AgentPurgedError):
+            await ws.add_skill_archive(
+                _skill_tar_stream("late-archive"),
+                "tar",
+                "skill",
+                agent_id="A",
+            )
+        with self.assertRaises(AgentPurgedError):
+            await ws.remove_skill("seed-skill", agent_id="A")
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+        # Another agent is not affected.
+        await ws.add_skill(self._make_skill("other", "b-skill"), agent_id="B")
+        self.assertEqual(
+            sorted(s.name for s in await ws.list_skills(agent_id="B")),
+            ["b-skill", "seed-skill"],
+        )
+
+    async def test_purge_between_equip_and_lock_refuses_install(self) -> None:
+        """An install that equipped before the purge rechecks under lock."""
+        ws = await self._workspace()
+        equip = ws._equip_partition
+
+        async def equip_then_purge(agent_id: str | None) -> str:
+            """Let the purge finish before the install takes the lock."""
+            partition = await equip(agent_id)
+            await ws.purge_agent(agent_id="A")
+            return partition
+
+        with patch.object(ws, "_equip_partition", equip_then_purge):
+            with self.assertRaises(AgentPurgedError):
+                await ws.add_skill(
+                    self._make_skill("racy", "racy-skill"),
+                    agent_id="A",
+                )
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+
+    async def test_purge_during_archive_upload_refuses_install(self) -> None:
+        """A purge while the archive is still arriving wins the race."""
+        ws = await self._workspace()
+        await ws.list_skills(agent_id="A")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        write_stream = ws._backend.write_stream
+
+        async def gated_write(path: str, stream: Any) -> None:
+            """Hold the staging write until the purge has finished."""
+            entered.set()
+            await release.wait()
+            await write_stream(path, stream)
+
+        with patch.object(ws._backend, "write_stream", gated_write):
+            install = asyncio.create_task(
+                ws.add_skill_archive(
+                    _skill_tar_stream("uploaded"),
+                    "tar",
+                    "skill",
+                    agent_id="A",
+                ),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                await asyncio.wait_for(ws.purge_agent(agent_id="A"), 5)
+            finally:
+                release.set()
+            with self.assertRaises(AgentPurgedError):
+                await asyncio.wait_for(install, 5)
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+        self.assertEqual(
+            [p for p in os.listdir(self.temp_dir.name) if "staging" in p],
+            [],
+        )
+
+    async def test_purge_during_copy_removes_the_copied_skill(self) -> None:
+        """A purge issued mid-copy runs after the copy and removes it."""
+        ws = await self._workspace()
+        source = self._make_skill("slow", "slow-skill")
+        entered = threading.Event()
+        release = threading.Event()
+        copytree = shutil.copytree
+
+        def gated_copy(src: str, dst: str, *args: Any, **kwargs: Any) -> Any:
+            """Hold the copy of ``source`` until the test releases it."""
+            if Path(src).resolve() == Path(source).resolve():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("copy gate was not released")
+            return copytree(src, dst, *args, **kwargs)
+
+        with patch("shutil.copytree", gated_copy):
+            install = asyncio.create_task(ws.add_skill(source, agent_id="A"))
+            purge = None
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                purge = asyncio.create_task(ws.purge_agent(agent_id="A"))
+                # Give an unsynchronised purge time to finish first.
+                await asyncio.wait({purge}, timeout=0.2)
+            finally:
+                release.set()
+                await asyncio.wait_for(install, 5)
+                if purge is not None:
+                    await asyncio.wait_for(purge, 5)
+
+        self.assertFalse(os.path.exists(os.path.join(self.skills_dir, "A")))
+
+
+class TestSkillCopyCancellation(IsolatedAsyncioTestCase):
+    """Control copy completion without replacing its filesystem behavior."""
+
+    async def test_cancelled_copy_cannot_write_after_reset(self) -> None:
+        """Keep the lock through copy and rollback despite repeated cancel."""
+        for copy_fails in (False, True):
+            with self.subTest(copy_fails=copy_fails):
+                await self._check_cancelled_copy(copy_fails)
+
+    async def _check_cancelled_copy(self, copy_fails: bool) -> None:
+        """Run cancellation and reset against a gated executor thread."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "SKILL.md").write_text(
+                "---\nname: copy-audit\ndescription: Test skill\n---\nBody\n",
+                encoding="utf-8",
+            )
+            (source / "scripts").mkdir()
+            (source / "scripts" / "run.py").write_text(
+                "print('copied')\n",
+                encoding="utf-8",
+            )
+            workspace = LocalWorkspace(workdir=str(root / "workspace"))
+            await workspace.initialize()
+            entered = threading.Event()
+            release = threading.Event()
+            finished = threading.Event()
+            original = shutil.copytree
+            destinations: list[Path] = []
+            cleanup_entered = asyncio.Event()
+            cleanup_release = asyncio.Event()
+            original_delete = workspace._backend.delete_path
+
+            async def gated_delete(path: str) -> None:
+                """Expose cancellation while rollback owns the destination."""
+                if destinations and Path(path) == destinations[0]:
+                    cleanup_entered.set()
+                    await cleanup_release.wait()
+                await original_delete(path)
+
+            def gated_copy(
+                src: str,
+                dst: str,
+                *args: Any,
+                **kwargs: Any,
+            ) -> str:
+                """Pause the real copy and optionally fail after it writes."""
+                if Path(src).resolve() != source.resolve():
+                    return original(src, dst, *args, **kwargs)
+                destinations.append(Path(dst))
+                entered.set()
+                try:
+                    if not release.wait(10):
+                        raise TimeoutError("copy gate was not released")
+                    result = original(src, dst, *args, **kwargs)
+                    if copy_fails:
+                        raise OSError("copy failed after writing files")
+                    return result
+                finally:
+                    finished.set()
+
+            reset = None
+            with patch("shutil.copytree", gated_copy), patch.object(
+                workspace._backend,
+                "delete_path",
+                side_effect=gated_delete,
+            ):
+                install = asyncio.create_task(workspace.add_skill(str(source)))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    install.cancel()
+                    await asyncio.sleep(0)
+                    install.cancel()
+                    await asyncio.sleep(0)
+                    self.assertTrue(workspace._skill_lock.locked())
+                    self.assertFalse(install.done())
+                    reset = asyncio.create_task(workspace.reset())
+                    await asyncio.sleep(0)
+                    self.assertFalse(reset.done())
+                    release.set()
+                    await asyncio.wait_for(cleanup_entered.wait(), 5)
+                    install.cancel()
+                    await asyncio.sleep(0)
+                    self.assertTrue(workspace._skill_lock.locked())
+                    self.assertFalse(reset.done())
+                    cleanup_release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(install, 5)
+                    await asyncio.wait_for(reset, 5)
+                    self.assertTrue(finished.is_set())
+                    self.assertFalse(destinations[0].exists())
+                    self.assertFalse(workspace._skill_lock.locked())
+                finally:
+                    release.set()
+                    cleanup_release.set()
+                    await asyncio.gather(install, return_exceptions=True)
+                    if reset is not None:
+                        await asyncio.gather(reset, return_exceptions=True)
+                    self.assertTrue(await asyncio.to_thread(finished.wait, 5))
+                    await workspace.close()
