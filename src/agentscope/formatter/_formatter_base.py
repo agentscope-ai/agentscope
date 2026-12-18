@@ -7,7 +7,6 @@ import os
 import tempfile
 from abc import abstractmethod
 from contextlib import suppress
-from fnmatch import fnmatchcase
 from threading import Lock
 from typing import Any, AsyncGenerator, Awaitable, Callable, List
 from urllib.parse import urlsplit
@@ -16,7 +15,11 @@ from urllib.request import url2pathname
 import requests
 from pydantic import BaseModel, Field
 
-from .._utils._common import _json_loads_with_repair, _normalize_media_type
+from .._utils._common import (
+    _json_loads_with_repair,
+    _media_type_matches,
+    _normalize_media_type,
+)
 from ..exception import ToolJSONDecodeError
 from ..message import (
     Msg,
@@ -245,7 +248,7 @@ class FormatterBase(BaseModel):
         """Return a supported block with a normalized MIME type for output."""
         media_type = _normalize_media_type(block.source.media_type)
         if not any(
-            fnmatchcase(media_type, pattern)
+            _media_type_matches(media_type, pattern)
             for pattern in self.supported_input_media_types
         ):
             return None
