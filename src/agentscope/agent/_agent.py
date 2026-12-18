@@ -2423,11 +2423,13 @@ class Agent:
         Raises:
             `asyncio.CancelledError`:
                 Re-raised after cancelling workers and draining queued events
-                when the caller task is cancelled.
+                when the caller task is cancelled. Also raised if a cancelled
+                worker leaves its tool call unfinished and no ordinary worker
+                exception takes precedence.
             `ExceptionGroup`:
                 Raised after all tool calls finish when one or more of them
-                raised an exception. Each individual exception is included in
-                the group.
+                raised an ordinary exception. Each individual exception is
+                included in the group.
         """
         # A sentinel object that signals all worker tasks have finished and
         # all events have already been put into the queue.
@@ -2502,6 +2504,19 @@ class Agent:
                 "One or more tool calls raised an exception",
                 exceptions,
             )
+
+        # A worker can be cancelled during middleware cleanup after its
+        # result was saved. Only unfinished calls are at risk of replay.
+        cancelled_ids = {
+            call.id
+            for call, result in zip(tool_calls, results, strict=True)
+            if isinstance(result, asyncio.CancelledError)
+        }
+        if cancelled_ids and any(
+            call.id in cancelled_ids
+            for call in self.state.get_unfinished_tool_calls(self.name)
+        ):
+            raise asyncio.CancelledError()
 
     async def _into_queue(
         self,
@@ -3303,7 +3318,8 @@ class Agent:
         )
 
         # Return the tool result without truncation
-        if n_tokens <= self.context_config.tool_result_limit:
+        limit = self.context_config.tool_result_limit
+        if n_tokens <= limit:
             return tool_result, None
 
         # Use a copied block for token counting
@@ -3315,8 +3331,9 @@ class Agent:
                 TextBlock(text=copied_tool_result.output),
             ]
 
-        # Find the index of the block that will exceed the limit
+        # Keep the longest prefix of whole blocks that fits the limit.
         boundary_index = 0
+        budget_exhausted = False
         for i in range(len(copied_tool_result.output) - 1, 0, -1):
             copied_tool_result.output = tool_result.output[:i]
             cur_tokens = await self.model.count_tokens(
@@ -3328,8 +3345,9 @@ class Agent:
                 ],
                 None,
             )
-            if cur_tokens < self.context_config.tool_result_limit:
+            if cur_tokens <= limit:
                 boundary_index = i
+                budget_exhausted = cur_tokens == limit
                 break
 
         # The blocks to reserve and offload (deep copy to avoid
@@ -3341,9 +3359,9 @@ class Agent:
             deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
         ]
 
-        # Get the boundary block, if text block, we can truncate it
+        # Only split the next text block if there is still room for it.
         boundary_block = tool_result.output[boundary_index]
-        if isinstance(boundary_block, TextBlock):
+        if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text
             cur_tokens = await self.model.count_tokens(
@@ -3361,9 +3379,7 @@ class Agent:
             )
             # Truncate the text by proportion of tokens
             token_delta = cur_tokens_plus - cur_tokens
-            remaining_token_budget = (
-                self.context_config.tool_result_limit - cur_tokens
-            )
+            remaining_token_budget = limit - cur_tokens
             if token_delta <= 0:
                 reserved_tokens = (
                     len(truncated_text) if remaining_token_budget > 0 else 0
@@ -3413,8 +3429,7 @@ class Agent:
                     )
 
         else:
-            # Drop the boundary block if inseparable
-            offload_blocks.insert(0, boundary_block)
+            offload_blocks.insert(0, deepcopy(boundary_block))
 
         if len(offload_blocks) == 0:
             return tool_result, None

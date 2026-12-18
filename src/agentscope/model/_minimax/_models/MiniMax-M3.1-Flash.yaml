@@ -1,0 +1,29 @@
+# Source: https://platform.minimax.io/docs/api-reference/text-anthropic-api
+name: MiniMax-M3.1-Flash
+label: MiniMax M3.1 Flash
+status: active
+release_date: 2026-10-19
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/jpeg
+  - image/png
+  - image/gif
+  - image/webp
+  - video/mp4
+  - video/x-msvideo
+  - video/quicktime
+  - video/x-matroska
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1000000
+# https://platform.minimax.io/docs/guides/text-models-matrix
+output_size: 524288
+
+parameter_overrides:
+  thinking_enable:
+    hidden: true

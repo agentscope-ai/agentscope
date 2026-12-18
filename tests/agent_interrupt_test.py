@@ -555,7 +555,7 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                                 name="write",
                                 input=(
                                     '{"file_path": "/tmp/test.py", '
-                                    '"content": "unfinished'
+                                    '"content": "unfinished, '
                                 ),
                             ),
                         ],
@@ -578,16 +578,14 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             reply_id=agent.state.reply_id,
             session_id=agent.state.session_id,
         )
-        tool_call = agent.state.context[-1].content[0]
+        history_msg = agent.state.context[-1]
+        tool_call = history_msg.content[0]
         self.assertIsInstance(tool_call, ToolCallBlock)
         assert isinstance(tool_call, ToolCallBlock)
-        self.assertDictEqual(
-            json.loads(tool_call.input),
-            {
-                "file_path": "/tmp/test.py",
-                "content": "unfinished",
-            },
-        )
+        expected = {"file_path": "/tmp/test.py", "content": "unfinished, "}
+        self.assertDictEqual(json.loads(tool_call.input), expected)
+        formatted = await AnthropicChatFormatter().format([history_msg])
+        self.assertDictEqual(formatted[0]["content"][0]["input"], expected)
 
     async def test_cancel_before_toolkit_entry(self) -> None:
         """A concurrent call cancelled in acting middleware is not re-run."""
@@ -672,6 +670,167 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                 "model_calls": 1,
                 "finished_reason": ["interrupted"],
             },
+        )
+
+    async def test_worker_cancelled_before_toolkit_entry_not_replayed(
+        self,
+    ) -> None:
+        """An unfinished call must be interrupted without being replayed."""
+        await self._check_worker_cancellation(after_result=False)
+
+    async def test_worker_cancelled_after_tool_result(self) -> None:
+        """Cancelling middleware cleanup must preserve the final reply."""
+        await self._check_worker_cancellation(after_result=True)
+
+    async def _check_worker_cancellation(self, after_result: bool) -> None:
+        """Cancel the target before execution or during middleware cleanup."""
+        loop = asyncio.get_running_loop()
+        worker: asyncio.Future[asyncio.Task] = loop.create_future()
+        sibling_done = asyncio.Event()
+        entries: list[str] = []
+        tool_calls: list[str] = []
+
+        async def wait_for_cancel() -> None:
+            """Let the controller cancel this worker at the chosen boundary."""
+            task = asyncio.current_task()
+            assert task is not None
+            worker.set_result(task)
+            await asyncio.Event().wait()
+
+        class GateMiddleware(MiddlewareBase):
+            """Block only the first invocation of the target."""
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Capture the worker task on first entry only."""
+                del agent
+                call = input_kwargs["tool_call"]
+                first_target = call.name == "target" and not entries
+                if call.name == "target":
+                    entries.append(call.id)
+                if first_target and not after_result:
+                    await wait_for_cancel()
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+                if first_target and after_result:
+                    await wait_for_cancel()
+
+        async def target() -> ToolChunk:
+            """Record execution of the target tool."""
+            tool_calls.append("target")
+            return ToolChunk(content=[TextBlock(text="target")])
+
+        async def sibling() -> ToolChunk:
+            """Record normal completion of the sibling call."""
+            tool_calls.append("sibling")
+            sibling_done.set()
+            return ToolChunk(content=[TextBlock(text="sibling")])
+
+        async def followup() -> ToolChunk:
+            """Keep an unrelated call pending until the next batch."""
+            tool_calls.append("followup")
+            return ToolChunk(content=[TextBlock(text="followup")])
+
+        tools = [
+            FunctionTool(target, is_concurrency_safe=True, is_read_only=True),
+            FunctionTool(
+                sibling,
+                is_concurrency_safe=True,
+                is_read_only=True,
+            ),
+            FunctionTool(
+                followup,
+                is_concurrency_safe=False,
+                is_read_only=True,
+            ),
+        ]
+        model = MockModel(model="mock-model", stream=True)
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="tc-target",
+                                name="target",
+                                input="{}",
+                            ),
+                            ToolCallBlock(
+                                id="tc-sibling",
+                                name="sibling",
+                                input="{}",
+                            ),
+                            ToolCallBlock(
+                                id="tc-followup",
+                                name="followup",
+                                input="{}",
+                            ),
+                        ],
+                        is_last=True,
+                    ),
+                ],
+                [ChatResponse(content=[TextBlock(text="done")], is_last=True)],
+            ],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a test agent.",
+            model=model,
+            toolkit=Toolkit(tools=tools),
+            middlewares=[GateMiddleware()],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        events: list[Any] = []
+
+        async def drive() -> None:
+            """Collect the reply events."""
+            async for event in agent.reply_stream(
+                UserMsg(name="user", content="Hi"),
+            ):
+                events.append(event)
+
+        drive_task = asyncio.create_task(drive())
+        try:
+            victim = await asyncio.wait_for(worker, timeout=5)
+            await asyncio.wait_for(sibling_done.wait(), timeout=5)
+            self.assertIsNot(victim, drive_task)
+            self.assertTrue(victim.cancel("external worker cancel"))
+            await asyncio.wait_for(drive_task, timeout=5)
+        finally:
+            if not drive_task.done():
+                drive_task.cancel()
+                await asyncio.gather(drive_task, return_exceptions=True)
+
+        self.assertEqual(entries, ["tc-target"])
+        self.assertCountEqual(
+            tool_calls,
+            ["target", "sibling", "followup"] if after_result else ["sibling"],
+        )
+        self.assertCountEqual(
+            [
+                (event.tool_call_id, event.state)
+                for event in events
+                if isinstance(event, ToolResultEndEvent)
+            ],
+            [
+                ("tc-target", "success" if after_result else "interrupted"),
+                ("tc-sibling", "success"),
+                ("tc-followup", "success" if after_result else "interrupted"),
+            ],
+        )
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+        self.assertEqual(model.cnt, 2 if after_result else 1)
+        self.assertEqual(
+            [
+                event.finished_reason
+                for event in events
+                if isinstance(event, ReplyEndEvent)
+            ],
+            ["completed" if after_result else "interrupted"],
         )
 
     async def test_cancelled_error_propagates_after_tool_cleanup(self) -> None:

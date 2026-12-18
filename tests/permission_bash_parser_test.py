@@ -2,6 +2,7 @@
 """Test cases for BashCommandParser."""
 import sys
 import unittest
+from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from agentscope.tool._builtin._bash_parser import BashCommandParser
@@ -408,6 +409,16 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
             "find . -fprintf results.txt '%p\\n'",
             "find . -ok rm {} \\;",
             "find . -okdir rm {} \\;",
+            'find . "-delete"',
+            "find . '-delete'",
+            r"find . '-exec' rm {} \;",
+            r'find . "-execdir" rm {} \;',
+            r"find . '-ok' rm {} \;",
+            "find . $'-delete'",
+            r"find . \-delete",
+            'find . "-fls" results.txt',
+            'find . "-fprint0" results.txt',
+            """find . -name '*.tmp' "-delete\"""",
         ]
         for cmd in mutating_find_commands:
             with self.subTest(cmd=cmd):
@@ -415,6 +426,48 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
                     self.parser.is_read_only_command(cmd),
                     f"Expected '{cmd}' to be non-read-only",
                 )
+
+    async def test_quoted_find_predicate_values_stay_read_only(self) -> None:
+        """Quoted predicate values must not be mistaken for predicates."""
+        read_only_commands = [
+            "find . -name '-delete'",
+            'find . -name "-delete"',
+            "find . -path './-fprint'",
+            'find . -path "./-fprint"',
+            "find . -regex '.*-exec.*'",
+            'find . -newermt "-delete"',
+        ]
+        for cmd in read_only_commands:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(
+                    self.parser.is_read_only_command(cmd),
+                    f"Expected '{cmd}' to be read-only",
+                )
+
+    async def test_find_literal_arguments_and_predicate_arity(self) -> None:
+        """Only known predicates with static arguments qualify as read-only."""
+        cases = {
+            "find -L src tests -type f -print0": True,
+            "find . -maxdepth 0 ! -type f": True,
+            "find . -name !pattern": False,
+            "find . ! -unknown": False,
+            "find -- . -maxdepth 0 -print": True,
+            "find -L -- src tests -type f": True,
+            "find . -- -print": False,
+            "find -- -- . -print": False,
+            "find -- . -unknown": False,
+            "find . -printf '-delete'": True,
+            "find . -printf '-name' -print": True,
+            "find . -printf '-name' -unknown": False,
+            "find . -name": False,
+            "find . -newer-unknown reference": False,
+            r"find . -name $'ex\x61mple'": False,
+            "find . -name $PATTERN": False,
+        }
+        self.assertEqual(
+            {cmd: self.parser.is_read_only_command(cmd) for cmd in cases},
+            cases,
+        )
 
     async def test_tee_writes_through_are_not_read_only(self) -> None:
         """Test commands writing through ``tee`` are not read-only."""
@@ -666,6 +719,387 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.parser = None
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
+class BashParserTransferOptionsTest(IsolatedAsyncioTestCase):
+    """Check how transfer options affect file path extraction."""
+
+    async def asyncSetUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    async def test_attached_target_directory_option(self) -> None:
+        """Test extraction of a target directory that rides along with the
+        option token, e.g. ``cp -tDIR`` or ``cp --target-directory=DIR``.
+
+        The separated spelling (``cp -t DIR``) always worked because the
+        value is a bare word, so the attached spelling must extract the
+        very same paths.
+        """
+        test_cases = [
+            (
+                "cp -t../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                'mv -t"team archive" "draft one"',
+                [("mv", "team archive"), ("mv", "draft one")],
+            ),
+            (
+                'cp -t "team archive" -- -tally',
+                [("cp", "team archive"), ("cp", "-tally")],
+            ),
+            (
+                'cp -dHt"team archive" "draft one"',
+                [("cp", "team archive"), ("cp", "draft one")],
+            ),
+            (
+                "mv -vft -reports 'draft one'",
+                [("mv", "-reports"), ("mv", "draft one")],
+            ),
+            (
+                "ln -Fst'link dir' 'source file'",
+                [("ln", "link dir"), ("ln", "source file")],
+            ),
+            (
+                "cp -- note -tally --target-directory=literal",
+                [
+                    ("cp", "note"),
+                    ("cp", "-tally"),
+                    ("cp", "--target-directory=literal"),
+                ],
+            ),
+            (
+                "cp -Stmp -t -tally 'draft one'",
+                [("cp", "-tally"), ("cp", "draft one")],
+            ),
+            (
+                "cp --suffix -- -tarchive note",
+                [("cp", "archive"), ("cp", "note")],
+            ),
+            (
+                "cp --target-directory=../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "mv -t../outside ./note.txt",
+                [("mv", "../outside"), ("mv", "./note.txt")],
+            ),
+            (
+                "ln -t../outside ./link.txt",
+                [("ln", "../outside"), ("ln", "./link.txt")],
+            ),
+            (
+                "cp -r -t../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp -t ../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp -t'../outside' ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target-directory='../outside' ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target-directory '../outside' ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target-d=../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+            (
+                "cp --target ../outside ./note.txt",
+                [("cp", "../outside"), ("cp", "./note.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        expected,
+                    )
+
+    def test_windows_target_directory_quoting(self) -> None:
+        """Keep Windows separators and literal apostrophes in both paths."""
+        parser = BashCommandParser(os_name="nt")
+        command = r'''ln -st"C:\work files" "team's draft"'''
+        expected = [("ln", r"C:\work files"), ("ln", "team's draft")]
+        self.assertEqual(parser.extract_file_paths(command), expected)
+        with mock.patch.object(parser, "parser", None):
+            self.assertEqual(parser.extract_file_paths(command), expected)
+
+    def test_transfer_long_option_values(self) -> None:
+        """Resolve exact names and unique prefixes within each command."""
+        for cmd, args, files, uncertain in (
+            ("cp", "--future-mode note copy", ["note", "copy"], True),
+            ("cp", "--s note copy", ["note", "copy"], True),
+            ("mv", "--archive note copy", ["note", "copy"], True),
+            ("ln", "--log note copy", ["note", "copy"], False),
+            ("cp", "--force=yes note copy", ["note", "copy"], True),
+            ("cp", "--preserve note copy", ["note", "copy"], False),
+            ("cp", "--preserve=mode note copy", ["note", "copy"], False),
+            ("mv", "--context=x note copy", ["note", "copy"], True),
+            ("cp", "--context=x note copy", ["note", "copy"], False),
+            ("cp", "--spar auto note copy", ["note", "copy"], False),
+            ("cp", "--suff .bak -t dest note", ["dest", "note"], False),
+            ("mv", "--suffix", [], True),
+            ("ln", "-- --unknown link", ["--unknown", "link"], False),
+        ):
+            command = f"{cmd} {args}"
+            with self.subTest(command=command):
+                self.assertEqual(
+                    (
+                        self.parser.extract_file_paths(command),
+                        self.parser.has_indeterminate_file_paths(command),
+                    ),
+                    ([(cmd, path) for path in files], uncertain),
+                )
+
+    def test_transfer_option_expansions(self) -> None:
+        """Inspect non-path option values using the backend's shell rules."""
+        cases = (
+            ("posix", "cp ~/draft.txt ./copy.txt", False),
+            ("posix", "cp ~/draft*.txt ./copy.txt", True),
+            ("posix", "cp ~/$DRAFT ./copy.txt", True),
+            ("posix", "cp -S '*.bak' note copy", False),
+            ("posix", "mv --suffix '*.bak' note copy", False),
+            ("posix", "mv --suffix *.bak note copy", True),
+            ("posix", "ln --suffix=$SUFFIX note copy", True),
+            ("posix", "cp note >log --suffix $SUFFIX copy", True),
+            ("nt", 'cp --suffix "my backup" note copy', False),
+            ("nt", "cp --suffix %SUFFIX% note copy", True),
+        )
+        for os_name, command, risky in cases:
+            with self.subTest(os_name=os_name, command=command):
+                parser = BashCommandParser(os_name=os_name)
+                reason = parser.check_path_expansion_risk(command)
+                self.assertEqual(reason is not None, risky)
+
+    def test_transfer_operand_order(self) -> None:
+        """Keep candidate paths for GNU and POSIX option ordering."""
+        cases = (
+            (
+                "cp",
+                "note --suffix backup copy",
+                ["note", "--suffix", "backup", "copy"],
+                True,
+            ),
+            ("mv", "note -tarchive", ["note", "-tarchive", "archive"], True),
+            ("ln", "note -- -tfile", ["note", "--", "-tfile"], True),
+            ("cp", "-t archive -- -source", ["archive", "-source"], False),
+            ("mv", "note copy", ["note", "copy"], False),
+            ("cp", "-S note copy", ["note", "copy"], False),
+            ("cp", "-pS note -v copy", ["note", "-v", "copy"], False),
+            ("cp", "-S -- -v copy", ["-v", "copy"], False),
+            ("cp", "-S -v note copy", ["note", "copy"], False),
+            ("cp", "--suffix .bak note copy", ["note", "copy"], False),
+            ("mv", "-S .bak note copy", ["note", "copy"], False),
+        )
+        for name, args, paths, uncertain in cases:
+            command = f"{name} {args}"
+            expected = [(name, path) for path in paths]
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.parser.extract_file_paths(command),
+                    expected,
+                )
+                self.assertEqual(
+                    self.parser.has_indeterminate_file_paths(command),
+                    uncertain,
+                )
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(command),
+                        expected,
+                    )
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
+class BashParserTeePathsTest(unittest.TestCase):
+    """Test how tee file operands are recognized by both parsers."""
+
+    def setUp(self) -> None:
+        """Create a fresh parser for each case."""
+        self.parser = BashCommandParser()
+
+    def test_tee_command(self) -> None:
+        """Test file path extraction from tee commands.
+
+        ``tee`` writes to each of its file operands and to nothing else. In
+        ``echo <key> | tee -a <file>`` the pipe is not a redirection and no
+        other word names a file, so without the ``tee`` operands the command
+        yields no path at all and the dangerous-path check cannot see the
+        write target.
+        """
+        test_cases = [
+            ("tee out.txt", [("tee", "out.txt")]),
+            ("tee -a out.txt", [("tee", "out.txt")]),
+            ("tee --append out.txt", [("tee", "out.txt")]),
+            ("tee -ai out.txt", [("tee", "out.txt")]),
+            (
+                "tee --append a.txt b.txt",
+                [("tee", "a.txt"), ("tee", "b.txt")],
+            ),
+            (
+                "echo key | tee -a /etc/crontab",
+                [("tee", "/etc/crontab")],
+            ),
+            (
+                "cat f | tee -a a.txt b.txt",
+                [("tee", "a.txt"), ("tee", "b.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    def test_tee_command_reads_are_unchanged(self) -> None:
+        """``tee``'s stdin operand is a read, not a write target."""
+        test_cases = [
+            ("tee", []),
+            ("tee < input.txt", [("redirect", "input.txt")]),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.extract_file_paths(cmd)
+                self.assertEqual(result, expected)
+
+    def test_tee_command_fallback_parser(self) -> None:
+        """Both parsers must keep tee operands within their command."""
+        test_cases = [
+            ("echo hi | tee /etc/crontab", [("tee", "/etc/crontab")]),
+            ("tee -a a.txt b.txt", [("tee", "a.txt"), ("tee", "b.txt")]),
+            ("tee a.txt | cat b.txt", [("tee", "a.txt")]),
+            ("tee -- -report.txt", [("tee", "-report.txt")]),
+            ("tee -a -", [("tee", "-")]),
+            ("tee < input.txt", [("redirect", "input.txt")]),
+            ("echo tee a.txt", []),
+            ("python report.py tee out.txt", []),
+            ("if true; then tee out.txt; fi", [("tee", "out.txt")]),
+            ("! tee out.txt", [("tee", "out.txt")]),
+            ("if true; then ! VAR=x tee out.txt; fi", [("tee", "out.txt")]),
+            ("python report.py then tee out.txt", []),
+            ("'!' tee out.txt", []),
+            ("tee out\\\nput.txt", [("tee", "output.txt")]),
+            ("env VAR=x tee out.txt", []),
+            ("VAR='two words' tee out.txt", [("tee", "out.txt")]),
+            ("'VAR=x' tee out.txt", []),
+            ("echo ok <<< note", []),
+            ("echo ok <<< note > log.txt", [("redirect", "log.txt")]),
+            (
+                "cat <<'END'\n# ignored\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "tee a.txt <<-END\n\ttee body.txt\n\tEND\ntee after.txt",
+                [("tee", "a.txt"), ("tee", "after.txt")],
+            ),
+            ("echo ok # note;touch report.txt", []),
+            (
+                "echo ok # note|tee ignored.txt\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                'tee report#1.txt "#also;literal"',
+                [("tee", "report#1.txt"), ("tee", "#also;literal")],
+            ),
+            (r"tee before\ #tag", [("tee", "before #tag")]),
+            (
+                "tee 'a|b'|cat b.txt;tee -a c.txt",
+                [("tee", "a|b"), ("tee", "c.txt")],
+            ),
+            (
+                "tee -- -a\ntee -a b.txt",
+                [("tee", "-a"), ("tee", "b.txt")],
+            ),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                with mock.patch.object(self.parser, "parser", None):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        expected,
+                    )
+
+    def test_fallback_consumes_heredocs_in_order(self) -> None:
+        """Resume parsing only after all pending here-documents end."""
+        command = (
+            "cat <<FIRST <<SECOND\n"
+            "tee a.txt\nFIRST\ntee b.txt\nSECOND\ntee after.txt"
+        )
+        with mock.patch.object(self.parser, "parser", None):
+            self.assertEqual(
+                self.parser.extract_file_paths(command),
+                [("tee", "after.txt")],
+            )
+
+    def test_fallback_heredoc_delimiter_tabs(self) -> None:
+        """Distinguish delimiter tabs from optional indentation."""
+        cases = [
+            ("cat <<-'\tEND'\n\tEND\n", [("redirect", "after.txt")]),
+            ("cat <<-'END'\n\tEND\n", [("redirect", "after.txt")]),
+            ("cat <<-'\tEND'\nEND\n", []),
+        ]
+        with mock.patch.object(self.parser, "parser", None):
+            for heredoc, expected in cases:
+                with self.subTest(heredoc=heredoc):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(
+                            heredoc + "echo ok > after.txt\n",
+                        ),
+                        expected,
+                    )
+
+    def test_fallback_line_continuations(self) -> None:
+        """Join shell lines only where quoting permits it."""
+        cases = [
+            (
+                "cat <<END\nE\\\nND\necho ok > log.txt",
+                [("redirect", "log.txt")],
+            ),
+            (
+                "cat <<-END\n\tE\\\nND\necho ok > log.txt",
+                [("redirect", "log.txt")],
+            ),
+            (
+                "cat <<'END'\nE\\\nND\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "cat <<END\nbody\\\\\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            (
+                "cat <<END\nbody\\\nEND\ntee body.txt\nEND\ntee after.txt",
+                [("tee", "after.txt")],
+            ),
+            ('tee "out\\\nput.txt"', [("tee", "output.txt")]),
+            ("tee 'out\\\nput.txt'", [("tee", "out\\\nput.txt")]),
+            ('tee "out\\\\\nput.txt"', [("tee", "out\\\nput.txt")]),
+        ]
+        with mock.patch.object(self.parser, "parser", None):
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(command),
+                        expected,
+                    )
 
 
 @unittest.skipIf(
@@ -1144,6 +1578,330 @@ class BashParserFilePathsTest(IsolatedAsyncioTestCase):
     sys.platform == "win32",
     "Bash tool is not supported on Windows",
 )
+class BashPathOperandTest(unittest.TestCase):
+    """Test shell operand decoding for filesystem permission checks."""
+
+    def setUp(self) -> None:
+        self.parser = BashCommandParser()
+
+    def test_quoted_and_concatenated_paths(self) -> None:
+        """Quoting does not hide a target from the containment check."""
+        cases = [
+            (
+                "cp '/tmp/outside/secret.txt' ./a.txt",
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./a.txt"),
+                ],
+            ),
+            (
+                'cp "/tmp/outside/secret.txt" ./b.txt',
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./b.txt"),
+                ],
+            ),
+            (
+                "cp /tmp/outside/secret'.txt' ./c.txt",
+                [
+                    ("cp", "/tmp/outside/secret.txt"),
+                    ("cp", "./c.txt"),
+                ],
+            ),
+            (
+                "rm '/tmp/outside/victim.txt' ./decoy",
+                [
+                    ("rm", "/tmp/outside/victim.txt"),
+                    ("rm", "./decoy"),
+                ],
+            ),
+            (
+                "mv note.txt '.bashrc'",
+                [("mv", "note.txt"), ("mv", ".bashrc")],
+            ),
+            (
+                'cp x "/etc/passwd"',
+                [("cp", "x"), ("cp", "/etc/passwd")],
+            ),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+
+    def test_unresolvable_quoted_paths_are_not_guessed(self) -> None:
+        """Keep the source spelling and flag an unresolved file operand."""
+        for cmd, spelling in (
+            ('cp x "$HOME/y"', "$HOME/y"),
+            ('cp x "a`whoami`b"', "a`whoami`b"),
+            ("cp x $'a\\tb'", "$'a\\tb'"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [("cp", "x"), ("cp", spelling)],
+                )
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_dynamic_arguments_are_flagged(self) -> None:
+        """A runtime-expanded argument is reported as indeterminate."""
+        for cmd in (
+            'cp "$HOME/x" ./a',
+            "cp $(pwd)/x ./a",
+            "cp x$RANDOM ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+        for cmd in (
+            "cp '/tmp/x' ./a",
+            'cp "/tmp/x" ./a',
+            "cp /tmp/x ./a",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                )
+
+    def test_sed_script_not_extracted_as_path(self) -> None:
+        """Only the sed script is skipped; quoted input files stay visible
+        to the containment check."""
+        for cmd in (
+            "sed -i 's/x/y/' file.txt",
+            "sed 's/pattern/repl/' input.txt",
+            "sed -e 's/a/b/' -e 's/c/d/' notes.txt",
+        ):
+            with self.subTest(cmd=cmd):
+                paths = self.parser.extract_file_paths(cmd)
+                self.assertTrue(paths)
+                self.assertTrue(
+                    all(not path.startswith("s/") for _cmd, path in paths),
+                )
+
+        expected = [("sed", "./decoy"), ("sed", "/tmp/outside")]
+        for cmd in (
+            "sed -i s/a/b/ ./decoy /tmp/outside",
+            "sed -i 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i 's/a/b/' './decoy' '/tmp/outside'",
+            "sed -i -e 's/a/b/' ./decoy '/tmp/outside'",
+            "sed -i --expression='s/a/b/' ./decoy '/tmp/outside'",
+            "sed -e 's/a/b/' -e 's/c/d/' './decoy' '/tmp/outside'",
+            "sed -ne'5p' './decoy' '/tmp/outside'",
+            # Long options containing 'e'/'f' as text must not be treated
+            # as script-supplying flags; the script stays at one position.
+            "sed --regexp-extended 's/a/b/' './decoy' '/tmp/outside'",
+            "sed --debug '1d' './decoy' '/tmp/outside'",
+            "sed --follow-symlinks 's/a/b/' './decoy' '/tmp/outside'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_static_filename_operands(self) -> None:
+        """Decode numeric names and unquoted escapes in shell words."""
+        cases = [
+            ("cp 2026 old", [("cp", "2026"), ("cp", "old")]),
+            ("touch 'report'2026", [("touch", "report2026")]),
+            ("chmod 644 2026", [("chmod", "2026")]),
+            (r"touch release\ notes'.txt'", [("touch", "release notes.txt")]),
+            (r"touch 'release'\ notes", [("touch", "release notes")]),
+            (r"touch 'release'\.txt", [("touch", "release.txt")]),
+            (r"touch \$price", [("touch", "$price")]),
+            (r'touch "file\.txt"', [("touch", r"file\.txt")]),
+            (r'touch "a\\b\$c\"d"', [("touch", 'a\\b$c"d')]),
+            ('touch "release\\\nnotes"', [("touch", "releasenotes")]),
+            ("touch release\\\nnotes", [("touch", "releasenotes")]),
+        ]
+        for cmd, expected in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.parser.extract_file_paths(cmd), expected)
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_interleaved_redirect_operands(self) -> None:
+        """Keep redirect targets and the owning command's arguments."""
+        cases = [
+            (
+                "touch <<-'END' 'first file' 2026\n\tbody text\n\tEND",
+                [("touch", "first file"), ("touch", "2026")],
+                [],
+            ),
+            (
+                "touch <<END > log notes\nbody text\nEND",
+                [("redirect", "log"), ("touch", "notes")],
+                ["log"],
+            ),
+            (
+                "touch note > log 'extra file' 2>> errors 2026",
+                [
+                    ("touch", "note"),
+                    ("redirect", "log"),
+                    ("touch", "extra file"),
+                    ("redirect", "errors"),
+                    ("touch", "2026"),
+                ],
+                ["log", "errors"],
+            ),
+            (
+                "touch first && sed > 2026 's/a/b/' notes",
+                [("touch", "first"), ("redirect", "2026"), ("sed", "notes")],
+                ["2026"],
+            ),
+            (
+                "echo text | touch 2>&1 note >&- extra",
+                [("touch", "note"), ("touch", "extra")],
+                [],
+            ),
+        ]
+        for cmd, paths, redirects in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    paths,
+                )
+                self.assertEqual(
+                    self.parser.extract_redirections(cmd),
+                    redirects,
+                )
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_dynamic_redirect_operand(self) -> None:
+        """Preserve literal arguments alongside an unresolved redirect."""
+        cmd = "touch note > $REPORT extra"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("touch", "note"), ("redirect", "$REPORT"), ("touch", "extra")],
+        )
+        self.assertEqual(self.parser.extract_redirections(cmd), [])
+        self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_sed_script_position(self) -> None:
+        """Retain file operands when a sed expression contains escapes."""
+        for script, unknown in [
+            (r'"s/\./_/g"', False),
+            (r'-e "s/\./_/g"', False),
+            ('"$SCRIPT"', True),
+            ('-e "$SCRIPT"', True),
+        ]:
+            with self.subTest(script=script):
+                cmd = f"sed {script} notes archive"
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [("sed", "notes"), ("sed", "archive")],
+                )
+                self.assertEqual(
+                    self.parser.has_indeterminate_file_paths(cmd),
+                    unknown,
+                )
+
+    def test_sed_script_file_options(self) -> None:
+        """Collect script files and inputs in their original order."""
+        for option in (
+            "-f 'rules file.sed'",
+            "-f'rules file.sed'",
+            "-nf 'rules file.sed'",
+            "-nf'rules file.sed'",
+            "--file 'rules file.sed'",
+            "--file='rules file.sed'",
+            "--fi 'rules file.sed'",
+            "--fil='rules file.sed'",
+        ):
+            with self.subTest(option=option):
+                cmd = f"sed -e '1p' {option} -f brief input.txt"
+                self.assertEqual(
+                    self.parser.extract_file_paths(cmd),
+                    [
+                        ("sed", "rules file.sed"),
+                        ("sed", "brief"),
+                        ("sed", "input.txt"),
+                    ],
+                )
+                self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+
+        cmd = "sed -e/brief/p notes --file=rules.sed -- -f"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "notes"), ("sed", "rules.sed"), ("sed", "-f")],
+        )
+
+        cmd = 'sed -f "$RULES" input.txt'
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "$RULES"), ("sed", "input.txt")],
+        )
+        self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+
+    def test_sed_long_option_boundaries(self) -> None:
+        """Check unique prefixes, ambiguous names and the option terminator."""
+        for opt in ("--file", "--fi"):
+            for separator in ("=", " "):
+                cmd = f"sed {opt}{separator}rules.sed input.txt"
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(
+                        self.parser.extract_file_paths(cmd),
+                        [("sed", "rules.sed"), ("sed", "input.txt")],
+                    )
+                    self.assertEqual(
+                        self.parser.check_sed_constraints(cmd, []),
+                        "sed flag -f not allowed",
+                    )
+
+        for opt in ("--f", "--unknown"):
+            cmd = f"sed {opt} -e 's/a/b/' notes"
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.parser.has_indeterminate_file_paths(cmd))
+                self.assertIsNotNone(
+                    self.parser.check_sed_constraints(cmd, []),
+                )
+
+        cmd = "sed --in=.bak --exp='s/a/b/' -- --fi --unknown"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "--fi"), ("sed", "--unknown")],
+        )
+        self.assertFalse(self.parser.has_indeterminate_file_paths(cmd))
+        self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
+        self.assertEqual(
+            self.parser.check_sed_constraints(cmd, ["--fi"]),
+            "sed -i modifying dangerous file: --fi",
+        )
+
+        # A terminator in one command does not end the next one's options.
+        self.assertEqual(
+            self.parser.check_sed_constraints(
+                "sed -e 's/a/b/' -- --fi && sed --fi=rules.sed notes",
+                [],
+            ),
+            "sed flag -f not allowed",
+        )
+        cmd = "sed --lin 80 -- 's/a/b/' --fi"
+        self.assertEqual(
+            self.parser.extract_file_paths(cmd),
+            [("sed", "--fi")],
+        )
+        self.assertIsNone(self.parser.check_sed_constraints(cmd, []))
+
+    def test_grouped_sed_constraints(self) -> None:
+        """Each grouped command has its own options and expressions."""
+        for start, end in (("{ ", "; }"), ("(", ")"), ("{ (", "); } > log")):
+            for second, expected in (
+                ("sed -n -e '2p' -- other", None),
+                ("sed", "sed command missing expression"),
+                (
+                    "command /usr/bin/sed --file=rules.sed other",
+                    "sed flag -f not allowed",
+                ),
+            ):
+                with self.subTest(start=start, second=second):
+                    cmd = f"{start}sed -n -e '1p' -- notes; {second}{end}"
+                    self.assertEqual(
+                        self.parser.check_sed_constraints(cmd, []),
+                        expected,
+                    )
+
+
+@unittest.skipIf(
+    sys.platform == "win32",
+    "Bash tool is not supported on Windows",
+)
 class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
     """Test extract_redirections() method."""
 
@@ -1238,16 +1996,16 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         test_cases = [
             (
                 'echo "hello" > "output file.txt"',
-                [],
-            ),  # Quoted redirections not extracted
+                ["output file.txt"],
+            ),
             (
                 "cat file.txt > 'backup.txt'",
-                [],
-            ),  # Quoted redirections not extracted
+                ["backup.txt"],
+            ),
             (
                 'ls > "file with spaces.log"',
-                [],
-            ),  # Quoted redirections not extracted
+                ["file with spaces.log"],
+            ),
         ]
         for cmd, expected in test_cases:
             with self.subTest(cmd=cmd):
@@ -1308,6 +2066,18 @@ class BashParserRedirectionsTest(IsolatedAsyncioTestCase):
         """Test empty command."""
         result = self.parser.extract_redirections("")
         self.assertEqual(result, [])
+
+    async def test_quoted_redirection_target(self) -> None:
+        """A quoted redirect target is still reported as a write."""
+        for cmd in ("echo hi > '.bashrc'", 'echo hi > "/tmp/outside.txt"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(len(self.parser.extract_redirections(cmd)), 1)
+                self.assertTrue(
+                    any(
+                        cmd_name == "redirect"
+                        for cmd_name, _ in self.parser.extract_file_paths(cmd)
+                    ),
+                )
 
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
@@ -2076,13 +2846,119 @@ class BashParserDangerousCommandTest(IsolatedAsyncioTestCase):
                 result = self.parser.check_dangerous_command(cmd)
                 self.assertIsNone(result, f"Expected '{cmd}' to be safe")
 
+    async def test_quoted_dangerous_patterns(self) -> None:
+        """Shell quoting must not hide a dangerous pattern.
+
+        The shell removes quoting before executing the command, so every
+        quoted spelling below runs exactly like its unquoted form.
+        """
+        test_cases = [
+            ("chmod '777' /tmp/x", "chmod 777"),
+            ("chmod '-R' 777 /tmp/x", "chmod -R 777"),
+            ('chmod "777" /tmp/x', "chmod 777"),
+            ("chown '-R' root /tmp/x", "chown -R"),
+            ("kill '-9' 1", "kill -9"),
+            ("echo x > '/dev/sda'", "> /dev/"),
+            ("rm '-rf' /tmp/x", "rm -rf"),
+            ("sudo 'rm' file.txt", "sudo rm"),
+            ("sudo -- 'rm' file.txt", "sudo rm"),
+            ("env -- chmod '777' file.txt", "chmod 777"),
+            (r"chmod \777 /tmp/x", "chmod 777"),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.check_dangerous_command(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_quoted_safe_commands(self) -> None:
+        """Quoting alone must not turn a safe command into a dangerous one."""
+        safe_commands = [
+            "chmod '644' file.txt",
+            "chmod '+x' script.sh",
+            "kill '-l'",
+            "echo 'hello world'",
+            "cp 'chmod' '777'",
+            "cp chmod 777",
+            "sudo cp 'chmod' '777'",
+            "exec -a label cp 'chmod' '777'",
+            "command -pv dd",
+            "env -u MODE",
+            "cp '>' '/dev/null'",
+            "cat < '/dev/null'",
+        ]
+        for cmd in safe_commands:
+            with self.subTest(cmd=cmd):
+                result = self.parser.check_dangerous_command(cmd)
+                self.assertIsNone(result, f"Expected '{cmd}' to be safe")
+
+    async def test_literal_argument_values(self) -> None:
+        """Decode each argument independently, including ANSI-C escapes."""
+        command = r"""printf "a\"b" 'next' $'\cA' $'\c?' $'\x'"""
+        root = self.parser.file_root(command)
+        words = root.named_children[0].children_by_field_name("argument")
+        self.assertEqual(
+            # pylint: disable-next=protected-access
+            [self.parser._dangerous_command_word(word) for word in words],
+            ['a"b', "next", "\x01", "\x7f", r"\x"],
+        )
+
+    async def test_ansi_c_quoted_dangerous_patterns(self) -> None:
+        """ANSI-C quoting is decoded by the shell before execution.
+
+        ``$'...'`` is one more way to spell the same bytes, so it must not
+        hide a pattern either.
+        """
+        test_cases = [
+            ("chmod $'777' /tmp/x", "chmod 777"),
+            (r"chmod $'\x37\x37\x37' /tmp/x", "chmod 777"),
+            ("kill $'-9' 1", "kill -9"),
+            ("echo x > $'/dev/sda'", "> /dev/"),
+            ("rm $'-rf' /tmp/x", "rm -rf"),
+        ]
+        for cmd, expected in test_cases:
+            with self.subTest(cmd=cmd):
+                result = self.parser.check_dangerous_command(cmd)
+                self.assertEqual(result, expected)
+
+    async def test_ansi_c_quoted_safe_commands(self) -> None:
+        """Decoding ANSI-C quoting must not invent a dangerous pattern."""
+        safe_commands = [
+            "chmod $'644' file.txt",
+            "chmod $'+x' script.sh",
+            r"chmod $'\x36\x34\x34' file.txt",
+            "echo $'hello world'",
+        ]
+        for cmd in safe_commands:
+            with self.subTest(cmd=cmd):
+                result = self.parser.check_dangerous_command(cmd)
+                self.assertIsNone(result, f"Expected '{cmd}' to be safe")
+
+    async def test_ansi_c_out_of_range_codepoint_is_total(self) -> None:
+        """An escape naming no Unicode scalar must still return a decision.
+
+        ``\\U`` accepts up to eight hex digits, so it can name a value that
+        is not a Unicode scalar. ``chr`` raises for those, and nothing in the
+        permission check catches it, so the whole decision used to abort with
+        a traceback instead of answering. Keeping the escape literal makes
+        the check total: no pattern is invented, and no exception escapes.
+        """
+        commands = [
+            r"echo $'\U00110000'",
+            r"kill $'\uD800' 1",
+            r"chmod $'\U00110000' 777 /tmp/x",
+        ]
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                result = self.parser.check_dangerous_command(cmd)
+                self.assertIsInstance(result, (str, type(None)))
+
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.parser = None
 
 
 class BashParserReadOnlyOptionTest(unittest.TestCase):
-    """Read-only classification of ``rg`` / ``tree`` options (#3249).
+    """Read-only classification of search command options.
 
     These exercise only the pure command classifier (no shell is executed),
     so they also run on Windows, where the Bash tool itself is unavailable.
@@ -2090,6 +2966,32 @@ class BashParserReadOnlyOptionTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.parser = BashCommandParser()
+
+    def test_ag_and_ack_pager_options(self) -> None:
+        """Only static searches with understood options are read-only."""
+        expected = {
+            "ag": True,
+            "ack needle": True,
+            "ag\t-i needle": True,
+            "ack -w needle": True,
+            "ag --fixed-strings needle": True,
+            "ack --literal --count needle": True,
+            "ack -F needle": False,
+            "ag -G --pager needle": True,
+            "ack -- --pager": True,
+            "ag --pager cat needle": False,
+            "ag --pager=cat needle": False,
+            "ack --pager cat needle": False,
+            "ack --pager=cat needle": False,
+            "ag -G": False,
+            "ack --unknown needle": False,
+            'ag "$QUERY"': False,
+            "ack '$QUERY'": True,
+        }
+        self.assertEqual(
+            {cmd: self.parser.is_read_only_command(cmd) for cmd in expected},
+            expected,
+        )
 
     def test_rg_pre_is_not_read_only(self) -> None:
         """``rg --pre <program>`` runs a program on every searched file."""
