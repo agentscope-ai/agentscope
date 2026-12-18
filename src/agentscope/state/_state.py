@@ -221,6 +221,12 @@ class ReplyContext(BaseModel):
     structured_output: dict | None = None
     """The structured output generated within this reply."""
 
+    direct_tool_outputs: dict[str, list[TextBlock | DataBlock]] = Field(
+        default_factory=dict,
+        exclude_if=lambda outputs: not outputs,
+    )
+    """Complete tool outputs awaiting direct return, keyed by tool call ID."""
+
 
 class AgentState(BaseModel):
     """The agent state that should be saved and loaded from storage."""
