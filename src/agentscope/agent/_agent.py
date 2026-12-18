@@ -57,6 +57,7 @@ from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
 from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
 from ._utils import (
+    _adjust_compression_split_index,
     _ModelAttempts,
     _model_retry_action,
     _recover_model_stream,
@@ -3719,48 +3720,11 @@ class Agent:
         if unfinished_block_indexes:
             block_index = min(block_index, min(unfinished_block_indexes) - 1)
 
-        # Adjust the block_index to avoid splitting tool call and result pairs.
-        # Moving the boundary can bring another tool call into the compressed
-        # part while leaving its result reserved, so repeat until it is stable.
-        while True:
-            # Check if the reserved part has tool results that don't have the
-            # corresponding tool calls
-            remain_result_ids = {}
-            for i in range(
-                len(boundary_msg_content) - 1,
-                block_index,
-                -1,
-            ):
-                block = boundary_msg_content[i]
-                if isinstance(block, ToolResultBlock):
-                    remain_result_ids[block.id] = i
-                elif isinstance(block, ToolCallBlock):
-                    remain_result_ids.pop(block.id, None)
-
-            # All tool result blocks in the reserved part are paired.
-            if not remain_result_ids:
-                break
-
-            # Move unmatched results into the compressed part and recheck,
-            # because this move can split another tool call/result pair.
-            new_block_index = max(remain_result_ids.values())
-
-            if unfinished_block_indexes and new_block_index >= min(
-                unfinished_block_indexes,
-            ):
-                # The move would compress an unfinished tool call, so reserve
-                # the calls of the unmatched results instead
-                block_index = (
-                    min(
-                        index
-                        for index, block in enumerate(boundary_msg_content)
-                        if isinstance(block, ToolCallBlock)
-                        and block.id in remain_result_ids
-                    )
-                    - 1
-                )
-            else:
-                block_index = new_block_index
+        block_index = _adjust_compression_split_index(
+            boundary_msg_content,
+            block_index,
+            unfinished_block_indexes,
+        )
 
         # Split the boundary msg content
         boundary_msg_to_compress.content = boundary_msg_content[
