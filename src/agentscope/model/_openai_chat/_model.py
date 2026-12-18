@@ -32,7 +32,7 @@ from ...message import (
     DataBlock,
     Base64Source,
 )
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion

@@ -14,7 +14,7 @@ from .._model_usage import ChatUsage
 from ...credential import OllamaCredential
 from ...formatter import FormatterBase, OllamaChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 from ..._logging import logger
 
 if TYPE_CHECKING:

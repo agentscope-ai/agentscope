@@ -20,7 +20,7 @@ from ...credential import GeminiCredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
 from ...formatter import FormatterBase, GeminiChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 
 if TYPE_CHECKING:
     from google.genai.types import GenerateContentResponse

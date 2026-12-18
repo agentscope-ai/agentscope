@@ -17,7 +17,7 @@ from ...message import (
     ThinkingBlock,
     ToolCallBlock,
 )
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 
 if TYPE_CHECKING:
     from xai_sdk import AsyncClient
