@@ -1677,8 +1677,7 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
             first.suggested_rules,
             await tool.generate_suggestions({}),
         )
-        for rule in first.suggested_rules or []:
-            engine.add_rule(rule)
+        engine.add_confirmed_rules(tool, first.suggested_rules or [])
 
         decision = await engine.check_permission(tool, {})
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)

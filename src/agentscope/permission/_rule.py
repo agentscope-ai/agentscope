@@ -39,4 +39,4 @@ class PermissionRule(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
-    """MCP service and definition covered by a user-confirmed grant."""
+    """Tool target and definition covered by a user-confirmed grant."""

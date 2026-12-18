@@ -9,12 +9,14 @@ from utils import expected_hitl_messages, AnyString, MockModel
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.model import ChatResponse
 from agentscope.tool import (
+    FunctionTool,
     ToolBase,
     Toolkit,
     ToolChunk,
 )
 from agentscope.permission import (
     PermissionDecision,
+    PermissionEngine,
     PermissionBehavior,
     PermissionContext,
     PermissionRule,
@@ -305,6 +307,74 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             "role": "assistant",
             "usage": None,
         }
+
+    async def test_confirmation_tracks_the_wrapped_function(self) -> None:
+        """Rebuilding the same tool is safe, replacing its function is not."""
+        executed = []
+
+        def original() -> str:
+            executed.append("original")
+            return "done"
+
+        def replacement() -> str:
+            executed.append("replacement")
+            return "done"
+
+        def toolkit(func: Any) -> Toolkit:
+            return Toolkit(
+                tools=[FunctionTool(func, name="run", description="Run")],
+            )
+
+        self.agent.toolkit = toolkit(original)
+        call = ToolCallBlock(id="first", name="run", input="{}")
+        self.model.set_responses(
+            [
+                ChatResponse(content=[call], is_last=True),
+                self.final_mock_responses,
+            ],
+        )
+        await self.agent.reply(UserMsg("user", "Run"))
+        state = self.agent.state
+        answer = UserConfirmResultEvent(
+            reply_id=state.reply_id,
+            confirm_results=[
+                ConfirmResult(
+                    request_id=state.confirmation_request(None, call.id),
+                    confirmed=True,
+                    tool_call=self._card(call.id),
+                    rules=self._card(call.id).suggested_rules,
+                ),
+            ],
+        )
+        saved = state.model_dump_json()
+        self.agent.state = AgentState.model_validate_json(saved)
+        self.agent.toolkit = toolkit(replacement)
+        prompts = [
+            e
+            async for e in self.agent.reply_stream(answer)
+            if isinstance(e, RequireUserConfirmEvent)
+        ]
+        self.assertEqual(
+            (
+                len(prompts),
+                executed,
+                self.agent.state.permission_context.allow_rules,
+            ),
+            (1, [], {}),
+        )
+        self.assertNotEqual(
+            prompts[0].id,
+            answer.confirm_results[0].request_id,
+        )
+
+        self.agent.state = AgentState.model_validate_json(saved)
+        self.agent.toolkit = toolkit(original)
+        await self.agent.reply(answer)
+        self.assertEqual(executed, ["original"])
+        engine = PermissionEngine(self.agent.state.permission_context)
+        changed = FunctionTool(replacement, name="run", description="Run")
+        decision = await engine.check_permission(changed, {})
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
     async def test_legacy_checkpoint_reissues_confirmation(self) -> None:
         """A tokenless parked call needs a fresh card before it can resume."""

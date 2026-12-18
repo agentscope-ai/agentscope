@@ -940,9 +940,9 @@ class PermissionEngine:
             if rule.confirmation_target is not None:
                 if rule.confirmation_target != tool.confirmation_identity():
                     return False
-            elif rule.source == "suggested" and getattr(tool, "is_mcp", False):
+            elif rule.source == "suggested":
                 # Old confirmation cards saved their suggestion verbatim.
-                # They contain no evidence of the original service.
+                # They contain no evidence of the original target.
                 return False
         # Empty rule_content matches everything
         if not rule.rule_content:

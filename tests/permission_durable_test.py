@@ -251,6 +251,9 @@ class DurablePermissionTest(IsolatedAsyncioTestCase):
                 agent.state.get_reply_message(
                     agent.name,
                 ).set_confirmation_request(call.id, "write-prompt")
+                agent.state.reply_context.approval_for(
+                    call.id,
+                ).confirmation_target = tool.confirmation_identity()
                 reply = UserConfirmResultEvent(
                     reply_id=agent.state.reply_id,
                     confirm_results=[

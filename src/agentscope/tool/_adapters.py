@@ -14,7 +14,12 @@ from pydantic import AnyUrl, BaseModel, ValidationError
 from pydantic_core import ErrorType
 
 from ._types import Function
-from ._base import ToolBase, ToolMiddlewareBase, _run_tool_middlewares
+from ._base import (
+    ToolBase,
+    ToolMiddlewareBase,
+    _implementation_identity,
+    _run_tool_middlewares,
+)
 from ..permission import (
     PermissionBehavior,
     PermissionDecision,
@@ -153,6 +158,13 @@ class FunctionTool(ToolBase):
         self._func = func
         self._permission = permission
         self._cache_call_parameters()
+
+    def _confirmation_scope(self) -> tuple:
+        """Distinguish functions registered under the same public name."""
+        return (
+            *super()._confirmation_scope(),
+            _implementation_identity(self._func),
+        )
 
     def __getstate__(self) -> Any:
         """Rebuild argument adapters lazily after restoring the callable."""

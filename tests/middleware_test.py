@@ -2043,7 +2043,10 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
         )
         agent.state.reply_context.tool_approvals[
             "call_permission"
-        ] = ToolApproval(user_confirmed=True)
+        ] = ToolApproval(
+            user_confirmed=True,
+            confirmation_target=tool.confirmation_identity(),
+        )
         tool_call = ToolCallBlock(
             id="call_permission",
             name=tool.name,

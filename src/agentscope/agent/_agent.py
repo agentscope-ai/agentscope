@@ -1241,7 +1241,7 @@ class Agent:
                     if message is not None:
                         yield message
                     return
-            pending = self._parked_reply_updates(event)
+            pending = await self._parked_reply_updates(event)
             if pending is not None:
                 for update in pending:
                     yield update
@@ -2094,7 +2094,7 @@ class Agent:
                 finished_reason=ReplyFinishedReason.COMPLETED,
             )
 
-    def _parked_reply_updates(
+    async def _parked_reply_updates(
         self,
         event: UserConfirmResultEvent
         | UserInterruptEvent
@@ -2119,6 +2119,15 @@ class Agent:
         if message is None:
             return None
         prompts = RequireUserConfirmEvent.reissue_missing(message)
+        for prompt in prompts:
+            (call,) = prompt.tool_calls
+            try:
+                tool, _ = await self._resolve_tool_call(call)
+            except AgentOrientedException:
+                continue
+            self.state.reply_context.approval_for(
+                call.id,
+            ).confirmation_target = tool.confirmation_identity()
         return [*prompts, message] if prompts else None
 
     async def _check_incoming_event(

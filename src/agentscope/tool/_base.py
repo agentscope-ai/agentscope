@@ -4,6 +4,8 @@
 import asyncio
 import hashlib
 import inspect
+import json
+import marshal
 import os
 import uuid
 from abc import abstractmethod, ABC
@@ -43,6 +45,18 @@ _legacy_body: ContextVar[tuple | None] = ContextVar(
     "legacy_tool_body",
     default=None,
 )
+
+
+def _implementation_identity(func: Callable) -> tuple:
+    """Include the implementation even for two functions with one name."""
+    if not inspect.isroutine(func):
+        func = type(func).__call__
+    code = getattr(func, "__code__", None)
+    return (
+        getattr(func, "__module__", None),
+        getattr(func, "__qualname__", None),
+        hashlib.sha256(marshal.dumps(code, 2)).hexdigest() if code else None,
+    )
 
 
 def _windows_name(
@@ -252,15 +266,30 @@ class ToolBase(ABC):
         """Return the execution target for this approved invocation."""
         return self
 
-    def confirmation_identity(self) -> str | None:
-        """Return the checkpoint fingerprint for an MCP confirmation."""
-        if not self.is_mcp:
-            return None
+    def confirmation_identity(self) -> str:
+        """Fingerprint the approved definition across checkpoint restores."""
         scope = repr(self._confirmation_scope())
         return hashlib.sha256(scope.encode()).hexdigest()
 
     def _confirmation_scope(self) -> tuple:
-        """Opaque transports can reuse approval only on the same instance."""
+        """Include the exposed contract and the local dispatch code.
+
+        Tools with configurable execution targets should extend this scope.
+        Opaque MCP transports can reuse approval only on the same instance.
+        """
+        if not self.is_mcp:
+            return (
+                type(self).__module__,
+                type(self).__qualname__,
+                self.name,
+                self.description,
+                json.dumps(self.input_schema, sort_keys=True),
+                self.is_external_tool,
+                self.is_state_injected,
+                self.is_read_only,
+                _implementation_identity(self.__call__),
+                _implementation_identity(self.call),
+            )
         if self._confirmation_binding is None:
             self._confirmation_binding = uuid.uuid4().hex
         return self._confirmation_binding, self.approval_identity()
