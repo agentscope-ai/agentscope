@@ -54,10 +54,43 @@ def _is_deleted_row(element: Any) -> bool:
     return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
 
 
+_RUN_PROPS = _W_NS + "rPr"
+_HIDDEN_TEXT = _W_NS + "vanish"
+_RUN_TAG = _W_NS + "r"
+_UNSET_VALUES = {"false", "0", "off"}
+
+
+def _is_hidden_run(run: Any) -> bool:
+    """Return whether *run* carries direct hidden-text formatting.
+
+    Word stores the "Hidden" font effect as ``<w:vanish/>`` under the
+    run's ``w:rPr``. The attribute is an on/off value, so a missing
+    ``w:val`` and ``true`` / ``1`` / ``on`` all mean hidden. Hidden text
+    inherited from a character style is not detected.
+
+    Args:
+        run (`Any`):
+            The ``w:r`` element to inspect.
+
+    Returns:
+        `bool`:
+            Whether the run is formatted as hidden text.
+    """
+    props = run.find(_RUN_PROPS)
+    if props is None:
+        return False
+    vanish = props.find(_HIDDEN_TEXT)
+    if vanish is None:
+        return False
+    value = vanish.get(_W_NS + "val")
+    return value is None or value.strip().lower() not in _UNSET_VALUES
+
+
 def _extract_text_from_paragraph(
     para: DocxParagraph,
     *,
     preserve_whitespace: bool = False,
+    visible_text_only: bool = False,
 ) -> str:
     """Extract text from a paragraph, including any text box anchored to it.
 
@@ -70,7 +103,9 @@ def _extract_text_from_paragraph(
     supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
     both the paragraph and its text boxes. Paragraph boundaries and interior
-    blank paragraphs within each text box are retained.
+    blank paragraphs within each text box are retained. With
+    ``visible_text_only`` runs formatted as hidden text (``w:vanish``) are
+    skipped in the paragraph and its text boxes alike.
 
     Args:
         para (`DocxParagraph`):
@@ -78,6 +113,9 @@ def _extract_text_from_paragraph(
         preserve_whitespace (`bool`):
             Keep leading and trailing whitespace in table cell text and
             its text boxes, including blocks made up only of whitespace.
+        visible_text_only (`bool`, defaults to ``False``):
+            When ``True``, runs carrying the hidden-text font effect are
+            skipped.
 
     Returns:
         `str`:
@@ -104,6 +142,15 @@ def _extract_text_from_paragraph(
             return
         if _is_deleted_row(element):
             return
+        if (
+            visible_text_only
+            and element.tag == run_tag
+            and _is_hidden_run(
+                element,
+            )
+        ):
+            # Hidden text is not shown in Word unless the author asks for it.
+            return
         if element.tag in (text_tag, no_break_hyphen_tag) or (
             element.tag in separator_tags
             and element.getparent().tag == run_tag
@@ -128,6 +175,7 @@ def _extract_text_from_paragraph(
             for block in _body_elements(element):
                 if block.tag == paragraph_tag and _is_blank_paragraph(
                     Paragraph(block, para),
+                    visible_text_only=visible_text_only,
                 ):
                     yield block
                 yield from iter_text(block)
@@ -186,13 +234,18 @@ def _extract_text_from_paragraph(
         )
     if not preserve_whitespace:
         blocks = [block.strip() for block in blocks]
-        if not any(blocks):
+        if not any(blocks) and not visible_text_only:
             # Separator-only extraction must not hide other non-w:t content.
+            # The fallback reads every run, so it is skipped when hidden
+            # text is excluded.
             return para.text.strip()
     return "\n".join(block for block in blocks if block)
 
 
-def _is_blank_paragraph(para: DocxParagraph) -> bool:
+def _is_blank_paragraph(
+    para: DocxParagraph,
+    visible_text_only: bool = False,
+) -> bool:
     """Return whether Word renders *para* as a blank line.
 
     A blank line has no text and no picture. It may still hold a run:
@@ -200,6 +253,18 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
     on an empty line leaves a run holding only ``<w:br/>``. A run that
     carries anything else (field instructions, a symbol, an equation) is
     not blank even when the extractor finds no text in it.
+
+    Args:
+        para (`DocxParagraph`):
+            The python-docx paragraph to inspect.
+        visible_text_only (`bool`, defaults to ``False``):
+            When ``True``, runs formatted as hidden text are ignored, so
+            a paragraph holding only hidden text counts as blank, as Word
+            renders it when hidden text is not shown.
+
+    Returns:
+        `bool`:
+            Whether the paragraph renders as a blank line.
     """
     from docx.oxml.ns import qn
 
@@ -233,6 +298,8 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
             # Runs inside a tracked deletion / move-away are not part of
             # the rendered paragraph, same as in the text extractor.
             continue
+        if visible_text_only and _is_hidden_run(run):
+            continue
         for child in run:
             if child.tag == text_tag:
                 if (child.text or "").strip():
@@ -242,10 +309,16 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
     return True
 
 
-def _extract_table_data(table: DocxTable) -> list[list[str]]:
+def _extract_table_data(
+    table: DocxTable,
+    visible_text_only: bool = False,
+) -> list[list[str]]:
     """Extract table data from a python-docx Table, preserving line breaks
     and run-level tabs within cells. Blank paragraphs between text
     paragraphs in the same cell are preserved.
+
+    With ``visible_text_only`` runs formatted as hidden text (``w:vanish``)
+    are skipped inside cells.
 
     Horizontal merges (``w:gridSpan``) are expanded with empty strings so
     that every row has the same number of columns. Omitted leading and
@@ -311,6 +384,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                     para_text = _extract_text_from_paragraph(
                         Paragraph(p_elem, table),
                         preserve_whitespace=True,
+                        visible_text_only=visible_text_only,
                     )
                     if para_text:
                         if pending_blanks:
@@ -323,6 +397,11 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                 for element in p_elem.iter():
                     if any(
                         ancestor.tag == move_source_tag
+                        for ancestor in element.iterancestors()
+                    ):
+                        continue
+                    if visible_text_only and any(
+                        ancestor.tag == run_tag and _is_hidden_run(ancestor)
                         for ancestor in element.iterancestors()
                     ):
                         continue
@@ -535,6 +614,10 @@ class WordParser(ParserBase):
       as standalone text sections.
     - **Images** emit standalone :class:`Section` instances holding a
       :class:`DataBlock` with the base64-encoded image bytes.
+
+    Text formatted as hidden (the "Hidden" font effect, stored as
+    ``w:vanish``) is indexed by default; pass ``visible_text_only=True``
+    to skip it.
     """
 
     supported_media_types: list[str] = [
@@ -552,6 +635,7 @@ class WordParser(ParserBase):
         include_image: bool = True,
         separate_table: bool = False,
         table_format: Literal["markdown", "json"] = "markdown",
+        visible_text_only: bool = False,
     ) -> None:
         """Initialize the Word parser.
 
@@ -568,8 +652,14 @@ class WordParser(ParserBase):
                 How to render tables.  ``"markdown"`` uses pipe-table
                 syntax, escaping pipes and rendering cell line breaks
                 as ``<br>``; ``"json"`` emits a JSON array prefixed with
-                a ``<system-info>`` marker and preserves extracted cell
+                `<system-info>` marker and preserves extracted cell
                 strings without Markdown rendering.
+            visible_text_only (`bool`, defaults to ``False``):
+                When ``True``, runs carrying the hidden-text font effect
+                (``w:vanish``) are skipped in paragraphs, text boxes and
+                table cells, and a paragraph holding only hidden text is
+                treated as a blank line. Hidden text inherited from a
+                character style is not detected.
 
         Raises:
             `ValueError`: If ``table_format`` is not one of
@@ -583,6 +673,7 @@ class WordParser(ParserBase):
         self.include_image = include_image
         self.separate_table = separate_table
         self.table_format = table_format
+        self.visible_text_only = visible_text_only
 
     async def parse(
         self,
@@ -653,10 +744,16 @@ class WordParser(ParserBase):
             if isinstance(element, CT_P):
                 para = Paragraph(element, doc)
 
-                text = _extract_text_from_paragraph(para)
+                text = _extract_text_from_paragraph(
+                    para,
+                    visible_text_only=self.visible_text_only,
+                )
                 if text:
                     text_buffer.append(text)
-                elif text_buffer and _is_blank_paragraph(para):
+                elif text_buffer and _is_blank_paragraph(
+                    para,
+                    visible_text_only=self.visible_text_only,
+                ):
                     # A blank line in Word: an empty <w:p>, a run holding
                     # only spaces, or a run holding only <w:br/>/<w:cr/>.
                     text_buffer.append("")
@@ -678,7 +775,10 @@ class WordParser(ParserBase):
                         )
 
             elif isinstance(element, CT_Tbl):
-                table_data = _extract_table_data(Table(element, doc))
+                table_data = _extract_table_data(
+                    Table(element, doc),
+                    visible_text_only=self.visible_text_only,
+                )
                 render_table = (
                     _table_to_markdown
                     if self.table_format == "markdown"
