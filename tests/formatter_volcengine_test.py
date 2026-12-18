@@ -3,10 +3,13 @@
 VolcengineMultiAgentFormatter, with exact ground-truth comparisons.
 """
 
+from base64 import b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
+from urllib.parse import unquote
 
 from nturl2path import url2pathname as windows_url2pathname
 
@@ -886,6 +889,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
         """Both formatters preserve audio-only URL and base64 messages."""
         for media_type, audio_format in (
             ("audio/mpeg", "mp3"),
+            ("audio/MPEG", "mp3"),
             ("audio/mp3", "mp3"),
             ("audio/wav", "wav"),
             ("audio/aac", "aac"),
@@ -936,7 +940,13 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         )
 
     async def test_local_audio_files(self) -> None:
-        """Native file URIs decode special characters exactly once."""
+        """Decode file URIs once and encode audio off the event loop."""
+        loop_thread = get_ident()
+
+        def encode(data: bytes) -> bytes:
+            self.assertNotEqual(get_ident(), loop_thread)
+            return b64encode(data)
+
         with TemporaryDirectory() as directory:
             for filename in (
                 "audio #1.wav",
@@ -961,9 +971,14 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                     VolcengineChatFormatter(),
                     VolcengineMultiAgentFormatter(),
                 ):
-                    with self.subTest(filename=filename):
+                    with (
+                        self.subTest(filename=filename),
+                        patch("base64.b64encode", side_effect=encode) as mock,
+                    ):
+                        result = await formatter.format([msg])
+                        mock.assert_called_once_with(b"audio")
                         self.assertEqual(
-                            await formatter.format([msg]),
+                            result,
                             [
                                 {
                                     "role": "user",
@@ -982,7 +997,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
 
     async def test_windows_file_uris(self) -> None:
         """Windows drive and UNC URIs use the native path converter."""
-        module = "agentscope.formatter._volcengine_formatter"
+        module = "agentscope.formatter._formatter_base"
         for uri, expected_path in (
             ("file:///C:/audio%20clip.wav", "C:\\audio clip.wav"),
             (
@@ -992,13 +1007,13 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(uri=uri),
+                patch(f"{module}.os.name", "nt"),
+                patch(f"{module}.url2pathname", windows_url2pathname),
                 patch(
-                    f"{module}.url2pathname",
-                    side_effect=windows_url2pathname,
-                ),
-                patch(f"{module}.Path") as mock_path,
+                    "builtins.open",
+                    mock_open(read_data=b"audio"),
+                ) as opened,
             ):
-                mock_path.return_value.read_bytes.return_value = b"audio"
                 result = await VolcengineChatFormatter().format(
                     [
                         UserMsg(
@@ -1014,7 +1029,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         ),
                     ],
                 )
-                mock_path.assert_called_once_with(expected_path)
+                opened.assert_called_once_with(expected_path, "rb")
                 self.assertEqual(
                     result,
                     [
@@ -1032,6 +1047,37 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                         },
                     ],
                 )
+
+    async def test_remote_file_uri_rejected_on_posix(self) -> None:
+        """Reject remote authorities before reading a local decoy file."""
+        base_module = "agentscope.formatter._formatter_base"
+        msg = UserMsg(
+            name="user",
+            content=[
+                DataBlock(
+                    source=URLSource(
+                        url="file://server/share/audio.wav",
+                        media_type="audio/wav",
+                    ),
+                ),
+            ],
+        )
+        for formatter in (
+            VolcengineChatFormatter(),
+            VolcengineMultiAgentFormatter(),
+        ):
+            with (
+                self.subTest(formatter=type(formatter).__name__),
+                patch(f"{base_module}.os.name", "posix"),
+                patch(f"{base_module}.url2pathname", unquote),
+                patch(
+                    "builtins.open",
+                    mock_open(read_data=b"local-decoy"),
+                ) as opened,
+            ):
+                with self.assertRaisesRegex(ValueError, "Remote file URLs"):
+                    await formatter.format([msg])
+                opened.assert_not_called()
 
     async def test_hint_audio_and_text(self) -> None:
         """Hints remain standalone user messages with text and audio."""
@@ -1145,7 +1191,7 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
             self.assertEqual(await formatter.format([msg]), expected)
 
     async def test_audio_filtering(self) -> None:
-        """Configured input types still filter audio; unknown formats fail."""
+        """Skip audio excluded by the input policy or the Ark encoder."""
         for formatter_class in (
             VolcengineChatFormatter,
             VolcengineMultiAgentFormatter,
@@ -1172,8 +1218,80 @@ class TestVolcengineAudio(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(await formatter.format([msg]), [])
 
-            with self.assertRaisesRegex(TypeError, "audio/ogg"):
-                await formatter_class(input_types=["audio/*"]).format([msg])
+            with self.assertLogs("as", level="WARNING") as logs:
+                skipped = await formatter_class(
+                    input_types=["audio/*"],
+                ).format([msg])
+            self.assertEqual(skipped, [])
+            self.assertIn("audio/ogg", "\n".join(logs.output))
+
+    async def test_unencodable_audio_does_not_drop_the_reply(self) -> None:
+        """Preserve message text when Ark cannot encode an audio block."""
+        text = TextBlock(text="Listen to this.")
+        for media_type in ("audio/ogg", "audio/flac", "audio/webm"):
+            for formatter_class in (
+                VolcengineChatFormatter,
+                VolcengineMultiAgentFormatter,
+            ):
+                formatter = formatter_class(
+                    input_types=["text/plain", "image/*", "audio/*"],
+                )
+                with self.subTest(
+                    media_type=media_type,
+                    formatter=formatter_class.__name__,
+                ):
+                    expected = await formatter.format(
+                        [UserMsg(name="user", content=[text])],
+                    )
+                    with self.assertLogs("as", level="WARNING") as logs:
+                        actual = await formatter.format(
+                            [
+                                UserMsg(
+                                    name="user",
+                                    content=[
+                                        text,
+                                        DataBlock(
+                                            source=Base64Source(
+                                                data="T0dH",
+                                                media_type=media_type,
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        )
+                    self.assertEqual(actual, expected)
+                    self.assertIn(media_type, "\n".join(logs.output))
+
+    async def test_unencodable_tool_audio_is_skipped(self) -> None:
+        """Audio promoted from a tool result takes the same skip path."""
+        formatter = VolcengineChatFormatter(
+            input_types=["text/plain", "image/*", "audio/*"],
+        )
+        msg = AssistantMsg(
+            name="assistant",
+            content=[
+                ToolCallBlock(id="call_1", name="record", input="{}"),
+                ToolResultBlock(
+                    id="call_1",
+                    name="record",
+                    output=[
+                        TextBlock(text="saved"),
+                        DataBlock(
+                            source=Base64Source(
+                                data="T0dH",
+                                media_type="audio/ogg",
+                            ),
+                        ),
+                    ],
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
+        with self.assertLogs("as", level="WARNING") as logs:
+            res = await formatter.format([msg])
+        self.assertNotIn("input_audio", repr(res))
+        self.assertIn("audio/ogg", "\n".join(logs.output))
 
     async def test_uppercase_media_types(self) -> None:
         """Mixed-case MIME types are matched case-insensitively."""

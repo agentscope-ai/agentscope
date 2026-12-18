@@ -1406,3 +1406,36 @@ class GeminiMultiAgentSystemMessageTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_unrepairable_tool_call_input_degrades_to_empty_dict(
+        self,
+    ) -> None:
+        """Truncated mid-key or non-object tool arguments degrade to ``{}``
+        instead of raising ``ToolJSONDecodeError``."""
+        fmt = GeminiChatFormatter()
+        for bad_input in ('{"city', "[1, 2]", "not json"):
+            with self.subTest(bad_input=bad_input):
+                res = await fmt.format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    input=bad_input,
+                                ),
+                                ToolResultBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    output="Error: recorrect JSON",
+                                    state=ToolResultState.ERROR,
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertEqual(
+                    res[0]["parts"][0]["function_call"]["args"],
+                    {},
+                )

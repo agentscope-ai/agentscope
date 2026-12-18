@@ -66,8 +66,13 @@ class RealtimeModelCard(BaseModel):
     )
     supports_extended_thinking: bool = Field(
         default=False,
-        description="Whether the model uses background thinking with "
+        description="Whether the model supports background thinking with "
         "non-blocking tools and interaction-status completion.",
+    )
+    uses_unified_live: bool = Field(
+        default=False,
+        description="Whether Gemini Live uses one v1beta endpoint for "
+        "fast turns and optional background thinking.",
     )
     interaction_mode: Literal["turn_based", "full_duplex"] = Field(
         default="turn_based",

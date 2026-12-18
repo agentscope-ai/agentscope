@@ -1442,6 +1442,33 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
         # Repaired to a dict rather than crashing.
         self.assertIsInstance(tool_use["input"], dict)
 
+    async def test_tool_call_with_repaired_input(self) -> None:
+        """Preserve repaired arguments in tool-call history."""
+        for raw, content in (
+            (
+                '{"content":{"value":None,"count":3}}',
+                {"value": None, "count": 3},
+            ),
+            (r'{"content":"line\n"', "line\n"),
+            (r'{"content":"line\n",}', "line\n"),
+            (r'{"content":"line\n",', "line\n"),
+            (r'{"content":"line\n","next"', "line\n"),
+            (r'{"content":["line\n"  ', ["line\n"]),
+            (r'{"content":["line\n",', ["line\n"]),
+            (
+                r'{"content":{"text":"line\n","items":[1 2,3]}}',
+                {"text": "line\n", "items": [1, 2, 3]},
+            ),
+        ):
+            with self.subTest(raw=raw):
+                block = ToolCallBlock(id="call_1", name="record", input=raw)
+                msg = AssistantMsg(name="assistant", content=[block])
+                formatted = await AnthropicChatFormatter().format([msg])
+                self.assertDictEqual(
+                    formatted[0]["content"][0]["input"],
+                    {"content": content},
+                )
+
     async def test_empty_text_block_is_dropped(self) -> None:
         """Empty ``TextBlock`` must be skipped, not forwarded.
 
@@ -1618,3 +1645,33 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             ],
             res,
         )
+
+    async def test_unrepairable_tool_call_input_degrades_to_empty_dict(
+        self,
+    ) -> None:
+        """Truncated mid-key or non-object tool arguments degrade to ``{}``
+        instead of raising ``ToolJSONDecodeError``."""
+        fmt = AnthropicChatFormatter()
+        for bad_input in ('{"city', "[1, 2]", "not json"):
+            with self.subTest(bad_input=bad_input):
+                res = await fmt.format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    input=bad_input,
+                                ),
+                                ToolResultBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    output="Error: recorrect JSON",
+                                    state=ToolResultState.ERROR,
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertEqual(res[0]["content"][0]["input"], {})

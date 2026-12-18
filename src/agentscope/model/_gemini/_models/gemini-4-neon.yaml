@@ -1,0 +1,71 @@
+# Source: https://docs.cloud.google.com/gemini/platform/models/gemini/4-neon
+name: gemini-4-neon
+label: Gemini 4 Neon
+status: active
+# Release date source: https://aistudio.google.com/docs/changelog
+release_date: 2026-11-18
+
+input_types:
+  - text/plain
+  - image/jpeg
+  - image/png
+  - image/webp
+  - image/heic
+  - image/heif
+  - audio/x-aac
+  - audio/flac
+  - audio/mp3
+  - audio/m4a
+  - audio/mpeg
+  - audio/mpga
+  - audio/mp4
+  - audio/ogg
+  - audio/pcm
+  - audio/wav
+  - audio/webm
+  - video/x-flv
+  - video/quicktime
+  - video/mpeg
+  - video/mpegs
+  - video/mpg
+  - video/mp4
+  - video/webm
+  - video/wmv
+  - video/3gpp
+  - application/pdf
+  - application/msword
+  - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+  - application/vnd.openxmlformats-officedocument.wordprocessingml.template
+  - application/vnd.oasis.opendocument.text
+  - application/vnd.ms-powerpoint
+  - application/vnd.openxmlformats-officedocument.presentationml.presentation
+  - application/vnd.oasis.opendocument.presentation
+  - application/vnd.ms-excel
+  - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+  - application/vnd.oasis.opendocument.spreadsheet
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+# Input, thinking, and output share this window.
+context_size: 1048576
+# Long decode requires separate continuation support.
+output_size: 65536
+
+parameter_overrides:
+  thinking_enable:
+    title: Thought Summaries
+    description: Show reasoning summaries; this does not disable reasoning.
+  thinking_level:
+    default: high
+    anyOf:
+      - enum: [low, medium, high, xhigh]
+        type: string
+      - type: "null"
+  thinking_budget:
+    hidden: true
+  temperature:
+    hidden: true
+  top_p:
+    hidden: true

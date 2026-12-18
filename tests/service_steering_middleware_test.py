@@ -2,12 +2,13 @@
 """Tests for queued-message steering state and reasoning boundaries."""
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import fakeredis.aioredis
 
 from agentscope.app import _bus_ops
@@ -363,6 +364,242 @@ class TestSteeringCancellation(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_scope_cancellation_survives_cancelled_ack(self) -> None:
+        """Preserve caller cancellation regardless of ack completion order."""
+        for order in ("scope_first", "ack_first", "ack_only"):
+            with self.subTest(order=order):
+                await self._check_cancelled_ack(order)
+
+    async def _check_cancelled_ack(self, order: str) -> None:
+        """Cancel the ack with or without a concurrent scope cancellation."""
+        agent = _make_agent()
+        initial = _message_structures(agent.state.context)
+        model_call = AsyncMock()
+        scope = anyio.CancelScope()
+
+        async def cancel_ack(*_args: Any) -> None:
+            if order == "scope_first":
+                scope.cancel()
+            elif order == "ack_first":
+                # Run after wait() marks its waiter ready, before it resumes.
+                task = asyncio.current_task()
+                assert task is not None
+                task.add_done_callback(lambda _: scope.cancel())
+            raise asyncio.CancelledError("transport closed")
+
+        expected = (
+            self.assertRaisesRegex(asyncio.CancelledError, "transport closed")
+            if order == "ack_only"
+            else nullcontext()
+        )
+        async with InMemoryMessageBus() as bus:
+            with (
+                patch.object(
+                    _steering_adapter,
+                    "list_steering_chat_inputs",
+                    return_value=[
+                        {"id": "input", "input": UserMsg("user", "guide")},
+                    ],
+                ),
+                patch.object(
+                    _steering_adapter,
+                    "acknowledge_steering_chat_inputs",
+                    cancel_ack,
+                ),
+                expected,
+                scope,
+            ):
+                async for _ in SteeringMiddleware(bus).on_reasoning(
+                    agent,
+                    {},
+                    model_call,
+                ):
+                    self.fail("A cancelled ack must not emit hint events.")
+
+        self.assertEqual(scope.cancelled_caught, order != "ack_only")
+        self.assertEqual(_message_structures(agent.state.context), initial)
+        model_call.assert_not_called()
+
+    async def test_cancel_scope_waits_for_acknowledgement_without_spinning(
+        self,
+    ) -> None:
+        """One scope cancellation should suspend until ack finishes."""
+        agent = _make_agent()
+        initial = agent.state.context[0]
+        message = UserMsg("user", "guide")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        ack_cancelled = asyncio.Event()
+        hint_events: list[HintBlockEvent] = []
+        model_calls: list[str] = []
+
+        async def model_call(**_kwargs: object) -> AsyncGenerator:
+            model_calls.append("called")
+            yield AssistantMsg(id="reply", name="agent", content="unused")
+
+        async with (
+            InMemoryMessageBus() as bus,
+            bus.acquire_lock(MessageBusKeys.session_lock("session")),
+        ):
+            item = await enqueue_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                message,
+            )
+            await register_active_chat_reply(bus, "session", "reply")
+            await steer_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                item["id"],
+                "reply",
+            )
+            original_remove = bus.queue_remove_if
+
+            async def blocked_remove(*args: Any, **kwargs: Any) -> Any:
+                if entered.is_set():
+                    return await original_remove(*args, **kwargs)
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    ack_cancelled.set()
+                    raise
+                return await original_remove(*args, **kwargs)
+
+            async def consume(
+                *,
+                task_status: anyio.abc.TaskStatus,
+            ) -> None:
+                task_status.started(asyncio.current_task())
+                with self.assertRaises(asyncio.CancelledError):
+                    async for event in SteeringMiddleware(bus).on_reasoning(
+                        agent,
+                        {},
+                        model_call,
+                    ):
+                        if isinstance(event, HintBlockEvent):
+                            hint_events.append(event)
+
+            with patch.object(bus, "queue_remove_if", blocked_remove):
+                async with anyio.create_task_group() as group:
+                    worker = await group.start(consume)
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=2)
+                        group.cancel_scope.cancel()
+                        with anyio.CancelScope(shield=True):
+                            for _ in range(12):
+                                await asyncio.sleep(0)
+                            self.assertFalse(ack_cancelled.is_set())
+                            self.assertLessEqual(worker.cancelling(), 1)
+                    finally:
+                        release.set()
+
+            self.assertEqual(model_calls, [])
+            self.assertEqual(
+                _message_structures(agent.state.context),
+                _message_structures(
+                    [initial, _expected_hint_message(item["id"], message)],
+                ),
+            )
+            self.assertEqual(
+                [_hint_event_structure(event) for event in hint_events],
+                [_expected_hint_event(item["id"], message)],
+            )
+            self.assertEqual(await list_chat_inputs(bus, "session"), [])
+
+    async def test_cancel_scope_rolls_back_failed_ack_without_spinning(
+        self,
+    ) -> None:
+        """Scope cancellation rolls back failed ack without busy-spinning."""
+        agent = _make_agent()
+        initial = agent.state.context[0]
+        message = UserMsg("user", "guide")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        ack_cancelled = asyncio.Event()
+        hint_events: list[HintBlockEvent] = []
+        model_calls: list[str] = []
+
+        async def model_call(**_kwargs: object) -> AsyncGenerator:
+            model_calls.append("called")
+            yield AssistantMsg(id="reply", name="agent", content="unused")
+
+        async with (
+            InMemoryMessageBus() as bus,
+            bus.acquire_lock(MessageBusKeys.session_lock("session")),
+        ):
+            item = await enqueue_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                message,
+            )
+            await register_active_chat_reply(bus, "session", "reply")
+            await steer_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                item["id"],
+                "reply",
+            )
+            original_getall = bus.registry_getall
+
+            async def failing_getall(*args: Any, **kwargs: Any) -> Any:
+                if entered.is_set():
+                    return await original_getall(*args, **kwargs)
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    ack_cancelled.set()
+                    raise
+                raise RuntimeError("acknowledgement failed")
+
+            async def consume(
+                *,
+                task_status: anyio.abc.TaskStatus,
+            ) -> None:
+                task_status.started(asyncio.current_task())
+                with self.assertRaises(asyncio.CancelledError) as raised:
+                    async for event in SteeringMiddleware(bus).on_reasoning(
+                        agent,
+                        {},
+                        model_call,
+                    ):
+                        if isinstance(event, HintBlockEvent):
+                            hint_events.append(event)
+                self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+
+            with patch.object(bus, "registry_getall", failing_getall):
+                async with anyio.create_task_group() as group:
+                    worker = await group.start(consume)
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=2)
+                        group.cancel_scope.cancel()
+                        with anyio.CancelScope(shield=True):
+                            for _ in range(12):
+                                await asyncio.sleep(0)
+                            self.assertFalse(ack_cancelled.is_set())
+                            self.assertLessEqual(worker.cancelling(), 1)
+                    finally:
+                        release.set()
+
+            restored = await finish_active_chat_reply(bus, "session", "reply")
+            self.assertEqual(model_calls, [])
+            self.assertEqual(hint_events, [])
+            self.assertEqual(
+                _message_structures(agent.state.context),
+                _message_structures([initial]),
+            )
+            self.assertEqual(restored, [item["id"]])
+            self.assertEqual(await list_chat_inputs(bus, "session"), [item])
 
 
 class TestSteeringAcknowledgementFailures(IsolatedAsyncioTestCase):
