@@ -195,9 +195,8 @@ class ToolContext(BaseModel):
         """Drop read caches whose paths are not in ``reserved_file_paths``.
 
         Args:
-            reserved_file_paths: File paths from Read calls that remain in the
-                context. Caches for these files are kept; all others are
-                evicted.
+            reserved_file_paths: Paths referenced by retained Read calls or
+                successful Write calls. All other cache entries are evicted.
         """
         reserved_file_paths = reserved_file_paths or set()
 
@@ -601,17 +600,16 @@ class AgentState(BaseModel):
     """The context that allow the middlewares to store/get data across
     different replies."""
 
-    def get_reply_message(self, name: str | None) -> Msg | None:
+    def get_reply_message(self, name: str | None = None) -> Msg | None:
         """Find this agent's current reply, even after later messages.
 
         Args:
             name (`str | None`):
-                Author of the assistant reply, or None to match by reply ID.
+                Optionally restrict the current reply to its author.
 
         Returns:
             `Msg | None`:
-                The assistant message matching both ``name`` and the current
-                ``reply_id``, or ``None`` if it has not been created.
+                The matching current reply, or ``None`` if absent.
         """
         return next(
             (
@@ -649,7 +647,7 @@ class AgentState(BaseModel):
                 ),
             )
 
-    def has_awaiting_tool_calls(self, name: str | None) -> bool:
+    def has_awaiting_tool_calls(self, name: str | None = None) -> bool:
         """Whether the current reply written by ``name`` has
         any tool call still awaiting an outside response — an
         ``ASKING`` user confirmation or a ``SUBMITTED`` external
@@ -657,7 +655,7 @@ class AgentState(BaseModel):
 
         Args:
             name (`str | None`):
-                Agent name, or None to match the current reply by ID.
+                Optionally restrict the current reply to its author.
 
         Returns:
             `bool`:
@@ -767,14 +765,17 @@ class AgentState(BaseModel):
             return None
         return event.model_copy(update={"execution_results": pending})
 
-    def get_awaiting_tool_calls(self, name: str | None) -> list[ToolCallBlock]:
+    def get_awaiting_tool_calls(
+        self,
+        name: str | None = None,
+    ) -> list[ToolCallBlock]:
         """Get the current reply's tool calls still awaiting an
         outside response — an ``ASKING`` user confirmation or a
         ``SUBMITTED`` external execution with no matching tool result yet.
 
         Args:
             name (`str | None`):
-                Agent name, or None to match the current reply by ID.
+                Optionally restrict the current reply to its author.
 
         Returns:
             `list[ToolCallBlock]`:

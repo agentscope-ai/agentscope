@@ -3,6 +3,7 @@
 # pylint: disable=protected-access,cell-var-from-loop
 
 import unittest
+from contextlib import AsyncExitStack
 import asyncio
 from itertools import product
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from agentscope.app.storage import (
     SessionKnowledgeConfig,
     SessionRecord,
 )
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.middleware import RAGMiddleware
 from agentscope.message import AssistantMsg, TextBlock, ToolCallBlock, UserMsg
 from agentscope.model import ChatResponse, StructuredResponse
@@ -496,8 +498,10 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
         workspace = _workspace("/workspace/session-1")
-        workspace_manager = SimpleNamespace(
-            get_workspace=AsyncMock(return_value=workspace),
+        workspace_manager = LocalWorkspaceManager(".")
+        get_workspace = AsyncMock(return_value=workspace)
+        self.enterContext(
+            patch.object(workspace_manager, "get_workspace", get_workspace),
         )
         channel_tool = SimpleNamespace(name="send_message")
         channel = SimpleNamespace(
@@ -538,12 +542,16 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
             "agentscope.app._service._realtime.get_toolkit",
             new=AsyncMock(return_value=toolkit),
         ) as get_toolkit_mock:
-            agent = await service.create_agent(
-                user_id=user_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                model=model,  # type: ignore[arg-type]
-            )
+            async with AsyncExitStack() as lease:
+                agent = await service.create_agent(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    model=model,  # type: ignore[arg-type]
+                    workspace_lease=lease,
+                )
+                self.assertTrue(workspace_manager._is_held("workspace-1"))
+            self.assertFalse(workspace_manager._is_held("workspace-1"))
 
         self.assertDictEqual(
             {
@@ -588,7 +596,7 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
             session_id,
         )
         storage.get_team.assert_awaited_once_with(user_id, "team-1")
-        workspace_manager.get_workspace.assert_awaited_once_with(
+        get_workspace.assert_awaited_once_with(
             user_id,
             agent_id,
             session_id,

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Test the agent-level structured output."""
+from copy import deepcopy
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
@@ -7,7 +8,7 @@ from pydantic import BaseModel
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
-from agentscope.model import ChatResponse, ChatUsage
+from agentscope.model import ChatResponse, ChatUsage, FinishedReason
 from agentscope.state import AgentState
 from agentscope.tool import ToolBase, Toolkit, ToolChunk
 from agentscope.permission import (
@@ -397,6 +398,41 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(res.finished_reason, "completed")
         self.assertEqual(self.model.cnt, 2)
+
+    async def test_truncation_preserves_structured_retry_budget(self) -> None:
+        """Allow a fresh structured attempt after truncation."""
+        for limit in (0, 2):
+            with self.subTest(max_continuations=limit):
+                model = MockModel()
+                model.max_continuations = limit
+                self.text_response.finished_reason = FinishedReason.LENGTH
+                model.set_responses(
+                    [self.text_response, deepcopy(self.structured_tool_call)],
+                )
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="Report the weather.",
+                    model=model,
+                    react_config=ReActConfig(max_iters=1),
+                )
+                res = await agent.reply(
+                    UserMsg("user", "Weather?"),
+                    structured_schema=WeatherReport,
+                )
+                self.assertEqual(
+                    (
+                        res.finished_reason,
+                        res.structured_output,
+                        agent.state.cur_iter,
+                        model.cnt,
+                    ),
+                    (
+                        "completed",
+                        {"city": "Hangzhou", "temperature": 25.0},
+                        2,
+                        2,
+                    ),
+                )
 
     async def test_grace_iters_exhausted(self) -> None:
         """The reply exits with EXCEED_MAX_ITERS and no structured output

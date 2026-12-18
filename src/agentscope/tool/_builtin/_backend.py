@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=too-many-public-methods
 """Backend abstraction for builtin tools.
 
 Provides a :class:`BackendBase` abstract base class that captures the
@@ -35,15 +36,19 @@ workspace-specific branching inside the tool code itself.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import posixpath
 import shlex
 import shutil
+import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+from stat import S_IMODE
 from types import ModuleType
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 import aiofiles
 
@@ -196,7 +201,11 @@ def _normalize_newlines(text: str) -> str:
 # ── base class ─────────────────────────────────────────────────────────
 
 
-class BackendBase(ABC):
+class PathResolutionUnavailable(RuntimeError):
+    """The remote environment lacks the required Python path resolver."""
+
+
+class BackendBase(ABC):  # pylint: disable=too-many-public-methods
     """Filesystem + subprocess interface consumed by builtin tools.
 
     Subclasses must implement three abstract primitives — ``exec_shell``,
@@ -349,6 +358,104 @@ class BackendBase(ABC):
             self._path_module.join(cwd, path),
         )
 
+    def path_key(self, path: str) -> str:
+        """Normalize a path for comparison in the backend environment."""
+        return self._path_module.normcase(self.normpath(path))
+
+    def is_within(self, path: str, root: str) -> bool:
+        """Check containment of already resolved paths, across platforms."""
+        # A UNC share root needs a separator for ntpath.commonpath.
+        root = self.path_key(self.join_path(root, "."))
+        path = self.path_key(self.join_path(path, "."))
+        try:
+            return (
+                self._path_module.commonpath(
+                    [path, root],
+                )
+                == root
+            )
+        except ValueError:
+            return False
+
+    async def realpath(self, path: str) -> str:
+        """Resolve one path in the backend, never on the API host."""
+        return (await self.realpaths([path]))[0]
+
+    async def realpaths(
+        self,
+        paths: list[str],
+        *,
+        include_home: bool = False,
+    ) -> list[str]:
+        """Resolve paths in one backend command without caching symlinks.
+
+        Remote backends use Python in their own environment. If it is
+        unavailable, fail rather than substituting a host-side path.
+        UTF-8 mode controls argv decoding; ASCII JSON avoids locale-based
+        stdout encoding and preserves embedded newlines. When requested,
+        append the canonical backend user's home only if its expanded
+        value is absolute. Unknown home adds no result entry.
+        A tagged line isolates JSON from merged stdout/stderr diagnostics.
+        """
+        try:
+            result = await self.exec_shell(
+                [
+                    "python3",
+                    "-X",
+                    "utf8",
+                    "-c",
+                    "import json,os,sys; "
+                    "paths = sys.argv[2:]; "
+                    "home = os.path.expanduser('~') "
+                    "if sys.argv[1] == '1' else ''; "
+                    "paths += [home] if os.path.isabs(home) else []; "
+                    "print('\\nAGENTSCOPE_PATHS:' + "
+                    "json.dumps([os.path.realpath(p) "
+                    "for p in paths], ensure_ascii=True), flush=True)",
+                    "1" if include_home else "0",
+                    *paths,
+                ],
+                timeout=10.0,
+            )
+        except FileNotFoundError as exc:
+            raise PathResolutionUnavailable(
+                "Workspace path resolution requires python3.",
+            ) from exc
+        if result.exit_code == 127:
+            raise PathResolutionUnavailable(
+                "Workspace path resolution requires python3.",
+            )
+        if result.exit_code != 0:
+            raise RuntimeError("Could not resolve the backend file path.")
+        prefix = b"AGENTSCOPE_PATHS:"
+        payloads = [
+            line[len(prefix) :]
+            for line in result.stdout.splitlines()
+            if line.startswith(prefix)
+        ]
+        if len(payloads) != 1:
+            raise RuntimeError("Missing or ambiguous backend path response.")
+        try:
+            resolved = json.loads(payloads[0])
+        except (ValueError, UnicodeError) as exc:
+            raise RuntimeError("Invalid backend path response.") from exc
+        if (
+            not isinstance(resolved, list)
+            or len(resolved)
+            not in (
+                len(paths),
+                len(paths) + int(include_home),
+            )
+            or any(
+                not isinstance(path, str)
+                or not self.isabs(path)
+                or "\0" in path
+                for path in resolved
+            )
+        ):
+            raise RuntimeError("Backend returned an invalid file path.")
+        return resolved
+
     # ── abstract primitives ────────────────────────────────────────
 
     @abstractmethod
@@ -411,6 +518,75 @@ class BackendBase(ABC):
             data (`bytes`):
                 The raw bytes to write.
         """
+
+    async def write_file_atomic(self, path: str, data: bytes) -> None:
+        """Atomically replace one file with complete new contents.
+
+        A private staging directory protects uploads even when an archive
+        backend creates files with its own default mode. The replacement
+        keeps the destination's owner, group, and permission bits. New files
+        use mode 0600.
+
+        Args:
+            path (`str`):
+                Destination path inside the backend environment.
+            data (`bytes`):
+                The complete replacement contents.
+
+        Raises:
+            OSError:
+                The sibling file could not replace the destination.
+        """
+        staging = self.join_path(self.dirname(path), ".tmp-" + uuid4().hex)
+        temporary = self.join_path(staging, "contents")
+        result = await self.exec_shell(
+            [
+                "python3",
+                "-c",
+                "import os, sys; os.makedirs(sys.argv[1], mode=0o700)",
+                staging,
+            ],
+        )
+        if not result.ok():
+            raise OSError(result.stderr.decode("utf-8", errors="replace"))
+        try:
+            await self.write_file(temporary, data)
+            result = await self.exec_shell(
+                [
+                    "python3",
+                    "-c",
+                    "import os, stat, sys\n"
+                    "src, dst = sys.argv[1:]\n"
+                    "try:\n"
+                    "    target = os.stat(dst)\n"
+                    "except FileNotFoundError:\n"
+                    "    mode = 0o600\n"
+                    "else:\n"
+                    "    source = os.stat(src)\n"
+                    "    owner = (target.st_uid, target.st_gid)\n"
+                    "    if (source.st_uid, source.st_gid) != owner:\n"
+                    "        os.chown(src, *owner)\n"
+                    "    mode = stat.S_IMODE(target.st_mode)\n"
+                    "os.chmod(src, mode)\n"
+                    "os.replace(src, dst)",
+                    temporary,
+                    path,
+                ],
+            )
+            if not result.ok():
+                detail = result.stderr.decode("utf-8", errors="replace")
+                raise OSError(
+                    f"Atomic replace failed for {path!r}: {detail}",
+                )
+        finally:
+            try:
+                await self.delete_path(staging)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def overwrite_file(self, path: str, data: bytes) -> None:
+        """Edit a file in place. Archive-based writers override this."""
+        await self.write_file(path, data)
 
     async def write_stream(
         self,
@@ -862,6 +1038,25 @@ class LocalBackend(BackendBase):
             os.path.abspath(workdir) if workdir is not None else None
         )
 
+    async def realpath(self, path: str) -> str:
+        """Resolve host-local symlinks without blocking the event loop."""
+        return await asyncio.to_thread(os.path.realpath, path)
+
+    async def realpaths(
+        self,
+        paths: list[str],
+        *,
+        include_home: bool = False,
+    ) -> list[str]:
+        """Resolve paths, appending home only when it is known."""
+
+        def resolve() -> list[str]:
+            home = os.path.expanduser("~") if include_home else ""
+            targets = paths + [home] if os.path.isabs(home) else paths
+            return [os.path.realpath(path) for path in targets]
+
+        return await asyncio.to_thread(resolve)
+
     async def exec_shell(
         self,
         command: list[str],
@@ -967,6 +1162,41 @@ class LocalBackend(BackendBase):
             os.makedirs(parent, exist_ok=True)
         async with aiofiles.open(path, mode="wb") as f:
             await f.write(data)
+
+    async def write_file_atomic(self, path: str, data: bytes) -> None:
+        """Atomically replace a local file on Windows, Linux, or macOS.
+
+        Args:
+            path (`str`):
+                Destination path on the local filesystem.
+            data (`bytes`):
+                The complete replacement contents.
+        """
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=parent, prefix=".tmp-")
+        try:
+            async with aiofiles.open(fd, "wb") as file:
+                await file.write(data)
+                try:
+                    target = os.stat(path)
+                except FileNotFoundError:
+                    target = None
+                if target is not None and os.name == "posix":
+                    await file.flush()
+                    source = os.fstat(fd)
+                    owner = (target.st_uid, target.st_gid)
+                    if (source.st_uid, source.st_gid) != owner:
+                        os.fchown(fd, *owner)
+                    os.fchmod(fd, S_IMODE(target.st_mode))
+            if target is not None and os.name != "posix":
+                os.chmod(temporary, S_IMODE(target.st_mode))
+            os.replace(temporary, path)
+        finally:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
 
     async def write_stream(
         self,

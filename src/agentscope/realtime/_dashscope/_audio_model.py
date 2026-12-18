@@ -126,6 +126,11 @@ class DashScopeAudioRealtimeModel(DashScopeRealtimeModel):
             text_parts: list[str] = []
 
             for block in message.content:
+                if (
+                    isinstance(block, ToolResultBlock)
+                    and block.state == "running"
+                ):
+                    continue
                 if isinstance(block, TextBlock):
                     if block.text:
                         text_parts.append(block.text)

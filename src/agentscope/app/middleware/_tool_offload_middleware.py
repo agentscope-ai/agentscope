@@ -25,9 +25,9 @@ bus/wakeup infrastructure, which works correctly across processes.
 import asyncio
 import json
 import time
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from copy import deepcopy
-from typing import Any, AsyncGenerator, Callable
+from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
@@ -40,9 +40,12 @@ from ...message import (
 )
 from ...agent import Agent
 from ...agent._tool_dispatch import wait_for_tool_dispatch
-from ..message_bus import MessageBus
+from ..message_bus import MessageBus, MessageBusKeys
 from .._bus_ops import deliver_to_inbox
 from ..._logging import logger
+
+if TYPE_CHECKING:
+    from ..storage import StorageBase
 
 
 # Sentinel object used to signal end-of-stream in the drain queue.
@@ -137,6 +140,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         timeout_secs (`float`, defaults to ``10.0``):
             Maximum seconds to wait for a tool execution before
             offloading it to the background.
+        storage (`StorageBase | None`, optional):
+            Session storage used to discard results after deletion.
+        session_generation (`str | None`, optional):
+            Generation of the session that started the tool.
     """
 
     def __init__(
@@ -146,6 +153,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         user_id: str,
         agent_id: str,
         timeout_secs: float = 10.0,
+        *,
+        storage: "StorageBase | None" = None,
+        session_generation: str | None = None,
     ) -> None:
         """Bind dependencies.
 
@@ -160,12 +170,47 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 Agent record id (not the display name).
             timeout_secs (`float`, defaults to ``10.0``):
                 Tool execution timeout before offloading to background.
+            storage (`StorageBase | None`, optional):
+                Session storage used to discard results after deletion.
+            session_generation (`str | None`, optional):
+                Reject results if a new session reuses the original ID.
         """
         self._bg_manager = bg_manager
         self._message_bus = message_bus
         self._user_id = user_id
         self._agent_id = agent_id
         self._timeout_secs = timeout_secs
+        self._storage = storage
+        self._session_generation = session_generation
+
+    async def _deliver_result(self, session_id: str, hint: HintBlock) -> None:
+        """Serialize the session check and inbox write with deletion."""
+        async with (
+            self._message_bus.acquire_lock(
+                MessageBusKeys.session_config_lock(session_id),
+            )
+            if self._storage is not None
+            else nullcontext()
+        ):
+            if self._storage is not None:
+                session = await self._storage.get_session(
+                    self._user_id,
+                    self._agent_id,
+                    session_id,
+                )
+                if session is None or (
+                    self._session_generation is not None
+                    and session.generation != self._session_generation
+                ):
+                    return
+            await deliver_to_inbox(
+                self._message_bus,
+                user_id=self._user_id,
+                session_id=session_id,
+                agent_id=self._agent_id,
+                payload=hint.model_dump(mode="json"),
+                session_generation=self._session_generation,
+            )
 
     # ------------------------------------------------------------------
     # Middleware hooks
@@ -444,24 +489,13 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     source=hint_source,
                 )
 
-            # Deliver via inbox + wakeup — same path as a team message.
-            # InboxMiddleware drains the inbox into context on the next
-            # reasoning step, and WakeupDispatcher kicks an idle session
-            # on whichever process picks up the wakeup.
             logger.info(
-                "Background tool '%s' has %s, pushing result to inbox "
-                "and enqueueing wakeup: session_id=%s",
+                "Background tool '%s' has %s: session_id=%s",
                 tool_name,
                 outcome,
                 session_id,
             )
-            await deliver_to_inbox(
-                self._message_bus,
-                user_id=self._user_id,
-                session_id=session_id,
-                agent_id=self._agent_id,
-                payload=hint.model_dump(mode="json"),
-            )
+            await self._deliver_result(session_id, hint)
 
         try:
             task_id = await self._bg_manager.register_task(

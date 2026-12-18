@@ -104,6 +104,10 @@ class XAIRealtimeModel(RealtimeModelBase):
         await self.close()
         while not self._queue.empty():
             self._queue.get_nowait()
+        # A response of the closed session cannot be cancelled or
+        # completed in the new one.
+        self._response_id = ""
+        self._tool_args.clear()
 
         if kwargs.get("turn_detection_disabled"):
             self.parameters = self.parameters.model_copy(
@@ -244,7 +248,12 @@ class XAIRealtimeModel(RealtimeModelBase):
             },
         }
         if tools and self.card.supports_tools:
-            session["tools"] = tools
+            # The toolkit's chat-style wrapper, flattened to the realtime
+            # shape: ``type`` beside ``name``/``description``/``parameters``.
+            session["tools"] = [
+                {"type": "function", **t["function"]} if "function" in t else t
+                for t in tools
+            ]
         return {"type": "session.update", "session": session}
 
     async def _send(self, payload: dict) -> None:

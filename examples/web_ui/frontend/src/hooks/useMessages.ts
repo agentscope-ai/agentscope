@@ -1,4 +1,4 @@
-import { EventType } from '@agentscope-ai/agentscope/event';
+import { EventType, ReplyFinishedReason } from '@agentscope-ai/agentscope/event';
 import type {
 	AgentEvent,
 	CustomEvent,
@@ -13,6 +13,7 @@ import type {
 import { AssistantMsg, getContentBlocks, UserMsg } from '@agentscope-ai/agentscope/message';
 import type { Msg, ContentBlock } from '@agentscope-ai/agentscope/message';
 import type { ToolCallBlock, ToolResultBlock } from '@agentscope-ai/agentscope/message';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState, useCallback, useRef, useEffect, useMemo, useLayoutEffect } from 'react';
 import { toast } from 'sonner';
 
@@ -26,11 +27,13 @@ import {
 	type ChatInputTerminalValue,
 	useChatQueue,
 } from '@/hooks/useChatQueue';
+import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
-import { appendMessageEvent, confirmationId } from '@/lib/message-events';
+import { appendMessageEvent, audioDeltaUrl, confirmationId } from '@/lib/message-events';
 import { getPendingHitlCalls } from '@/lib/pendingToolCalls';
+import type { VoicePlayback, VoiceSubmissionObserver } from '@/lib/pipelineVoiceSession';
 
 /**
  * One pending subagent HITL request, projected from a team *member*
@@ -58,6 +61,7 @@ function postToolReceipt(
 ) {
 	return chatApi.trigger(
 		{ agent_id: agentId, session_id: sessionId, input },
+		undefined,
 		member && { agent_id: member.worker_agent_id, session_id: member.worker_session_id },
 	);
 }
@@ -91,6 +95,63 @@ export type ReplyPhase = 'idle' | 'streaming' | 'interrupting';
 /** Safety fallback: force phase back to idle if REPLY_END is not seen. */
 const INTERRUPT_TIMEOUT_MS = 10_000;
 const EXTERNAL_RECEIPT_TIMEOUT_MS = 60_000;
+
+const EXTERNAL_REQUEST_ID = '_agentscope_external_request_id';
+
+type ToolSubmissionIssue = 'superseded' | 'unconfirmed' | 'rejected';
+
+/** The tool call has finished, but this submission has no success receipt. */
+export class UnacknowledgedToolSubmission extends Error {
+	constructor(reason: ToolSubmissionIssue) {
+		super(reason);
+	}
+}
+
+interface ExternalSubmission {
+	sourceSession: string;
+	replyId: string;
+	pendingResults: Map<string, ToolResultBlock>;
+	ambiguousCalls: Set<string>;
+	issue?: ToolSubmissionIssue;
+	allowRetry: () => void;
+	finish: (issue?: ToolSubmissionIssue) => void;
+	reject: (error: Error) => void;
+}
+
+function settleToolResult(
+	submission: ExternalSubmission,
+	requestId: string,
+	callId: string,
+	{ state, metadata }: Pick<ToolResultEndEvent, 'state' | 'metadata'>,
+): boolean {
+	const expected = submission.pendingResults.get(callId);
+	if (!expected || state === 'running') return false;
+	submission.pendingResults.delete(callId);
+	const owner = metadata?.[EXTERNAL_REQUEST_ID];
+	if (state !== expected.state) {
+		submission.finish('rejected');
+		return true;
+	}
+	if (typeof owner === 'string' && owner !== requestId) {
+		submission.issue = 'superseded';
+	} else if (owner !== requestId) {
+		// Older servers echo AskUser answers without a submission ID.
+		const answers = parseAskUserResult(metadata);
+		if (
+			owner !== undefined ||
+			submission.ambiguousCalls.has(callId) ||
+			(expected.name === ASK_USER_TOOL_NAME &&
+				(!answers ||
+					JSON.stringify(answers) !==
+						JSON.stringify(parseAskUserResult(expected.metadata))))
+		) {
+			submission.issue ??= 'unconfirmed';
+		}
+	}
+	if (submission.pendingResults.size) return false;
+	submission.finish(submission.issue);
+	return true;
+}
 
 /**
  * Manages messages for a single ``(agentId, sessionId)`` pair.
@@ -127,6 +188,11 @@ export function useMessages(
 	agentId: string | null,
 	sessionId: string | null,
 	options?: {
+		sessionName?: string | null;
+		onSendAccepted?: () => void;
+		/** Route playback, including deferred ownership or a pending block end. */
+		onVoiceEvent?: (event: AgentEvent) => VoicePlayback;
+		onStreamClosed?: () => void;
 		/**
 		 * Called when a ``CUSTOM`` event with ``name="team_updated"``
 		 * arrives — the team membership has changed (TeamCreate /
@@ -159,28 +225,26 @@ export function useMessages(
 	},
 ) {
 	const { t } = useTranslation();
+	const queryClient = useQueryClient();
+	const sessionName = options?.sessionName || sessionId;
+	const onSendAccepted = options?.onSendAccepted;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const [missingSession, setMissingSession] = useState<typeof session | null>(null);
 	const sessionMissing = missingSession === session;
-	const externalSubmissionsRef = useRef(
-		new Map<
-			string,
-			{
-				replyId: string;
-				sourceSession: string;
-				toolCallIds: Set<string>;
-				resolve: () => void;
-				reject: (error: Error) => void;
-			}
-		>(),
+	const pendingChatPosts = useRef(
+		new Map<string, { messageId: string; confirm: (queueId: string | null) => void }>(),
 	);
+	const externalSubmissionsRef = useRef(new Map<string, ExternalSubmission>());
 	const activeSessionRef = useRef<typeof session | null>(null);
 	useLayoutEffect(() => {
 		activeSessionRef.current = session;
+		const chatPosts = pendingChatPosts.current;
 		const externalSubmissions = externalSubmissionsRef.current;
 		return () => {
 			activeSessionRef.current = null;
+			// A pending POST still belongs to the session that submitted it.
+			chatPosts.clear();
 			for (const pending of externalSubmissions.values()) {
 				pending.reject(new Error('The session closed before the result was acknowledged.'));
 			}
@@ -194,33 +258,20 @@ export function useMessages(
 	// is still `false` for one frame — long enough to paint the empty
 	// state over a session that does have messages.
 	const [loadedKey, setLoadedKey] = useState<string | null>(null);
+	const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
 	const [phase, setPhase] = useState<ReplyPhase>('idle');
+	const [streamConnected, setStreamConnected] = useState(false);
+	const [startingInputId, setStartingInputId] = useState<string | null>(null);
 	// Only a running reply accepts steering. Parked replies retain their
 	// streaming phase and currentReplyRef for confirmation and Stop.
 	const [activeReplyId, setActiveReplyId] = useState<string | null>(null);
 	const [error, setError] = useState<Error | null>(null);
 	// Pending subagent HITL cards projected onto this (leader) session.
 	const [subagentHitl, setSubagentHitl] = useState<SubagentHitlEntry[]>([]);
-	const {
-		items: queuedItems,
-		visibleCount: queuedCount,
-		pendingCount: pendingQueueCount,
-		reorderDisabled: queueReorderDisabled,
-		addOptimistic,
-		acceptOptimistic,
-		rollbackOptimistic,
-		applyQueueSnapshot,
-		startItem,
-		finishItem,
-		updateQueued,
-		deleteQueued,
-		steerQueued,
-		moveQueued,
-		reorderQueued,
-	} = useChatQueue(agentId, sessionMissing ? null : sessionId, setError);
-
 	const msgsRef = useRef<Msg[]>([]);
 	const currentReplyRef = useRef<Msg | null>(null);
+	const startingQueueRef = useRef<string | null>(null);
+	const replyQueueRef = useRef<string | null>(null);
 	const ttsConfigurationWarningsRef = useRef(new Set<string>());
 	const abortRef = useRef<AbortController | null>(null);
 	const rafRef = useRef<number | null>(null);
@@ -249,6 +300,41 @@ export function useMessages(
 		});
 	}, []);
 
+	const removeProvisional = useCallback(
+		(messages: Set<Msg>) => {
+			if (!messages.size) return;
+			msgsRef.current = msgsRef.current.filter((msg) => !messages.has(msg));
+			scheduleUpdate();
+		},
+		[scheduleUpdate],
+	);
+	const {
+		items: queuedItems,
+		visibleCount: queuedCount,
+		pendingCount: pendingQueueCount,
+		hasPendingInput: hasQueuedInput,
+		reorderDisabled: queueReorderDisabled,
+		addOptimistic,
+		acceptOptimistic,
+		rollbackOptimistic,
+		applyQueueSnapshot,
+		restoreConversation,
+		startItem,
+		retireItem,
+		updateQueued,
+		deleteQueued,
+		steerQueued,
+		moveQueued,
+		reorderQueued,
+	} = useChatQueue(agentId, sessionMissing ? null : sessionId, setError, removeProvisional);
+
+	const removeUnstartedInput = useCallback(
+		(value: ChatInputTerminalValue) => {
+			removeProvisional(retireItem(value, 'removed'));
+		},
+		[retireItem, removeProvisional],
+	);
+
 	// A member form is acknowledged on the worker stream that consumes it.
 	const processReceipt = useCallback(
 		(event: AgentEvent, sourceSession: string) => {
@@ -265,7 +351,7 @@ export function useMessages(
 					if (
 						pending?.sourceSession === sourceSession &&
 						pending.replyId === failure.reply_id &&
-						failure.tool_call_ids.some((id) => pending.toolCallIds.has(id))
+						failure.tool_call_ids.some((id) => pending.pendingResults.has(id))
 					) {
 						externalSubmissionsRef.current.delete(failure.request_id);
 						const error = new Error(
@@ -286,20 +372,14 @@ export function useMessages(
 					if (
 						pending.sourceSession !== sourceSession ||
 						pending.replyId !== result.reply_id ||
-						!pending.toolCallIds.has(result.tool_call_id)
+						!pending.pendingResults.has(result.tool_call_id)
 					)
 						continue;
-					if (result.external_request_id !== requestId) {
+					const metadata = result.external_request_id
+						? { ...result.metadata, [EXTERNAL_REQUEST_ID]: result.external_request_id }
+						: result.metadata;
+					if (settleToolResult(pending, requestId, result.tool_call_id, { ...result, metadata })) {
 						externalSubmissionsRef.current.delete(requestId);
-						const error = new Error(t('chat.externalExecution.notAccepted'));
-						pending.reject(error);
-						toast.error(error.message);
-					} else {
-						pending.toolCallIds.delete(result.tool_call_id);
-						if (!pending.toolCallIds.size) {
-							externalSubmissionsRef.current.delete(requestId);
-							pending.resolve();
-						}
 					}
 				}
 			} else if (event.type === EventType.REPLY_END) {
@@ -320,6 +400,7 @@ export function useMessages(
 	/** Apply a single AgentEvent to the in-progress reply. */
 	const processEvent = useCallback(
 		(event: AgentEvent) => {
+			const voicePlayback = optionsRef.current?.onVoiceEvent?.(event) ?? false;
 			if (sessionId) processReceipt(event, sessionId);
 			// Custom events are service-layer notifications, not agent
 			// reply content — route them to callbacks and skip appendEvent.
@@ -339,8 +420,16 @@ export function useMessages(
 					optionsRef.current?.onTeamUpdated?.();
 				} else if (custom.name === 'state_updated' && custom.value) {
 					optionsRef.current?.onStateUpdated?.(custom.value as Record<string, unknown>);
-				} else if (custom.name === 'session_updated') {
-					optionsRef.current?.onSessionUpdated?.();
+				} else if (custom.name === 'session_updated' || custom.name === 'messages_saved') {
+					if (custom.name === 'session_updated') optionsRef.current?.onSessionUpdated?.();
+					const filters = {
+						queryKey: sessionSearchKey(agentId),
+						type: 'active' as const,
+					};
+					// An initial search in flight may have read the previous snapshot.
+					void queryClient
+						.cancelQueries(filters)
+						.then(() => queryClient.invalidateQueries(filters));
 				} else if (custom.name === 'subagent_require_user_confirm') {
 					// A team member is asking for confirmation; show (or
 					// refresh) its card on this leader view. Dedup by
@@ -365,8 +454,17 @@ export function useMessages(
 						prev.filter((x) => memberCardKey(x) !== memberCardKey(v)),
 					);
 				} else if (custom.name === 'chat_input_started') {
-					const startedItem = startItem(custom.value as ChatInputStartedValue);
+					const value = custom.value as ChatInputStartedValue;
+					startingQueueRef.current = value.queue_item_id ?? null;
+					setStartingInputId(startingQueueRef.current);
+					if (value.client_request_id && value.queue_item_id) {
+						pendingChatPosts.current
+							.get(value.client_request_id)
+							?.confirm(value.queue_item_id);
+					}
+					const { item: startedItem, provisional } = startItem(value);
 					if (startedItem) {
+						msgsRef.current = msgsRef.current.filter((msg) => !provisional.has(msg));
 						const existingIds = new Set(msgsRef.current.map((msg) => msg.id));
 						msgsRef.current = [
 							...msgsRef.current,
@@ -379,28 +477,39 @@ export function useMessages(
 				} else if (custom.name === 'chat_queue_changed') {
 					const value = custom.value as { items?: ChatQueueItem[] };
 					applyQueueSnapshot(value.items ?? []);
-				} else if (custom.name === 'chat_input_failed') {
+				} else if (custom.name === 'chat_input_removed') {
 					const value = custom.value as ChatInputTerminalValue;
-					finishItem(value);
-					const failure = new Error(value.message ?? t('chatQueue.processFailed'));
-					clearInterruptTimer();
-					currentReplyRef.current = null;
-					setPhase('idle');
-					setActiveReplyId(null);
-					setError(failure);
-					toast.error(failure.message);
-				} else if (custom.name === 'chat_input_cancelled') {
+					if (value.queue_item_id) removeUnstartedInput(value);
+				} else if (
+					custom.name === 'chat_input_failed' ||
+					custom.name === 'chat_input_cancelled'
+				) {
 					const value = custom.value as ChatInputTerminalValue;
-					finishItem(value);
-					const message = value.message ?? t('chatQueue.processingCancelled');
-					clearInterruptTimer();
-					currentReplyRef.current = null;
-					setPhase('idle');
-					setActiveReplyId(null);
-					toast.info(message);
+					setStartingInputId((id) => (id === value.queue_item_id ? null : id));
+					retireItem(value, 'finished');
+					const queueId = value.queue_item_id;
+					const wasStarting = !!queueId && queueId === startingQueueRef.current;
+					if (wasStarting) startingQueueRef.current = null;
+					if (
+						(queueId && queueId === replyQueueRef.current) ||
+						(wasStarting && !currentReplyRef.current && !replyQueueRef.current)
+					) {
+						replyQueueRef.current = null;
+						clearInterruptTimer();
+						currentReplyRef.current = null;
+						setPhase('idle');
+						setActiveReplyId(null);
+					}
+					if (custom.name === 'chat_input_failed') {
+						const failure = new Error(value.message ?? t('chatQueue.processFailed'));
+						setError(failure);
+						toast.error(failure.message);
+					} else {
+						toast.info(value.message ?? t('chatQueue.processingCancelled'));
+					}
 				} else if (custom.name === 'chat_input_injected') {
 					const value = custom.value as ChatInputTerminalValue;
-					finishItem(value);
+					retireItem(value, 'finished');
 					toast.success(t('chatQueue.injected'));
 				} else if (custom.name === 'chat_input_steer_failed') {
 					const value = custom.value as ChatInputTerminalValue;
@@ -410,6 +519,13 @@ export function useMessages(
 			}
 			if (event.type === EventType.REPLY_START) {
 				const e = event as ReplyStartEvent;
+				if (e.role === 'assistant') {
+					if (startingQueueRef.current || currentReplyRef.current?.id !== e.reply_id) {
+						replyQueueRef.current = startingQueueRef.current;
+					}
+					startingQueueRef.current = null;
+					setStartingInputId(null);
+				}
 				// A continuation (the run resuming after a confirmation or an
 				// external execution result) re-emits REPLY_START with the
 				// *same* reply_id. Re-point at the existing reply instead of
@@ -422,7 +538,7 @@ export function useMessages(
 				if (existing) {
 					currentReplyRef.current = existing;
 				} else {
-					audioManager?.stopAllPlayback();
+					audioManager?.stopAllPlayback(true);
 					const msg =
 						e.role === 'user'
 							? UserMsg({ id: e.reply_id, name: e.name, content: [] })
@@ -493,29 +609,45 @@ export function useMessages(
 					setPhase('idle');
 					setActiveReplyId(null);
 					currentReplyRef.current = null;
+					replyQueueRef.current = null;
 				}
 			}
 
 			// Route streaming audio DataBlocks to the audio manager. They still
 			// flow through `appendEvent` above (which builds up `source.data`
 			// in the Msg), but MessageBubble reads playback state from the
-			// manager so it can show progress and autoplay on completion.
+			// manager so it can show progress and offer replay on completion.
+			// Voice sessions own playback, but still need this stream state.
 			if (audioManager) {
 				if (event.type === EventType.DATA_BLOCK_START) {
 					const e = event as DataBlockStartEvent;
 					if (e.media_type.startsWith('audio/')) {
-						audioManager.start(e.block_id, e.media_type);
+						const autoplay =
+							typeof voicePlayback === 'object' && 'autoplay' in voicePlayback
+								? voicePlayback.autoplay
+								: !voicePlayback;
+						audioManager.start(e.block_id, e.media_type, autoplay, e.reply_id);
 					}
 				} else if (event.type === EventType.DATA_BLOCK_DELTA) {
 					const e = event as DataBlockDeltaEvent;
 					if (e.media_type.startsWith('audio/')) {
-						audioManager.append(e.block_id, e.data);
+						audioManager.append(e.block_id, e.data ? e : null, audioDeltaUrl(e));
 					}
 				} else if (event.type === EventType.DATA_BLOCK_END) {
 					const e = event as DataBlockEndEvent;
 					// `end` is a no-op when the block isn't being tracked, so
 					// we can call it unconditionally.
-					audioManager.end(e.block_id);
+					void audioManager.end(
+						e.block_id,
+						typeof voicePlayback === 'object' && 'then' in voicePlayback
+							? voicePlayback
+							: undefined,
+					);
+				} else if (
+					event.type === EventType.REPLY_END &&
+					event.finished_reason !== ReplyFinishedReason.COMPLETED
+				) {
+					audioManager.interruptReply(event.reply_id);
 				}
 			}
 
@@ -528,7 +660,9 @@ export function useMessages(
 			clearInterruptTimer,
 			startItem,
 			applyQueueSnapshot,
-			finishItem,
+			queryClient,
+			retireItem,
+			removeUnstartedInput,
 			t,
 			agentId,
 			sessionId,
@@ -561,22 +695,13 @@ export function useMessages(
 				const terminal = reply
 					? getContentBlocks(reply, 'tool_result').filter((r) => r.state !== 'running')
 					: [];
-				for (const key of pending.toolCallIds) {
-					if (accepted?.[key] === id) pending.toolCallIds.delete(key);
-				}
-				if (!pending.toolCallIds.size) {
-					submissions.delete(id);
-					pending.resolve();
-				} else {
-					const lost = [...pending.toolCallIds].some(
-						(key) => terminal.some((r) => r.id === key) && accepted?.[key] !== id,
-					);
-					// An idle worker may still have this receipt queued.
-					if (!lost) continue;
-					submissions.delete(id);
-					const error = new Error(t('chat.externalExecution.notAccepted'));
-					pending.reject(error);
-					toast.error(error.message);
+				for (const block of terminal) {
+					const owner = accepted?.[block.id];
+					const metadata = owner ? { ...block.metadata, [EXTERNAL_REQUEST_ID]: owner } : block.metadata;
+					if (settleToolResult(pending, id, block.id, { ...block, metadata })) {
+						submissions.delete(id);
+						break;
+					}
 				}
 			}
 		},
@@ -587,8 +712,13 @@ export function useMessages(
 	useEffect(() => {
 		if (sessionMissing) return;
 		setLoadedKey(null);
+		setHasEarlierMessages(false);
+		setStreamConnected(false);
+		setStartingInputId(null);
 		msgsRef.current = [];
 		currentReplyRef.current = null;
+		startingQueueRef.current = null;
+		replyQueueRef.current = null;
 		setMsgs([]);
 		setError(null);
 		clearInterruptTimer();
@@ -601,34 +731,204 @@ export function useMessages(
 
 		const controller = new AbortController();
 		abortRef.current = controller;
-		let retryTimer: ReturnType<typeof setTimeout>;
-		let fresh = takeFreshlyCreated(sessionId);
 		const submissions = externalSubmissionsRef.current;
-		const connect = async () => {
-			let cursor: string | null = null;
+		let retryTimer: ReturnType<typeof setTimeout> | undefined;
+		let retryDelay = 1000;
+		let oldestVisible: string | null | undefined;
+		let savedHistory: Msg[] = [];
+		let savedHasEarlier = false;
+		let savedCursor: string | null = null;
+		let waitingForCheckpoint: string | null | undefined;
+
+		const retry = () => {
+			retryTimer = setTimeout(() => void connect(true), retryDelay);
+			retryDelay = Math.min(retryDelay * 2, 15_000);
+		};
+
+		const connect = async (reconnecting: boolean) => {
+			if (controller.signal.aborted) return;
+			let connected = false;
 			try {
-				if (!fresh) {
-					const history = await sessionApi.messages(sessionId, agentId);
+				let eventCursor: string | null = null;
+				let unfinishedTailId: string | undefined;
+				let restoreHistory: (() => void) | undefined;
+				const requests = new Map(reconnecting ? externalSubmissionsRef.current : []);
+				if (reconnecting || !takeFreshlyCreated(sessionId)) {
+					const options = {
+						signal: controller.signal,
+						silent: reconnecting,
+						timeoutMs: 15_000,
+					};
+					const latest = await sessionApi.messages(
+						sessionId,
+						agentId,
+						undefined,
+						options,
+					);
 					if (controller.signal.aborted) return;
-					applyHistory(history.messages, history.is_running);
-					cursor = history.event_cursor;
-					reconcileReceipts(history.messages, sessionId);
-				}
-				fresh = false;
+					eventCursor = latest.event_cursor;
+					const { is_running } = latest;
+					const pages = [latest.messages];
+					let page = latest;
+					let hasEarlier = latest.has_more;
+					while (
+						oldestVisible !== undefined &&
+						page.has_more &&
+						page.messages.length &&
+						!page.messages.some((msg) => msg.id === oldestVisible)
+					) {
+						// A shared checkpoint and unchanged message identities let us
+						// reuse the persisted prefix without retaining live deltas.
+						if (eventCursor !== null && eventCursor === savedCursor) {
+							const overlap = savedHistory.findIndex(
+								(msg) => msg.id === page.messages[0].id,
+							);
+							if (overlap >= 0) {
+								const prefix = savedHistory.slice(0, overlap);
+								const visible = new Set(msgsRef.current);
+								if (prefix.every((msg) => visible.has(msg))) {
+									pages.push(prefix);
+									hasEarlier = savedHasEarlier;
+									break;
+								}
+							}
+						}
+						page = await sessionApi.messages(
+							sessionId,
+							agentId,
+							{
+								before: page.messages[0].id,
+								limit: 200,
+							},
+							options,
+						);
+						if (controller.signal.aborted) return;
+						const floor = page.messages.findIndex((msg) => msg.id === oldestVisible);
+						hasEarlier = page.has_more || floor > 0;
+						pages.push(floor < 0 ? page.messages : page.messages.slice(floor));
+					}
+					const messages = pages.reverse().flat();
+					if (pendingChatPosts.current.size) {
+						const saved = new Set(
+							messages.filter((m) => m.role === 'user').map((m) => m.id),
+						);
+						for (const post of pendingChatPosts.current.values()) {
+							if (saved.has(post.messageId)) post.confirm(null);
+						}
+					}
+					if (waitingForCheckpoint === eventCursor && is_running) {
+						retry();
+						return;
+					}
+					waitingForCheckpoint = undefined;
+					restoreHistory = () => {
+						savedHistory = messages;
+						savedHasEarlier = hasEarlier;
+						setHasEarlierMessages(hasEarlier);
+						savedCursor = eventCursor;
+						const tail = messages.at(-1);
+						if (reconnecting) {
+							if (tail && !msgsRef.current.some((msg) => msg.id === tail.id)) {
+								audioManager?.stopAllPlayback();
+							}
+							audioManager?.restoreCheckpoint(messages);
+							setSubagentHitl([]);
+						}
+						const restored = reconnecting
+							? restoreConversation(messages, controller.signal)
+							: messages;
+						if (controller.signal.aborted) return;
+						oldestVisible = messages[0]?.id ?? null;
+						reconcileReceipts(messages, sessionId);
+						msgsRef.current = restored;
+						startingQueueRef.current = null;
+						replyQueueRef.current = null;
+						setStartingInputId(null);
+						clearInterruptTimer();
+						const parked = getPendingHitlCalls(messages)[0];
+						if (
+							!is_running &&
+							!parked &&
+							tail?.role === 'assistant' &&
+							!tail.finished_at
+						) {
+							unfinishedTailId = tail.id;
+						}
+						const active =
+							is_running &&
+							!parked &&
+							tail?.role === 'assistant' &&
+							!tail.finished_reason
+								? tail
+								: null;
+						currentReplyRef.current = parked
+							? (messages.find((message) => message.id === parked.replyId) ?? null)
+							: active;
+						setActiveReplyId(active?.id ?? null);
+						const starting = is_running && tail?.role !== 'assistant';
+						setPhase(active || parked || starting ? 'streaming' : 'idle');
+						setMsgs([...msgsRef.current]);
+					};
+					if (oldestVisible === undefined) {
+						restoreHistory();
+						restoreHistory = undefined;
+					}
+				} else oldestVisible = null;
 				setLoadedKey(`${agentId}:${sessionId}`);
+				const finishReplay = () => {
+					if (controller.signal.aborted) return;
+					// Deltas replace the message object. Check its state by ID
+					// after replay so a partial reply keeps the replayed content.
+					if (unfinishedTailId && currentReplyRef.current?.id !== unfinishedTailId) {
+						msgsRef.current = msgsRef.current.map((msg) =>
+							msg.id === unfinishedTailId &&
+							!msg.finished_at &&
+							!getPendingHitlCalls([msg]).length
+								? {
+										...msg,
+										finished_at: new Date().toISOString(),
+										finished_reason:
+											msg.finished_reason ?? ReplyFinishedReason.ERROR,
+									}
+								: msg,
+						);
+						scheduleUpdate();
+					}
+					for (const [id, request] of requests) {
+						if (externalSubmissionsRef.current.get(id) !== request) continue;
+						if (request.sourceSession === sessionId) request.allowRetry();
+					}
+					requests.clear();
+				};
 				for await (const event of sessionApi.streamEvents(
 					sessionId,
 					agentId,
 					controller.signal,
-					cursor,
+					eventCursor,
+					undefined,
+					{
+						silent: reconnecting,
+						onHistoryStatus: (status) => {
+							if (controller.signal.aborted) return;
+							if (status === 'pending') waitingForCheckpoint = eventCursor;
+							if (status !== 'current') return;
+							restoreHistory?.();
+							restoreHistory = undefined;
+							connected = true;
+							setStreamConnected(true);
+							if (reconnecting) setError(null);
+						},
+						onReplayComplete: finishReplay,
+					},
 				)) {
 					if (controller.signal.aborted) return;
+					retryDelay = 1000;
 					processEvent(event);
 				}
 			} catch (e) {
 				if (controller.signal.aborted) return;
-				setError(e as Error);
 				setLoadedKey(`${agentId}:${sessionId}`);
+				setError(e as Error);
 				if (e instanceof ApiError && e.status === 404) {
 					setMissingSession(session);
 					for (const pending of submissions.values()) pending.reject(e);
@@ -637,12 +937,18 @@ export function useMessages(
 					setSubagentHitl([]);
 					return;
 				}
+				if (e instanceof ApiError && [401, 403].includes(e.status)) return;
+			} finally {
+				if (!controller.signal.aborted && connected) {
+					setStreamConnected(false);
+					optionsRef.current?.onStreamClosed?.();
+				}
 			}
-			if (!controller.signal.aborted) {
-				retryTimer = setTimeout(() => void connect(), 1000);
-			}
+			if (controller.signal.aborted) return;
+			retry();
 		};
-		void connect();
+		void connect(false);
+
 		return () => {
 			clearTimeout(retryTimer);
 			controller.abort();
@@ -657,6 +963,8 @@ export function useMessages(
 		reconcileReceipts,
 		applyHistory,
 		processEvent,
+		restoreConversation,
+		scheduleUpdate,
 		audioManager,
 		clearInterruptTimer,
 		t,
@@ -670,35 +978,111 @@ export function useMessages(
 	 * @param content - The message content blocks.
 	 */
 	const send = useCallback(
-		async (content: ContentBlock[]) => {
+		async (
+			content: ContentBlock[],
+			source: 'composer' | 'continue' | 'pipeline_voice' = 'composer',
+			observer?: VoiceSubmissionObserver,
+		) => {
 			if (!agentId || !sessionId || activeSessionRef.current !== session) return;
 
 			const userMsg = UserMsg({ name: 'user', content });
+			const confirmQueue = (id: string) => {
+				if (activeSessionRef.current !== session) return;
+				const outcome = acceptOptimistic(userMsg.id, id);
+				if (outcome === 'removed') {
+					removeUnstartedInput({ queue_item_id: id, message_ids: [userMsg.id] });
+				} else if (typeof outcome === 'object') {
+					msgsRef.current = msgsRef.current.map((msg) =>
+						msg === userMsg ? outcome : msg,
+					);
+					scheduleUpdate();
+				}
+			};
+			observer?.submitted(
+				userMsg.id,
+				(beforeClaim) => {
+					if (activeSessionRef.current !== session) return;
+					const value = { message_ids: [userMsg.id] };
+					if (beforeClaim) removeUnstartedInput(value);
+					else retireItem(value, 'finished');
+				},
+				confirmQueue,
+			);
 			const showInConversationImmediately = phase === 'idle' && pendingQueueCount === 0;
 			if (showInConversationImmediately) {
 				msgsRef.current = [...msgsRef.current, userMsg];
 				scheduleUpdate();
 			}
 			const optimisticId = addOptimistic(userMsg, showInConversationImmediately);
+			const requestId = observer ? undefined : crypto.randomUUID();
+			const postController = requestId ? new AbortController() : undefined;
+			const startReceipt = requestId
+				? new Promise<string | null>((resolve) => {
+						pendingChatPosts.current.set(requestId, {
+							messageId: userMsg.id,
+							confirm: (queueId) => {
+								resolve(queueId);
+								postController?.abort();
+							},
+						});
+					})
+				: undefined;
 			try {
-				const response = await chatApi.trigger({
-					agent_id: agentId,
-					session_id: sessionId,
-					input: userMsg,
-				});
-				if (activeSessionRef.current !== session) return;
-				acceptOptimistic(optimisticId, response.queue_item_id);
+				const post = chatApi
+					.trigger(
+						{
+							agent_id: agentId,
+							session_id: sessionId,
+							input: userMsg,
+							mode: source === 'pipeline_voice' ? 'pipeline_voice' : 'chat',
+							submission_id: observer?.submissionId,
+							client_request_id: requestId,
+						},
+						{
+							...observer?.scope,
+							signal: observer?.signal ?? postController?.signal,
+							silent: true,
+						},
+					)
+					.then((response) => response.queue_item_id);
+				// Either channel can confirm this exact submission first.
+				const queueId = await (startReceipt ? Promise.race([post, startReceipt]) : post);
+				if (observer?.signal?.aborted || (observer?.isCurrent && !observer.isCurrent()))
+					return;
+				if (queueId) confirmQueue(queueId);
+				observer?.accepted(queueId);
+				if (activeSessionRef.current === session) onSendAccepted?.();
 			} catch (e) {
-				if (activeSessionRef.current !== session) return;
+				if (activeSessionRef.current !== session) {
+					if (!observer) {
+						const key =
+							source === 'continue'
+								? 'chat.continueFailedInSession'
+								: 'chat.sendFailedInSession';
+						toast.error(t(key, { session: sessionName }), {
+							description: e instanceof Error ? e.message : undefined,
+						});
+					}
+					throw e;
+				}
+				// Voice cancellation tracks its own submission receipt.
+				if (
+					observer?.keepPendingOnPostError?.(e) ||
+					(observer?.isCurrent && !observer.isCurrent())
+				)
+					throw e;
 				// The server never accepted this input. Remove the
 				// optimistic queue row and restore the caller's draft.
 				rollbackOptimistic(optimisticId, userMsg.id);
 				if (showInConversationImmediately) {
-					msgsRef.current = msgsRef.current.filter((msg) => msg.id !== userMsg.id);
+					msgsRef.current = msgsRef.current.filter((msg) => msg !== userMsg);
 					scheduleUpdate();
 				}
 				setError(e as Error);
+				if (!observer && e instanceof ApiError) toast.error(e.message);
 				throw e;
+			} finally {
+				if (requestId) pendingChatPosts.current.delete(requestId);
 			}
 		},
 		[
@@ -706,11 +1090,16 @@ export function useMessages(
 			sessionId,
 			phase,
 			pendingQueueCount,
+			retireItem,
+			removeUnstartedInput,
 			session,
 			scheduleUpdate,
 			addOptimistic,
 			acceptOptimistic,
 			rollbackOptimistic,
+			onSendAccepted,
+			sessionName,
+			t,
 		],
 	);
 
@@ -803,7 +1192,7 @@ export function useMessages(
 	);
 
 	const onExternalExecutionResult = useCallback(
-		async (event: ExternalExecutionResultEvent, member?: SubagentHitlEntry) => {
+		async (event: ExternalExecutionResultEvent, member?: SubagentHitlEntry, onUnconfirmed?: (error: Error) => void) => {
 			if (!agentId || !sessionId || activeSessionRef.current !== session) return;
 
 			const watcher = new AbortController();
@@ -811,11 +1200,54 @@ export function useMessages(
 			try {
 				// Both transports acknowledge acceptance on the session event stream.
 				const receipt = new Promise<void>((resolve, reject) => {
+					let notice: Error | undefined;
+					const pendingResults = new Map(
+						event.execution_results.map((result) => [result.id, result] as const),
+					);
+					const ambiguousCalls = new Set<string>();
+					// An untagged legacy result stays ambiguous even after one attempt settles.
+					for (const previous of externalSubmissionsRef.current.values()) {
+						if (previous.sourceSession !== (member?.worker_session_id ?? sessionId) || previous.replyId !== event.reply_id) continue;
+						for (const callId of pendingResults.keys()) {
+							if (previous.pendingResults.has(callId)) {
+								previous.ambiguousCalls.add(callId);
+								ambiguousCalls.add(callId);
+							}
+						}
+					}
 					externalSubmissionsRef.current.set(event.id, {
 						replyId: event.reply_id,
 						sourceSession: member?.worker_session_id ?? sessionId,
-						toolCallIds: new Set(event.execution_results.map((result) => result.id)),
-						resolve,
+						pendingResults,
+						ambiguousCalls,
+						allowRetry: () => {
+							if (notice) return;
+							notice = new Error(t('chat.externalExecution.unconfirmed'));
+							setError(notice);
+							onUnconfirmed?.(notice);
+						},
+						finish: (issue) => {
+							if (notice)
+								setError((current) => (current === notice ? null : current));
+							if (issue === 'unconfirmed') {
+								toast.info(t('chat.externalExecution.unknownAnswer'), {
+									id: JSON.stringify([
+										'unknown-answer',
+										agentId,
+										sessionId,
+										event.reply_id,
+									]),
+								});
+							}
+							if (issue === 'rejected') {
+								const error = new Error(
+									t('chat.externalExecution.endedWithoutResult'),
+								);
+								toast.error(error.message, { id: event.id });
+								reject(error);
+							} else if (issue) reject(new UnacknowledgedToolSubmission(issue));
+							else resolve();
+						},
 						reject,
 					});
 				});
@@ -824,7 +1256,7 @@ export function useMessages(
 					!member &&
 					options?.isRealtimeAudioActive?.() &&
 					options.sendRealtimeExternalExecutionResult
-						? options.sendRealtimeExternalExecutionResult(event)
+						? options.sendRealtimeExternalExecutionResult({ ...event, metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id } })
 						: postToolReceipt(agentId, sessionId, event, member);
 				if (member) void watchMemberReceipt(member, event.id, watcher.signal);
 				await Promise.all([
@@ -840,7 +1272,11 @@ export function useMessages(
 					}),
 				]);
 			} catch (e) {
-				if (activeSessionRef.current === session) setError(e as Error);
+				if (
+					activeSessionRef.current === session &&
+					!(e instanceof UnacknowledgedToolSubmission)
+				)
+					setError(e as Error);
 				throw e;
 			} finally {
 				watcher.abort();
@@ -857,6 +1293,7 @@ export function useMessages(
 			toolCall: ToolCallBlock,
 			result: ClientExternalToolResult,
 			replyId: string,
+			onUnconfirmed?: (error: Error) => void,
 			member?: SubagentHitlEntry,
 			state: 'success' | 'interrupted' = 'success',
 		) => {
@@ -900,7 +1337,7 @@ export function useMessages(
 				execution_results: [toolResult],
 			};
 
-			await onExternalExecutionResult(event, member);
+			await onExternalExecutionResult(event, member, onUnconfirmed);
 		},
 		[agentId, sessionId, session, onExternalExecutionResult],
 	);
@@ -908,6 +1345,7 @@ export function useMessages(
 	/** Abort the current SSE connection. */
 	const abort = useCallback(() => {
 		abortRef.current?.abort();
+		setStreamConnected(false);
 	}, []);
 
 	/**
@@ -998,9 +1436,12 @@ export function useMessages(
 
 	return {
 		msgs: ownsConversation ? msgs : [],
+		hasEarlierMessages: ownsConversation && hasEarlierMessages,
 		loading,
+		streamConnected: ownsConversation && streamConnected,
 		queuedItems: ownsConversation ? queuedItems : [],
 		queuedCount: ownsConversation ? queuedCount : 0,
+		hasPendingInput: hasQueuedInput || startingInputId !== null,
 		queueReorderDisabled: !ownsConversation || queueReorderDisabled,
 		updateQueued,
 		deleteQueued,

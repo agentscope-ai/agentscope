@@ -19,7 +19,9 @@ from unittest.mock import AsyncMock, patch
 from pydantic import BaseModel, ValidationError
 from utils import MockModel
 
+from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import Agent, ContextConfig, ReActConfig
+from agentscope.app._chat_input_store import INPUT_EXECUTION
 from agentscope.app._bus_ops import (
     register_inbox_consumer,
     has_pending_inbox_or_release,
@@ -232,7 +234,7 @@ class _Storage:
         return message.model_copy(deep=True) if message else None
 
 
-class _WorkspaceManager:
+class _WorkspaceManager(LocalWorkspaceManager):
     """Return a minimal workspace handle."""
 
     async def get_workspace(self, *_: object, **__: object) -> object:
@@ -363,7 +365,7 @@ class _ChannelDeliveryFixture(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(clients.__aexit__, None, None, None)
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=_WorkspaceManager("."),
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=bus,
@@ -1247,7 +1249,7 @@ class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
         """The Web replacement keeps its display name and loses card rights."""
         service, _, storage, bus = self._approval_fixture()
         service._channel_clients = None
-        gateway = ChannelGateway(storage, bus, _WorkspaceManager())
+        gateway = ChannelGateway(storage, bus, _WorkspaceManager("."))
         event = ChannelEvent(
             channel_id="chan-1",
             chat_id="chat-1",
@@ -1527,7 +1529,7 @@ class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
         )
         agent_id, session_id, _ = resolve(event, storage.channel)
         storage.session.id = session_id
-        gateway = ChannelGateway(storage, bus, _WorkspaceManager())
+        gateway = ChannelGateway(storage, bus, _WorkspaceManager("."))
 
         async def save_during_message(**kwargs: Any) -> SessionRecord:
             await gateway.process(event)
@@ -1600,6 +1602,10 @@ class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
             )
         self.assertTrue(await queue.drain_chat_inputs(*ids))
         self.assertEqual(await list_chat_inputs(bus, session_id), [])
+        incoming.metadata[INPUT_EXECUTION] = {
+            "reply_id": "r-1",
+            "finished": False,
+        }
         self.assertEqual(
             [m for m in storage.session.state.context if m.role == "user"],
             [incoming],
@@ -1936,7 +1942,7 @@ class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
 
         service = ChatService(
             storage=storage,
-            workspace_manager=_WorkspaceManager(),
+            workspace_manager=_WorkspaceManager("."),
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=bus,

@@ -6,7 +6,7 @@ import asyncio
 import json
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from fractions import Fraction
 from itertools import count
 from types import SimpleNamespace
@@ -669,6 +669,35 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
                 "played_ms": 125,
                 "has_first_played_at": True,
             },
+        )
+
+    async def test_resampling_keeps_queued_items_separate(self) -> None:
+        """Two 10 ms chunks fill one frame and leave the next item silent."""
+        chunk = np.full(240, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(bytes(2 * len(chunk)), "item-2")
+
+        frames = []
+        for _ in range(2):
+            frame = await self.transport.output_track.recv()
+            nonzero = np.count_nonzero(frame.to_ndarray())
+            item_id = self.transport.playout().item_id
+            frames.append((item_id, frame.pts, nonzero))
+        self.assertEqual(frames, [("item-1", 0, 960), ("item-2", 960, 0)])
+
+    async def test_resampling_does_not_replay_a_drained_item(self) -> None:
+        """A new item must not bring back the tail of a drained item."""
+        pcm = np.full(480, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(pcm, "item-1")
+        await self.transport.output_track.recv()
+
+        await self.transport.send_audio(bytes(len(pcm)), "item-2")
+        frame = await self.transport.output_track.recv()
+        nonzero = np.count_nonzero(frame.to_ndarray())
+        self.assertEqual(
+            (self.transport.playout().item_id, nonzero),
+            ("item-2", 0),
         )
 
     async def test_audio_duration_discards_completed_item_counts(self) -> None:
@@ -2149,6 +2178,8 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         """Owning the run lock does not make unfinished startup drainable."""
         entered = asyncio.Event()
         cancelled = asyncio.Event()
+        released = asyncio.Event()
+        lease = AsyncExitStack()
         transport = _FakeTransport()
         peer_connection = _FakePeerConnection()
         message_bus = _FakeMessageBus()
@@ -2156,6 +2187,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         closed_sessions: list[WebRTCSession] = []
 
         async def _create_agent() -> _FakeAgent:
+            lease.callback(released.set)
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -2163,7 +2195,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
             raise AssertionError("The blocked factory must be cancelled.")
 
-        session = _make_session(
+        session = WebRTCSession(
+            user_id="user-1",
+            agent_id="agent-1",
+            session_id="session-1",
+            workspace_lease=lease,
             transport=transport,
             peer_connection=peer_connection,
             agent_factory=_create_agent,
@@ -2179,6 +2215,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             close_task = asyncio.create_task(session.close())
             await asyncio.wait_for(asyncio.shield(close_task), timeout=1)
             self.assertTrue(cancelled.is_set())
+            self.assertTrue(released.is_set())
             self.assertTrue(transport.closed)
             self.assertTrue(peer_connection.closed)
             self.assertFalse(message_bus.held_locks)

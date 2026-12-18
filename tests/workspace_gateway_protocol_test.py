@@ -126,6 +126,7 @@ class GatewayProtocolTest(IsolatedAsyncioTestCase):
                 is_stateful=True,
                 mcp_config=StdioMCPConfig(command="echo"),
             ).model_dump(),
+            connected=True,
         )
         with patch.object(
             gateway,

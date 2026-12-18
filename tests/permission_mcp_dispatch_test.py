@@ -189,18 +189,31 @@ class MCPDispatchTest(IsolatedAsyncioTestCase):
             mcp_config=HttpMCPConfig(url="http://one.invalid"),
         )
         definition = mcp.types.Tool(name="render", input_schema={})
-        client._cached_tools = [definition]
         gateway = GatewayClient(AsyncMock(), 8000)
-        client.attach(gateway, agent_id="agent", session_id="session")
+        client.attach(
+            gateway,
+            agent_id="agent",
+            session_id="session",
+            connected=True,
+        )
+        client._cached_tools = [definition]
         tool = await client.get_tool("render")
         same = await client.get_tool("render")
-        client.attach(gateway, agent_id="agent", session_id="other")
+        client.attach(
+            gateway,
+            agent_id="agent",
+            session_id="other",
+            connected=True,
+        )
+        client._cached_tools = [definition]
         other_session = await client.get_tool("render")
         client.attach(
             GatewayClient(AsyncMock(), 8000),
             agent_id="agent",
             session_id="session",
+            connected=True,
         )
+        client._cached_tools = [definition]
         other_service = await client.get_tool("render")
         identity = tool.approval_identity()
         confirmation = tool.confirmation_identity()

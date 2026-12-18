@@ -7,6 +7,7 @@ from ....state import TaskContext
 from ...storage._model._base import _RecordBase
 from ...storage import (
     ASRModelConfig,
+    PipelineVoiceConfig,
     ChatModelConfig,
     RealtimeModelConfig,
     SessionConfig,
@@ -64,6 +65,7 @@ class CreateSessionRequest(BaseModel):
     """Request body for creating a new session."""
 
     agent_id: str = Field(description="Agent this session belongs to.")
+    pipeline_voice_config: PipelineVoiceConfig | None = None
     workspace_id: str | None = Field(
         default=None,
         description=(
@@ -125,6 +127,11 @@ class UpdateSessionRequest(BaseModel):
     Omit any field to keep its current value.
     """
 
+    pipeline_voice_config: PipelineVoiceConfig | None = Field(
+        default=None,
+        description="Independent pipeline speech settings. "
+        "Omitted models keep their values. Pass null to clear.",
+    )
     name: str | None = Field(
         default=None,
         description="New display name.",
@@ -254,6 +261,23 @@ class ListSessionsResponse(BaseModel):
         description="Session views (record + is_running + team).",
     )
     total: int = Field(description="Total number of sessions.")
+
+
+class MessageSearchMatch(BaseModel):
+    """A literal match and its surrounding text in a saved message."""
+
+    message_id: str
+    prefix: str
+    match: str
+    suffix: str
+
+
+class SessionSearchResult(BaseModel):
+    """One matching session and its newest body match, when present."""
+
+    session_id: str
+    name: str
+    message: MessageSearchMatch | None
 
 
 class ListMessagesResponse(BaseModel):

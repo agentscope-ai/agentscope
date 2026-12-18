@@ -3,6 +3,7 @@
 
 import asyncio
 import inspect
+from contextlib import AsyncExitStack
 from typing import Any, Literal
 
 from ..._logging import logger
@@ -25,6 +26,7 @@ from ..channel import ChannelBase, ChannelClients, ChatKind
 from ..message_bus import MessageBus
 from ..middleware import StateChangeMiddleware
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..storage import ChannelOrigin, SessionRecord, StorageBase
 from ..workspace_manager import WorkspaceManagerBase
 from ._access import ResourceAccessService
@@ -118,6 +120,7 @@ class RealtimeService:
         agent_id: str,
         session_id: str,
         model: RealtimeModelBase,
+        workspace_lease: AsyncExitStack | None = None,
     ) -> RealtimeAgent:
         """Load a locked session and assemble its realtime runtime.
 
@@ -133,6 +136,8 @@ class RealtimeService:
                 Agent configuration used by the session.
             session_id (`str`):
                 Persisted session whose state the runtime will share.
+            workspace_lease (`AsyncExitStack | None`, optional):
+                Keeps the workspace active for the caller's run.
             model (`RealtimeModelBase`):
                 Provider adapter already resolved from the session config.
 
@@ -169,12 +174,22 @@ class RealtimeService:
                 "external execution before starting GPT Live.",
             )
 
-        workspace = await self._workspace_manager.get_workspace(
-            user_id,
-            agent_id,
-            session_id,
-            session.config.workspace_id,
-        )
+        if workspace_lease is None:
+            workspace = await self._workspace_manager.get_workspace(
+                user_id,
+                agent_id,
+                session_id,
+                session.config.workspace_id,
+            )
+        else:
+            workspace = await workspace_lease.enter_async_context(
+                self._workspace_manager.lease_workspace(
+                    user_id,
+                    agent_id,
+                    session_id,
+                    session.config.workspace_id,
+                ),
+            )
         working_dirs = session.state.permission_context.working_directories
         if workspace.workdir not in working_dirs:
             working_dirs[workspace.workdir] = AdditionalWorkingDirectory(
@@ -365,7 +380,8 @@ class RealtimeService:
                     user_id,
                     knowledge_id,
                 )
-                knowledge = await self._knowledge_base_manager.get_knowledge(
+                knowledge = await _get_ready_knowledge(
+                    self._knowledge_base_manager,
                     record.user_id,
                     knowledge_id,
                 )
@@ -382,6 +398,7 @@ class RealtimeService:
             middlewares.append(
                 RAGMiddleware(
                     knowledge_bases=knowledges,
+                    existing_collections_only=True,
                     parameters=RAGMiddleware.Parameters(
                         **(config.parameters or {}),
                     ),

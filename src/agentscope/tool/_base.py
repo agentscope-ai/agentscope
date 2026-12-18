@@ -45,6 +45,22 @@ _legacy_body: ContextVar[tuple | None] = ContextVar(
 )
 
 
+def _windows_name(
+    name: str,
+    *,
+    literal: bool = False,
+    intermediate: bool = False,
+) -> str:
+    """Match streams by their owning file and preserve verbatim names."""
+    owner = name.partition(":")[0]
+    if literal:
+        return owner
+    if intermediate:
+        # Only a single trailing period is removed before a separator.
+        return owner if owner.endswith("..") else owner.removesuffix(".")
+    return owner.rstrip(". ")
+
+
 class ParamsBase(BaseModel):
     """A base class for tool parameters that remove the title field from the
     exported JSON schema.
@@ -114,6 +130,57 @@ class ToolMiddlewareBase(ABC):
             `ToolChunk`:
                 The chunks produced by this tool invocation.
         """
+
+
+async def _run_tool_middlewares(
+    tool: "ToolBase",
+    handler: Callable,
+    kwargs: dict[str, Any],
+) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
+    """Run the middleware chain with a per-call terminal handler."""
+    # Subclasses may omit super().__init__().
+    middlewares = getattr(tool, "_middlewares", [])
+    active = _legacy_body.get()
+    if not middlewares or (
+        active and active[0] is tool and active[1] is asyncio.current_task()
+    ):
+        result = handler(**kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    # Keep the private cursor separate from tool arguments named "index".
+    async def execute_chain(
+        index: int = 0,
+        /,
+        **chain_kwargs: Any,
+    ) -> AsyncGenerator[ToolChunk, None]:
+        """Execute the tool middleware chain."""
+        if index >= len(middlewares):
+            result = handler(**chain_kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, AsyncGenerator):
+                async for chunk in result:
+                    yield chunk
+            else:
+                yield result
+        else:
+            mw = middlewares[index]
+            input_kwargs = dict(chain_kwargs)
+
+            async def next_handler(
+                **kw: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                async for chunk in execute_chain(index + 1, **kw):
+                    yield chunk
+
+            async for chunk in mw.on_tool_call(
+                tool=tool,
+                input_kwargs=input_kwargs,
+                next_handler=next_handler,
+            ):
+                yield chunk
+
+    return execute_chain(**kwargs)
 
 
 class ToolBase(ABC):
@@ -198,6 +265,11 @@ class ToolBase(ABC):
             self._confirmation_binding = uuid.uuid4().hex
         return self._confirmation_binding, self.approval_identity()
 
+    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
+        """Dispatch toolkit inputs through the existing tool entry point."""
+        result = self(**kwargs)
+        return await result if inspect.isawaitable(result) else result
+
     async def call(
         self,
         *args: Any,
@@ -231,6 +303,7 @@ class ToolBase(ABC):
 
     async def __call__(
         self,
+        /,
         *args: Any,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
@@ -243,6 +316,8 @@ class ToolBase(ABC):
         parameters; any positional argument actually passed here is rejected
         (raising :exc:`TypeError`) so it fails loudly instead of being silently
         dropped.
+        The receiver is positional-only so a tool can accept ``self`` as an
+        input key.
 
         Middlewares are applied in an onion fashion: the first registered
         middleware is the outermost layer and runs its pre-logic before
@@ -302,7 +377,7 @@ class ToolBase(ABC):
                     if prepared is None or target is None:
                         return
                     chain_kwargs = prepared
-                if prepare and type(target).__call__ is not ToolBase.__call__:
+                if prepare is not None:
                     # pylint: disable-next=protected-access
                     async for chunk in target._legacy_chunks(chain_kwargs):
                         yield chunk
@@ -371,9 +446,7 @@ class ToolBase(ABC):
         owner = (self, asyncio.current_task())
         token = _legacy_body.set(owner)
         try:
-            result = self(**arguments)
-            if inspect.isawaitable(result):
-                result = await result
+            result = await self._call_from_json(arguments)
         finally:
             _legacy_body.reset(token)
         if isinstance(result, ToolChunk):
@@ -440,8 +513,10 @@ class ToolBase(ABC):
         override this to inspect ``tool_input`` — for example, ``Bash`` is
         statically marked as not read-only but ``ls -a`` is in fact read-only.
 
-        Should be cheap — the permission engine may call this before the
-        full :meth:`check_permissions` flow.
+        Keep this check cheap. The engine may skip it when a rule or
+        :meth:`check_permissions` already determines the outcome.
+        Returning ``True`` indicates that the invocation has no side effects
+        and does not override a refusal from :meth:`check_permissions`.
 
         Args:
             tool_input (`dict[str, Any]`):
@@ -538,6 +613,7 @@ class ToolBase(ABC):
         self,
         file_path: str,
         context: PermissionContext,
+        base_dir: str | None = None,
     ) -> bool:
         """Check if a file path is within any allowed working directory.
 
@@ -556,17 +632,26 @@ class ToolBase(ABC):
                 The file path to check.
             context (`PermissionContext`):
                 The permission context containing the working directories.
+            base_dir (`str | None`, optional):
+                Directory a relative ``file_path`` is resolved against.
+                Defaults to the process's current directory, which is
+                what in-process tools such as Write and Edit use.
 
         Returns:
             `bool`:
                 True if ``file_path`` is within any allowed working
                 directory.
         """
-        current_dir = os.getcwd()
+        # A tool that runs in its own directory (e.g. Bash on a backend)
+        # works there, so that directory replaces the process cwd.
+        current_dir = base_dir if base_dir is not None else os.getcwd()
         additional_dirs = list(context.working_directories.keys())
         all_working_dirs = [current_dir] + additional_dirs
 
-        abs_file_path = os.path.realpath(os.path.expanduser(file_path))
+        expanded_path = os.path.expanduser(file_path)
+        if base_dir is not None and not os.path.isabs(expanded_path):
+            expanded_path = os.path.join(base_dir, expanded_path)
+        abs_file_path = os.path.realpath(expanded_path)
 
         for working_dir in all_working_dirs:
             abs_working_dir = os.path.realpath(
@@ -591,7 +676,11 @@ class ToolBase(ABC):
 
         return False
 
-    def _is_dangerous_path(self, file_path: str) -> bool:
+    def _is_dangerous_path(
+        self,
+        file_path: str,
+        base_dir: str | None = None,
+    ) -> bool:
         """Check if a file path is dangerous (sensitive file or directory).
 
         A path is considered dangerous if:
@@ -604,6 +693,9 @@ class ToolBase(ABC):
         Args:
             file_path (`str`):
                 The file path to check
+            base_dir (`str | None`, optional):
+                Directory a relative ``file_path`` is resolved against.
+                Defaults to the process's current directory.
 
         Returns:
             `bool`:
@@ -620,22 +712,50 @@ class ToolBase(ABC):
         """
 
         # Resolve symlinks so an alias is judged by its target
-        abs_path = os.path.realpath(os.path.expanduser(file_path))
+        expanded_path = os.path.expanduser(file_path)
+        if base_dir is not None and not os.path.isabs(expanded_path):
+            expanded_path = os.path.join(base_dir, expanded_path)
+        abs_path = os.path.realpath(expanded_path)
 
         # Split path into segments
         path_parts = Path(abs_path).parts
+        filename = os.path.basename(abs_path)
+        dangerous_files = self.dangerous_files
+        dangerous_directories = self.dangerous_directories
+        backend = getattr(self, "_backend", None)
+        if os.name == "nt" and getattr(backend, "os_name", "nt") == "nt":
+            # Missing names may retain aliases after realpath(). Preserve
+            # the anchor and distinguish directory segments from the leaf.
+            literal = expanded_path.startswith("\\\\?\\")
+            filename = _windows_name(filename, literal=literal)
+            parents = tuple(
+                _windows_name(part, literal=literal, intermediate=True)
+                for part in path_parts[1:-1]
+            )
+            path_parts = (*path_parts[:1], *parents, filename)
+
+            # Protect both the configured spelling and its ordinary alias.
+            dangerous_files = [
+                _windows_name(name, literal=verbatim)
+                for name in dangerous_files
+                for verbatim in (False, True)
+            ]
+            dangerous_directories = [
+                _windows_name(name, literal=verbatim, intermediate=True)
+                for name in dangerous_directories
+                for verbatim in (False, True)
+            ]
         path_parts_lower = [p.lower() for p in path_parts]
 
         # Check if filename matches dangerous files (case-insensitive)
-        filename = os.path.basename(abs_path)
         filename_lower = filename.lower()
-        for dangerous_file in self.dangerous_files:
+        for dangerous_file in dangerous_files:
             if filename_lower == dangerous_file.lower():
                 return True
 
         # Check if any path segment matches dangerous directories
         # (case-insensitive)
-        for dangerous_dir in self.dangerous_directories:
+        for dangerous_dir in dangerous_directories:
             dangerous_dir_lower = dangerous_dir.lower()
             if dangerous_dir_lower in path_parts_lower:
                 return True

@@ -522,7 +522,9 @@ class PermissionEngine:
         """Attach rule suggestions without mutating a tool's cached result."""
         return replace(
             decision,
-            suggested_rules=await self._generate_suggestions(tool, tool_input),
+            suggested_rules=[]
+            if decision.bypass_immune
+            else await self._generate_suggestions(tool, tool_input),
         )
 
     async def _review(
@@ -802,6 +804,18 @@ class PermissionEngine:
                 )
         return transcript
 
+    @staticmethod
+    def _restriction_rules(
+        tool: "ToolBase",
+        rules: dict[str, list[PermissionRule]],
+    ) -> list[PermissionRule]:
+        """Include restrictions saved before a tool was renamed."""
+        current = rules.get(tool.name, [])
+        legacy = getattr(tool, "_legacy_restriction_name", None)
+        if legacy:
+            return current + rules.get(legacy, [])
+        return current
+
     async def _check_deny_rules(
         self,
         tool: "ToolBase",
@@ -820,7 +834,7 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 DENY decision if a rule matches, None otherwise
         """
-        rules = self.context.deny_rules.get(tool.name, [])
+        rules = self._restriction_rules(tool, self.context.deny_rules)
         for rule in rules:
             if await self._rule_matches(tool, rule, input_data, operations):
                 return PermissionDecision(
@@ -848,7 +862,7 @@ class PermissionEngine:
             `PermissionDecision | None`:
                 ASK decision if a rule matches, None otherwise
         """
-        rules = self.context.ask_rules.get(tool.name, [])
+        rules = self._restriction_rules(tool, self.context.ask_rules)
         for rule in rules:
             if await self._rule_matches(tool, rule, input_data, operations):
                 return PermissionDecision(

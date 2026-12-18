@@ -3,6 +3,8 @@
 """Unit tests for GeminiEmbeddingModel."""
 import asyncio
 from dataclasses import asdict
+from itertools import product
+import json
 import os
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -11,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from utils import AnyValue
 
 from agentscope.embedding import (
@@ -140,7 +142,7 @@ class GeminiApiVersionTest(IsolatedAsyncioTestCase):
 
                     options = types.HttpOptions(api_version=version)
                     before = options.model_dump(exclude_none=True)
-                    with patch.dict(os.environ, env, clear=True), patch(
+                    with patch.object(os, "environ", env.copy()), patch(
                         "google.genai.Client",
                         side_effect=create_client,
                     ):
@@ -167,6 +169,183 @@ class GeminiApiVersionTest(IsolatedAsyncioTestCase):
                         options.model_dump(exclude_none=True),
                         before,
                     )
+
+
+class GeminiBatchCountTest(IsolatedAsyncioTestCase):
+    """Check batch counts with the SDK response type and a real cache."""
+
+    async def test_invalid_response_is_not_cached(self) -> None:
+        """Reject missing, empty, short and oversized provider responses."""
+        for name in ("gemini-embedding-001", "gemini-embedding-2"):
+            for count in (None, 0, 1, 3):
+                with (
+                    self.subTest(model=name, count=count),
+                    TemporaryDirectory() as directory,
+                    patch("google.genai.Client") as client,
+                ):
+                    cache = FileEmbeddingCache(cache_dir=directory)
+                    model = GeminiEmbeddingModel(
+                        credential=GeminiCredential(api_key="test"),
+                        model=name,
+                        dimensions=2,
+                        embedding_cache=cache,
+                        max_retries=0,
+                    )
+                    sdk = AsyncMock(
+                        return_value=types.EmbedContentResponse(
+                            embeddings=(
+                                None
+                                if count is None
+                                else [
+                                    types.ContentEmbedding(values=[0.1, 0.2])
+                                    for _ in range(count)
+                                ]
+                            ),
+                        ),
+                    )
+                    client.return_value.aio.models.embed_content = sdk
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        rf"returned {count or 0} embeddings for 2 inputs",
+                    ):
+                        await model(["first", "second"])
+                    sdk.assert_awaited_once()
+                    self.assertEqual(os.listdir(directory), [])
+
+    async def test_invalid_cache_is_repaired(self) -> None:
+        """Keep a stale entry until a complete batch can replace it."""
+        models = ("gemini-embedding-001", "gemini-embedding-2")
+        vector = [0.9, 0.8]
+        for name, stale in product(
+            models,
+            ([], [vector], [vector] * 3, [[], []]),
+        ):
+            with (
+                self.subTest(model=name, stale=stale),
+                TemporaryDirectory() as directory,
+                patch("google.genai.Client") as client,
+            ):
+                cache = FileEmbeddingCache(cache_dir=directory)
+                inputs = ["first", "second"]
+                key = {
+                    "model": name,
+                    "contents": inputs,
+                    "output_dimensionality": 2,
+                }
+                expected = [[0.0, 0.0], [0.3, 0.4]]
+                await cache.store(embeddings=stale, identifier=key)
+                model = GeminiEmbeddingModel(
+                    credential=GeminiCredential(api_key="test"),
+                    model=name,
+                    dimensions=2,
+                    embedding_cache=cache,
+                    max_retries=0,
+                )
+                sdk = AsyncMock()
+                client.return_value.aio.models.embed_content = sdk
+
+                for values, error in (
+                    ([], "for 2 inputs"),
+                    ([vector, None], "empty"),
+                    ([vector, []], "empty"),
+                ):
+                    with self.subTest(values=values):
+                        sdk.return_value = types.EmbedContentResponse(
+                            embeddings=[
+                                types.ContentEmbedding(values=value)
+                                for value in values
+                            ],
+                        )
+                        with self.assertRaisesRegex(ValueError, error):
+                            await model(inputs)
+                        self.assertEqual(await cache.retrieve(key), stale)
+
+                sdk.return_value = types.EmbedContentResponse(
+                    embeddings=[
+                        types.ContentEmbedding(values=value)
+                        for value in expected
+                    ],
+                )
+                repaired = await model(inputs)
+                cached = await model(inputs)
+
+                self.assertEqual(
+                    (repaired.source, cached.source),
+                    ("api", "cache"),
+                )
+                self.assertEqual(repaired.embeddings, expected)
+                self.assertEqual(cached.embeddings, expected)
+                self.assertEqual(await cache.retrieve(key), expected)
+                self.assertEqual(sdk.await_count, 4)
+
+
+class GeminiMultimodalParametersTest(IsolatedAsyncioTestCase):
+    """Verify configured multimodal options through the official SDK."""
+
+    async def test_configured_parameters_and_per_call_overrides(self) -> None:
+        """Send configured OCR options and distinguish their cache entries."""
+        request = AsyncMock(
+            return_value=types.HttpResponse(
+                body=json.dumps({"embedding": {"values": [1.0, 2.0]}}),
+                headers={},
+            ),
+        )
+        parameters = GeminiEmbeddingModel.Parameters(
+            document_ocr=False,
+            audio_track_extraction=False,
+        )
+        before = parameters.model_dump()
+        with TemporaryDirectory() as cache_dir, patch.object(
+            os,
+            "environ",
+            {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+        ):
+            model = GeminiEmbeddingModel(
+                credential=GeminiCredential(api_key="test"),
+                model="gemini-embedding-2",
+                dimensions=2,
+                parameters=parameters,
+                embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
+            )
+            try:
+                with patch.object(
+                    model.client._api_client,
+                    "async_request",
+                    request,
+                ):
+                    first = await model(["hello"])
+                    override = await model(["hello"], document_ocr=True)
+                    cached = await model(["hello"])
+            finally:
+                try:
+                    await model.client.aio.aclose()
+                finally:
+                    model.client.close()
+
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(
+            [
+                call.args[2]["embedContentConfig"]
+                for call in request.await_args_list
+            ],
+            [
+                {
+                    "outputDimensionality": 2,
+                    "documentOcr": False,
+                    "audioTrackExtraction": False,
+                },
+                {
+                    "outputDimensionality": 2,
+                    "documentOcr": True,
+                    "audioTrackExtraction": False,
+                },
+            ],
+        )
+        self.assertEqual(
+            (first.source, override.source, cached.source),
+            ("api", "api", "cache"),
+        )
+        self.assertEqual(parameters.model_dump(), before)
 
 
 class GeminiTextCallTest(IsolatedAsyncioTestCase):
@@ -210,10 +389,53 @@ class GeminiTextCallTest(IsolatedAsyncioTestCase):
         model = self._make_text_model()
         model.client = MagicMock()
         model.client.aio.models.embed_content = AsyncMock(
-            return_value=MagicMock(embeddings=[]),
+            return_value=types.EmbedContentResponse(
+                embeddings=[types.ContentEmbedding(values=[0.1, 0.2])],
+            ),
         )
         await model(["hello"])
         model.client.aio.models.embed_content.assert_awaited_once()
+
+    async def test_retry_on_transient_error(self) -> None:
+        """Retry transient Gemini errors and return the successful batch."""
+        model = self._make_text_model()
+        model.retry_delay = 0.0
+        model.client = MagicMock()
+        for error in (
+            errors.ClientError(408, {}),
+            errors.ClientError(429, {}),
+            errors.ServerError(503, {}),
+        ):
+            with self.subTest(code=error.code):
+                embed = AsyncMock(
+                    side_effect=[
+                        error,
+                        MagicMock(embeddings=[MagicMock(values=[0.1, 0.2])]),
+                    ],
+                )
+                model.client.aio.models.embed_content = embed
+
+                result = await model(["hello"])
+
+                self.assertEqual(result.embeddings, [[0.1, 0.2]])
+                self.assertEqual(embed.await_count, 2)
+
+    async def test_permanent_client_errors_fail_immediately(self) -> None:
+        """Propagate invalid requests and credentials on the first call."""
+        model = self._make_text_model()
+        model.retry_delay = 0.0
+        model.client = MagicMock()
+        for code in (400, 401, 403, 404):
+            with self.subTest(code=code):
+                error = errors.ClientError(code, {})
+                embed = AsyncMock(side_effect=error)
+                model.client.aio.models.embed_content = embed
+
+                with self.assertRaises(errors.ClientError) as caught:
+                    await model(["hello"])
+
+                self.assertIs(caught.exception, error)
+                embed.assert_awaited_once()
 
     async def test_text_rejects_datablock(self) -> None:
         """Text mode rejects DataBlock inputs."""
@@ -357,6 +579,7 @@ class GeminiMultimodalCallTest(IsolatedAsyncioTestCase):
         model = GeminiEmbeddingModel.__new__(GeminiEmbeddingModel)
         model.model = "gemini-embedding-2"
         model.dimensions = 1
+        model.parameters = GeminiEmbeddingModel.Parameters()
         model.context_size = 8192
         model.batch_size = 100
         model.max_retries = 3

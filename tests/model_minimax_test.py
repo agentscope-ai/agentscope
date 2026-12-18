@@ -216,9 +216,54 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             multi_agent_res[0]["content"],
         )
 
+    async def test_format_uppercase_video_media_type(self) -> None:
+        """Both MiniMax formatters match uppercase video MIME types."""
+        msgs = [
+            Msg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="AAAA",
+                            media_type="VIDEO/MP4",
+                        ),
+                    ),
+                ],
+                role="user",
+            ),
+        ]
+        expected_block = {
+            "type": "video",
+            "source": {
+                "type": "base64",
+                "media_type": "video/mp4",
+                "data": "AAAA",
+            },
+        }
+        for formatter in (
+            MiniMaxChatFormatter(),
+            MiniMaxMultiAgentFormatter(),
+        ):
+            with self.subTest(formatter=type(formatter).__name__):
+                res = await formatter.format(msgs)
+                self.assertIn(expected_block, res[0]["content"])
+
     def test_model_cards(self) -> None:
         """The MiniMax model cards carry the documented limits."""
         cards = sorted(MiniMaxChatModel.list_models(), key=lambda _: _.name)
+        always_thinking = {
+            "MiniMax-M3.1-Flash": 524288,
+            "MiniMax-M4": 262144,
+            "MiniMax-M4-Highspeed": 262144,
+        }
+        self.assertEqual(
+            [
+                card.name
+                for card in cards
+                if "thinking_enable" not in card.parameter_schema["properties"]
+            ],
+            list(always_thinking),
+        )
 
         self.assertListEqual(
             [
@@ -259,6 +304,26 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
                         "video/x-matroska",
                     ],
                 },
+                *[
+                    {
+                        "name": name,
+                        "context_size": 1000000,
+                        "output_size": limit,
+                        "input_types": [
+                            "text/plain",
+                            "application/x-thinking",
+                            "image/jpeg",
+                            "image/png",
+                            "image/gif",
+                            "image/webp",
+                            "video/mp4",
+                            "video/x-msvideo",
+                            "video/quicktime",
+                            "video/x-matroska",
+                        ],
+                    }
+                    for name, limit in always_thinking.items()
+                ],
             ],
         )
 
