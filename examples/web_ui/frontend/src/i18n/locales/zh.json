@@ -816,7 +816,9 @@
 	},
 	"permission-mode": {
 		"constraints": "访问与审批设置",
-		"interactive": "允许询问用户审批",
+		"interactive": "需要人工审批时询问我",
+		"interactive-tooltip": "开启后，需要你确认的操作会暂停并等待答复。关闭后，这些操作会被拒绝，已获批准的操作仍可执行。",
+		"interactive-disabled-tooltip": "当前已跳过审批，不会向你发起审批请求。切换到其他审批模式后会恢复原设置。",
 		"placeholder": "选择审批模式",
 		"trigger-tooltip": "审批模式",
 		"label": "审批模式",
@@ -826,8 +828,11 @@
 		"ask-tooltip": "按规则判断权限，需要审批时询问你。显式拒绝和环境限制始终生效。",
 		"auto-tooltip": "按规则判断权限，需要审批时由模型评估风险和授权。审核失败转人工；无人值守时拒绝。",
 		"bypass-tooltip": "自动批准待审批操作，仍遵守显式拒绝规则和环境限制。",
-		"read-only": "只读范围",
-		"workspace-edits": "允许工作目录内编辑",
+		"read-only": "仅允许只读操作",
+		"read-only-tooltip": "开启后，即使跳过审批，也会拒绝所有未被工具判定为只读的操作。关闭后，修改操作按权限规则和审批模式处理。",
+		"workspace-edits": "工作目录内文件操作免审批",
+		"workspace-edits-tooltip": "开启后，工作目录内符合规则的文件操作（包括新建、修改、移动和删除）可免审批。关闭后，这些操作按常规审批流程处理。",
+		"workspace-edits-disabled-tooltip": "只读限制会阻止文件修改。关闭「仅允许只读操作」后会恢复原设置。",
 		"unattended": "无人值守：无法确认时拒绝"
 	},
 	"dialog-mcp-create": {

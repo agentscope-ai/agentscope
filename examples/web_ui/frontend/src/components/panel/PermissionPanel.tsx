@@ -179,9 +179,12 @@ export function PermissionPanel({ permissionContext }: PermissionPanelProps) {
 						{permissionContext?.read_only && (
 							<Badge variant="outline">{t('permission-mode.read-only')}</Badge>
 						)}
-						{permissionContext?.allow_workspace_edits && (
-							<Badge variant="outline">{t('permission-mode.workspace-edits')}</Badge>
-						)}
+						{!permissionContext?.read_only &&
+							permissionContext?.allow_workspace_edits && (
+								<Badge variant="outline">
+									{t('permission-mode.workspace-edits')}
+								</Badge>
+							)}
 						{permissionContext?.interactive === false && (
 							<Badge variant="outline">{t('permission-mode.unattended')}</Badge>
 						)}

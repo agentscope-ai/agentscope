@@ -817,7 +817,9 @@
 	},
 	"permission-mode": {
 		"constraints": "Access and approval settings",
-		"interactive": "Allow asking for approval",
+		"interactive": "Ask me when approval is needed",
+		"interactive-tooltip": "When on, operations that need your approval wait for your response. When off, those operations are denied. Approved operations can still run.",
+		"interactive-disabled-tooltip": "Bypass mode skips approval requests. Switching modes restores your previous setting.",
 		"placeholder": "Select approval mode",
 		"trigger-tooltip": "Approval mode",
 		"label": "Approval mode",
@@ -827,8 +829,11 @@
 		"ask-tooltip": "Apply permission rules and ask you when approval is required. Explicit denials and environment restrictions still apply.",
 		"auto-tooltip": "Apply rules and let a model review pending approvals. Failed reviews require human approval or are denied when unattended.",
 		"bypass-tooltip": "Approve pending requests automatically. Explicit denials and environment restrictions still apply.",
-		"read-only": "Read-only scope",
-		"workspace-edits": "Workspace edits allowed",
+		"read-only": "Allow only read-only operations",
+		"read-only-tooltip": "When on, tools must identify an operation as read-only for it to run, even in bypass mode. When off, changes follow your permission rules and approval mode.",
+		"workspace-edits": "Skip approval for workspace edits",
+		"workspace-edits-tooltip": "When on, eligible file operations in working directories can run without approval, including creating, editing, moving and deleting files. When off, normal approval rules apply.",
+		"workspace-edits-disabled-tooltip": "Read-only access blocks file changes. Turning it off restores your previous setting.",
 		"unattended": "Unattended: deny unresolved approvals"
 	},
 	"dialog-mcp-create": {
