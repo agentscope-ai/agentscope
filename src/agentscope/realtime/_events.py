@@ -55,6 +55,8 @@ class SpeechEndedEvent(ModelEvent):
 
     item_id: str = ""
     at_ms: int = 0
+    input_buffer_generation: int | None = None
+    """Input buffer at detection time, when tracked by the adapter."""
 
 
 class InputTranscriptionEvent(ModelEvent):

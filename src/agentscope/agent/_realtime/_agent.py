@@ -1100,7 +1100,13 @@ class RealtimeAgent:
                 await self._barge_in()
 
             case me.SpeechEndedEvent():
-                self._discard_images()
+                # The reader may already have opened the next input buffer.
+                generation = event.input_buffer_generation
+                if (
+                    generation is None
+                    or generation == self.model.input_buffer_generation
+                ):
+                    self._discard_images()
                 turn = (
                     self._find_user_turn(event.item_id)
                     if event.item_id

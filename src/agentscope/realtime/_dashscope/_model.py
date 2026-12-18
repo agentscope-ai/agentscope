@@ -627,6 +627,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 return me.SpeechEndedEvent(
                     item_id=item_id,
                     at_ms=data.get("audio_end_ms", 0),
+                    input_buffer_generation=self.input_buffer_generation,
                 )
 
             case "response.output_item.added":

@@ -1325,6 +1325,59 @@ class DashScopeValidationTest(_DashScopeSocketCase):
             ],
         )
 
+    async def _check_late_speech_end(self, *, decoding: bool) -> None:
+        """Deliver the previous stop after the reader advances the buffer."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            await agent._on_model_event(me.SpeechStartedEvent(item_id="u1"))
+            turn = agent._user_turn
+            assert turn is not None
+            stopped = self.model._parse(
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+            )
+            assert stopped is not None
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            yield ImageFrame(data=jpeg)
+            if decoding:
+                yield audio
+                await started.wait()
+            await agent._on_model_event(stopped)
+            self.assertTrue(turn.speech_ended)
+            if not decoding:
+                yield audio
+            release.set()
+            if agent._image_task is not None:
+                await agent._image_task
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+
+    async def test_late_speech_end_preserves_queued_image(self) -> None:
+        """A new snapshot can still wait for the first audio frame."""
+        await self._check_late_speech_end(decoding=False)
+
+    async def test_late_speech_end_preserves_decoding_image(self) -> None:
+        """The new buffer's worker must survive the old stop event."""
+        await self._check_late_speech_end(decoding=True)
+
     async def test_validation_cannot_cross_buffer_boundary(self) -> None:
         """New audio cannot authorize a snapshot from the old buffer."""
         jpeg = self._jpeg()
@@ -1655,7 +1708,11 @@ class DashScopeImagesTest(_DashScopeSocketCase):
             clock.monotonic.return_value = 2.0
             await sent.wait()
             yield ImageFrame(data=stale)
-            await agent._on_model_event(me.SpeechEndedEvent(item_id="u"))
+            stopped = self.model._parse(
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u"},
+            )
+            assert stopped is not None
+            await agent._on_model_event(stopped)
             self.assertIsNone(agent._pending_image)
 
         async def capture(payload: str) -> None:
