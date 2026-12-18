@@ -947,6 +947,51 @@ class TestGeminiFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_parallel_tool_results_across_messages(self) -> None:
+        """Separate result messages still answer one Gemini model turn."""
+        calls = [
+            ToolCallBlock(id="a", name="get_title", input="{}"),
+            ToolCallBlock(id="b", name="get_author", input="{}"),
+        ]
+        title = ToolResultBlock(
+            id="a",
+            name="get_title",
+            output="Example Domain",
+            state=ToolResultState.SUCCESS,
+        )
+        author = ToolResultBlock(
+            id="b",
+            name="get_author",
+            output="No author found",
+            state=ToolResultState.ERROR,
+        )
+        for fmt in (GeminiChatFormatter(), GeminiMultiAgentFormatter()):
+            for case, groups in (
+                ("split", [[title], [author]]),
+                ("empty text", [[title], [TextBlock(text=""), author]]),
+                ("empty message", [[title], [], [author]]),
+            ):
+                with self.subTest(formatter=type(fmt).__name__, case=case):
+                    msgs = [
+                        AssistantMsg(name="assistant", content=group)
+                        for group in [calls, *groups]
+                    ]
+                    turns = await fmt.format(msgs)
+                    self.assertEqual(
+                        [turn["role"] for turn in turns],
+                        ["model", "user"],
+                    )
+                    responses = [
+                        part["function_response"] for part in turns[1]["parts"]
+                    ]
+                    self.assertEqual(
+                        [(r["id"], r["response"]) for r in responses],
+                        [
+                            ("a", {"output": "Example Domain"}),
+                            ("b", {"error": "No author found"}),
+                        ],
+                    )
+
     async def test_chat_formatter_parallel_tool_media_after_tool_msgs(
         self,
     ) -> None:
@@ -1073,6 +1118,18 @@ class TestGeminiFormatter(  # pylint: disable=too-many-public-methods
             ],
             res,
         )
+
+        # Splitting results across messages must keep the image after both
+        # responses and before the assistant's follow-up text.
+        first, second, shot, title, reply = msgs[0].content
+        split = [
+            AssistantMsg("assistant", [first, second]),
+            AssistantMsg("assistant", [shot]),
+            AssistantMsg("assistant", [title, reply]),
+        ]
+        for formatter in (GeminiChatFormatter(), GeminiMultiAgentFormatter()):
+            with self.subTest(formatter=type(formatter).__name__):
+                self.assertListEqual(await formatter.format(split), res)
 
     async def test_chat_formatter_hint_block(self) -> None:
         """HintBlock flushes preceding content and becomes a user message."""
