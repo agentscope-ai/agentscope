@@ -294,7 +294,7 @@ class RealtimeAgent:
         self._connection_generation = 0
         self._downlink: asyncio.Task | None = None
         self._backlog: list[bytes] = []
-        self._pending_image: ImageFrame | None = None
+        self._pending_image: tuple[ImageFrame, int] | None = None
         self._image_task: asyncio.Task | None = None
         self._draining_images = False
         self._retry_at = 0.0
@@ -749,7 +749,10 @@ class RealtimeAgent:
                         and not self._closing
                         and self.model.supports_image_input
                     ):
-                        self._pending_image = frame
+                        self._pending_image = (
+                            frame,
+                            self.model.input_buffer_generation,
+                        )
                 else:
                     await self._on_control(frame)
                 if self._pending_image is not None:
@@ -774,6 +777,10 @@ class RealtimeAgent:
     async def _send_images(self) -> None:
         """Take the latest snapshot only after the rate limit expires."""
         while self._pending_image is not None:
+            frame, generation = self._pending_image
+            if generation != self.model.input_buffer_generation:
+                self._pending_image = None
+                return
             delay = self.model.image_input_delay
             if delay is None:
                 return
@@ -782,7 +789,7 @@ class RealtimeAgent:
                     return
                 await asyncio.sleep(delay)
                 continue
-            frame, self._pending_image = self._pending_image, None
+            self._pending_image = None
             try:
                 await self.model.push_image(
                     frame.data,

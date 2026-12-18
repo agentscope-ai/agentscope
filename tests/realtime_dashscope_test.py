@@ -1214,6 +1214,43 @@ class DashScopeImagesTest(_DashScopeImageCase):
             * 2,
         )
 
+    async def test_server_commit_invalidates_paced_image(self) -> None:
+        """A frame queued after speech stop belongs to the old buffer."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        first = self._jpeg()
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            await self.model.push_image(first)
+            await agent._on_model_event(me.SpeechEndedEvent(item_id="u"))
+            clock.monotonic.return_value = 1.99
+            yield ImageFrame(data=self._jpeg(16))
+            sender = agent._image_task
+            assert sender is not None
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            yield audio
+            clock.monotonic.return_value = 2.0
+            await sender
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            with patch("agentscope.realtime._dashscope._model.time") as clock:
+                clock.monotonic.return_value = 1.0
+                await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(first).decode("ascii"),
+                },
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+            ],
+        )
+
     async def test_server_commit_holds_images_until_next_audio(self) -> None:
         """A VAD commit closes the gate even without a local commit waiter."""
         agent = RealtimeAgent("Friday", "test", self.model)

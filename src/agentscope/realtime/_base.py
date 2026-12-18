@@ -51,6 +51,9 @@ class RealtimeModelBase(ABC):
     supports_image_input: bool = False
     """Whether this adapter and model accept image snapshots."""
 
+    input_buffer_generation: int = 0
+    """Increment when a new input buffer invalidates queued snapshots."""
+
     supports_history_replay: bool = False
     """Whether completed messages can seed a newly opened session."""
 

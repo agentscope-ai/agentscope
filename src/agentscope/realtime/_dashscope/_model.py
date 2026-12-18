@@ -135,7 +135,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
         self._session_ready = asyncio.Event()
         self._session_setup_error: Exception | None = None
-        self._buffer_generation = 0
         self._buffer_has_audio = False
         self._buffer_has_image = False
         self._next_image_at = 0.0
@@ -246,7 +245,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def push_audio(self, pcm: bytes) -> None:
         """Append PCM16 mono audio at 16 kHz to the input buffer."""
-        generation = self._buffer_generation
+        generation = self.input_buffer_generation
         await self._send(
             {
                 "type": "input_audio_buffer.append",
@@ -254,7 +253,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             },
         )
         # Server VAD can commit the buffer while the socket drains.
-        if pcm and generation == self._buffer_generation:
+        if pcm and generation == self.input_buffer_generation:
             self._buffer_has_audio = True
 
     @property
@@ -285,12 +284,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         if len(data) > _MAX_JPEG_BYTES:
             raise ValueError("Base64 image exceeds 256 KiB.")
 
-        generation = self._buffer_generation
+        generation = self.input_buffer_generation
         websocket = self._ws
         await asyncio.to_thread(_validate_jpeg, data)
         if (
             self._ws is not websocket
-            or self._buffer_generation != generation
+            or self.input_buffer_generation != generation
             or self.image_input_delay != 0
         ):
             return
@@ -360,7 +359,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     def _advance_input_buffer(self) -> None:
         """Invalidate outstanding work while preserving image pacing."""
-        self._buffer_generation += 1
+        self.input_buffer_generation += 1
         self._buffer_has_audio = False
         self._buffer_has_image = False
 
