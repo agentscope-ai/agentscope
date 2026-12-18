@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import time
+from collections import deque
 from importlib.util import find_spec
 from io import BytesIO
 from typing import Any, AsyncIterator, Literal
@@ -138,7 +139,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._buffer_has_audio = False
         self._buffer_has_image = False
         self._next_image_at = 0.0
-        self._commit: asyncio.Future[None] | None = None
+        # Each manual commit consumes one ACK, even after interruption.
+        self._commits: deque[tuple[asyncio.Future[str | None], bool]] = deque()
         self._item_id = ""
         self._tool_args: dict[str, str] = {}
         self._tool_names: dict[str, str] = {}
@@ -259,7 +261,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     @property
     def image_input_delay(self) -> float | None:
         """Require audio per buffer and pace images across turns."""
-        if not self._buffer_has_audio or self._commit is not None:
+        if not self._buffer_has_audio:
             return None
         return max(0.0, self._next_image_at - time.monotonic())
 
@@ -331,31 +333,51 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def commit_turn(self) -> None:
         """Wait for Omni to confirm the joint audio and image commit."""
+        ack = await self.submit_turn()
+        if ack is not None:
+            await ack
+
+    async def submit_turn(self) -> asyncio.Future[None] | None:
+        """Send the commit in wire order and let audio continue during ACK."""
         payload = {"type": "input_audio_buffer.commit"}
         if "image/jpeg" not in self.card.input_types:
             await self._send(payload)
-            return
-        if self._commit is not None:
-            raise RuntimeError("A turn commit is already pending.")
+            return None
+        websocket = self._ws
         future = asyncio.get_running_loop().create_future()
-        self._commit = future
+        self._commits.append((future, self._buffer_has_image))
+        # A manual commit starts the next buffer at send time. Its ACK
+        # may arrive after the next turn has already supplied audio.
+        self._advance_input_buffer()
         try:
             await self._send(payload)
-            await asyncio.wait_for(future, timeout=_COMMIT_TIMEOUT_S)
+        except (Exception, asyncio.CancelledError):
+            future.cancel()
+            if self._ws is websocket:
+                await self._stop_connection()
+            raise
+        return asyncio.create_task(self._wait_for_commit(future, websocket))
+
+    async def _wait_for_commit(
+        self,
+        future: asyncio.Future[str | None],
+        websocket: Any,
+    ) -> None:
+        """A missing ACK invalidates the remaining untagged confirmations."""
+        try:
+            error = await asyncio.wait_for(future, timeout=_COMMIT_TIMEOUT_S)
+            if error is not None:
+                raise ModelDisconnectedError(error)
         except asyncio.TimeoutError as exc:
-            await self._stop_connection()
+            if self._ws is websocket:
+                await self._stop_connection()
             raise ModelDisconnectedError(
                 "Timed out waiting for DashScope turn commit.",
             ) from exc
         except (asyncio.CancelledError, ModelDisconnectedError):
-            # A late acknowledgement has no turn ID to match it with.
-            if self._commit is future:
-                self._commit = None
+            if self._ws is websocket:
                 await self._stop_connection()
             raise
-        finally:
-            if self._commit is future:
-                self._commit = None
 
     def _advance_input_buffer(self) -> None:
         """Invalidate outstanding work while preserving image pacing."""
@@ -367,11 +389,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Forget audio readiness and release any pending commit."""
         self._advance_input_buffer()
         self._next_image_at = 0.0
-        if self._commit is not None and not self._commit.done():
-            self._commit.set_exception(
-                ModelDisconnectedError("Session closed during commit."),
-            )
-        self._commit = None
+        self._fail_commits("Session closed during commit.")
+
+    def _fail_commits(self, message: str) -> None:
+        """Reject outstanding commits when attribution is ambiguous."""
+        while self._commits:
+            future, _ = self._commits.popleft()
+            if not future.done():
+                future.set_result(message)
 
     # ------------------------------------------------------------------
     # Response control
@@ -441,7 +466,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         except ConnectionClosed as exc:
             if self._ws is websocket:
                 self._ws = None
-                self._advance_input_buffer()
+                self._reset_input()
             raise ModelDisconnectedError(str(exc.rcvd or exc)) from exc
 
     async def _read(
@@ -482,7 +507,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
         """Route errors by their parameter, independent of arrival order."""
-        message = error.get("message", "")
+        message = error.get("message") or ""
         param = error.get("param")
         if not self._session_ready.is_set():
             self._fail_session_setup(
@@ -496,17 +521,17 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             # A model error would also discard the user's audio turn.
             logger.warning("DashScope rejected an image: %s", message)
             return None
-        elif (
-            param == "input_audio_buffer.commit"
-            and self._commit is not None
-            and not self._commit.done()
-        ):
-            self._commit.set_exception(ModelDisconnectedError(message))
+        elif param == "input_audio_buffer.commit":
+            self._fail_commits(message)
         # An unscoped error may reject just the image, even before commit.
         return me.ModelErrorEvent(
             code=error.get("code", ""),
             message=message,
-            recoverable=self._buffer_has_image and param in (None, ""),
+            recoverable=param in (None, "")
+            and (
+                self._buffer_has_image
+                or any(has_image for _, has_image in self._commits)
+            ),
         )
 
     # pylint: disable=too-many-return-statements
@@ -517,10 +542,13 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
         match kind:
             case "input_audio_buffer.committed":
-                # Server VAD also commits without a local commit waiter.
-                self._advance_input_buffer()
-                if self._commit is not None and not self._commit.done():
-                    self._commit.set_result(None)
+                if self._commits:
+                    future, _ = self._commits.popleft()
+                    if not future.done():
+                        future.set_result(None)
+                else:
+                    # Only server VAD advances the buffer on receipt.
+                    self._advance_input_buffer()
                 return None
 
             case "session.updated":

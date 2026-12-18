@@ -9,7 +9,13 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncIterator,
+    Protocol,
+    runtime_checkable,
+    TYPE_CHECKING,
+)
 
 from ...realtime import _events as me
 from ._aggregator import TurnAggregator
@@ -83,6 +89,14 @@ _HISTORY_MAX_TEXT_CHARS = 32_000
 _LIVE_SEGMENT_MAX_TEXT_CHARS = 4_000
 _LIVE_CHECKPOINT_INTERVAL_SECS = 2.0
 _DELEGATION_INPUT_TIMEOUT_SECS = 300.0
+
+
+@runtime_checkable
+class _DeferredCommitModel(Protocol):
+    """An adapter that accepts new audio while confirming a manual turn."""
+
+    async def submit_turn(self) -> asyncio.Future[None] | None:
+        """Send the commit and return any pending acknowledgement."""
 
 
 @dataclass
@@ -297,6 +311,7 @@ class RealtimeAgent:
         self._pending_image: tuple[ImageFrame, int] | None = None
         self._image_task: asyncio.Task | None = None
         self._draining_images = False
+        self._commit_done: asyncio.Event | None = None
         self._retry_at = 0.0
         self._backoff = 1.0
 
@@ -423,6 +438,7 @@ class RealtimeAgent:
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
         self._closing = True
+        self._commit_done = None
         self._discard_images()
         if self._downlink is not None:
             self._downlink.cancel()
@@ -758,7 +774,10 @@ class RealtimeAgent:
                 if self._pending_image is not None:
                     await self._start_image_upload()
             await self._wait_for_image_upload()
+            if self._commit_done is not None:
+                await self._commit_done.wait()
         finally:
+            self._commit_done = None
             self._discard_images()
 
     async def _start_image_upload(self) -> None:
@@ -847,6 +866,7 @@ class RealtimeAgent:
 
     def _mark_disconnected(self) -> None:
         """Forget the model session so the next input reconnects."""
+        self._commit_done = None
         self._discard_images()
         self._connected = False
         self._connected_event.clear()
@@ -876,16 +896,55 @@ class RealtimeAgent:
                 self._end_user_turn()
             now = time.monotonic()
             self._metrics.user_speech_end_at = now
-            await self._wait_for_image_upload()
-            self._discard_images()
-            await self.model.commit_turn()
-            self._metrics.turn_committed_at = time.monotonic()
-            # With turn detection off nothing answers a committed turn
-            # by itself; providers that reply on commit make this a no-op.
-            await self.model.request_response()
+            await self._commit_user_turn()
 
         if not pushed:
             await self.model.push_audio(pcm)
+
+    async def _commit_user_turn(self) -> None:
+        """Keep commit writes ordered without blocking input on an ACK."""
+        # A stop can arrive while draining the image or writing the commit.
+        done = self._commit_done = asyncio.Event()
+        generation = self._connection_generation
+        await self._wait_for_image_upload()
+        self._discard_images()
+        if isinstance(self.model, _DeferredCommitModel):
+            ack = await self.model.submit_turn()
+            if ack is not None:
+                task = asyncio.create_task(
+                    self._respond_after_commit(ack, done, generation),
+                    name="rt-commit",
+                )
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                return
+        else:
+            await self.model.commit_turn()
+        if self._commit_done is done:
+            self._commit_done = None
+            self._metrics.turn_committed_at = time.monotonic()
+            await self.model.request_response()
+
+    async def _respond_after_commit(
+        self,
+        ack: asyncio.Future[None],
+        done: asyncio.Event,
+        generation: int,
+    ) -> None:
+        """Consume every ACK but only answer the latest uninterrupted turn."""
+        try:
+            await ack
+            if self._commit_done is done:
+                self._metrics.turn_committed_at = time.monotonic()
+                await self.model.request_response()
+        except ModelDisconnectedError as exc:
+            if generation == self._connection_generation:
+                self._mark_disconnected()
+                logger.info("RealtimeAgent: commit failed: %s", exc)
+        finally:
+            done.set()
+            if self._commit_done is done:
+                self._commit_done = None
 
     async def _on_control(self, frame: ControlFrame) -> None:
         """Translate one upstream control frame into :meth:`send`.
@@ -943,6 +1002,8 @@ class RealtimeAgent:
         the exit of :meth:`reply_stream`, so it is serialised; the losers
         find the reply already closed and return.
         """
+        # Leave the ACK waiter alive so a late ACK cannot settle a new turn.
+        self._commit_done = None
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             await self._interrupt_live_speech()
             return
