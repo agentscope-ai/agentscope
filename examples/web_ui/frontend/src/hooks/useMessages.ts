@@ -31,6 +31,12 @@ import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
+import {
+	EXTERNAL_REQUEST_ID,
+	settleToolResult,
+	type ExternalSubmission,
+	type ToolSubmissionIssue,
+} from '@/lib/external-receipt';
 import { appendMessageEvent, audioDeltaUrl, confirmationId } from '@/lib/message-events';
 import { getPendingHitlCalls } from '@/lib/pendingToolCalls';
 import type { VoicePlayback, VoiceSubmissionObserver } from '@/lib/pipelineVoiceSession';
@@ -96,62 +102,11 @@ export type ReplyPhase = 'idle' | 'streaming' | 'interrupting';
 const INTERRUPT_TIMEOUT_MS = 10_000;
 const EXTERNAL_RECEIPT_TIMEOUT_MS = 60_000;
 
-const EXTERNAL_REQUEST_ID = '_agentscope_external_request_id';
-
-type ToolSubmissionIssue = 'superseded' | 'unconfirmed' | 'rejected';
-
 /** The tool call has finished, but this submission has no success receipt. */
 export class UnacknowledgedToolSubmission extends Error {
 	constructor(reason: ToolSubmissionIssue) {
 		super(reason);
 	}
-}
-
-interface ExternalSubmission {
-	realtime: boolean;
-	sourceSession: string;
-	replyId: string;
-	pendingResults: Map<string, ToolResultBlock>;
-	ambiguousCalls: Set<string>;
-	issue?: ToolSubmissionIssue;
-	allowRetry: () => void;
-	finish: (issue?: ToolSubmissionIssue) => void;
-	reject: (error: Error) => void;
-}
-
-function settleToolResult(
-	submission: ExternalSubmission,
-	requestId: string,
-	callId: string,
-	{ state, metadata }: Pick<ToolResultEndEvent, 'state' | 'metadata'>,
-): boolean {
-	const expected = submission.pendingResults.get(callId);
-	if (!expected || state === 'running') return false;
-	submission.pendingResults.delete(callId);
-	const owner = metadata?.[EXTERNAL_REQUEST_ID];
-	if (state !== expected.state || (!submission.realtime && owner !== requestId)) {
-		submission.finish('rejected');
-		return true;
-	}
-	if (typeof owner === 'string' && owner !== requestId) {
-		submission.issue = 'superseded';
-	} else if (owner !== requestId) {
-		// Older servers echo AskUser answers without a submission ID.
-		const answers = parseAskUserResult(metadata);
-		if (
-			owner !== undefined ||
-			submission.ambiguousCalls.has(callId) ||
-			(expected.name === ASK_USER_TOOL_NAME &&
-				(!answers ||
-					JSON.stringify(answers) !==
-						JSON.stringify(parseAskUserResult(expected.metadata))))
-		) {
-			submission.issue ??= 'unconfirmed';
-		}
-	}
-	if (submission.pendingResults.size) return false;
-	submission.finish(submission.issue);
-	return true;
 }
 
 /**
@@ -376,18 +331,14 @@ export function useMessages(
 						!pending.pendingResults.has(result.tool_call_id)
 					)
 						continue;
-					const metadata =
-						!pending.realtime || result.external_request_id
-							? {
-									...result.metadata,
-									[EXTERNAL_REQUEST_ID]: result.external_request_id,
-								}
-							: result.metadata;
 					if (
-						settleToolResult(pending, requestId, result.tool_call_id, {
-							...result,
-							metadata,
-						})
+						settleToolResult(
+							pending,
+							requestId,
+							result.tool_call_id,
+							result,
+							result.external_request_id,
+						)
 					) {
 						externalSubmissionsRef.current.delete(requestId);
 					}
@@ -705,12 +656,7 @@ export function useMessages(
 				? getContentBlocks(reply, 'tool_result').filter((r) => r.state !== 'running')
 				: [];
 			for (const block of terminal) {
-				const owner = accepted?.[block.id];
-				const metadata =
-					!pending.realtime || owner
-						? { ...block.metadata, [EXTERNAL_REQUEST_ID]: owner }
-						: block.metadata;
-				if (settleToolResult(pending, id, block.id, { ...block, metadata })) {
+				if (settleToolResult(pending, id, block.id, block, accepted?.[block.id])) {
 					submissions.delete(id);
 					break;
 				}
