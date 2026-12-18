@@ -2,12 +2,15 @@
 """Unit tests for the tracing module using an in-memory OTel exporter."""
 import asyncio
 import json
+import sys
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from opentelemetry import trace as otel_trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import StatusCode
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -20,6 +23,7 @@ from agentscope.credential import (
     MiniMaxCredential,
     OpenAICredential,
     VolcengineCredential,
+    ZhipuCredential,
 )
 from agentscope.event import (
     ConfirmResult,
@@ -35,6 +39,7 @@ from agentscope.message import (
     ToolResultState,
     UserMsg,
 )
+from agentscope.middleware._tracing import _trace
 from agentscope.middleware._tracing._attributes import SpanAttributes
 from agentscope.middleware._tracing._extractor import (
     _get_provider_name,
@@ -49,13 +54,14 @@ from agentscope.model import (
     MiniMaxChatModel,
     OpenAIChatModel,
     VolcengineChatModel,
+    ZhipuChatModel,
 )
 from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
 )
-from agentscope.tool import Toolkit, ToolBase
+from agentscope.tool import Toolkit, ToolBase, ToolChunk, ToolResponse
 from agentscope.middleware import TracingMiddleware
 
 
@@ -208,6 +214,36 @@ class TracingExtractorTest(TestCase):
 
         self.assertEqual(_get_provider_name(model), "minimax")
 
+    def test_minimax_provider_name_from_openai_base_url(self) -> None:
+        """MiniMax OpenAI-compatible endpoints map to MiniMax with host
+        boundaries."""
+        cases = [
+            ("https://api.minimax.io/v1", "minimax"),
+            ("https://minimax.io/v1", "minimax"),
+            ("https://API.MINIMAX.IO:443/v1", "minimax"),
+            ("https://minimax.io.example.org/v1", "openai"),
+            ("https://notminimax.io/v1", "openai"),
+            ("https://example.org/minimax.io/v1", "openai"),
+            ("https://minimax.io@example.org/v1", "openai"),
+            ("https://api.minimax.cn/v1", "minimax"),
+            ("https://minimax.cn/v1", "minimax"),
+            ("https://notminimax.cn/v1", "openai"),
+            ("https://api.minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com.example.org/v1", "openai"),
+            ("https://notminimaxi.com/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="MiniMax-M2.7",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
+
     def test_volcengine_provider_name_from_openai_base_url(self) -> None:
         """Ark's OpenAI-compatible endpoint should map to Volcengine."""
         model = OpenAIChatModel(
@@ -219,6 +255,46 @@ class TracingExtractorTest(TestCase):
         )
 
         self.assertEqual(_get_provider_name(model), "volcengine")
+
+    def test_zhipu_provider_name_from_model_class(self) -> None:
+        """Zhipu models should use the Zhipu provider name."""
+        model = ZhipuChatModel(
+            credential=ZhipuCredential(api_key="test"),
+            model="glm-5.3",
+        )
+
+        self.assertEqual(_get_provider_name(model), "zhipu")
+
+    def test_zhipu_provider_name_from_openai_base_url(self) -> None:
+        """BigModel and Z.ai endpoints map to Zhipu with host boundaries."""
+        cases = [
+            ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://open.bigmodel.cn/api/coding/paas/v4", "zhipu"),
+            ("https://bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://OPEN.BIGMODEL.CN/api/paas/v4", "zhipu"),
+            ("https://bigmodel.cn.example.org/v1", "openai"),
+            ("https://notbigmodel.cn/v1", "openai"),
+            ("https://example.org/bigmodel.cn/v1", "openai"),
+            ("https://bigmodel.cn@example.org/v1", "openai"),
+            ("https://api.z.ai/api/paas/v4/", "zhipu"),
+            ("https://api.z.ai/api/coding/paas/v4", "zhipu"),
+            ("https://z.ai/api/paas/v4", "zhipu"),
+            ("https://API.Z.AI:443/api/paas/v4", "zhipu"),
+            ("https://api.z.ai.example.org/v1", "openai"),
+            ("https://notz.ai/v1", "openai"),
+            ("https://example.org/api.z.ai/v1", "openai"),
+            ("https://api.z.ai@example.org/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="glm-5.3",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
 
     def test_llm_request_top_p_zero_is_not_dropped(self) -> None:
         """``p=0`` (greedy decoding) is a valid value and must reach the
@@ -297,6 +373,7 @@ def _make_text_response(text: str) -> ChatResponse:
     )
 
 
+# pylint: disable-next=too-many-public-methods
 class TracingTest(IsolatedAsyncioTestCase):
     """Tests that OTel spans are emitted with correct attributes.
 
@@ -1096,3 +1173,261 @@ class TracingTest(IsolatedAsyncioTestCase):
         )
         with self.assertNoLogs("opentelemetry.context", level="ERROR"):
             await self._drive_then_close_from_other_task(gen)
+
+    def _assert_cancelled_span(self, name: str) -> ReadableSpan:
+        """Return the finished span after checking cancellation semantics."""
+        spans = self._spans_by_name(name)
+        self.assertEqual(
+            [(s.status.status_code, list(s.events)) for s in spans],
+            [(StatusCode.UNSET, [])],
+        )
+        return spans[0]
+
+    async def _cancel_started_task(
+        self,
+        task: asyncio.Future,
+        started: asyncio.Event,
+    ) -> None:
+        """Cancel a suspended task and check the caller's message."""
+        await started.wait()
+        task.cancel("caller cancelled")
+        with self.assertRaises(asyncio.CancelledError) as raised:
+            await task
+        self.assertEqual(raised.exception.args, ("caller cancelled",))
+
+    async def test_on_reply_close_marks_span_not_error(self) -> None:
+        """Closing a reply ends its span."""
+
+        async def next_handler(**_kwargs: Any) -> Any:
+            yield UserMsg(name="user", content="partial chunk")
+
+        gen = TracingMiddleware().on_reply(
+            self.agent,
+            {"inputs": UserMsg(name="user", content="hi")},
+            next_handler,
+        )
+        await anext(gen)
+        await gen.aclose()
+        self._assert_cancelled_span("invoke_agent")
+
+    async def test_cancel_with_failing_response_extractor(self) -> None:
+        """A trace extraction failure must preserve stream cancellation."""
+        middleware = TracingMiddleware()
+        started = asyncio.Event()
+
+        async def stream(item: Any) -> Any:
+            yield item
+            started.set()
+            await asyncio.Event().wait()
+
+        msg = UserMsg(name="user", content="partial")
+        chunk = _make_text_response("partial")
+
+        async def model_handler(**_kwargs: Any) -> Any:
+            return stream(chunk)
+
+        reply = middleware.on_reply(
+            self.agent,
+            {"inputs": msg},
+            lambda **_: stream(msg),
+        )
+        model = await middleware.on_model_call(
+            self.agent,
+            {"current_model": self.model},
+            model_handler,
+        )
+        for name, gen, extractor in (
+            ("invoke_agent", reply, "_get_agent_response_attributes"),
+            ("chat", model, "_get_llm_response_attributes"),
+        ):
+            with self.subTest(span=name):
+                started.clear()
+                item = await anext(gen)
+                with patch.object(
+                    _trace,
+                    extractor,
+                    side_effect=ValueError,
+                ) as failed:
+                    await self._cancel_started_task(
+                        asyncio.ensure_future(anext(gen)),
+                        started,
+                    )
+                failed.assert_called_once_with(item)
+                self._assert_cancelled_span(name)
+
+    async def test_on_acting_close_marks_span_not_error(self) -> None:
+        """Only a final tool response supplies a result on early close."""
+        progress = ToolChunk(
+            content=[],
+            is_last=False,
+            metadata={"mcp_progress": {"progress": 1}},
+        )
+        response = ToolResponse(content=[TextBlock(text="done")])
+
+        async def next_handler(**_kwargs: Any) -> Any:
+            yield progress
+            yield response
+
+        tool_call = ToolCallBlock(id="t1", name="get_weather", input="{}")
+        for received_result in (False, True):
+            with self.subTest(received_result=received_result):
+                self.exporter.clear()
+                gen = TracingMiddleware().on_acting(
+                    self.agent,
+                    {"tool_call": tool_call},
+                    next_handler,
+                )
+                await anext(gen)
+                if received_result:
+                    await anext(gen)
+                await gen.aclose()
+                attrs = self._assert_cancelled_span("execute_tool").attributes
+                key = SpanAttributes.GEN_AI_TOOL_CALL_RESULT
+                if received_result:
+                    self.assertEqual(
+                        json.loads(attrs[key]),
+                        response.model_dump(),
+                    )
+                else:
+                    self.assertNotIn(key, attrs)
+
+    async def test_unserializable_result_on_tool_stream_exit(self) -> None:
+        """Result serialization must not interrupt tool stream cleanup."""
+        self.addCleanup(
+            sys.set_int_max_str_digits,
+            sys.get_int_max_str_digits(),
+        )
+        sys.set_int_max_str_digits(4300)
+        response = ToolResponse(metadata={"extra": 10**5000})
+        started = asyncio.Event()
+
+        async def next_handler(**_kwargs: Any) -> Any:
+            yield response
+            started.set()
+            await asyncio.Event().wait()
+
+        tool_call = ToolCallBlock(id="t1", name="get_weather", input="{}")
+        for action in ("close", "cancel"):
+            with self.subTest(action=action):
+                self.exporter.clear()
+                gen = TracingMiddleware().on_acting(
+                    self.agent,
+                    {"tool_call": tool_call},
+                    next_handler,
+                )
+                await anext(gen)
+                if action == "close":
+                    await gen.aclose()
+                else:
+                    await self._cancel_started_task(
+                        asyncio.ensure_future(anext(gen)),
+                        started,
+                    )
+
+                span = self._assert_cancelled_span("execute_tool")
+                self.assertNotIn(
+                    SpanAttributes.GEN_AI_TOOL_CALL_RESULT,
+                    span.attributes,
+                )
+
+    async def test_model_stream_close_marks_span_not_error(self) -> None:
+        """A partial response retains content and usage on early close."""
+        response = ChatResponse(
+            content=[TextBlock(text="partial")],
+            is_last=False,
+            usage=ChatUsage(input_tokens=15, output_tokens=8, time=0.05),
+        )
+
+        async def stream() -> Any:
+            yield response
+
+        async def next_handler(**_kwargs: Any) -> Any:
+            return stream()
+
+        gen = await TracingMiddleware().on_model_call(
+            self.agent,
+            {"current_model": self.model},
+            next_handler,
+        )
+        await anext(gen)
+        await gen.aclose()
+        attrs = self._assert_cancelled_span("chat").attributes
+        output_key = SpanAttributes.GEN_AI_OUTPUT_MESSAGES
+        prefixes = ("gen_ai.response.", "gen_ai.usage.", "agentscope.usage.")
+        response_attrs = {
+            key: value
+            for key, value in attrs.items()
+            if key.startswith(prefixes) or key == output_key
+        }
+        response_attrs[output_key] = json.loads(response_attrs[output_key])
+        self.assertEqual(
+            response_attrs,
+            {
+                SpanAttributes.GEN_AI_RESPONSE_ID: response.id,
+                SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS: 15,
+                SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS: 8,
+                output_key: [
+                    {
+                        "role": "assistant",
+                        "parts": [{"type": "text", "content": "partial"}],
+                    },
+                ],
+            },
+        )
+
+    async def test_on_model_call_cancelled_marks_span_not_error(self) -> None:
+        """Cancel the model call before it returns a response."""
+        started = asyncio.Event()
+
+        async def next_handler(**_kwargs: Any) -> Any:
+            started.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            TracingMiddleware().on_model_call(
+                self.agent,
+                {"current_model": self.model},
+                next_handler,
+            ),
+        )
+        await self._cancel_started_task(task, started)
+        self._assert_cancelled_span("chat")
+
+    async def test_real_exception_still_marks_span_error(self) -> None:
+        """Reply and model streams report failures after the first chunk."""
+        middleware = TracingMiddleware()
+        error = RuntimeError("stream failed")
+
+        async def stream(item: Any) -> Any:
+            yield item
+            raise error
+
+        def reply_handler(**_kwargs: Any) -> Any:
+            return stream(UserMsg(name="user", content="partial"))
+
+        async def model_handler(**_kwargs: Any) -> Any:
+            return stream(_make_text_response("partial"))
+
+        reply = middleware.on_reply(
+            self.agent,
+            {"inputs": UserMsg(name="user", content="hi")},
+            reply_handler,
+        )
+        model = await middleware.on_model_call(
+            self.agent,
+            {"current_model": self.model},
+            model_handler,
+        )
+        for name, gen in (("invoke_agent", reply), ("chat", model)):
+            with self.subTest(span=name):
+                await anext(gen)
+                with self.assertRaises(RuntimeError) as raised:
+                    await anext(gen)
+                self.assertIs(raised.exception, error)
+                spans = self._spans_by_name(name)
+                self.assertEqual(len(spans), 1)
+                self.assertEqual(spans[0].status.status_code, StatusCode.ERROR)
+                self.assertEqual(
+                    [event.name for event in spans[0].events],
+                    ["exception"],
+                )

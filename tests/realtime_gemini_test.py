@@ -4,6 +4,7 @@ message and frame parsing. Nothing here opens a connection."""
 # pylint: disable=protected-access
 import asyncio
 import base64
+import json
 import unittest
 from itertools import product
 from types import SimpleNamespace
@@ -189,7 +190,7 @@ class GeminiThinkingTest(unittest.TestCase):
     """Extended Thinking configuration and interaction boundaries."""
 
     def test_setup_and_model_discovery(self) -> None:
-        """Only the new model exposes reasoning and non-blocking tools."""
+        """Only reasoning-capable models expose thinking levels."""
         cards = CRED.list_realtime_models()
         self.assertEqual(
             {
@@ -202,6 +203,8 @@ class GeminiThinkingTest(unittest.TestCase):
                 MODEL: False,
                 "gemini-3.8-live": False,
                 THINKING_MODEL: True,
+                "gemini-4-live": True,
+                "gemini-live-1": True,
             },
         )
         for level in (None, "low", "medium", "high"):
@@ -314,7 +317,7 @@ class GeminiThinkingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             GeminiRealtimeModel.Parameters(thinking_level="minimal")
         for card in GeminiRealtimeModel.list_models():
-            if card.name == THINKING_MODEL:
+            if card.supports_extended_thinking:
                 continue
             with self.subTest(model=card.name):
                 with self.assertRaisesRegex(ValueError, "requires"):
@@ -1389,19 +1392,97 @@ class GeminiSendTest(IsolatedAsyncioTestCase):
 class GeminiDisconnectTest(IsolatedAsyncioTestCase):
     """A closed WebSocket surfaces as ModelDisconnectedError."""
 
+    async def test_unified_live_reconnect(self) -> None:
+        """Aliases and built-in names select a mode per connection."""
+        for original in ("gemini-4-live", "gemini-live-1"):
+            card = GeminiRealtimeModel(original, CRED).card
+            for name in (original, "custom-live-alias"):
+                model = GeminiRealtimeModel(
+                    name,
+                    CRED,
+                    model_card=card.model_copy(update={"name": name}),
+                )
+                self.addAsyncCleanup(model.close)
+                for level in ("high", None):
+                    with self.subTest(card=original, name=name, level=level):
+                        model.parameters.thinking_level = level
+                        await self._check_live_session(model, level)
+
+    async def _check_live_session(
+        self,
+        model: GeminiRealtimeModel,
+        level: str | None,
+    ) -> None:
+        """Change the next session's level while opening the socket."""
+        socket = AsyncMock()
+
+        async def connect(url: str) -> AsyncMock:
+            self.assertIn(".v1beta.", url)
+            model.parameters.thinking_level = None if level else "high"
+            return socket
+
+        async def acknowledge() -> None:
+            model._ready.set()
+            await asyncio.Event().wait()
+
+        with patch("websockets.connect", connect), patch.object(
+            model,
+            "_read",
+            acknowledge,
+        ):
+            await model.connect("", TOOLS)
+        setup = json.loads(socket.send.await_args.args[0])["setup"]
+        declaration = setup["tools"][0]["functionDeclarations"][0]
+        turn = model._parse(
+            {
+                "serverContent": {
+                    "modelTurn": {"parts": [{"text": "Hi"}]},
+                    "turnComplete": True,
+                },
+            },
+        )
+        idle = model._parse({"serverContent": {"interactionStatus": "IDLE"}})
+        self.assertEqual(
+            (
+                setup["model"],
+                setup["generationConfig"].get("thinkingConfig"),
+                declaration.get("behavior"),
+                [type(e).__name__ for e in turn + idle],
+                len(idle),
+            ),
+            (
+                f"models/{model.model}",
+                {"thinkingLevel": "HIGH"} if level else None,
+                "NON_BLOCKING" if level else None,
+                [
+                    "ResponseCreatedEvent",
+                    "TranscriptDeltaEvent",
+                    "ResponseDoneEvent",
+                ],
+                1 if level else 0,
+            ),
+        )
+
     async def test_thinking_endpoint_and_reconnect(self) -> None:
-        """Thinking uses alpha; ordinary Live retains its beta endpoint."""
+        """Only legacy extended thinking requires the alpha endpoint."""
         for name, version in (
             (THINKING_MODEL, "v1alpha"),
             ("custom-thinking-alias", "v1alpha"),
             (MODEL, "v1beta"),
         ):
             with self.subTest(model=name):
-                original = THINKING_MODEL if version == "v1alpha" else MODEL
+                original = THINKING_MODEL if name != MODEL else MODEL
                 card = GeminiRealtimeModel(original, CRED).card.model_copy(
                     update={"name": name},
                 )
-                model = GeminiRealtimeModel(name, CRED, model_card=card)
+                model = GeminiRealtimeModel(
+                    name,
+                    CRED,
+                    model_card=card,
+                    parameters=GeminiRealtimeModel.Parameters(
+                        thinking_level="high" if name != MODEL else None,
+                    ),
+                )
                 socket = AsyncMock()
 
                 async def acknowledge(
@@ -1439,6 +1520,35 @@ class GeminiDisconnectTest(IsolatedAsyncioTestCase):
                     )
                     await model.close()
                     socket.close.assert_awaited_once_with()
+
+    async def test_cancel_during_setup_releases_the_socket(self) -> None:
+        """A cancelled setup does not keep the socket or the reader."""
+        model = GeminiRealtimeModel(MODEL, CRED)
+        socket = AsyncMock()
+        started = asyncio.Event()
+
+        async def keep_reading() -> None:
+            """Hold the reader open until it is cancelled."""
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch(
+            "websockets.connect",
+            new_callable=AsyncMock,
+            return_value=socket,
+        ), patch.object(model, "_read", keep_reading):
+            task = asyncio.create_task(model.connect("hi"))
+            await started.wait()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            self.assertIsNotNone(model._ws)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        socket.close.assert_awaited_once_with()
+        self.assertIsNone(model._ws)
+        self.assertIsNone(model._reader)
 
     async def test_send_on_closed_socket(self) -> None:
         """websockets' ConnectionClosed becomes the realtime-level error

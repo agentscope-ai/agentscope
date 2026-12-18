@@ -18,6 +18,7 @@ from agentscope.asr import (
 )
 from agentscope.credential import DashScopeCredential
 from agentscope.message import TextBlock
+from agentscope.types import JSONSerializableObject
 
 
 class DashScopeASRModelTest(IsolatedAsyncioTestCase):
@@ -48,6 +49,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result.content.text, "你好，AgentScope。")
+        self.assertIsNone(result.metadata)
         call.assert_called_once_with(
             api_key="test-key",
             base_address="https://dashscope.aliyuncs.com/api/v1",
@@ -76,6 +78,46 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             format="webm",
         )
 
+    async def test_preserves_provider_metadata(self) -> None:
+        """Keep provider request IDs and usage independently when present."""
+        model = DashScopeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        usage = {"seconds": 0, "input_tokens": 12}
+        cases: tuple[dict[str, JSONSerializableObject], ...] = (
+            {"request_id": "dashscope-request", "usage": usage},
+            {"request_id": "dashscope-request"},
+            {"usage": usage},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                response = SimpleNamespace(
+                    status_code=200,
+                    output={"text": "hello"},
+                    **metadata,
+                )
+                with patch(
+                    "dashscope.MultiModalConversation.call",
+                    return_value=response,
+                ):
+                    result = await model.transcribe(audio=b"audio")
+
+                assert result.content is not None
+                self.assertEqual(
+                    result,
+                    ASRResponse(
+                        content=TextBlock(
+                            text="hello",
+                            id=result.content.id,
+                            created_at=result.content.created_at,
+                        ),
+                        id=result.id,
+                        created_at=result.created_at,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertNotEqual(result.id, metadata.get("request_id"))
+
     async def test_rejects_invalid_audio(self) -> None:
         """Validate content and filename before contacting DashScope."""
         model = DashScopeASRModel(
@@ -84,8 +126,30 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(ValueError, "audio must not be empty"):
             await model.transcribe(audio=b"", filename="recording.wav")
-        with self.assertRaisesRegex(ValueError, "Unsupported audio"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^Unsupported audio file format: \.txt$",
+        ):
             await model.transcribe(audio=b"audio", filename="recording.txt")
+
+    async def test_raw_pcm_requires_wav_header(self) -> None:
+        """Explain how to wrap raw PCM before calling DashScope."""
+        model = DashScopeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        with patch("dashscope.MultiModalConversation.call") as call:
+            for filename in ("audio.pcm", "recording.PCM"):
+                with self.subTest(filename=filename):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        r"Unsupported audio file format: \.pcm.*WAV header"
+                        r".*sample rate.*channel count.*sample width",
+                    ):
+                        await model.transcribe(
+                            audio=bytes(320),
+                            filename=filename,
+                        )
+            call.assert_not_called()
 
     async def test_omits_parameters_unsupported_by_qwen_audio_3_0(
         self,
@@ -495,9 +559,110 @@ class DashScopeRealtimeASRModelTest(IsolatedAsyncioTestCase):
                 [False, False, True],
             )
             response = model._drain_latest_response()
+            self.assertIs(response, responses[-1]())
             self.assertIsNotNone(response.content)
             self.assertEqual(response.content.text, "First. Partial")
             self.assertIsNone(model._drain_latest_response().content)
+
+    async def test_partial_text_is_assembled_only_when_read(self) -> None:
+        """Join only the consumed snapshot and retain empty-update behavior."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+
+        def feed(text: str, *, sentence_end: bool = False) -> None:
+            model._handle_result(
+                {
+                    "payload": {
+                        "output": {
+                            "sentence": {
+                                "text": text,
+                                "sentence_end": sentence_end,
+                            },
+                        },
+                    },
+                },
+            )
+
+        with patch.object(
+            model,
+            "_complete_text",
+            wraps=model._complete_text,
+        ) as assemble:
+            feed("Uncommitted")
+            feed("")
+            assemble.assert_not_called()
+            self.assertEqual(
+                model._drain_latest_response().content.text,
+                "Uncommitted",
+            )
+
+            assemble.reset_mock()
+            feed("First. ", sentence_end=True)
+            feed("old")
+            feed("new")
+            assemble.assert_not_called()
+            self.assertEqual(
+                model._drain_latest_response().content.text,
+                "First. new",
+            )
+            self.assertEqual(assemble.call_count, 1)
+
+            feed("")
+            self.assertEqual(
+                model._drain_latest_response().content.text,
+                "First. ",
+            )
+
+    async def test_finished_sentences_are_marked_by_end_time(self) -> None:
+        """Recognition marks a finished sentence with ``end_time``."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+
+        for text, end_time in (("Hello. ", 1000), ("How are you?", 2000)):
+            model._handle_result(
+                {
+                    "payload": {
+                        "output": {
+                            "sentence": {
+                                "text": text,
+                                "begin_time": end_time - 1000,
+                                "end_time": end_time,
+                            },
+                        },
+                    },
+                },
+            )
+
+        self.assertEqual(model._complete_text(), "Hello. How are you?")
+
+    async def test_heartbeat_does_not_enter_the_transcript(self) -> None:
+        """A heartbeat sentence is not part of what the user said."""
+        # pylint: disable=protected-access
+        model = DashScopeRealtimeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        model._handle_result(
+            {
+                "payload": {
+                    "output": {"sentence": {"text": "Hi.", "end_time": 1000}},
+                },
+            },
+        )
+        model._handle_result(
+            {
+                "payload": {
+                    "output": {
+                        "sentence": {"text": " heartbeat ", "heartbeat": True},
+                    },
+                },
+            },
+        )
+
+        self.assertEqual(model._complete_text(), "Hi.")
 
     async def test_streams_pcm_and_returns_partial_and_final_text(
         self,

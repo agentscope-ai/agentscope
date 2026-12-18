@@ -6,6 +6,7 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
+from openai.types.audio import Transcription
 from pydantic import BaseModel, ConfigDict
 
 from agentscope.asr import (
@@ -412,6 +413,59 @@ class TestOpenAIASRModel(IsolatedAsyncioTestCase):
             model="gpt-4o-mini-transcribe",
             response_format="json",
         )
+
+    async def test_preserves_provider_metadata(self) -> None:
+        """Keep the SDK request ID and token or duration usage separately."""
+        model = self.make_model()
+        tokens = {
+            "type": "tokens",
+            "input_tokens": 12,
+            "input_token_details": {"audio_tokens": 12, "text_tokens": 0},
+            "output_tokens": 3,
+            "total_tokens": 15,
+        }
+        cases = (
+            {"request_id": "req-123", "usage": tokens},
+            {"request_id": "req-123"},
+            {"usage": {"type": "duration", "seconds": 7.5}},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                result = Transcription.model_validate(
+                    {"text": "hello", "usage": metadata.get("usage")},
+                )
+                model.client.audio.transcriptions.create.return_value = result
+                with patch.object(
+                    result,
+                    "_request_id",
+                    metadata.get("request_id"),
+                    create=True,
+                ):
+                    response = await model.transcribe(b"audio")
+
+                assert response.content is not None
+                self.assertEqual(
+                    response,
+                    ASRResponse(
+                        content=TextBlock(
+                            text="hello",
+                            id=response.content.id,
+                            created_at=response.content.created_at,
+                        ),
+                        id=response.id,
+                        created_at=response.created_at,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertNotEqual(response.id, metadata.get("request_id"))
+
+    async def test_plain_text_has_no_metadata(self) -> None:
+        """Preserve plain text responses without adding provider fields."""
+        model = self.make_model()
+        model.client.audio.transcriptions.create.return_value = "hello"
+        response = await model.transcribe(b"audio", response_format="text")
+        self.assertEqual(response.content.text, "hello")
+        self.assertIsNone(response.metadata)
 
     async def test_forwards_parameters(self) -> None:
         """Forward the optional language and prompt parameters."""
