@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Glob tool test case."""
+import ntpath
 import os
 import tempfile
 from pathlib import Path
@@ -210,6 +211,22 @@ class GlobToolTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
+    def test_parent_segment_requires_a_directory(self) -> None:
+        """A parent segment cannot cancel a missing directory or a file."""
+        # Model Windows collapsing '..' before the directory is opened,
+        # even on systems where scandir would reject the invalid path.
+        scandir = os.scandir
+        with patch(
+            "os.scandir",
+            side_effect=lambda path: scandir(os.path.normpath(path)),
+        ):
+            for pattern in ("missing/../*.py", "test1.py/../*.py"):
+                with self.subTest(pattern=pattern):
+                    self.assertEqual(
+                        _glob_helper.glob_match(pattern, self.temp_dir),
+                        [],
+                    )
+
     async def test_parent_directory_segment_from_nested_path(self) -> None:
         """A relative ``path`` with ``..`` keeps working, and a ``..``
         pattern segment can climb out of it."""
@@ -316,7 +333,7 @@ class GlobToolTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
-    async def test_absolute_pattern_with_directory_symlink(self) -> None:
+    async def test_pattern_with_directory_symlink(self) -> None:
         """Follow explicit directory links but not links found by wildcards."""
         root = Path(self.temp_dir).resolve()
         link = root / "alias"
@@ -329,12 +346,32 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         for pattern, expected in (
             (link / "*.py", link / "test3.py"),
             (link / "**" / "test3.py", link / "test3.py"),
+            ("alias/*.py", link / "test3.py"),
+            ("alias/**/test3.py", link / "test3.py"),
             (root / "*" / "test3.py", target / "test3.py"),
             (root / "**" / "test3.py", target / "test3.py"),
         ):
             with self.subTest(pattern=pattern):
-                chunk = await self.glob_tool(pattern=str(pattern))
+                chunk = await self.glob_tool(
+                    pattern=str(pattern),
+                    path=str(root),
+                )
                 self.assertEqual(chunk.content[0].text, str(expected))
+
+        # A literal name after a wildcard is outside the explicit prefix.
+        pattern = "**/alias/test3.py"
+        chunk = await self.glob_tool(pattern=pattern, path=str(root))
+        self.assertEqual(
+            chunk.content[0].text,
+            f"No files found matching pattern: {pattern}",
+        )
+
+    def test_drive_relative_prefix_keeps_search_directory(self) -> None:
+        """A Windows drive-relative segment cannot switch the search drive."""
+        with patch.object(_glob_helper, "os") as windows:
+            windows.path = ntpath
+            _glob_helper.glob_match(r"D:src\*.py", r"C:\work")
+            windows.scandir.assert_called_once_with(r"C:\work")
 
     async def test_dot_prefixed_names_are_preserved(self) -> None:
         """Normalizing '.' must not strip dots from hidden names."""
