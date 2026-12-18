@@ -3,6 +3,8 @@
 import asyncio
 import builtins
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import (
     AsyncGenerator,
     Type,
@@ -81,6 +83,11 @@ Skills are a collection of instructions, scripts, and resources to extend your c
 </skill>{% endfor %}
 </agent-skills>
 """  # noqa: E501
+
+
+_TOOL_DISCOVERY_SCOPE: ContextVar[
+    dict[int, tuple[MCPClient, tuple[object, ...], list[ToolBase]]] | None
+] = ContextVar("agentscope_tool_discovery_scope", default=None)
 
 
 class Toolkit:
@@ -241,6 +248,15 @@ class Toolkit:
             function_schemas.append(tool.get_tool_schema())
 
         return function_schemas
+
+    @contextmanager
+    def tool_discovery_scope(self) -> Generator[None, None, None]:
+        """Reuse unchanged MCP catalogs across one reasoning-acting round."""
+        token = _TOOL_DISCOVERY_SCOPE.set({})
+        try:
+            yield
+        finally:
+            _TOOL_DISCOVERY_SCOPE.reset(token)
 
     async def call_tool(
         self,
@@ -534,8 +550,28 @@ class Toolkit:
         ) -> tuple[str, list[ToolBase]]:
             """Isolate discovery failures to the affected client."""
             try:
-                tools = await client.list_tools()
-                return group_name, sorted(tools, key=lambda tool: tool.name)
+                scope = _TOOL_DISCOVERY_SCOPE.get()
+                if scope is not None:
+                    revision = client.tool_discovery_revision()
+                    cached = scope.get(id(client))
+                    if (
+                        cached is not None
+                        and cached[0] is client
+                        and cached[1] == revision
+                    ):
+                        return group_name, cached[2]
+
+                tools = sorted(
+                    await client.list_tools(),
+                    key=lambda tool: tool.name,
+                )
+                if scope is not None:
+                    scope[id(client)] = (
+                        client,
+                        client.tool_discovery_revision(),
+                        tools,
+                    )
+                return group_name, tools
             except Exception as e:
                 logger.warning(
                     "Skipping MCP '%s' in group '%s': listing its "

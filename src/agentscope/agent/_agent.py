@@ -10,7 +10,7 @@ import warnings
 from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
@@ -1122,7 +1122,7 @@ class Agent:
             state=ToolResultState.INTERRUPTED,
         )
 
-    async def _reply_impl(  # pylint: disable=too-many-branches
+    async def _reply_impl(  # pylint: disable=too-many-branches,R0915
         self,
         inputs: Msg
         | list[Msg]
@@ -1138,6 +1138,7 @@ class Agent:
 
         interrupted = False
         reply_active = is_awaiting = False
+        discovery_scope: ExitStack | None = None
         try:
             if isinstance(
                 inputs,
@@ -1241,6 +1242,9 @@ class Agent:
 
                 match next_action:
                     case Exit(exit_msg=exit_msg, exit_events=exit_events):
+                        if discovery_scope is not None:
+                            discovery_scope.close()
+                            discovery_scope = None
                         if not exit_events:
                             # Parked on HITL: the reply is not finished, so
                             # the continuation protocol doesn't apply
@@ -1272,6 +1276,11 @@ class Agent:
                     case Reasoning(hint=hint, tool_choice=tool_choice):
                         made_progress = True
                         final_msg = None
+                        if discovery_scope is None:
+                            discovery_scope = ExitStack()
+                            discovery_scope.enter_context(
+                                self.toolkit.tool_discovery_scope(),
+                            )
                         if hint:
                             self.state.append_context(self.name, [hint])
 
@@ -1307,6 +1316,11 @@ class Agent:
 
                     case Acting(tool_calls=tool_calls):
                         made_progress = True
+                        if discovery_scope is None:
+                            discovery_scope = ExitStack()
+                            discovery_scope.enter_context(
+                                self.toolkit.tool_discovery_scope(),
+                            )
                         for batch in await self._batch_tool_calls(tool_calls):
                             if batch.type == "sequential":
                                 evt_generator = (
@@ -1361,6 +1375,9 @@ class Agent:
                 # or an external execution, leaves the round unfinished
                 if not self.state.get_unfinished_tool_calls(self.name):
                     self.state.cur_iter += 1
+                    if discovery_scope is not None:
+                        discovery_scope.close()
+                        discovery_scope = None
 
         except asyncio.CancelledError:
             # Handle the CancelledError within the _reply_impl for the
@@ -1371,6 +1388,9 @@ class Agent:
                 raise
 
         except Exception as exc:
+            if discovery_scope is not None:
+                discovery_scope.close()
+                discovery_scope = None
             if (reply_active or is_awaiting) and not self._receive_reply_end:
                 if reply_active:
                     for cleanup_event in self._close_unfinished_tool_calls(
@@ -1389,6 +1409,8 @@ class Agent:
             raise
 
         finally:
+            if discovery_scope is not None:
+                discovery_scope.close()
             if interrupted:
                 for event in self.interrupt_reply(
                     self.state,
