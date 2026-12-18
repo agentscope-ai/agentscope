@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-public-methods
 """The storage base class."""
+import asyncio
 from abc import ABC, abstractmethod
+from collections import Counter
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Self
-
 
 from ._model import (
     AgentRecord,
@@ -24,10 +26,16 @@ from ._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
+from ._model._session_list import SessionListItem
+from ._model._message_window import MessageWindow
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
+
+
+class ReindexTransactionRequired(RuntimeError):
+    """A chunker change and its batch must commit together."""
 
 
 class StorageBase(ABC):
@@ -468,6 +476,37 @@ class StorageBase(ABC):
             `list[SessionRecord]`: List of all sessions for the (user, agent).
         """
 
+    async def list_sessions_page(
+        self,
+        user_id: str,
+        agent_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[SessionListItem], int]:
+        """Return read-only summaries and the total matching count.
+
+        Omit ``limit`` to return every remaining session. Existing storage
+        backends inherit this fallback; SQL projects and pages in the DB.
+        Complete records remain available through ``list_sessions``.
+        """
+        if offset < 0 or (limit is not None and limit < 1):
+            raise ValueError("offset must be >= 0 and limit must be >= 1")
+        records = await self.list_sessions(user_id, agent_id)
+        records = sorted(
+            records,
+            key=lambda record: (record.created_at, record.id),
+            reverse=True,
+        )
+        end = None if limit is None else offset + limit
+        return (
+            [
+                SessionListItem.from_record(record)
+                for record in records[offset:end]
+            ],
+            len(records),
+        )
+
     @abstractmethod
     async def delete_session(
         self,
@@ -819,6 +858,89 @@ class StorageBase(ABC):
             when older messages exist before the returned page.
         """
 
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Yield chronological pages starting with the newest page."""
+        before = None
+        while True:
+            page, more = await self.list_messages(
+                user_id,
+                session_id,
+                before=before,
+                limit=page_size,
+            )
+            yield page
+            if not more or not page:
+                return
+            before = page[0].id
+
+    async def iter_search_text_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        pattern: str,
+    ) -> AsyncIterator[Iterable[tuple[str, str]]]:
+        """Yield newest-first ID/text candidates, optionally prefiltered."""
+        _ = pattern  # The generic backend leaves filtering to the caller.
+        async for page in self.iter_message_pages(user_id, session_id, 100):
+            yield (
+                (msg.id, msg.get_text_content())
+                for msg in reversed(page)
+                if msg.role in ("user", "assistant")
+            )
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Read around an ID using a custom backend's existing cursors."""
+        session = await self.get_session(user_id, agent_id, session_id)
+        if not session or (session.user_id, session.agent_id) != (
+            user_id,
+            agent_id,
+        ):
+            return None
+        following: list[Msg] = []
+        cursor = None
+        while True:
+            page, more = await self.list_messages(
+                user_id,
+                session_id,
+                before=cursor,
+                limit=100,
+            )
+            for index, msg in enumerate(page):
+                if msg.id == anchor:
+                    preceding, _ = await self.list_messages(
+                        user_id,
+                        session_id,
+                        before=anchor,
+                        limit=older + 1,
+                    )
+                    return MessageWindow.from_page(
+                        preceding + page[index:] + following,
+                        len(preceding),
+                        older,
+                        newer,
+                    )
+            if not page or not more:
+                return None
+            following = (page + following)[: newer + 1]
+            cursor = page[0].id
+
     # ------------------------------------------------------------------
     # SOP persistence
     # ------------------------------------------------------------------
@@ -1134,6 +1256,49 @@ class StorageBase(ABC):
                 All knowledge base records belonging to the user.
         """
 
+    supports_reindex_recovery: bool = False
+    """Opt into atomic lease-checked status updates and batch recovery.
+
+    Implement reset, completion, pending-batch discovery and reindex retry.
+    Status writes must enforce expected_lease_token and begin_replacement.
+    Upload-only backends may retain the original status API.
+    """
+
+    async def reset_document_for_reindex(
+        self,
+        user_id: str,
+        record: KnowledgeDocumentRecord,
+    ) -> bool:
+        """Save a pending reset under the KB lock without creating rows.
+
+        Return False if the document or its pending batch has disappeared.
+        Storage errors must propagate so the sweeper retries the batch.
+        """
+        raise NotImplementedError
+
+    async def complete_reindex_batch(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        reindex_id: str,
+    ) -> bool:
+        """Clear only the matching live batch's dispatch flag atomically.
+
+        Return False for a missing parent, stale or completed batch.
+        This completes dispatch, not the individual indexing tasks.
+        """
+        raise NotImplementedError
+
+    async def list_pending_knowledge_base_reindexes(
+        self,
+    ) -> list[KnowledgeBaseRecord]:
+        """Return knowledge bases with unfinished reindex dispatch.
+
+        Backends supporting chunker updates must implement this scan
+        so the index sweeper can resume dispatch after a process crash.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     async def delete_knowledge_base(
         self,
@@ -1162,6 +1327,19 @@ class StorageBase(ABC):
     # Knowledge document persistence
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def mark_document_write_aborted(
+        error: Exception,
+        document_id: str,
+    ) -> None:
+        """Preserve the original exception and identify the aborted upload."""
+        vars(error)["_agentscope_aborted_document"] = document_id
+
+    @staticmethod
+    def document_write_aborted(error: Exception, document_id: str) -> bool:
+        """Only trust an explicit abort for this upload's unique ID."""
+        return vars(error).get("_agentscope_aborted_document") == document_id
+
     @abstractmethod
     async def upsert_knowledge_document(
         self,
@@ -1175,6 +1353,10 @@ class StorageBase(ABC):
         need to overwrite the full record.  Phase transitions during
         indexing should go through :meth:`update_knowledge_document_status`
         instead, which is cheaper and atomic w.r.t. the lease fields.
+
+        Call :meth:`mark_document_write_aborted` before re-raising only
+        when the write cannot commit. For an uncertain outcome the caller
+        must preserve the source file.
 
         Args:
             user_id (`str`):
@@ -1208,6 +1390,33 @@ class StorageBase(ABC):
             `KnowledgeDocumentRecord | None`:
                 The record, or ``None`` if not found.
         """
+
+    async def get_knowledge_documents(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        ids: set[str],
+    ) -> list[KnowledgeDocumentRecord]:
+        """Fetch selected uploads, honoring legacy single-record lookups."""
+        rows = await asyncio.gather(
+            *(
+                self.get_knowledge_document(user_id, knowledge_base_id, key)
+                for key in ids
+            ),
+        )
+        return [row for row in rows if row is not None]
+
+    async def knowledge_document_status_counts(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Return counts by status, omitting statuses with no documents."""
+        documents = await self.list_knowledge_documents(
+            user_id,
+            knowledge_base_id,
+        )
+        return Counter(doc.status for doc in documents)
 
     @abstractmethod
     async def list_knowledge_documents(
@@ -1264,7 +1473,10 @@ class StorageBase(ABC):
         status: KnowledgeDocumentStatus,
         error: str | None = None,
         chunk_count: int | None = None,
-    ) -> None:
+        *,
+        expected_lease_token: str | None = None,
+        begin_replacement: bool = False,
+    ) -> bool | None:
         """Update only the status-related fields of a document record.
 
         Used by the indexing worker as it walks the lifecycle
@@ -1272,6 +1484,9 @@ class StorageBase(ABC):
         ``ready`` / ``error``).  Cheaper than a full upsert and avoids
         races with concurrent lease writes by touching only the status
         / error / chunk_count fields.
+
+        To support reindexing, check ``expected_lease_token`` atomically
+        with the status update. The original signature supports uploads.
 
         Args:
             user_id (`str`):
@@ -1289,7 +1504,53 @@ class StorageBase(ABC):
             chunk_count (`int | None`, optional):
                 The final chunk count, set when ``status == 'ready'``.
                 ``None`` leaves the existing value unchanged.
+            expected_lease_token (`str | None`, optional):
+                Atomically update only if ``processing_node`` matches
+                this token. A missing record or mismatched token is a
+                no-op. ``None`` omits the ownership condition.
+            begin_replacement (`bool`, optional):
+                Require the current lease and persist the reconciliation
+                flag before any destructive vector write. Only a terminal
+                update with a confirmed count and lease may clear it.
+
+        Returns:
+            `bool | None`:
+                Whether the transition committed. Legacy upload-only
+                backends may return ``None``.
         """
+
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        *,
+        reindex_id: str | None = None,
+    ) -> bool:
+        """Atomically move a failed document with a free or expired lease
+        back to pending.
+
+        Match the owner, KB, id, error status, holder and deadline. Both
+        lease fields must be absent or both present with an expired deadline.
+        Clear the lease and error, and reset the chunk count for
+        ordinary retries. Rebuilds retain the last published count. Keep
+        the document identity, upload metadata and blob_uri. Return True only
+        for the caller that performs the transition; return False for missing,
+        held or non-error records. Never implement this as an unguarded upsert.
+
+        When supplied, join reindex_id in the same atomic update.
+        Set retry_started_at in the same write and retain it through
+        subsequent status changes to guard against late redeliveries.
+
+        The default raises NotImplementedError so third-party backends remain
+        instantiable without silently providing a non-atomic implementation.
+        """
+        raise NotImplementedError("Atomic document retry is not supported")
+
+    @staticmethod
+    def knowledge_document_lease_expired(deadline: datetime) -> bool:
+        """Compare a decoded lease with the backend's local clock."""
+        return deadline <= datetime.now(deadline.tzinfo)
 
     @abstractmethod
     async def acquire_knowledge_document_lease(
@@ -1303,7 +1564,10 @@ class StorageBase(ABC):
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
 
-        Succeeds only if no other worker currently holds a live lease —
+        A redelivery can claim an ordinary failed upload until its first
+        manual retry. Other terminal documents must first be reset to
+        ``pending`` to start another pass. Acquisition succeeds
+        only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
         the past relative to ``now``.  On success the record's
         ``processing_node`` and ``data.lease_expires_at`` fields are
@@ -1319,9 +1583,9 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document whose lease is being acquired.
             processing_node (`str`):
-                Stable identifier of the calling worker (e.g.
-                ``hostname:pid:uuid``).  Persisted as
-                ``processing_node`` on success.
+                Unique token for this processing attempt. Persisted as
+                ``processing_node`` on success; never reuse it for a
+                later attempt, even on the same worker.
             lease_ttl (`timedelta`):
                 How long the lease should live from ``now``.
             now (`datetime | None`, optional):
@@ -1331,7 +1595,7 @@ class StorageBase(ABC):
         Returns:
             `bool`:
                 ``True`` when the lease was acquired by this caller,
-                ``False`` when another worker already holds it.
+                ``False`` when absent, terminal, or already leased.
         """
 
     @abstractmethod
@@ -1361,7 +1625,7 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document being renewed.
             processing_node (`str`):
-                The caller's processing node id; must match the
+                This attempt's lease token; must match the
                 record's current ``processing_node`` for renewal to
                 succeed.
             lease_ttl (`timedelta`):
@@ -1398,9 +1662,23 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document whose lease is being released.
             processing_node (`str`):
-                The caller's processing node id; must match the
+                This attempt's lease token; must match the
                 record's current holder.
         """
+
+    async def list_index_recovery_candidates(
+        self,
+        now: datetime,
+        threshold: datetime,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
+        """Return expired leases and overdue pending documents separately."""
+        expired = await self.list_knowledge_documents_with_expired_lease(
+            now=now,
+        )
+        pending = await self.list_knowledge_documents_pending_since(
+            threshold=threshold,
+        )
+        return expired, pending
 
     @abstractmethod
     async def list_knowledge_documents_with_expired_lease(
@@ -1439,8 +1717,9 @@ class StorageBase(ABC):
 
         Args:
             threshold (`datetime`):
-                Cut-off creation time; only ``pending`` records
-                ``created_at < threshold`` are returned.
+                Cut-off for the current pending pass. Compare against
+                ``data.pending_since``, falling back to ``retry_started_at``
+                or the upload creation time.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:

@@ -1,0 +1,26 @@
+name: deepseek-v4.1-flash-1214
+label: DeepSeek V4.1 Flash (1214)
+status: active
+# Release date source: https://help.aliyun.com/zh/model-studio/newly-released-models
+release_date: 2026-12-15
+
+input_types:
+  - text/plain
+  - image/bmp
+  - image/jpeg
+  - image/png
+  - image/tiff
+  - image/webp
+  - image/heic
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1000000
+output_size: 393216
+
+parameter_overrides:
+  max_tokens: {"maximum": 393216}
+  # Max chain-of-thought is 393216 tokens.
+  thinking_budget: {"maximum": 393216}

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from utils import AnyValue
 
 from agentscope.skill import LocalSkillLoader
+from agentscope.skill._local_loader import _find_skill_md
 
 
 class SkillLoaderTest(IsolatedAsyncioTestCase):
@@ -89,6 +90,68 @@ This is the subdir2 skill content.
         finally:
             shutil.rmtree(empty_dir)
 
+    async def test_subdir_skill_md_case_insensitive(self) -> None:
+        """A ``skill.md`` in any casing is found in subdirectories.
+
+        The subdirectory scan compared filenames case-sensitively, so a
+        manifest written as ``skill.md`` -- common on case-insensitive
+        filesystems such as Windows and macOS -- was silently skipped
+        while the same casing at the scan root was loaded.
+        """
+        with tempfile.TemporaryDirectory() as test_dir:
+            sub = os.path.join(test_dir, "lowercase_skill")
+            os.makedirs(sub)
+            with open(
+                os.path.join(sub, "skill.md"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "---\n"
+                    "name: lowercase_skill\n"
+                    "description: A skill with a lowercase manifest\n"
+                    "---\nbody",
+                )
+
+            skills = await LocalSkillLoader(
+                test_dir,
+                scan_subdir=True,
+            ).list_skills()
+            self.assertEqual(
+                {skill.name for skill in skills},
+                {"lowercase_skill"},
+            )
+
+    def test_manifest_precedence(self) -> None:
+        """Prefer the canonical name, then sort remaining casing variants."""
+        for entries, expected in (
+            (["skill.md", "SKILL.MD", "SKILL.md"], "SKILL.md"),
+            (["skill.md", "Skill.md"], "Skill.md"),
+        ):
+            with self.subTest(entries=entries):
+                with patch("os.path.isfile", return_value=True):
+                    self.assertEqual(
+                        _find_skill_md(self.test_dir, entries),
+                        os.path.join(self.test_dir, expected),
+                    )
+
+    async def test_scan_without_listdir(self) -> None:
+        """Read a known root path and reuse names from the directory walk."""
+        os.rename(
+            os.path.join(self.subdir1, "SKILL.md"),
+            os.path.join(self.subdir1, "sKiLl.md"),
+        )
+        with patch("os.listdir", side_effect=PermissionError) as listdir:
+            skills = await LocalSkillLoader(
+                self.test_dir,
+                scan_subdir=True,
+            ).list_skills()
+        self.assertEqual(
+            sorted(skill.name for skill in skills),
+            ["root_skill", "subdir1_skill", "subdir2_skill"],
+        )
+        listdir.assert_not_called()
+
     async def test_skill_md_with_utf8_bom(self) -> None:
         """A byte order mark does not hide the front matter.
 
@@ -154,7 +217,7 @@ This skill is loaded through a tilde path.
                 env["HOMEDRIVE"] = drive
                 env["HOMEPATH"] = tail
 
-            with patch.dict(os.environ, env, clear=False):
+            with patch("os.environ", {**os.environ, **env}):
                 loader = LocalSkillLoader(
                     os.path.join("~", "tilde_skill"),
                     scan_subdir=False,
@@ -250,6 +313,24 @@ This skill is loaded through a tilde path.
             self.assertIsInstance(skill.updated_at, float)
             self.assertGreater(skill.updated_at, 0)
 
+    async def test_cache_tracks_selected_manifest(self) -> None:
+        """A different manifest with the same mtime must be read."""
+        loader = LocalSkillLoader(self.test_dir, scan_subdir=True)
+        await loader.list_skills()
+        original = os.path.join(self.subdir1, "SKILL.md")
+        timestamp = os.stat(original).st_mtime_ns
+        os.remove(original)
+        replacement = os.path.join(self.subdir1, "Skill.md")
+        with open(replacement, "w", encoding="utf-8") as f:
+            f.write(self.subdir1_skill_content.replace("subdir1", "new"))
+        os.utime(replacement, ns=(timestamp, timestamp))
+
+        skills = await loader.list_skills()
+        self.assertEqual(
+            sorted(skill.name for skill in skills),
+            ["new_skill", "root_skill", "subdir2_skill"],
+        )
+
     async def test_cache_mechanism(self) -> None:
         """Test that cache is used when file is not modified."""
         loader = LocalSkillLoader(self.test_dir, scan_subdir=False)
@@ -260,8 +341,9 @@ This skill is loaded through a tilde path.
         first_skill = skills_first[0]
 
         # Verify cache is populated
-        self.assertIn(self.test_dir, loader._cache)
-        cached_skill = loader._cache[self.test_dir]
+        manifest = os.path.join(self.test_dir, "SKILL.md")
+        self.assertIn(manifest, loader._cache)
+        cached_skill = loader._cache[manifest]
         self.assertEqual(cached_skill.name, first_skill.name)
         self.assertEqual(cached_skill.updated_at, first_skill.updated_at)
 
@@ -302,8 +384,8 @@ This is the modified content.
         self.assertNotEqual(third_skill.updated_at, first_skill.updated_at)
 
         # Cache should be updated
-        self.assertIn(self.test_dir, loader._cache)
+        self.assertIn(manifest, loader._cache)
         self.assertEqual(
-            loader._cache[self.test_dir].name,
+            loader._cache[manifest].name,
             "modified_root_skill",
         )

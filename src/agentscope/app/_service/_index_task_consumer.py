@@ -1,29 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Single per-worker-process consumer of the shared index-task channel.
-
-One asyncio task per worker process. Subscribes to the shared
-:meth:`~agentscope.app.message_bus.MessageBusKeys.index_tasks_signal`
-channel and drains the durable
-:meth:`~agentscope.app.message_bus.MessageBusKeys.index_tasks_queue`
-on each signal. For each queued entry it invokes
-:meth:`IndexWorker.process` directly — the worker holds its own
-semaphore so we can fire-and-forget multiple ``process`` calls without
-overrunning resources.
-
-Mirrors :class:`~agentscope.app._manager.WakeupDispatcher`. The two
-patterns are deliberately identical: both subscribe to a signal,
-drain a queue, dispatch each entry, and run forever inside an
-``async with`` block. Keeping them shaped the same makes it cheap to
-reason about either one once you've read the other.
-
-The bus exposes only transport-level primitives — there is no
-``enqueue_index_task`` or ``dequeue_index_task`` method on it. The
-key constants live on :class:`~agentscope.app.message_bus.
-MessageBusKeys` (next to every other application-layer key) and the
-composition is inline here because the consumer is the only sink for
-the channel; introducing a separate ``IndexTaskBroker`` would be
-ceremony without gain.
-"""
+"""Dispatch queued index work as execution slots become available."""
 import asyncio
 from typing import TYPE_CHECKING, Any, Self
 
@@ -50,11 +26,11 @@ class IndexTaskConsumer:
             internal semaphore + lease CAS handle concurrency and
             deduplication.
         max_batch (`int`, defaults to ``32``):
-            Maximum entries drained per signal. Keeps a single
-            signal from monopolising the loop when the queue is
-            backed up; remaining entries are picked up on the next
-            signal or the next sweeper-driven eager drain.
+            Maximum entries to take from a queue in one bus call. Also bounds
+            in-flight calls for workers that only implement ``process``.
     """
+
+    _POLL_INTERVAL = 30.0
 
     def __init__(
         self,
@@ -65,7 +41,11 @@ class IndexTaskConsumer:
         self._bus = message_bus
         self._worker = worker
         self._max_batch = max_batch
+        self._max_concurrency = getattr(worker, "max_concurrency", max_batch)
         self._task: asyncio.Task | None = None
+        self._dispatcher: asyncio.Task | None = None
+        self._stopping = False
+        self._wake = asyncio.Event()
         # In-flight ``worker.process`` calls. Tracked so ``__aexit__``
         # can cancel + drain them; otherwise the event-loop teardown
         # would swallow exceptions raised inside the worker.
@@ -80,16 +60,14 @@ class IndexTaskConsumer:
         get picked up immediately on startup, without waiting for
         a fresh signal.
         """
+        self._stopping = False
         ready = asyncio.Event()
         self._task = asyncio.create_task(
             self._loop(ready),
             name="index-task-consumer",
         )
         await ready.wait()
-        # ``_loop`` sets ``ready`` in ``finally`` so a failed
-        # ``subscribe`` cannot deadlock startup. An already-ended task
-        # therefore means the signal was never subscribed: fail startup
-        # instead of leaving an app that never processes an index task.
+        # A reconnecting listener can recover, a terminated one cannot.
         if self._task.done():
             self._task = None
             raise RuntimeError(
@@ -97,6 +75,7 @@ class IndexTaskConsumer:
                 "signal during startup.",
             )
         await self._drain_and_dispatch()
+        self._dispatcher = asyncio.create_task(self._dispatch_loop())
         return self
 
     async def __aexit__(
@@ -112,13 +91,13 @@ class IndexTaskConsumer:
         will let it expire so the sweeper re-dispatches the document
         on the next loop tick.
         """
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        # A Redis command completing during cancellation can still return.
+        self._stopping = True
+        tasks = [t for t in (self._task, self._dispatcher) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._task = self._dispatcher = None
 
         for task in list(self._inflight):
             task.cancel()
@@ -141,33 +120,55 @@ class IndexTaskConsumer:
                 can publish a signal immediately after start-up
                 without racing.
         """
-        try:
-            async for _signal in self._bus.subscribe(
-                MessageBusKeys.index_tasks_signal(),
-                on_ready=ready.set,
-            ):
-                await self._drain_and_dispatch()
-        except Exception:  # pylint: disable=broad-except
-            logger.exception(
-                "IndexTaskConsumer loop crashed; subscription ended.",
-            )
-        finally:
-            # If ``subscribe`` raises before ``on_ready`` fires, the
-            # ``__aenter__`` coroutine would deadlock on ``ready.wait()``.
-            # Set the event unconditionally on the way out so startup
-            # cannot stall on a transient bus failure.
-            ready.set()
+        delay = 0.1
+        while not self._stopping:
+            try:
+                # On reconnect drain tasks queued during the outage.
+                async for _signal in self._bus.subscribe(
+                    MessageBusKeys.index_tasks_signal(),
+                    on_ready=self._wake.set if ready.is_set() else ready.set,
+                ):
+                    if self._stopping:
+                        return
+                    delay = 0.1
+                    self._wake.set()
+            except Exception:  # pylint: disable=broad-except
+                logger.exception("Index subscription failed, reconnecting.")
+            finally:
+                # Startup must also proceed if the first SUBSCRIBE fails.
+                ready.set()
+            if not self._stopping:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 5.0)
+
+    async def _dispatch_loop(self) -> None:
+        """Coalesce queue signals and task completions into one drain."""
+        while not self._stopping:
+            try:
+                async with asyncio.timeout(self._POLL_INTERVAL):
+                    await self._wake.wait()
+            except TimeoutError:
+                # A durable push can succeed even when publishing fails.
+                pass
+            self._wake.clear()
+            await self._drain_and_dispatch()
 
     async def _drain_and_dispatch(self) -> None:
-        """Read up to a batch of task entries and dispatch each one."""
+        """Leave work in the shared queue once this worker is full."""
+        free = self._max_concurrency - len(self._inflight)
+        limit = min(free, self._max_batch)
+        if self._stopping or limit <= 0:
+            return
         try:
             entries = await self._bus.queue_drain(
                 MessageBusKeys.index_tasks_queue(),
-                max_count=self._max_batch,
+                max_count=limit,
             )
         except Exception:  # pylint: disable=broad-except
             logger.exception("IndexTaskConsumer: drain failed.")
             return
+        if len(entries) == limit:
+            self._wake.set()
 
         for _entry_id, payload in entries:
             try:
@@ -194,13 +195,7 @@ class IndexTaskConsumer:
         knowledge_base_id: str,
         document_id: str,
     ) -> None:
-        """Run :meth:`IndexWorker.process` as a tracked background task.
-
-        We do not ``await`` ``worker.process`` inline — a slow parse
-        would block draining the next signal. The worker holds its
-        own concurrency semaphore, so spawning many tasks at once is
-        safe; they will queue at the semaphore.
-        """
+        """Track the processing task until it releases its slot."""
         task = asyncio.create_task(
             self._worker.process(
                 user_id=user_id,
@@ -215,6 +210,7 @@ class IndexTaskConsumer:
     def _on_done(self, task: asyncio.Task[Any]) -> None:
         """Drop the task reference and log any uncaught exception."""
         self._inflight.discard(task)
+        self._wake.set()
         if task.cancelled():
             return
         exc = task.exception()

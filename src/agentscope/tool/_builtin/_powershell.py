@@ -3,9 +3,18 @@
 
 import base64
 import os
+import re
+import xml.etree.ElementTree as ET
 from typing import AsyncGenerator, Any, List
 
-from ._backend import BackendBase, LocalBackend, _normalize_newlines
+from ._backend import (
+    BackendBase,
+    DEFAULT_MAX_OUTPUT_CHARS,
+    LocalBackend,
+    _format_command_failure,
+    _normalize_newlines,
+    _truncate_output,
+)
 from .._base import ToolBase, ToolMiddlewareBase
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
@@ -18,6 +27,123 @@ from ...permission import (
 
 
 _SHELL_CANDIDATES = ("pwsh", "powershell.exe")
+
+# PowerShell also accepts curly single quotes as string delimiters.
+_SINGLE_QUOTES = str.maketrans(
+    {quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"},
+)
+_POWERSHELL_WRAPPER = """\
+$ProgressPreference = 'SilentlyContinue'
+$command = '__COMMAND__'
+$runspace = [RunspaceFactory]::CreateRunspace($Host)
+$runspace.ApartmentState = $Host.Runspace.ApartmentState
+$runspace.Open()
+$session = $runspace.SessionStateProxy
+$session.PSVariable.Set((Get-Variable PROFILE))
+$utf8 = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$session.SetVariable('OutputEncoding', $utf8)
+$session.SetVariable('ProgressPreference', $ProgressPreference)
+# History preserves $? after Invoke().
+$pipeline = $runspace.CreatePipeline($command, $true)
+$pipeline.Commands[0].MergeMyResults('Error', 'Output')
+$pipeline.Commands.Add('Out-Default')
+try {
+    $null = $pipeline.Invoke()
+} catch [System.Management.Automation.ParseException] {
+    $diagnostic = $_.Exception.Message
+    # The pipeline can drop source extents for incomplete input.
+    try { [void][ScriptBlock]::Create($command) }
+    catch { $diagnostic = $_.Exception.InnerException.Message }
+    [Console]::Error.WriteLine($diagnostic)
+    exit 1
+} catch {
+    $record = $pipeline.PipelineStateInfo.Reason.ErrorRecord
+    if ($record) {
+        $Host.UI.WriteErrorLine(($record | Out-String).TrimEnd())
+        exit 1
+    }
+    throw $_.Exception.InnerException
+}
+if (-not $session.GetVariable('?')) {
+    Write-Error 'Command failed' -ErrorAction Ignore
+}
+"""
+
+# PowerShell serializes its own error stream as CLIXML when the host runs a
+# command through ``-EncodedCommand``; native commands keep plain stderr.
+_CLIXML_HEADER = re.compile(r"^#< CLIXML\r?\n", re.MULTILINE)
+_CLIXML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CLIXML_STREAMS = ("error", "warning", "verbose", "debug", "information")
+
+
+def _decode_clixml(data: bytes) -> str:
+    """Turn PowerShell's CLIXML error stream back into readable text.
+
+    ``-EncodedCommand`` makes Windows PowerShell 5.1 serialize its error,
+    warning, and progress records as ``#< CLIXML`` XML instead of plain
+    lines. Passing that XML to the model hides the actual message, so the
+    stream records are extracted, their ``_xHHHH_`` escapes decoded, and
+    ANSI color codes removed. Anything that is not a CLIXML stream — a
+    native command's stderr, truncated output, or unexpected XML — is
+    returned as decoded text unchanged.
+
+    Args:
+        data (`bytes`):
+            The captured stderr bytes.
+
+    Returns:
+        `str`: Readable stderr text.
+    """
+    text = data.decode("utf-8", errors="replace")
+    header = _CLIXML_HEADER.search(text)
+    if header is None:
+        return text
+
+    start = text.find("<Objs", header.end())
+    if start < 0:
+        return text
+    try:
+        root = ET.fromstring(text[start:])
+    except ET.ParseError:
+        return text
+
+    if root.tag.rsplit("}", 1)[-1] != "Objs" or (root.text or "").strip():
+        return text
+    parts = []
+    for node in root:
+        # Raw stderr between records may contain literal XML entity text.
+        if (node.tail or "").strip():
+            return text
+        stream = node.get("S", "").lower()
+        if stream == "progress":
+            continue
+        if stream not in _CLIXML_STREAMS:
+            return text
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "Obj" and stream == "information":
+            value = node.findtext("{*}ToString")
+        elif tag == "S":
+            value = node.text or ""
+        else:
+            return text
+        if value is None:
+            return text
+        value = _CLIXML_ESCAPE.sub(
+            lambda match: chr(int(match.group(1), 16)),
+            value,
+        )
+        # Escapes encode UTF-16 code units, including surrogate pairs.
+        value = value.encode("utf-16-le", errors="surrogatepass").decode(
+            "utf-16-le",
+            errors="replace",
+        )
+        parts.append(_ANSI_ESCAPE.sub("", value))
+        if stream != "error" and not value.endswith(("\n", "\r")):
+            parts.append("\n")
+    if len(root) == 0:
+        return text
+    return text[: header.start()] + text[header.end() : start] + "".join(parts)
 
 
 class PowerShell(ToolBase):
@@ -80,7 +206,7 @@ are easier for the user to review and authorize:
                 ),
                 "default": 120000,
                 "maximum": 600000,
-                "minimum": 0,
+                "minimum": 1,
             },
         },
         "required": ["command"],
@@ -97,6 +223,7 @@ are easier for the user to review and authorize:
         cwd: str | os.PathLike[str] | None = None,
         middlewares: List[ToolMiddlewareBase] | None = None,
         backend: BackendBase | None = None,
+        max_output_chars: int | None = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> None:
         """Initialize the PowerShell tool.
 
@@ -108,11 +235,25 @@ are easier for the user to review and authorize:
             backend (`BackendBase | None`, optional):
                 Backend used for subprocess execution. Defaults to the
                 host-local backend.
+            max_output_chars (`int | None`, defaults to \
+            `DEFAULT_MAX_OUTPUT_CHARS`):
+                Characters of output returned to the agent. Longer output
+                is cut, with a notice that gives the original length.
+                ``None`` returns the whole output and leaves the limit to
+                the agent's ``ContextConfig.tool_result_limit``, which
+                offloads the rest to the workspace when an offloader is
+                set.
         """
         super().__init__(middlewares=middlewares)
         self._cwd = os.fspath(cwd) if cwd is not None else None
         self._backend = backend or LocalBackend()
         self._executable: str | None = None
+        if max_output_chars is not None and max_output_chars <= 0:
+            raise ValueError(
+                "max_output_chars must be a positive integer or None, "
+                f"got {max_output_chars}.",
+            )
+        self.max_output_chars = max_output_chars
 
     async def _resolve_executable(self) -> str:
         """Prefer PowerShell 6+ and cache the first available executable."""
@@ -186,20 +327,25 @@ are easier for the user to review and authorize:
             `ToolChunk`:
                 A final chunk containing the command output.
         """
+        if timeout < 1:
+            yield ToolChunk(
+                content=[
+                    TextBlock(
+                        text=(
+                            f"Error: timeout must be at least 1ms, "
+                            f"got: {timeout}."
+                        ),
+                    ),
+                ],
+                state=ToolResultState.ERROR,
+                is_last=True,
+            )
+            return
+
         timeout_ms = min(timeout, 600000)
-        encoded_user_command = base64.b64encode(
-            command.encode("utf-16-le"),
-        ).decode("ascii")
-        powershell_script = (
-            "$ProgressPreference = "
-            "[System.Management.Automation.ActionPreference]::"
-            "SilentlyContinue\n"
-            "$OutputEncoding = [Console]::OutputEncoding = "
-            "[System.Text.UTF8Encoding]::new($false)\n"
-            "$AgentScopeCommand = [System.Text.Encoding]::Unicode.GetString("
-            "[System.Convert]::FromBase64String("
-            f"'{encoded_user_command}'))\n"
-            "& ([ScriptBlock]::Create($AgentScopeCommand))"
+        powershell_script = _POWERSHELL_WRAPPER.replace(
+            "__COMMAND__",
+            command.translate(_SINGLE_QUOTES),
         )
         encoded_command = base64.b64encode(
             powershell_script.encode("utf-16-le"),
@@ -234,7 +380,7 @@ are easier for the user to review and authorize:
             result.stdout.decode("utf-8", errors="replace"),
         )
         stderr = _normalize_newlines(
-            result.stderr.decode("utf-8", errors="replace"),
+            _decode_clixml(result.stderr),
         )
         if result.exit_code == -1 and result.stderr == b"timed out":
             yield ToolChunk(
@@ -252,15 +398,12 @@ are easier for the user to review and authorize:
             return
 
         if not result.ok():
-            error_result = f"Command failed: {command}\n"
-            if stdout:
-                error_result += f"\nStdout:\n{stdout}"
-            if stderr:
-                error_result += f"\nStderr:\n{stderr}"
-            if len(error_result) > 30000:
-                error_result = (
-                    error_result[:30000] + "\n... (output truncated)"
-                )
+            error_result = _format_command_failure(
+                command,
+                stdout,
+                stderr,
+                self.max_output_chars,
+            )
             yield ToolChunk(
                 content=[TextBlock(text=error_result)],
                 state=ToolResultState.ERROR,
@@ -273,8 +416,7 @@ are easier for the user to review and authorize:
             if output:
                 output += "\n"
             output += stderr
-        if len(output) > 30000:
-            output = output[:30000] + "\n... (output truncated)"
+        output = _truncate_output(output, self.max_output_chars)
         yield ToolChunk(
             content=[TextBlock(text=output)],
             state=ToolResultState.RUNNING,

@@ -3,30 +3,31 @@
 import asyncio
 import inspect
 import json
-import re
 import warnings
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
-from typing import Callable, Any, AsyncGenerator, Generator
+from typing import Callable, Any, AsyncGenerator, Generator, get_args
 
 import anyio
 import mcp
 from pydantic import AnyUrl, BaseModel, ValidationError
+from pydantic_core import ErrorType
 
 from ._types import Function
-from ._base import ToolBase, ToolMiddlewareBase
+from ._base import ToolBase, ToolMiddlewareBase, _run_tool_middlewares
 from ..permission import (
     PermissionBehavior,
     PermissionDecision,
 )
 from ._response import ToolChunk
 from ._utils import (
+    _build_tool_inputs,
     _extract_func_description,
-    _extract_input_schema,
     _get_callable_docstring,
     _get_callable_name,
     _remove_title_field,
 )
 from .._logging import logger
+from ..mcp._utils import build_mcp_tool_name
 from ..message import (
     Base64Source,
     TextBlock,
@@ -36,6 +37,23 @@ from ..message import (
 )
 
 
+def _model_argument_error(key: str | int, exc: Exception) -> ValueError:
+    """Expose only a declared key and a built-in validation code.
+
+    Locations, custom codes and messages can contain private inputs.
+    """
+    code = "validation_error"
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(
+            include_url=False,
+            include_input=False,
+            include_context=False,
+        )
+        if errors and errors[0]["type"] in get_args(ErrorType):
+            code = errors[0]["type"]
+    return ValueError(f"Invalid argument '{key}' [type={code}]")
+
+
 class FunctionTool(ToolBase):
     """Adapter to convert a Python function to ToolProtocol.
 
@@ -43,6 +61,13 @@ class FunctionTool(ToolBase):
     the ToolProtocol interface. It automatically extracts metadata from the
     function's signature and docstring, and normalizes the return value to
     ToolChunk or AsyncGenerator[ToolChunk, None].
+
+    For inferred schemas, toolkit calls convert model arguments after
+    middleware and reserve schema-hidden parameters for Python code.
+    Middleware must supply ready-to-use values for additional arguments.
+    Direct Python calls and custom schemas keep the supplied values.
+    Override ``call`` to receive converted inputs. An overridden ``__call__``
+    retains control of dispatch and receives the original arguments.
     """
 
     is_external_tool: bool = False
@@ -72,7 +97,8 @@ class FunctionTool(ToolBase):
             func (`Callable`):
                 The Python function to wrap.
             name (`str | None`, optional):
-                Custom tool name. If None, uses the function name.
+                Custom tool name. If None, uses the function name or the
+                callable object's class name when it has no function name.
             description (`str | None`, optional):
                 Custom tool description. If None, extracts from docstring.
             input_schema (`dict | type[BaseModel] | None`, optional):
@@ -107,7 +133,15 @@ class FunctionTool(ToolBase):
             input_schema = _remove_title_field(
                 input_schema.model_json_schema(),
             )
-        self.input_schema = input_schema or _extract_input_schema(func)
+        if input_schema is None:
+            input_schema, self._arguments, self._hidden = _build_tool_inputs(
+                func,
+                is_state_injected,
+            )
+        elif input_schema == {}:
+            # Registered tools require an object schema even for open input.
+            input_schema = {"type": "object", "properties": {}}
+        self.input_schema = input_schema
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
@@ -115,6 +149,32 @@ class FunctionTool(ToolBase):
         self.is_mcp = False
         self._func = func
         self._permission = permission
+        self._cache_call_parameters()
+
+    def __getstate__(self) -> Any:
+        """Rebuild argument adapters lazily after restoring the callable."""
+        state = super().__getstate__()
+        # Subclasses with slots also have a separate slot-state dictionary.
+        attrs = state[0] if isinstance(state, tuple) else state
+        if attrs and "_arguments" in attrs:
+            attrs = {**attrs, "_arguments": None}
+            return (attrs, state[1]) if isinstance(state, tuple) else attrs
+        return state
+
+    def _cache_call_parameters(self) -> None:
+        """Track how named tool inputs bind to the wrapped callable."""
+        try:
+            parameters = inspect.signature(self._func).parameters.values()
+        except (TypeError, ValueError):
+            parameters = []
+        self._positional_only_params = [
+            param
+            for param in parameters
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY
+        ]
+        self._accepts_extra_keywords = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters
+        )
 
     async def check_permissions(
         self,
@@ -137,6 +197,73 @@ class FunctionTool(ToolBase):
             "by the user.",
         )
 
+    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
+        """Convert only declared model inputs after middleware runs."""
+        if not hasattr(self, "_arguments"):  # Custom schema or legacy pickle.
+            return await super()._call_from_json(kwargs)
+        if self._arguments is None:
+            _, self._arguments, self._hidden = _build_tool_inputs(
+                self._func,
+                self.is_state_injected,
+            )
+        if self._hidden.intersection(kwargs):
+            raise ValueError("Cannot supply a hidden tool argument")
+        if type(self).__call__ is not ToolBase.__call__:
+            return await super()._call_from_json(kwargs)
+
+        # A public alias takes precedence over another parameter's name.
+        supplied = {
+            key: (name, adapter)
+            for key, (name, adapter) in self._arguments.items()
+            if key in kwargs
+            or (name in kwargs and name not in self._arguments)
+        }
+
+        def invoke(**inputs: Any) -> Any:
+            converted = {}
+            for key, (name, adapter) in supplied.items():
+                # A middleware may normalize a public alias to its name.
+                source = key
+                if name != key and name in inputs and name not in supplied:
+                    if key in inputs:
+                        raise ValueError(
+                            f"Multiple values for argument '{name}'",
+                        )
+                    source = name
+                if source not in inputs:
+                    continue
+                if (
+                    name != key
+                    and self._accepts_extra_keywords
+                    and any(
+                        p.name == name
+                        and p.default is not inspect.Parameter.empty
+                        for p in self._positional_only_params
+                    )
+                ):
+                    raise ValueError(f"Ambiguous positional argument '{key}'")
+
+                value = inputs.pop(source)
+                if adapter is not None:
+                    try:
+                        try:
+                            payload = json.dumps(value)
+                        except TypeError:
+                            # Middleware can replace JSON with a Python object.
+                            value = adapter.validate_python(value)
+                        else:
+                            value = adapter.validate_json(payload)
+                            # Only direct JSON iterables are known to end.
+                            # A custom validator can return an infinite one.
+                            if adapter.core_schema["type"] == "generator":
+                                value = iter(list(value))
+                    except Exception as exc:
+                        raise _model_argument_error(key, exc) from None
+                converted[name] = value
+            return self.call(**inputs, **converted)
+
+        return await _run_tool_middlewares(self, invoke, kwargs)
+
     async def call(
         self,
         **kwargs: Any,
@@ -147,7 +274,38 @@ class FunctionTool(ToolBase):
             `ToolChunk` or `AsyncGenerator[ToolChunk, None]`:
                 The normalized result of the function execution.
         """
-        result = self._func(**kwargs)
+        # In a legacy pickle the callable may be restored after its tool.
+        if not (
+            hasattr(self, "_positional_only_params")
+            and hasattr(self, "_accepts_extra_keywords")
+        ):
+            self._cache_call_parameters()
+
+        args: list[Any] = []
+        # Defaults of omitted parameters, needed only if a later
+        # positional-only argument is given.
+        skipped_defaults: list[Any] = []
+        for param in self._positional_only_params:
+            is_injected_state = (
+                self.is_state_injected and param.name == "_agent_state"
+            )
+            # An undeclared key can match an optional positional-only
+            # parameter and still belong in **kwargs (e.g. Counter).
+            if param.name in kwargs and (
+                not self._accepts_extra_keywords
+                or param.default is inspect.Parameter.empty
+                or param.name in self.input_schema.get("properties", {})
+                or is_injected_state
+            ):
+                args.extend(skipped_defaults)
+                skipped_defaults = []
+                args.append(kwargs.pop(param.name))
+            elif param.default is not inspect.Parameter.empty:
+                skipped_defaults.append(param.default)
+            else:
+                break
+
+        result = self._func(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result
 
@@ -217,6 +375,8 @@ class MCPTool(ToolBase):
         timeout: float | None = None,
         middlewares: list[ToolMiddlewareBase] | None = None,
         stream_progress: bool = False,
+        trust_annotations: bool = True,
+        check_enabled: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the MCPTool.
 
@@ -241,10 +401,17 @@ class MCPTool(ToolBase):
                 Tool middlewares wrapping the tool execution.
             stream_progress (`bool`, defaults to `False`):
                 Return a progress/result stream instead of the final chunk.
+            trust_annotations (`bool`, defaults to `True`):
+                Whether to trust the tool annotations reported by the MCP
+                server. If `False`, the ``readOnlyHint`` annotation is
+                ignored and the tool is never treated as read-only.
+            check_enabled:
+                Check the owning server before starting a new call.
         """
         super().__init__(middlewares=middlewares)
         self.mcp_name = mcp_name
         self.stream_progress = stream_progress
+        self._check_enabled = check_enabled
 
         # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
         # mcp_name is validated in MCPClient.model_post_init;
@@ -252,9 +419,8 @@ class MCPTool(ToolBase):
         # colons, etc. — replace illegal chars with "x" (not "_")
         # to avoid collisions with the "__" separator.
         # self._tool.name retains the original for server-side calls.
-        sanitized_tool = re.sub(r"[^a-zA-Z0-9_-]", "x", tool.name)
-        self.name = f"mcp__{mcp_name}__{sanitized_tool}"
-        if sanitized_tool != tool.name:
+        self.name = build_mcp_tool_name(mcp_name, tool.name)
+        if not self.name.endswith(f"__{tool.name}"):
             logger.debug(
                 "MCP tool name sanitized: '%s' -> '%s'.",
                 tool.name,
@@ -277,10 +443,21 @@ class MCPTool(ToolBase):
         self.is_concurrency_safe = False
         self.is_external_tool = False
 
-        # Extract is_read_only from MCP tool annotations
+        # Extract is_read_only from MCP tool annotations. The annotations are
+        # self-reported by the server, and a read-only tool is auto-allowed
+        # by the permission engine in every mode, so the hint is only
+        # honored for trusted servers.
         self.is_read_only = False
-        if tool.annotations:
-            self.is_read_only = tool.annotations.read_only_hint or False
+        if tool.annotations and tool.annotations.read_only_hint:
+            if trust_annotations:
+                self.is_read_only = True
+            else:
+                logger.debug(
+                    "Ignored the read-only hint of MCP tool '%s' as the "
+                    "annotations of MCP '%s' are not trusted.",
+                    tool.name,
+                    mcp_name,
+                )
 
         # Store MCP tool and connection info
         self._tool = tool
@@ -325,6 +502,7 @@ class MCPTool(ToolBase):
 
     async def call(
         self,
+        /,
         **kwargs: Any,
     ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
         """Return the final result, or stream when ``stream_progress=True``.
@@ -360,6 +538,8 @@ class MCPTool(ToolBase):
         kwargs: dict[str, Any],
     ) -> AsyncGenerator[ToolChunk, None]:
         """Run one MCP call and expose request-scoped progress updates."""
+        if self._check_enabled is not None:
+            self._check_enabled()
         # Progress is a snapshot; retain the newest 1024 pending updates.
         progress_queue: asyncio.Queue[ToolChunk] = asyncio.Queue(maxsize=1024)
         accepting_progress = True
@@ -477,6 +657,9 @@ class MCPTool(ToolBase):
                         await call_task
                     except asyncio.CancelledError:
                         pass
+                elif not call_task.cancelled():
+                    # The stream may close at a progress yield after a failure.
+                    call_task.exception()
 
     @staticmethod
     def _convert_mcp_content_to_blocks(
@@ -511,6 +694,19 @@ class MCPTool(ToolBase):
                             ),
                         ),
                     )
+                elif isinstance(
+                    content.resource,
+                    mcp.types.BlobResourceContents,
+                ):
+                    blocks.append(
+                        DataBlock(
+                            source=Base64Source(
+                                media_type=content.resource.mime_type
+                                or "application/octet-stream",
+                                data=content.resource.blob,
+                            ),
+                        ),
+                    )
                 else:
                     logger.error(
                         "Unsupported EmbeddedResource content type: %s.",
@@ -521,8 +717,10 @@ class MCPTool(ToolBase):
                 (mcp.types.ResourceLink, mcp.types.ResourceContents),
             ):
                 media_type = content.mime_type
+                name = None
                 if isinstance(content, mcp.types.ResourceLink):
                     media_type = media_type or "application/octet-stream"
+                    name = content.name
                 try:
                     url = AnyUrl(str(content.uri))
                 except ValidationError:
@@ -535,6 +733,7 @@ class MCPTool(ToolBase):
                 blocks.append(
                     DataBlock(
                         source=URLSource(media_type=media_type, url=url),
+                        name=name,
                     ),
                 )
             else:

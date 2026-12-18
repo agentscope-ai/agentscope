@@ -237,10 +237,12 @@ class MCPRuntimeHeadersTest(IsolatedAsyncioTestCase):
                     "headers": {"X-Static": "static"},
                     "timeout": 30.0,
                 },
+                "enabled": True,
                 "enable_tools": None,
                 "disable_tools": None,
                 "execution_timeout": None,
                 "stream_progress": False,
+                "trust_annotations": True,
             },
         )
 
@@ -455,10 +457,12 @@ class GatewayMCPClientRuntimeHeadersTest(IsolatedAsyncioTestCase):
                     "headers": None,
                     "timeout": 30.0,
                 },
+                "enabled": True,
                 "enable_tools": None,
                 "disable_tools": None,
                 "execution_timeout": None,
                 "stream_progress": False,
+                "trust_annotations": True,
             },
         )
 
@@ -478,10 +482,18 @@ class GatewayMCPClientRuntimeHeadersTest(IsolatedAsyncioTestCase):
         gateway.exec_request.reset_mock()
         await client.connect()
 
+        registration_id = gateway.exec_request.await_args.kwargs["params"][
+            "registration_id"
+        ]
+        self.assertRegex(registration_id, r"^[0-9a-f]{32}-[0-9]+:[1-9][0-9]*$")
         gateway.exec_request.assert_awaited_once_with(
             "POST",
             "/mcps",
-            params={"agent_id": "agent", "session_id": "session"},
+            params={
+                "agent_id": "agent",
+                "session_id": "session",
+                "registration_id": registration_id,
+            },
             body={
                 "name": "remote",
                 "is_stateful": False,
@@ -491,10 +503,12 @@ class GatewayMCPClientRuntimeHeadersTest(IsolatedAsyncioTestCase):
                     "headers": None,
                     "timeout": 30.0,
                 },
+                "enabled": True,
                 "enable_tools": None,
                 "disable_tools": None,
                 "execution_timeout": None,
                 "stream_progress": False,
+                "trust_annotations": True,
                 "runtime_headers": {"Authorization": "Bearer runtime"},
             },
         )
