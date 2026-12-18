@@ -2088,6 +2088,13 @@ class Agent:
                     f"but received ExternalExecutionResultEvent: {event}",
                 )
 
+            # Providers can reuse a tool call ID in a later reply.
+            if event.reply_id != self.state.reply_id:
+                raise ValueError(
+                    "Received an external execution result for a different "
+                    "reply.",
+                )
+
             extra_ids = set(_.id for _ in event.execution_results) - set(
                 awaiting_external_executions,
             )
