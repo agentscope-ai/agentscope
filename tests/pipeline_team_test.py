@@ -2,6 +2,7 @@
 # pylint: disable=redefined-builtin
 """Test the team pipeline."""
 import asyncio
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -302,6 +303,27 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(self.researcher.state.context, [])
+
+    async def test_member_history_reset_before_completed_event(self) -> None:
+        """Reset member history even if the client closes at reply end."""
+        state = self.researcher.state
+        state.context.append(UserMsg(name="user", content="old task"))
+        state.summary = "old summary"
+        self.leader.model.set_responses([_text("done")])
+
+        async with aclosing(self.pipeline.reply_stream(self.query)) as stream:
+            async for evt in stream:
+                if (
+                    isinstance(evt, ReplyEndEvent)
+                    and evt.reply_id == self.leader.state.reply_id
+                ):
+                    self.assertEqual(evt.finished_reason, "completed")
+                    self.assertEqual((state.context, state.summary), ([], ""))
+                    break
+            else:
+                self.fail("Missing leader ReplyEndEvent")
+
+        self.assertEqual((state.context, state.summary), ([], ""))
 
     async def test_member_model_failure_clears_parked_assignment(self) -> None:
         """Close a failed assignment and let the same member work next turn."""
@@ -816,6 +838,46 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
         )
         self.assertListEqual(self.researcher.state.context, [])
 
+    async def test_retried_interrupt_preserves_new_assignment(self) -> None:
+        """Retrying a previous stop leaves the new confirmation resumable."""
+        self.leader.model.set_responses(
+            [
+                _tool_call("a", '{"member":"researcher","prompt":"Find A"}'),
+                _tool_call("b", '{"member":"researcher","prompt":"Find B"}'),
+                _text("B is 42."),
+            ],
+        )
+        self.researcher.model.set_responses(
+            [
+                _tool_call("ask-a", '{"input":"A"}', "ask_tool"),
+                _tool_call("ask-b", '{"input":"B"}', "ask_tool"),
+                _text("Found B"),
+            ],
+        )
+        await self._run(self.query)
+        stop = UserInterruptEvent(reply_id=self.researcher.state.reply_id)
+        await self._run(stop)
+        await self._run(UserMsg("user", "What is B?"))
+
+        state = self.researcher.state
+        (call,) = state.get_awaiting_tool_calls("researcher")
+        self.assertEqual(call.id, "ask-b")
+        self.assertNotEqual(state.reply_id, stop.reply_id)
+        self.assertEqual(await self._run(stop), [])
+
+        await self._run(
+            UserConfirmResultEvent(
+                reply_id=state.reply_id,
+                confirm_results=[
+                    ConfirmResult(confirmed=True, tool_call=call),
+                ],
+            ),
+        )
+        self.assertEqual(
+            self.leader.state.context[-1].get_text_content(),
+            "B is 42.",
+        )
+
     async def test_repaired_assignment_input(self) -> None:
         """An assignment input that only parses after repair still reaches
         the member instead of leaving the leader parked."""
@@ -931,6 +993,12 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
         coder.model.set_responses([_text("Wrote a.py")])
 
         await self._run(self.query)
+
+        # The coder has finished; stopping it must leave the researcher parked.
+        self.assertEqual(
+            await self._run(UserInterruptEvent(reply_id=coder.state.reply_id)),
+            [],
+        )
 
         self.assertListEqual(
             [

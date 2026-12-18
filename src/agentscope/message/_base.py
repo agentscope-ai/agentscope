@@ -6,6 +6,7 @@ from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from .._utils._audio import _finalize_streaming_wav
 from .._utils._common import _generate_id, _generate_timestamp
 from ._block import (
     TextBlock,
@@ -393,6 +394,14 @@ class Msg(BaseModel):
                         existing + incoming,
                     ).decode("ascii")
                 elif event.type == EventType.DATA_BLOCK_END:
+                    if (
+                        isinstance(block.source, Base64Source)
+                        and block.source.media_type == "audio/wav"
+                    ):
+                        data = base64.b64decode(block.source.data)
+                        block.source.data = base64.b64encode(
+                            _finalize_streaming_wav(data),
+                        ).decode("ascii")
                     block.finished_at = event.created_at
 
             case EventType.THINKING_BLOCK_START:
