@@ -31,9 +31,9 @@ from .._bus_ops import (
     finish_active_chat_reply,
     finish_chat_submission,
     has_pending_inbox_or_release,
+    inbox_consumer_lease,
     publish_session_event,
     register_active_chat_reply,
-    register_inbox_consumer,
 )
 from ..message_bus import MessageBus, MessageBusKeys
 from .._chat_input_store import (
@@ -1299,6 +1299,7 @@ class ChatService:
                 ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
             ),
             AsyncExitStack() as workspace_lease,
+            AsyncExitStack() as inbox_lease,
         ):
             # Bound before the try: an assembly failure reports through
             # them, and may happen before either is resolved.
@@ -1466,9 +1467,14 @@ class ChatService:
                         )
 
                 if isinstance(input_msg, UserInterruptEvent):
-                    await register_inbox_consumer(
-                        self._message_bus,
-                        session_id,
+                    await inbox_lease.enter_async_context(
+                        inbox_consumer_lease(
+                            self._message_bus,
+                            user_id=user_id,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            session_generation=session_record.generation,
+                        ),
                     )
                     try:
                         await _finish_under_lock(
@@ -1480,6 +1486,7 @@ class ChatService:
                             ),
                         )
                     finally:
+                        await inbox_lease.aclose()
                         # A fresh run drains pending inbox content with the
                         # current model after the parked reply is closed.
                         await abandon_inbox_consumer(
@@ -1912,7 +1919,15 @@ class ChatService:
                 pipeline_chat_config is not None
                 or pipeline_tts_config is not None
             )
-            await register_inbox_consumer(self._message_bus, session_id)
+            await inbox_lease.enter_async_context(
+                inbox_consumer_lease(
+                    self._message_bus,
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    session_generation=session_record.generation,
+                ),
+            )
             try:
                 while True:
                     reply_msg = None
@@ -2274,6 +2289,7 @@ class ChatService:
                     restore_chat_models = True
 
             finally:
+                await inbox_lease.aclose()
                 # An interrupt unwinds past the loop's own exit check, so
                 # the run may still be registered as the inbox consumer.
                 # Hand the registration back and wake the session when
