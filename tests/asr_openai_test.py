@@ -476,12 +476,23 @@ class TestOpenAIASRModel(IsolatedAsyncioTestCase):
                 self.assertNotEqual(response.id, metadata.get("request_id"))
 
     async def test_plain_text_has_no_metadata(self) -> None:
-        """Preserve plain text responses without adding provider fields."""
+        """Keep explicitly requested text and subtitle formats intact."""
         model = self.make_model()
-        model.client.audio.transcriptions.create.return_value = "hello"
-        response = await model.transcribe(b"audio", response_format="text")
-        self.assertEqual(response.content.text, "hello")
-        self.assertIsNone(response.metadata)
+        for response_format, text in (
+            ("text", "hello"),
+            ("srt", "1\n00:00:00,000 --> 00:00:01,000\nhello\n"),
+            ("vtt", "WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n"),
+        ):
+            with self.subTest(response_format=response_format):
+                model.client.audio.transcriptions.create.return_value = text
+                response = await model.transcribe(
+                    b"audio",
+                    response_format=response_format,
+                )
+                self.assertEqual(
+                    (response.content.text, response.metadata),
+                    (text, None),
+                )
 
     async def test_forwards_parameters(self) -> None:
         """Forward the optional language and prompt parameters."""

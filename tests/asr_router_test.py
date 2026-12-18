@@ -191,17 +191,20 @@ class ASRRouterTest(TestCase):
                 )
 
         upstream.side_effect = None
-        for body in (
-            b"",
-            b'{"text":',
-            b"{}",
-            b'{"text":null}',
-            b'{"text":{"value":"private diagnostic"}}',
+        for content_type, body in (
+            ("application/json", b""),
+            ("application/json", b"\xff"),
+            ("application/json", b'{"text":'),
+            ("application/json", b"{}"),
+            ("application/json", b'{"text":null}'),
+            ("application/json", b'{"text":{"value":"private diagnostic"}}'),
+            ("text/html", b"<html>maintenance</html>"),
+            ("text/plain", b"private diagnostic"),
         ):
-            with self.subTest(body=body):
+            with self.subTest(content_type=content_type, body=body):
                 upstream.return_value = httpx.Response(
                     200,
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": content_type},
                     content=body,
                 )
                 response = self._post_transcription(model)

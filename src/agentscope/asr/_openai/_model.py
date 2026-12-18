@@ -55,7 +55,12 @@ class OpenAIASRModel(ASRModelBase):
         """Expose SDK failures without changing exceptions for callers."""
         from openai import APIError
 
-        return (ASRProviderError, APIError, JSONDecodeError)
+        return (
+            ASRProviderError,
+            APIError,
+            JSONDecodeError,
+            UnicodeDecodeError,
+        )
 
     async def transcribe(
         self,
@@ -81,7 +86,10 @@ class OpenAIASRModel(ASRModelBase):
             **kwargs,
         }
         result = await self.client.audio.transcriptions.create(**api_kwargs)
-        text = getattr(result, "text", result)
+        if api_kwargs["response_format"] in {"text", "srt", "vtt"}:
+            text = result
+        else:
+            text = getattr(result, "text", None)
         if not isinstance(text, str):
             raise ASRProviderError("OpenAI ASR response did not contain text")
 
