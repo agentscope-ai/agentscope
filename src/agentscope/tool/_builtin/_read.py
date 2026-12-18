@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The read tool in agentscope."""
+import asyncio
 import base64
 import fnmatch
 import glob
@@ -173,6 +174,10 @@ Usage:
         )
         """The media types the model accepts as input, see ``__init__``."""
         self._backend = backend or LocalBackend()
+        self._pending_reads: dict[
+            tuple[asyncio.AbstractEventLoop, int, str],
+            asyncio.Event,
+        ] = {}
 
     async def check_permissions(
         self,
@@ -505,6 +510,54 @@ Usage:
             is_last=True,
         )
 
+    async def _read_lines(self, file_path: str) -> tuple[list[str], bool]:
+        """Decode the full file and flag lossy UTF-8 conversion."""
+        raw = await self._backend.read_file(file_path)
+        try:
+            text = raw.decode("utf-8")
+            lossy = False
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+            lossy = True
+        return _normalize_newlines(text).splitlines(keepends=True), lossy
+
+    async def _load_lines(
+        self,
+        file_path: str,
+        state: AgentState | None,
+    ) -> tuple[list[str], bool]:
+        """Share a cold cache fill across concurrent ranges of one file."""
+        if state is None:
+            return await self._read_lines(file_path)
+
+        cache = state.tool_context
+        key = (asyncio.get_running_loop(), id(cache), file_path)
+        while True:
+            mtime = await self._backend.stat_mtime(file_path)
+            entry = await cache.get_cache(file_path, mtime=mtime)
+            if entry is not None:
+                return entry.lines, False
+            if mtime is None:
+                return await self._read_lines(file_path)
+
+            pending = self._pending_reads.get(key)
+            if pending is None:
+                break
+            # The file may have changed or the previous reader may have
+            # failed. Recheck the backend timestamp before reusing any lines.
+            await pending.wait()
+
+        self._pending_reads[key] = asyncio.Event()
+        try:
+            lines, lossy = await self._read_lines(file_path)
+            # Edit rebuilds the file from this cache and Write takes it as
+            # proof the file was seen. Never cache a lossy decode.
+            if not lossy:
+                await cache.cache_file(file_path, lines, mtime=mtime)
+            return lines, lossy
+        finally:
+            self._pending_reads.pop(key).set()
+
     async def _read_text_file(
         self,
         file_path: str,
@@ -538,42 +591,7 @@ Usage:
                     is_last=True,
                 )
 
-            # Read file content via backend
-            lines = None
-            if _agent_state is not None:
-                # Take the mtime from the backend that reads the file, so
-                # the cache also works for sandbox-only paths.
-                mtime = await self._backend.stat_mtime(file_path)
-                cache = await _agent_state.tool_context.get_cache(
-                    file_path,
-                    mtime=mtime,
-                )
-                if cache is not None:
-                    lines = cache.lines
-
-            lossy = False
-            if lines is None:
-                raw = await self._backend.read_file(file_path)
-                try:
-                    content_str = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    content_str = raw.decode("utf-8", errors="replace")
-                    lossy = True
-                # Normalize CRLF/CR so cached lines end in "\n" regardless
-                # of the platform the file was written on (Windows text
-                # files use "\r\n").
-                content_str = _normalize_newlines(content_str)
-                lines = content_str.splitlines(keepends=True)
-
-                # Edit rebuilds the whole file from the cache and Write takes
-                # it as proof the file was seen, so a lossy decode must not
-                # populate it.
-                if _agent_state is not None and not lossy:
-                    await _agent_state.tool_context.cache_file(
-                        file_path=file_path,
-                        lines=lines,
-                        mtime=mtime,
-                    )
+            lines, lossy = await self._load_lines(file_path, _agent_state)
 
             # Apply offset and limit (offset is 1-based)
             start_idx = offset - 1

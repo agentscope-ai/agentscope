@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Read cache tests for workspace backend files."""
+import asyncio
 import os
 from pathlib import Path
 import tempfile
@@ -77,6 +78,105 @@ class BackendAwareCacheTest(IsolatedAsyncioTestCase):
         # DockerWorkspace path like /workspace/test.txt.
         self.path = "/workspace/test.txt"
         await self.backend.write_file(self.path, b"alpha\n")
+
+    async def test_concurrent_ranges_share_one_read(self) -> None:
+        """Different ranges of one cold file share the cache fill."""
+        await self.backend.write_file(self.path, b"one\ntwo\n")
+        original = self.backend.read_file
+
+        async def read_file(path: str) -> bytes:
+            # Let all scheduled readers reach the cold cache before returning.
+            await asyncio.sleep(0)
+            return await original(path)
+
+        with patch.object(
+            self.backend,
+            "read_file",
+            side_effect=read_file,
+        ) as read:
+            results = await asyncio.gather(
+                *(
+                    self.read_tool(
+                        file_path=self.path,
+                        offset=offset,
+                        limit=1,
+                        _agent_state=self.state,
+                    )
+                    for offset in (1, 2, 1)
+                ),
+            )
+            read.assert_awaited_once_with(self.path)
+        self.assertEqual(
+            [chunk.content[0].text for chunk in results],
+            ["     1\tone", "     2\ttwo", "     1\tone"],
+        )
+        (entry,) = self.state.tool_context.read_file_cache
+        self.assertEqual(entry.lines, ["one\n", "two\n"])
+
+    async def _read(self, state: AgentState) -> ToolChunk:
+        return await self.read_tool(file_path=self.path, _agent_state=state)
+
+    async def test_cancelled_reader_releases_waiters(self) -> None:
+        """A waiting caller retries if the first read is cancelled."""
+        started = asyncio.Event()
+        original = self.backend.read_file
+
+        async def read_file(path: str) -> bytes:
+            if not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+            return await original(path)
+
+        with patch.object(self.backend, "read_file", side_effect=read_file):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                first = group.create_task(self._read(self.state))
+                await started.wait()
+                second = group.create_task(self._read(self.state))
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                result = await second
+        self.assertEqual(result.content[0].text, "     1\talpha")
+        (entry,) = self.state.tool_context.read_file_cache
+        self.assertEqual(entry.lines, ["alpha\n"])
+
+    async def test_waiter_rechecks_changed_file(self) -> None:
+        """A late read of the old version must not replace the new one."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        original = self.backend.read_file
+
+        async def read_file(path: str) -> bytes:
+            data = await original(path)
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return data
+
+        other = AgentState()
+        with patch.object(self.backend, "read_file", side_effect=read_file):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                first = group.create_task(self._read(self.state))
+                await started.wait()
+                await self.backend.write_file(self.path, b"new\n")
+                second = group.create_task(self._read(self.state))
+                # A separate cache can make progress while the first is busy.
+                independent = await self._read(other)
+                self.assertEqual(independent.content[0].text, "     1\tnew")
+                snapshot = other.model_dump()
+                await asyncio.sleep(0)
+                release.set()
+        self.assertEqual(first.result().content[0].text, "     1\talpha")
+        self.assertEqual(second.result().content[0].text, "     1\tnew")
+        self.assertEqual(other.model_dump(), snapshot)
+        (entry,) = self.state.tool_context.read_file_cache
+        self.assertEqual(entry.lines, ["new\n"])
+        self.assertEqual(
+            entry.updated_at,
+            await self.backend.stat_mtime(self.path),
+        )
 
     async def test_read_caches_backend_only_path(self) -> None:
         """Read must cache a path the host filesystem cannot stat."""
