@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=redefined-builtin
 """Test the external execution events in the agent class."""
+import json
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+from jsonschema import ValidationError
 
 from utils import AnyString, MockModel
 
@@ -278,6 +281,49 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             },
         ]
 
+    async def test_external_input_is_normalized_after_repair(self) -> None:
+        """External clients receive valid JSON after input repair."""
+        self.agent.toolkit = Toolkit(
+            tools=[MockExternalSequentialTool()],
+        )
+        malformed_input = "{'input': 'test1'}"
+        response = ChatResponse(
+            content=[
+                ToolCallBlock(
+                    id=self.tool_call_id_1,
+                    name=self.sequential_tool_name,
+                    input=malformed_input,
+                ),
+            ],
+            is_last=True,
+            usage=None,
+        )
+        self.model.set_responses([[response]])
+
+        pending = None
+        async for event in self.agent.reply_stream(
+            UserMsg(name="user", content=self.user_input_text),
+        ):
+            if isinstance(event, RequireExternalExecutionEvent):
+                pending = event
+
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        normalized_input = pending.tool_calls[0].input
+        stored_call = self.agent.state.context[-1].content[0]
+        self.assertIsInstance(stored_call, ToolCallBlock)
+        assert isinstance(stored_call, ToolCallBlock)
+        self.assertEqual(
+            {
+                "parsed": json.loads(normalized_input),
+                "stored": stored_call.input,
+            },
+            {
+                "parsed": {"input": "test1"},
+                "stored": normalized_input,
+            },
+        )
+
     async def test_single_external_execution(self) -> None:
         """Test single external execution tool call.
 
@@ -369,6 +415,9 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             events,
             [{**basic_dict, **_} for _ in expected_events],
         )
+
+        with self.assertRaisesRegex(ValueError, "received no event"):
+            await self.agent.reply(UserMsg(name="user", content="Status?"))
 
         # Assert context after first call
         msg_base = self._get_msg_base()
@@ -527,6 +576,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         """
         # Register external sequential tool
         ext_tool = MockExternalSequentialTool()
+        ext_tool.metadata_schema = {"additionalProperties": False}
         self.agent.toolkit = Toolkit(
             tools=[ext_tool],
         )
@@ -689,6 +739,18 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                     state=ToolResultState.SUCCESS,
                 ),
             ],
+        )
+
+        invalid = external_result_event.model_copy(deep=True)
+        invalid.execution_results[0].metadata["unexpected"] = True
+        rejected = []
+        with self.assertRaises(ValidationError):
+            async for event in self.agent.reply_stream(invalid):
+                rejected.append(event.type)
+        self.assertEqual(rejected, ["REPLY_END"])
+        self.assertEqual(
+            [msg.model_dump() for msg in self.agent.state.context],
+            context_dicts,
         )
 
         # Second call: resume with external execution result

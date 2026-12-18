@@ -44,6 +44,11 @@ from ...event import (
 )
 from ...message import Msg
 from ...types import ErrorInfo, ErrorType, ReplyFinishedReason
+from .._client_external_tool import (
+    ClientBuiltinToolName,
+    ClientExternalToolDefinition,
+    parse_client_tool_capabilities,
+)
 from ..message_bus import MessageBusKeys
 from ._chat_input_queue import ChatInputQueue
 
@@ -118,7 +123,12 @@ class WakeupDispatcher:
         self._registry = chat_run_registry
         self._task: asyncio.Task | None = None
         self._fallback_task: asyncio.Task | None = None
-        self._chat_queue = ChatInputQueue(message_bus, storage, chat_service)
+        self._chat_queue = ChatInputQueue(
+            message_bus,
+            storage,
+            chat_service,
+            chat_run_registry,
+        )
         # Detached resume timers. Held
         # so they are not garbage-collected mid-await and can be cancelled
         # on shutdown.
@@ -135,14 +145,33 @@ class WakeupDispatcher:
 
         Returns:
             `Self`: This dispatcher instance.
+
+        Raises:
+            `Exception`:
+                The subscription's error if it fails before it is live,
+                or `RuntimeError` if it ends cleanly before then.
+                Started tasks are cleaned up, as on a cancelled startup.
         """
         ready = asyncio.Event()
-        self._task = asyncio.create_task(
+        loop_task = asyncio.create_task(
             self._loop(ready),
             name="wakeup-dispatcher",
         )
-        await ready.wait()
+        self._task = loop_task
+        ready_waiter = asyncio.create_task(ready.wait())
         try:
+            await asyncio.wait(
+                {loop_task, ready_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            ready_waiter.cancel()
+            await asyncio.gather(ready_waiter, return_exceptions=True)
+            if not ready.is_set():
+                await loop_task
+                raise RuntimeError(
+                    "WakeupDispatcher subscription ended before it was "
+                    "ready.",
+                )
             if self._task.done():
                 raise RuntimeError("Wakeup subscription ended during startup")
             self._fallback_task = asyncio.create_task(
@@ -159,6 +188,7 @@ class WakeupDispatcher:
             tasks = [
                 task
                 for task in (
+                    ready_waiter,
                     self._task,
                     self._fallback_task,
                     *self._retry_tasks,
@@ -221,6 +251,8 @@ class WakeupDispatcher:
             ):
                 await self._drain_and_dispatch()
         except Exception:  # pylint: disable=broad-except
+            if not ready.is_set():
+                raise
             logger.exception(
                 "WakeupDispatcher loop crashed; subscription ended.",
             )
@@ -273,7 +305,12 @@ class WakeupDispatcher:
                 session_id=session_id,
                 agent_id=agent_id,
                 kind=kind,
+                session_generation=payload.get("session_generation"),
                 raw_input=payload.get("input"),
+                raw_client_external_tools=payload.get(
+                    "client_external_tools",
+                ),
+                raw_client_builtin_tools=payload.get("client_builtin_tools"),
             )
 
     async def _dispatch_one(
@@ -283,6 +320,9 @@ class WakeupDispatcher:
         agent_id: str,
         kind: str,
         raw_input: dict | list[dict] | None,
+        raw_client_external_tools: list[dict] | None = None,
+        raw_client_builtin_tools: list[str] | None = None,
+        session_generation: str | None = None,
     ) -> None:
         """Dispatch a single trigger entry by its ``kind``.
 
@@ -299,6 +339,12 @@ class WakeupDispatcher:
             raw_input (`dict | list[dict] | None`):
                 Serialised input event for ``resume`` triggers, else
                 ``None``.
+            raw_client_external_tools (`list[dict] | None`):
+                Serialised client tool definitions for this run.
+            raw_client_builtin_tools (`list[str] | None`):
+                Native external tool names supported by this run's client.
+            session_generation:
+                Generation recorded by the original wake producer.
         """
         is_resume = kind == MessageBusKeys.WAKEUP_KIND_RESUME
         is_message = kind == MessageBusKeys.WAKEUP_KIND_MESSAGE
@@ -335,6 +381,14 @@ class WakeupDispatcher:
             | Msg
             | None
         ) = None
+        (
+            client_external_tools,
+            client_builtin_tools,
+        ) = parse_client_tool_capabilities(
+            raw_client_external_tools,
+            raw_client_builtin_tools,
+        )
+
         if carries_input:
             if raw_input is None:
                 logger.warning(
@@ -374,6 +428,9 @@ class WakeupDispatcher:
                     agent_id,
                     kind,
                     input_msg,
+                    client_external_tools,
+                    client_builtin_tools,
+                    session_generation,
                 )
             return
 
@@ -387,6 +444,13 @@ class WakeupDispatcher:
             agent_id,
             session_id,
         )
+        if (
+            kind == MessageBusKeys.WAKEUP_KIND_WAKE
+            and session_generation is not None
+            and session is not None
+            and session.generation != session_generation
+        ):
+            return
         if session is None:
             logger.warning(
                 "WakeupDispatcher: dropping %s trigger for session %s "
@@ -398,6 +462,8 @@ class WakeupDispatcher:
                 agent_id,
                 user_id,
             )
+            if kind == MessageBusKeys.WAKEUP_KIND_WAKE:
+                return
             # Surface an error on the event stream so collectors (e.g. the
             # channel gateway) fail fast instead of waiting for a timeout.
             await publish_session_event(
@@ -428,6 +494,8 @@ class WakeupDispatcher:
                     session_id=session_id,
                     agent_id=agent_id,
                     input_msg=input_msg,
+                    client_external_tools=client_external_tools or None,
+                    client_builtin_tools=client_builtin_tools or None,
                 )
                 if is_resume
                 else self._chat_service.run(
@@ -435,6 +503,10 @@ class WakeupDispatcher:
                     session_id=session_id,
                     agent_id=agent_id,
                     input_msg=input_msg,
+                    wakeup=kind == MessageBusKeys.WAKEUP_KIND_WAKE,
+                    session_generation=session_generation,
+                    client_external_tools=client_external_tools or None,
+                    client_builtin_tools=client_builtin_tools or None,
                 )
             )
             task = self._registry.spawn(
@@ -475,6 +547,9 @@ class WakeupDispatcher:
                     agent_id,
                     kind,
                     input_msg,
+                    client_external_tools,
+                    client_builtin_tools,
+                    session_generation,
                 )
 
     def _schedule_retry(
@@ -488,9 +563,11 @@ class WakeupDispatcher:
         | UserInterruptEvent
         | Msg
         | None,
+        client_external_tools: list[ClientExternalToolDefinition],
+        client_builtin_tools: list[ClientBuiltinToolName],
+        session_generation: str | None,
     ) -> None:
-        """Re-enqueue an input-carrying (``resume``/``message``) trigger
-        after a short backoff.
+        """Re-enqueue a wake, resume or message after a short backoff.
 
         Spawns a detached timer that sleeps, then re-enqueues the trigger
         (which re-fires the signal, re-driving the drain). This keeps the
@@ -505,9 +582,15 @@ class WakeupDispatcher:
             agent_id (`str`):
                 The agent that owns the session.
             kind (`str`):
-                The trigger kind to re-enqueue (``resume`` / ``message``).
+                The trigger kind to re-enqueue.
             input_msg:
                 The parsed input to redeliver.
+            client_external_tools:
+                Client tool definitions to preserve across a retry.
+            client_builtin_tools:
+                Native tool names to preserve across a retry.
+            session_generation:
+                Preserve the original wake's generation across retries.
         """
 
         async def _retry() -> None:
@@ -520,6 +603,9 @@ class WakeupDispatcher:
                     agent_id=agent_id,
                     kind=kind,  # type: ignore[arg-type]
                     inputs=input_msg,
+                    session_generation=session_generation,
+                    client_external_tools=client_external_tools,
+                    client_builtin_tools=client_builtin_tools,
                 )
             except asyncio.CancelledError:
                 pass
