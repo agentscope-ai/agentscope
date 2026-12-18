@@ -84,7 +84,7 @@ class WebRTCSession:
         self.transport = transport
         self._workspace_lease = workspace_lease or AsyncExitStack()
         self._agent_factory = agent_factory
-        self.agent: RealtimeAgent | None = None
+        self._agent: RealtimeAgent | None = None
         self.storage = storage
         self.message_bus = message_bus
         self.user_id = user_id
@@ -104,6 +104,17 @@ class WebRTCSession:
         self._pcm_block_ids: set[str] = set()
         self._last_entry_id: str | None = None
         self._checkpoint_entry_id: str | None = None
+
+    @property
+    def agent(self) -> RealtimeAgent | None:
+        """The realtime agent owned by this session."""
+        return self._agent
+
+    @agent.setter
+    def agent(self, agent: RealtimeAgent | None) -> None:
+        if agent is not None:
+            agent.state.track_context_pruning()
+        self._agent = agent
 
     def start(self) -> None:
         """Start the agent pump after WebRTC negotiation succeeds."""
@@ -401,13 +412,18 @@ class WebRTCSession:
             state=state,
         )
         removed_ids = self._persisted_messages.keys() - current_messages.keys()
+        pruned_ids = state.pruned_message_ids or set()
         for message_id in sorted(removed_ids):
-            # Completed Live segments leave the bounded runtime window but
-            # remain readable in history. Drop their cache entries as well.
-            if not message_id.startswith(("live:user:", "live:assistant:")):
+            # Both Live segments and compacted Chat messages can leave the
+            # model window without being deleted from history.
+            if message_id not in pruned_ids and not message_id.startswith(
+                ("live:user:", "live:assistant:"),
+            ):
                 await self.storage.delete_message(
                     self.user_id,
                     self.session_id,
                     message_id,
                 )
             self._persisted_messages.pop(message_id, None)
+        if self.agent.state.pruned_message_ids:
+            self.agent.state.pruned_message_ids.difference_update(pruned_ids)

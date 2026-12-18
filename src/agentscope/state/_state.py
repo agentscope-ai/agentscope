@@ -3,7 +3,13 @@
 from enum import Enum
 from typing import Any, Type
 
-from pydantic import BaseModel, Field, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    field_serializer,
+    model_validator,
+)
 
 import aiofiles.os
 
@@ -235,6 +241,26 @@ class AgentState(BaseModel):
 
     context: list[Msg] = Field(default_factory=list)
     """The uncompressed conversation context, which will be fed into the LLM"""
+
+    _pruned_message_ids: set[str] | None = PrivateAttr(default=None)
+
+    def track_context_pruning(self) -> None:
+        """Track messages removed by compression until the next checkpoint."""
+        self._pruned_message_ids = set()
+
+    def record_compression(self, messages: list[Msg]) -> None:
+        """Remember compressed IDs, including a partially retained message."""
+        if self._pruned_message_ids is not None:
+            self._pruned_message_ids.update(msg.id for msg in messages)
+
+    @property
+    def pruned_message_ids(self) -> set[str] | None:
+        """IDs retired from context but retained in the message log.
+
+        This pending set follows in-memory checkpoint copies only. Reloading
+        a persisted session starts with tracking disabled.
+        """
+        return self._pruned_message_ids
 
     # =================================================================
     # For backward compatibility
