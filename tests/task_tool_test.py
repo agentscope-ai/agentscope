@@ -883,6 +883,64 @@ class TestTaskUpdate(IsolatedAsyncioTestCase):
         ]
         self.assertEqual(tasks_dump, expected)
 
+    async def test_update_refuses_blocking_cycles(self) -> None:
+        """A task cannot block itself, directly or through a chain."""
+        for subject in ("Task 1", "Task 2", "Task 3"):
+            await self.task_create(
+                subject=subject,
+                description=subject,
+                _agent_state=self.agent_state,
+            )
+        task1, task2, task3 = self.agent_state.tasks_context.tasks
+
+        # A task blocking itself would never become available.
+        result = await self.task_update(
+            task_id=task1.id,
+            add_blocks=[task1.id],
+            _agent_state=self.agent_state,
+        )
+        self.assertIn("No updates were made", result.content[0].text)
+        self.assertEqual(task1.blocks, [])
+        self.assertEqual(task1.blocked_by, [])
+
+        # 1 blocks 2 and 2 blocks 3, so 3 blocking 1 closes a cycle
+        # in which no task can complete first.
+        await self.task_update(
+            task_id=task1.id,
+            add_blocks=[task2.id],
+            _agent_state=self.agent_state,
+        )
+        await self.task_update(
+            task_id=task2.id,
+            add_blocks=[task3.id],
+            _agent_state=self.agent_state,
+        )
+        result = await self.task_update(
+            task_id=task3.id,
+            add_blocks=[task1.id],
+            _agent_state=self.agent_state,
+        )
+        self.assertIn("No updates were made", result.content[0].text)
+        self.assertEqual(task3.blocks, [])
+        self.assertEqual(task1.blocked_by, [])
+
+        # The same cycle through add_blocked_by is refused too, while
+        # a relation that keeps the graph acyclic still goes through.
+        result = await self.task_update(
+            task_id=task1.id,
+            add_blocked_by=[task3.id, task1.id],
+            _agent_state=self.agent_state,
+        )
+        self.assertIn("No updates were made", result.content[0].text)
+        result = await self.task_update(
+            task_id=task1.id,
+            add_blocks=[task3.id],
+            _agent_state=self.agent_state,
+        )
+        self.assertIn("add_blocks", result.content[0].text)
+        self.assertEqual(task1.blocks, [task2.id, task3.id])
+        self.assertEqual(task3.blocked_by, [task2.id, task1.id])
+
     async def test_update_completed_unblocks_dependents(self) -> None:
         """Test completing a task removes it from dependents' blocked_by."""
         await self.task_create(
