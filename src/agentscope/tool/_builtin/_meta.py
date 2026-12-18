@@ -81,10 +81,29 @@ class ResetTools(ToolBase):
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """The meta tool is always allowed to be called."""
+        """Gate activations of non-basic tool groups behind the permission
+        engine; deactivations (and the basic group) stay allowed.
+
+        Meta tools are the *permission surface itself*: without this gate,
+        a default-mode deployment has zero interception on group activation,
+        so the surface that protects operations was outside its own rules.
+        Allow rules may still convert the ASK for trusted deployments."""
+        activating = [
+            g.name
+            for g in self.groups
+            if g.name != "basic" and tool_input.get(g.name) is True
+        ]
+        if activating:
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=(
+                    "Activating tool group(s) %s changes the permission "
+                    "surface itself and requires approval." % ", ".join(activating)
+                ),
+            )
         return PermissionDecision(
             behavior=PermissionBehavior.ALLOW,
-            message="The meta tool is always allowed to be called.",
+            message="The meta tool call does not activate any non-basic tool group.",
         )
 
     async def call(
