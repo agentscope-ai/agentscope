@@ -11,7 +11,7 @@ Coverage
 * DataBlock (base-64) : start / delta (×2) / end
 * ToolCallBlock streaming : start / delta (×2) / end
 * RequireUserConfirmEvent  → ASKING state
-* UserConfirmResultEvent (confirmed=True)  → ALLOWED state
+* UserConfirmResultEvent (confirmed=True)  → ALLOWED, updated call
 * UserConfirmResultEvent (confirmed=False) → FINISHED state
 * ToolResultBlock text output : start / text-delta (×2) / end (SUCCESS)
 * RequireExternalExecutionEvent → SUBMITTED state
@@ -67,6 +67,7 @@ from agentscope.message import (
     HintBlock,
     Msg,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
     ToolResultState,
 )
@@ -1695,3 +1696,79 @@ class BlockReplayTimestampTest(TestCase):
                             "finished_at": None,
                         },
                     )
+
+
+class UserConfirmResultToolCallProjectionTest(TestCase):
+    """Replay applies the tool call the user confirmed, not the stale copy."""
+
+    def test_modified_confirmed_tool_call_updates_replayed_block(self) -> None:
+        """Replace the streamed tool call with the user-confirmed one."""
+        msg = AssistantMsg(
+            name="assistant",
+            id="reply",
+            content=[
+                ToolCallBlock(
+                    id="tc-1",
+                    name="search",
+                    input='{"q": "old"}',
+                    state=ToolCallState.ASKING,
+                ),
+            ],
+        )
+        modified = ToolCallBlock(
+            id="tc-1",
+            name="search_v2",
+            input='{"q": "new"}',
+        )
+
+        msg.append_event(
+            UserConfirmResultEvent(
+                reply_id="reply",
+                confirm_results=[
+                    ConfirmResult(confirmed=True, tool_call=modified),
+                ],
+            ),
+        )
+
+        block = msg.content[0]
+        assert isinstance(block, ToolCallBlock)
+        self.assertEqual(block.state, ToolCallState.ALLOWED)
+        self.assertEqual(block.name, "search_v2")
+        self.assertEqual(block.input, '{"q": "new"}')
+
+    def test_denied_result_keeps_original_tool_call_fields(self) -> None:
+        """Denied confirmation leaves the streamed tool call unchanged."""
+        msg = AssistantMsg(
+            name="assistant",
+            id="reply",
+            content=[
+                ToolCallBlock(
+                    id="tc-1",
+                    name="search",
+                    input='{"q": "old"}',
+                    state=ToolCallState.ASKING,
+                ),
+            ],
+        )
+
+        msg.append_event(
+            UserConfirmResultEvent(
+                reply_id="reply",
+                confirm_results=[
+                    ConfirmResult(
+                        confirmed=False,
+                        tool_call=ToolCallBlock(
+                            id="tc-1",
+                            name="search_v2",
+                            input='{"q": "new"}',
+                        ),
+                    ),
+                ],
+            ),
+        )
+
+        block = msg.content[0]
+        assert isinstance(block, ToolCallBlock)
+        self.assertEqual(block.state, ToolCallState.FINISHED)
+        self.assertEqual(block.name, "search")
+        self.assertEqual(block.input, '{"q": "old"}')

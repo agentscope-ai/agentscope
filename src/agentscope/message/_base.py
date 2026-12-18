@@ -612,6 +612,10 @@ class Msg(BaseModel):
                             if result.confirmed
                             else ToolCallState.FINISHED
                         )
+                        # Confirmed calls may carry user-edited name and input.
+                        if result.confirmed:
+                            b.name = result.tool_call.name
+                            b.input = result.tool_call.input
 
             case EventType.REQUIRE_EXTERNAL_EXECUTION:
                 for tool_call in event.tool_calls:
