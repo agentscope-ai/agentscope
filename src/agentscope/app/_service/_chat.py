@@ -1530,7 +1530,7 @@ class ChatService:
                     )
                     if confirmation_status == "stale":
                         return
-                await refresh_session_permissions(
+                team = await refresh_session_permissions(
                     self._storage,
                     user_id,
                     session_record,
@@ -1559,10 +1559,6 @@ class ChatService:
                 # its leader. Downstream consumers reuse this.
                 # -------------------------------------------------------------
                 if session_record.team_id is not None:
-                    team = await self._storage.get_team(
-                        user_id,
-                        session_record.team_id,
-                    )
                     if team is None:
                         # Dissolved concurrently, or a stale team_id:
                         # nothing to be a member of, so run teamless.

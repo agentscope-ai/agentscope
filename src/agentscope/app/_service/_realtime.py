@@ -27,7 +27,7 @@ from ..message_bus import MessageBus
 from ..middleware import StateChangeMiddleware
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
-from ..storage import ChannelOrigin, SessionRecord, StorageBase
+from ..storage import ChannelOrigin, SessionRecord, StorageBase, TeamRecord
 from ..workspace_manager import WorkspaceManagerBase
 from ._access import ResourceAccessService
 from ._session_permissions import refresh_session_permissions
@@ -161,7 +161,11 @@ class RealtimeService:
         if session is None:
             raise RuntimeError(f"Session {session_id!r} no longer exists.")
 
-        await refresh_session_permissions(self._storage, user_id, session)
+        team = await refresh_session_permissions(
+            self._storage,
+            user_id,
+            session,
+        )
         card = getattr(model, "card", None)
         uses_session_chat = (
             getattr(card, "delegation_backend", "none") == "session_chat"
@@ -197,7 +201,7 @@ class RealtimeService:
                 source="session",
             )
 
-        team_role = await self._resolve_team_role(user_id, session)
+        team_role = self._resolve_team_role(session, team)
         channel_origin = (
             session.origin
             if isinstance(session.origin, ChannelOrigin)
@@ -406,15 +410,14 @@ class RealtimeService:
             )
         return middlewares
 
-    async def _resolve_team_role(
-        self,
-        user_id: str,
+    @staticmethod
+    def _resolve_team_role(
         session: SessionRecord,
+        team: TeamRecord | None,
     ) -> Literal["leader", "worker"] | None:
         """Resolve the toolkit's team role from the current team record."""
         if session.team_id is None:
             return None
-        team = await self._storage.get_team(user_id, session.team_id)
         if team is None:
             logger.warning(
                 "Session %r points at missing team %r; assembling realtime "

@@ -441,7 +441,10 @@ optional):
                     deep=True,
                 ),
             )
-            worker_state.inherit_member_scope(leader_state)
+            worker_state.inherit_member_scope(
+                leader_state,
+                key=leader_session.id,
+            )
             worker_session = await self._storage.upsert_session(
                 user_id=self._user_id,
                 agent_id=worker_agent.id,

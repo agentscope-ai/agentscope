@@ -32,7 +32,11 @@ from agentscope.app._tool import (
     TeamSay,
 )
 from agentscope.app._types import SubAgentTemplate
-from agentscope.app._router._session import _build_team_detail
+from agentscope.app._router._schema import UpdateSessionRequest
+from agentscope.app._router._session import _build_team_detail, update_session
+from agentscope.app._service._session_permissions import (
+    refresh_session_permissions,
+)
 from agentscope.app._service import ResourceAccessService
 from agentscope.app.access import (
     ResourceAccessPolicyBase,
@@ -529,6 +533,83 @@ class TestAgentCreate(_TeamToolsTestBase):
             worker_context.deny_rules["Write"][0].source,
             "template",
         )
+
+    async def test_worker_refreshes_leader_limits_on_follow_up(self) -> None:
+        """A later team message must respect newly restricted writes."""
+        args = {
+            "storage": self.storage,
+            "message_bus": self.bus,
+            "user_id": self.user_id,
+            "agent_id": self.leader_agent.id,
+            "session_id": self.leader_session.id,
+        }
+        await update_session(
+            body=UpdateSessionRequest(permission_mode="bypass"),
+            **args,
+        )
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        await self._spawn_worker_with_template(
+            leader.state,
+            DEFAULT_SUB_AGENT_TEMPLATE,
+        )
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        (member,) = team.data.members
+        worker = await self.storage.get_session(
+            self.user_id,
+            member.agent_id,
+            member.session_id,
+        )
+        await refresh_session_permissions(self.storage, self.user_id, worker)
+        self.assertFalse(worker.state.effective_permission_context.read_only)
+        await update_session(
+            body=UpdateSessionRequest(read_only=True),
+            **args,
+        )
+        say = TeamSay(
+            **args,
+            workspace_manager=self.workspace_manager,
+            role="leader",
+        )
+        await say(to="worker", content="Follow up")
+        resumed = await self.storage.get_session(
+            self.user_id,
+            member.agent_id,
+            member.session_id,
+        )
+        await refresh_session_permissions(self.storage, self.user_id, resumed)
+        self.assertEqual(
+            (
+                resumed.state.permission_context.read_only,
+                resumed.state.effective_permission_context.read_only,
+            ),
+            (False, True),
+        )
+        calls = []
+
+        def write() -> str:
+            calls.append(True)
+            return "done"
+
+        for state in (worker.state, resumed.state):
+            agent = Agent(
+                "worker",
+                "Help",
+                MockModel(),
+                toolkit=Toolkit(tools=[FunctionTool(write)]),
+                state=state,
+            )
+            call = ToolCallBlock(id="write", name="write", input="{}")
+            state.append_context(agent.name, [call])
+            results = [
+                e.state
+                async for e in agent._execute_tool_call(call)
+                if isinstance(e, ToolResultEndEvent)
+            ]
+            self.assertEqual((results, calls), (["denied"], []))
 
     async def test_created_worker_enforces_parent_denials(self) -> None:
         """Direct, team, and scheduled restrictions survive template flags."""

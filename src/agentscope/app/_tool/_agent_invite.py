@@ -387,7 +387,10 @@ class AgentInvite(_TeamToolBase):
                 else leader_session.state
             )
             worker_state = AgentState()
-            worker_state.inherit_member_scope(leader_state)
+            worker_state.inherit_member_scope(
+                leader_state,
+                key=leader_session.id,
+            )
 
             invited_display = _display_name(
                 invited.data.name,
