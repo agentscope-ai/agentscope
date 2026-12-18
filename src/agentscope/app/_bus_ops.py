@@ -24,10 +24,10 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from time import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain, islice
+from time import time
 from typing import AsyncGenerator, Iterator, TYPE_CHECKING, Literal
 
 from .._logging import logger
@@ -1811,9 +1811,235 @@ async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
     )
 
 
+_MOVE_FALLBACK_WARNED: set[str] = set()
+
+
+async def _move_entries(
+    bus: "MessageBus",
+    source: str,
+    target: str,
+    *,
+    max_count: int,
+) -> list[tuple[str, dict]]:
+    """Move queue entries, degrading for buses without ``queue_move``.
+
+    Built-in buses implement :meth:`MessageBus.queue_move` atomically.
+    A third-party bus that predates it only has drain and push, and the
+    inbox middleware used to work with exactly those two, so failing
+    every turn would be a regression. The fallback keeps such a bus
+    working at the cost of the crash window the atomic move removes.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        source (`str`):
+            Queue to take entries from.
+        target (`str`):
+            Queue to append the entries to.
+        max_count (`int`):
+            Upper bound on how many entries to move.
+
+    Returns:
+        `list[tuple[str, dict]]`:
+            The moved ``(entry_id, payload)`` pairs in ``source`` order.
+    """
+    try:
+        return await bus.queue_move(source, target, max_count=max_count)
+    except NotImplementedError:
+        bus_name = f"{type(bus).__module__}.{type(bus).__qualname__}"
+        if bus_name not in _MOVE_FALLBACK_WARNED:
+            _MOVE_FALLBACK_WARNED.add(bus_name)
+            logger.warning(
+                "%s does not implement queue_move; inbox delivery falls "
+                "back to drain-plus-push and is not crash safe between "
+                "the two calls.",
+                bus_name,
+            )
+        moved: list[tuple[str, dict]] = []
+        for _entry_id, payload in await bus.queue_drain(
+            source,
+            max_count=max_count,
+        ):
+            entry_id = await bus.queue_push(target, payload)
+            moved.append((entry_id, payload))
+        return moved
+
+
+async def claim_inbox(
+    bus: "MessageBus",
+    session_id: str,
+    *,
+    max_count: int = 100,
+) -> list[dict]:
+    """Move up to ``max_count`` inbox payloads to the inflight queue and
+    return them.
+
+    A plain drain is at-most-once: the payload leaves the inbox before
+    the turn that consumes it is checkpointed, so a run that dies in
+    between loses it. Claiming instead moves the payloads to
+    :meth:`MessageBusKeys.inbox_inflight`, where they stay until
+    :func:`ack_inbox` says the turn is durable, and
+    :func:`recover_inbox` puts anything still parked back on the inbox
+    when the next run starts.
+
+    The move is one backend operation (:meth:`MessageBus.queue_move`),
+    so a process that dies mid-claim leaves every payload on exactly one
+    of the two queues: still claimable on the inbox, or recoverable from
+    the inflight queue. The call runs under
+    :meth:`MessageBusKeys.inbox_lock`, the same lock producers hold
+    while pushing, so no concurrent push interleaves with it.
+
+    Third-party buses written before :meth:`MessageBus.queue_move`
+    existed keep working: the move degrades to a drain plus a re-push,
+    which is logged as a warning. That fallback reopens the crash window
+    the atomic move closes, so it is only for buses that cannot do
+    better.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        session_id (`str`):
+            The session being consumed.
+        max_count (`int`, defaults to ``100``):
+            Upper bound on how many payloads to claim in one go.
+
+    Returns:
+        `list[dict]`:
+            The claimed payloads, in arrival order.
+    """
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        entries = await _move_entries(
+            bus,
+            MessageBusKeys.inbox(session_id),
+            MessageBusKeys.inbox_inflight(session_id),
+            max_count=max_count,
+        )
+    return [payload for _entry_id, payload in entries]
+
+
+async def ack_inbox(
+    bus: "MessageBus",
+    session_id: str,
+) -> None:
+    """Drop every inflight payload for a session whose turn is durable.
+
+    Call right after the checkpoint of a turn that consumed claimed
+    payloads: from then on a crash cannot resurrect them, and
+    :func:`recover_inbox` must not. A checkpoint that fails leaves the
+    claims in place, which is what makes the crash safe.
+
+    The inflight queue is per session, and every run recovers whatever
+    an earlier run left there before it registers as the consumer, so
+    deleting the queue here releases exactly the claims this run took.
+    Payloads a run never recovered are therefore never acked by a later
+    run's checkpoint.
+
+    That holds while only one run owns the session. The service has no
+    fencing token: a run whose session lease expired keeps executing and
+    can still claim, so an overlapping run's ack could delete entries it
+    never checked out. Scoping an ack to its own claims needs a
+    per-run inflight key derived from such a token; until then the
+    session run lock is the only guard, exactly as it is for state
+    writes.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        session_id (`str`):
+            The session whose turn was just persisted.
+
+    """
+    await bus.queue_delete(MessageBusKeys.inbox_inflight(session_id))
+
+
+async def recover_inbox(
+    bus: "MessageBus",
+    session_id: str,
+) -> int:
+    """Put claimed-but-unacknowledged payloads back on the inbox.
+
+    Call before a run registers as the inbox consumer: any claim left
+    behind by a run that died mid-turn is undelivered work, and the only
+    place that delivers it is the inbox. Recovered payloads go to the
+    back of the queue, so a long outage can reorder them relative to
+    payloads pushed meanwhile; at-least-once delivery is the guarantee,
+    not ordering across a crash.
+
+    Callers must hold the session run lock, which is what stops a live
+    consumer elsewhere from re-claiming payloads that are still being
+    worked on.
+
+    Like :func:`claim_inbox`, this degrades to drain-plus-push for buses
+    without :meth:`MessageBus.queue_move`.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        session_id (`str`):
+            The session being recovered.
+
+    Returns:
+        `int`:
+            How many payloads were put back on the inbox.
+    """
+    recovered = 0
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        while True:
+            entries = await _move_entries(
+                bus,
+                MessageBusKeys.inbox_inflight(session_id),
+                MessageBusKeys.inbox(session_id),
+                max_count=500,
+            )
+            if not entries:
+                return recovered
+            recovered += len(entries)
+
+
+async def _probe_queue(
+    bus: "MessageBus",
+    key: str,
+) -> list[tuple[str, dict]]:
+    """Peek at a queue on a bus that cannot read without draining.
+
+    Only used as a fallback for buses without
+    :meth:`MessageBus.queue_read`. Everything drained is put straight
+    back, so the caller sees the same entries afterwards; a crash
+    between the last drain and the first push loses every entry this
+    probe took, which is the trade-off such buses always had.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        key (`str`):
+            Queue to probe.
+
+    Returns:
+        `list[tuple[str, dict]]`:
+            The probed entries, already restored to the queue.
+    """
+    entries: list[tuple[str, dict]] = []
+    while True:
+        batch = await bus.queue_drain(key, max_count=100)
+        if not batch:
+            break
+        entries.extend(batch)
+    for _entry_id, payload in entries:
+        await bus.queue_push(key, payload)
+    return entries
+
+
 async def has_pending_inbox_or_release(
     bus: "MessageBus",
     session_id: str,
+    *,
+    include_inflight: bool = False,
 ) -> bool:
     """Report whether the inbox still holds anything, releasing the
     consumer registration when it does not.
@@ -1825,17 +2051,27 @@ async def has_pending_inbox_or_release(
     finish: the registration is gone, so the next producer wakes the
     session itself.
 
-    The check reads by draining and putting everything straight back,
-    because the bus deliberately exposes no non-destructive peek. Both
-    halves happen under :meth:`MessageBusKeys.inbox_lock`, which every
-    producer also holds while pushing, so nothing can slip in between
-    and arrival order is preserved.
+    The check peeks at the oldest entry without removing it, under
+    :meth:`MessageBusKeys.inbox_lock`, which every producer also holds
+    while pushing. Buses that cannot read without draining fall back to
+    draining and restoring under the same lock.
+
+    Only the inbox counts as pending: payloads parked on
+    :meth:`MessageBusKeys.inbox_inflight` have already been handed to a
+    run, so they are that run's to ack, not a reason to loop again.
+    ``include_inflight`` overrides that for the failure path: a run whose
+    recovery of its claims failed must still arrange a wake-up, or the
+    payloads stay parked on the inflight queue with nothing scheduled to
+    look at them.
 
     Args:
         bus (`MessageBus`):
             The application message bus.
         session_id (`str`):
             The session being consumed.
+        include_inflight (`bool`, optional):
+            Whether payloads parked on the inflight queue also count as
+            pending. Defaults to ``False``.
 
     Returns:
         `bool`:
@@ -1846,22 +2082,26 @@ async def has_pending_inbox_or_release(
         MessageBusKeys.inbox_lock(session_id),
         ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
     ):
-        payloads: list[dict] = []
-        while True:
-            batch = await bus.queue_drain(inbox, max_count=100)
-            if not batch:
-                break
-            payloads.extend(payload for _entry_id, payload in batch)
-
-        if not payloads:
+        try:
+            entries = await bus.queue_read(inbox, max_count=1)
+        except NotImplementedError:
+            entries = await _probe_queue(bus, inbox)
+        if not entries and include_inflight:
+            try:
+                entries = await bus.queue_read(
+                    MessageBusKeys.inbox_inflight(session_id),
+                    max_count=1,
+                )
+            except NotImplementedError:
+                # A bus that cannot peek cannot rule the parked payloads
+                # out, so treat them as pending rather than strand them.
+                return True
+        if not entries:
             await bus.registry_del(
                 MessageBusKeys.inbox_consumer(session_id),
                 MessageBusKeys.INBOX_CONSUMER_FIELD,
             )
             return False
-
-        for payload in payloads:
-            await bus.queue_push(inbox, payload)
         return True
 
 
@@ -1881,6 +2121,13 @@ async def abandon_inbox_consumer(
     registered, so it cannot simply drop the registration and leave
     their payloads unattended.
 
+    Anything this run claimed but never checkpointed goes back on the
+    inbox first, so the wake-up it raises covers those payloads too.
+
+    A run that has already persisted its turn must call
+    :func:`hand_off_inbox_consumer` instead: recovering first would put
+    durable payloads back on the inbox and redeliver them.
+
     Args:
         bus (`MessageBus`):
             The application message bus.
@@ -1893,7 +2140,52 @@ async def abandon_inbox_consumer(
         session_generation:
             Generation of the run handing back the inbox.
     """
-    pending = await has_pending_inbox_or_release(bus, session_id)
+    await recover_inbox(bus, session_id)
+    await hand_off_inbox_consumer(
+        bus,
+        user_id=user_id,
+        session_id=session_id,
+        agent_id=agent_id,
+        session_generation=session_generation,
+    )
+
+
+async def hand_off_inbox_consumer(
+    bus: "MessageBus",
+    *,
+    user_id: str,
+    session_id: str,
+    agent_id: str,
+    include_inflight: bool = False,
+    session_generation: str | None = None,
+) -> None:
+    """Release the consumer registration, waking the session if work
+    remains on the inbox.
+
+    Call at the end of a run, after the turn is persisted (or after the
+    claims were recovered).
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        user_id (`str`):
+            The owning user id.
+        session_id (`str`):
+            The session being handed off.
+        agent_id (`str`):
+            The agent that owns the session.
+        include_inflight (`bool`, optional):
+            Whether a payload parked on the inflight queue also warrants
+            a wake-up. Passed through to
+            :func:`has_pending_inbox_or_release`. Defaults to ``False``.
+        session_generation (`str`, optional):
+            Generation of the run handing back the inbox, if known.
+    """
+    pending = await has_pending_inbox_or_release(
+        bus,
+        session_id,
+        include_inflight=include_inflight,
+    )
     if not pending:
         return
 

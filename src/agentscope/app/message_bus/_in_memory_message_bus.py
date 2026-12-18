@@ -258,6 +258,69 @@ class InMemoryMessageBus(
         self._drop_expired_queue(key, time.monotonic())
         return deepcopy(self._queues.get(key, [])[:max_count])
 
+    async def queue_move(
+        self,
+        source: str,
+        target: str,
+        max_count: int = 100,
+        *,
+        ttl_secs: int | None = None,
+    ) -> list[tuple[str, dict]]:
+        """Move entries between queues without yielding to the loop.
+
+        The whole move runs in this one call, so nothing else in the
+        event loop observes the entries on neither queue: an entry is
+        always recoverable from one of them.
+
+        Args:
+            source (`str`):
+                Queue to take entries from.
+            target (`str`):
+                Queue to append the entries to.
+            max_count (`int`, defaults to ``100``):
+                Upper bound on how many entries to move.
+            ttl_secs (`int | None`, optional):
+                If set, refresh ``target``'s expiry after a move that
+                actually moves entries. A same-key read or an empty
+                ``source`` ignores it; ``None`` leaves an existing
+                expiry unchanged. Must be positive when given.
+
+        Returns:
+            `list[tuple[str, dict]]`:
+                Moved ``(target_entry_id, payload)`` pairs in
+                ``source`` order.
+
+        Raises:
+            ValueError: If ``ttl_secs`` is not positive.
+        """
+        if ttl_secs is not None and ttl_secs <= 0:
+            raise ValueError("ttl_secs must be positive.")
+        now = time.monotonic()
+        self._drop_expired_queue(source, now)
+        self._drop_expired_queue(target, now)
+        if source == target:
+            return deepcopy(self._queues.get(source, [])[:max_count])
+        pending = self._queues.get(source, [])
+        moving = pending[:max_count]
+        if not moving:
+            return []
+        remaining = pending[max_count:]
+        if remaining:
+            self._queues[source] = remaining
+        else:
+            self._queues.pop(source, None)
+            self._queue_expires_at.pop(source, None)
+        bucket = self._queues.setdefault(target, [])
+        moved = []
+        for _entry_id, payload in moving:
+            entry_id = self._next_id()
+            copy = deepcopy(payload)
+            bucket.append((entry_id, copy))
+            moved.append((entry_id, deepcopy(copy)))
+        if ttl_secs is not None:
+            self._queue_expires_at[target] = now + ttl_secs
+        return moved
+
     async def queue_replace(
         self,
         key: str,

@@ -25,13 +25,16 @@ from pydantic import BaseModel, Field
 
 from .._bus_ops import (
     abandon_inbox_consumer,
+    ack_inbox,
     bind_chat_submission,
     deliver_to_inbox,
     enqueue_run_trigger,
     finish_active_chat_reply,
     finish_chat_submission,
+    hand_off_inbox_consumer,
     has_pending_inbox_or_release,
     publish_session_event,
+    recover_inbox,
     register_active_chat_reply,
     register_inbox_consumer,
 )
@@ -1912,6 +1915,20 @@ class ChatService:
                 pipeline_chat_config is not None
                 or pipeline_tts_config is not None
             )
+            # A previous run may have claimed inbox payloads and died
+            # before it checkpointed them. Put them back before this run
+            # registers, so the middleware below re-delivers them.
+            recovered = await recover_inbox(
+                self._message_bus,
+                session_id,
+            )
+            if recovered:
+                logger.info(
+                    "chat run for session %s recovered %d unacknowledged "
+                    "inbox payload(s)",
+                    session_id,
+                    recovered,
+                )
             await register_inbox_consumer(self._message_bus, session_id)
             try:
                 while True:
@@ -2274,21 +2291,8 @@ class ChatService:
                     restore_chat_models = True
 
             finally:
-                # An interrupt unwinds past the loop's own exit check, so
-                # the run may still be registered as the inbox consumer.
-                # Hand the registration back and wake the session when
-                # payloads are still queued, otherwise they would wait
-                # for an unrelated trigger.
                 if self._run_registry is not None:
                     self._run_registry.set_reply(session_id, None)
-                if not released:
-                    await abandon_inbox_consumer(
-                        self._message_bus,
-                        user_id=user_id,
-                        session_id=session_id,
-                        agent_id=agent_id,
-                        session_generation=session_record.generation,
-                    )
 
                 # The last turn's reply is only in ``reply_msgs`` when the
                 # loop reached its own bookkeeping — an interrupt lands
@@ -2309,66 +2313,107 @@ class ChatService:
                 # acquire the lock and load a stale state from storage
                 # before this write lands.
                 async def _persist() -> None:
+                    failed = False
                     try:
-                        await self._save_checkpoint(
-                            user_id,
-                            session_record,
-                            reply_msgs,
-                            agent.state,
-                            checkpoint_cursor,
-                            agent_name=agent_record.data.name,
-                            requester_id=requester_id,
-                            pending_bindings=pending_bindings,
-                        )
-                        # Only live subscribers need this refresh hint.
-                        # Replaying it would restart searches on every visit.
                         try:
-                            await self._message_bus.publish(
-                                MessageBusKeys.session_events(session_id),
-                                CustomEvent(
-                                    name="messages_saved",
-                                    value={},
-                                ).model_dump(mode="json"),
+                            await self._save_checkpoint(
+                                user_id,
+                                session_record,
+                                reply_msgs,
+                                agent.state,
+                                checkpoint_cursor,
+                                agent_name=agent_record.data.name,
+                                requester_id=requester_id,
+                                pending_bindings=pending_bindings,
                             )
-                        except Exception:
-                            logger.exception(
-                                "Could not announce saved messages for %s.",
-                                session_id,
-                            )
+                            # Only live subscribers need this refresh hint.
+                            # Replaying it would restart searches on every
+                            # visit.
+                            try:
+                                await self._message_bus.publish(
+                                    MessageBusKeys.session_events(
+                                        session_id,
+                                    ),
+                                    CustomEvent(
+                                        name="messages_saved",
+                                        value={},
+                                    ).model_dump(mode="json"),
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Could not announce saved messages "
+                                    "for %s.",
+                                    session_id,
+                                )
+                            # The claimed inbox payloads were consumed by
+                            # a turn that is durable now, so their claims
+                            # may go.
+                            await ack_inbox(self._message_bus, session_id)
+                        except BaseException:
+                            # Either the turn is not durable (the save
+                            # failed) or it may be (the ack failed). Both
+                            # put the claims back where a run can find
+                            # them: redelivery is the at-least-once
+                            # contract, silence is not.
+                            failed = True
+                            await recover_inbox(self._message_bus, session_id)
+                            raise
                     finally:
                         try:
-                            if active_reply_id is not None:
-                                await finish_active_chat_reply(
+                            # An interrupt unwinds past the loop's own
+                            # exit check, so the run may still be
+                            # registered as the inbox consumer. Hand it
+                            # back only after the turn is durable (or its
+                            # claims recovered): a wake queued before the
+                            # checkpoint would let another worker load a
+                            # stale state.
+                            if failed or not released:
+                                await hand_off_inbox_consumer(
                                     self._message_bus,
-                                    session_id,
-                                    active_reply_id,
+                                    user_id=user_id,
+                                    session_id=session_id,
+                                    agent_id=agent_id,
+                                    include_inflight=failed,
+                                    session_generation=(
+                                        session_record.generation
+                                    ),
                                 )
                         finally:
-                            # A worker can stop before its final report.
-                            # Send the notification from inside the shielded
-                            # write so an interrupt cannot drop it, and from
-                            # a ``finally`` so a storage failure cannot
-                            # either — the leader has to learn about the
-                            # dead turn even when recording it went wrong.
-                            # COMPLETED / EXCEED_MAX_ITERS stay silent:
-                            # those only escape the member middleware after
-                            # a successful report.
-                            for msg in reply_msgs:
-                                if msg.finished_reason in (
-                                    ReplyFinishedReason.ERROR,
-                                    ReplyFinishedReason.INTERRUPTED,
-                                    ReplyFinishedReason.LENGTH,
-                                ):
-                                    await self._notify_leader_of_failure(
-                                        user_id,
-                                        team_ctx,
-                                        worker_name,
-                                        msg.finished_reason,
-                                        msg.error.message
-                                        if msg.error
-                                        else "The turn stopped before it "
-                                        "finished.",
+                            try:
+                                if active_reply_id is not None:
+                                    await finish_active_chat_reply(
+                                        self._message_bus,
+                                        session_id,
+                                        active_reply_id,
                                     )
+                            finally:
+                                # A worker can stop before its final
+                                # report. Send the notification from
+                                # inside the shielded write so an
+                                # interrupt cannot drop it, and from a
+                                # ``finally`` so a storage failure cannot
+                                # either — the leader has to learn about
+                                # the dead turn even when recording it
+                                # went wrong. COMPLETED /
+                                # EXCEED_MAX_ITERS stay silent: those only
+                                # escape the member middleware after a
+                                # successful report.
+                                for msg in reply_msgs:
+                                    if msg.finished_reason in (
+                                        ReplyFinishedReason.ERROR,
+                                        ReplyFinishedReason.INTERRUPTED,
+                                        ReplyFinishedReason.LENGTH,
+                                    ):
+                                        await self._notify_leader_of_failure(
+                                            user_id,
+                                            team_ctx,
+                                            worker_name,
+                                            msg.finished_reason,
+                                            msg.error.message
+                                            if msg.error
+                                            else "The turn stopped before it "
+                                            "finished.",
+                                        )
 
                 await _finish_under_lock(_persist())
 

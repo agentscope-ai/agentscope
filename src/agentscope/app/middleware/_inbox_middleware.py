@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Generic middleware that drains the message bus inbox before reasoning.
+"""Generic middleware that claims the message bus inbox before reasoning.
 
 Producers push :class:`~agentscope.message.HintBlock` payloads into
 the per-session inbox via :class:`~agentscope.app._message_bus.MessageBus`.
-This middleware drains the inbox at the start of each reasoning step
+This middleware claims the inbox at the start of each reasoning step
 and injects the HintBlocks into ``agent.state.context`` — appended to
 the last assistant message's content list (same pattern as
 :class:`ToolOffloadMiddleware`).
+
+Claiming is deliberately not a drain: the payloads stay parked on the
+inflight queue until the turn that injected them is checkpointed, so a
+crash in the middle of a turn re-delivers them instead of losing them.
 
 Each injected HintBlock also yields a one-shot ``HintBlockEvent``
 so the front-end SSE stream can render it in real time.
 """
 from typing import Any, AsyncGenerator, Callable
 
-from ..message_bus import MessageBus, MessageBusKeys
+from .._bus_ops import claim_inbox
+from ..message_bus import MessageBus
 from ..._logging import logger
 from ...agent import Agent
 from ...event import HintBlockEvent
@@ -78,33 +83,53 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 One ``HintBlockEvent`` per drained inbox entry,
                 followed by events from downstream.
         """
-        entries = await self._bus.queue_drain(
-            MessageBusKeys.inbox(agent.state.session_id),
+        entries = await claim_inbox(
+            self._bus,
+            agent.state.session_id,
             max_count=self._max_count,
         )
 
         if entries:
-            hint_blocks = [
-                HintBlock.model_validate(payload)
-                for _entry_id, payload in entries
-            ]
+            hint_blocks = []
+            for payload in entries:
+                try:
+                    hint_blocks.append(HintBlock.model_validate(payload))
+                except Exception:  # pylint: disable=broad-except
+                    # A payload this version cannot parse must not fail the
+                    # turn every time it is recovered. Skip it and keep
+                    # injecting its siblings; the entry is dropped with the
+                    # rest of the claims when this run's checkpoint acks.
+                    logger.exception(
+                        "InboxMiddleware: skipping an unparsable inbox "
+                        "payload for session %s",
+                        agent.state.session_id,
+                    )
 
-            logger.info(
-                "InboxMiddleware: injecting %d HintBlock(s) into context "
-                "for session %s",
-                len(hint_blocks),
-                agent.state.session_id,
-            )
+            if hint_blocks:
+                logger.info(
+                    "InboxMiddleware: injecting %d HintBlock(s) into "
+                    "context for session %s",
+                    len(hint_blocks),
+                    agent.state.session_id,
+                )
 
-            # Inject into agent context (same pattern as
-            # ToolOffloadMiddleware).
-            if len(agent.state.context) > 0:
-                last_msg = agent.state.context[-1]
-                if (
-                    last_msg.role == "assistant"
-                    and last_msg.name == agent.name
-                ):
-                    last_msg.content.extend(hint_blocks)
+                # Inject into agent context (same pattern as
+                # ToolOffloadMiddleware).
+                if len(agent.state.context) > 0:
+                    last_msg = agent.state.context[-1]
+                    if (
+                        last_msg.role == "assistant"
+                        and last_msg.name == agent.name
+                    ):
+                        last_msg.content.extend(hint_blocks)
+                    else:
+                        agent.state.context.append(
+                            AssistantMsg(
+                                id=agent.state.reply_id,
+                                name=agent.name,
+                                content=list(hint_blocks),
+                            ),
+                        )
                 else:
                     agent.state.context.append(
                         AssistantMsg(
@@ -113,24 +138,16 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                             content=list(hint_blocks),
                         ),
                     )
-            else:
-                agent.state.context.append(
-                    AssistantMsg(
-                        id=agent.state.reply_id,
-                        name=agent.name,
-                        content=list(hint_blocks),
-                    ),
-                )
 
-            # Yield one-shot events so the front-end SSE stream sees
-            # each HintBlock.
-            for hint in hint_blocks:
-                yield HintBlockEvent(
-                    reply_id=agent.state.reply_id,
-                    block_id=hint.id,
-                    source=hint.source,
-                    hint=hint.hint,
-                )
+                # Yield one-shot events so the front-end SSE stream
+                # sees each HintBlock.
+                for hint in hint_blocks:
+                    yield HintBlockEvent(
+                        reply_id=agent.state.reply_id,
+                        block_id=hint.id,
+                        source=hint.source,
+                        hint=hint.hint,
+                    )
 
         async for evt in next_handler(**input_kwargs):
             yield evt
