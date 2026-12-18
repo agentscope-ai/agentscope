@@ -619,6 +619,7 @@ class Msg(BaseModel):
                     if b is not None:
                         assert isinstance(b, ToolCallBlock)
                         b.state = ToolCallState.SUBMITTED
+                        b.input = tool_call.input
 
             case EventType.EXTERNAL_EXECUTION_RESULT:
                 # Skip results whose tool_call already has a tool_result
