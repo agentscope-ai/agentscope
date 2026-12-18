@@ -296,6 +296,7 @@ class RealtimeAgent:
         self._backlog: list[bytes] = []
         self._pending_image: ImageFrame | None = None
         self._image_task: asyncio.Task | None = None
+        self._draining_images = False
         self._retry_at = 0.0
         self._backoff = 1.0
 
@@ -777,6 +778,8 @@ class RealtimeAgent:
             if delay is None:
                 return
             if delay > 0:
+                if self._draining_images:
+                    return
                 await asyncio.sleep(delay)
                 continue
             frame, self._pending_image = self._pending_image, None
@@ -804,8 +807,12 @@ class RealtimeAgent:
             and self.model.image_input_delay != 0
         ):
             return
-        self._pending_image = None
-        await asyncio.wait({task}, timeout=_IMAGE_DRAIN_TIMEOUT_S)
+        # If validation fails, the latest frame can use the remaining time.
+        self._draining_images = True
+        try:
+            await asyncio.wait({task}, timeout=_IMAGE_DRAIN_TIMEOUT_S)
+        finally:
+            self._draining_images = False
 
     def _discard_images(self) -> None:
         """Prevent queued frames crossing a turn or connection boundary."""

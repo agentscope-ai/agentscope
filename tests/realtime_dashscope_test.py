@@ -35,7 +35,7 @@ from agentscope.realtime import (
     VADBase,
 )
 from agentscope.realtime import _events as me
-from agentscope.realtime._dashscope._model import _realtime_url
+from agentscope.realtime._dashscope._model import _realtime_url, _validate_jpeg
 from agentscope.message import (
     AssistantMsg,
     SystemMsg,
@@ -934,6 +934,7 @@ class DashScopeValidationTest(_DashScopeImageCase):
                 loop.call_soon_threadsafe(started.set)
                 if not release.wait(5):
                     raise TimeoutError("JPEG validation was not released.")
+            _validate_jpeg(data)
 
         self.enterContext(
             patch(
@@ -942,6 +943,85 @@ class DashScopeValidationTest(_DashScopeImageCase):
             ),
         )
         return started, release
+
+    async def _check_image_at_boundary(
+        self,
+        *,
+        manual: bool,
+        truncated: bool,
+    ) -> None:
+        """Release the first JPEG only once the uplink starts draining."""
+        first, latest = self._jpeg(), self._jpeg(16)
+        if truncated:
+            first = first[:-2]
+        vad = None
+        if manual:
+            vad = Mock(spec=VADBase)
+            vad.push.side_effect = [
+                SpeechTransition.STARTED,
+                SpeechTransition.ENDED,
+            ]
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        started, release = self._block_validation(first)
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            yield ImageFrame(data=first)
+            await started.wait()
+            yield ImageFrame(data=self._jpeg(32))
+            yield ImageFrame(data=latest)
+            asyncio.get_running_loop().call_soon(release.set)
+            if manual:
+                yield audio
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        expected_image = latest if truncated else first
+        expected = [
+            {"type": "input_audio_buffer.append", "audio": "AAA="},
+            {
+                "type": "input_image_buffer.append",
+                "image": base64.b64encode(expected_image).decode("ascii"),
+            },
+        ]
+        async with agent:
+            task = asyncio.create_task(agent._pump_uplink(transport))
+            self.addCleanup(task.cancel)
+            if manual:
+                await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                expected += [
+                    {"type": "input_audio_buffer.commit"},
+                    {"type": "response.create"},
+                    expected[0],
+                ]
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(self._sent(), expected)
+
+    async def test_invalid_image_at_manual_commit(self) -> None:
+        """The newest valid frame can still precede the audio commit."""
+        await self._check_image_at_boundary(manual=True, truncated=True)
+
+    async def test_invalid_image_at_transport_end(self) -> None:
+        """Normal transport end preserves the latest eligible frame."""
+        await self._check_image_at_boundary(manual=False, truncated=True)
+
+    async def test_successful_image_skips_pacing_at_commit(self) -> None:
+        """A successful upload must not start a rate-limit wait."""
+        with (
+            patch(
+                "agentscope.agent._realtime._agent._IMAGE_DRAIN_TIMEOUT_S",
+                60.0,
+            ),
+            patch(
+                "agentscope.realtime._dashscope._model._IMAGE_INTERVAL_S",
+                60.0,
+            ),
+        ):
+            await self._check_image_at_boundary(manual=True, truncated=False)
 
     async def test_audio_and_interrupt_during_validation(self) -> None:
         """Audio and stop proceed while the worker is blocked."""
