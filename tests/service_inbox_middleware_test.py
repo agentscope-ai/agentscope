@@ -5,12 +5,12 @@
 Every cross-session message delivery in the framework (team messages
 via ``TeamSay`` / ``AgentCreate``, background-tool completion results,
 scheduler fires) goes through this middleware on the consumer side, so
-the four branches below cover the whole inbox→context pipeline:
+the branches below cover the whole inbox→context pipeline:
 
 - empty inbox → no injection, no event yield, downstream unchanged;
-- last context msg already an assistant msg from this agent → hints are
-  *extended* into its ``content``;
-- last context msg is something else (system / different agent) → a
+- last context msg is this agent's assistant msg for the current reply
+  → hints are *extended* into its ``content``;
+- last context msg is system / another agent / a previous reply → a
   fresh ``AssistantMsg`` is appended;
 - empty context → a fresh ``AssistantMsg`` is appended.
 
@@ -23,16 +23,26 @@ from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase
 
-from utils import AnyString
+from utils import AnyString, MockModel
 
-from agentscope.app.message_bus import MessageBus
+from agentscope.agent import Agent
+from agentscope.app.message_bus import (
+    InMemoryMessageBus,
+    MessageBus,
+    MessageBusKeys,
+)
 from agentscope.app.middleware import InboxMiddleware
+from agentscope.event import ReplyStartEvent
 from agentscope.message import (
     AssistantMsg,
     HintBlock,
+    Msg,
     SystemMsg,
     TextBlock,
+    UserMsg,
 )
+from agentscope.model import ChatResponse
+from agentscope.tool import Toolkit
 
 
 class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
@@ -285,7 +295,7 @@ class TestInboxMiddlewareEmptyInbox(IsolatedAsyncioTestCase):
 
 
 class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
-    """Branch coverage for the three injection cases."""
+    """Branch coverage for the injection branches."""
 
     async def test_extends_into_last_assistant_msg_from_same_agent(
         self,
@@ -301,7 +311,7 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
         agent = _make_agent(
             name="A",
             session_id="s",
-            reply_id=uuid.uuid4().hex,
+            reply_id=existing.id,
             context=[existing],
         )
         hint = HintBlock(hint="poke", source="tester")
@@ -363,6 +373,48 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_appends_new_msg_when_last_assistant_is_previous_reply(
+        self,
+    ) -> None:
+        """A wake-up hint belongs to the new reply, not the previous one.
+
+        The previous reply message is still the context tail when a wake-up
+        starts a new reply without creating its message yet. Extending it
+        would put the hint in a different message than the HintBlockEvent's
+        reply_id, so state and event replay disagree.
+        """
+        bus = _FakeBus()
+        previous = AssistantMsg(
+            name="A",
+            content=[TextBlock(text="old reply")],
+        )
+        agent = _make_agent(
+            name="A",
+            session_id="s",
+            reply_id="new-reply",
+            context=[previous],
+        )
+        hint = HintBlock(hint="poke", source="tester")
+        _push_hint(bus, "s", hint)
+        mw = InboxMiddleware(bus)
+
+        events = await _drain(
+            mw.on_reasoning(agent, {}, _noop_next_handler),
+        )
+
+        self.assertEqual(len(agent.state.context), 2)
+        self.assertIs(agent.state.context[0], previous)
+        self.assertEqual(previous.get_text_content(), "old reply")
+        self.assertEqual(
+            [block.id for block in previous.content],
+            [previous.content[0].id],
+        )
+        current = agent.state.context[-1]
+        self.assertEqual(current.id, "new-reply")
+        self.assertEqual(current.role, "assistant")
+        self.assertEqual([block.id for block in current.content], [hint.id])
+        self.assertEqual([e.reply_id for e in events], ["new-reply"])
 
     async def test_appends_new_msg_when_last_is_different_agent(
         self,
@@ -544,3 +596,95 @@ class TestInboxMiddlewareDelegatesDownstream(IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(out[1:], ["ds-1", "ds-2"])
+
+
+class TestInboxMiddlewareWakeupProjection(IsolatedAsyncioTestCase):
+    """A wake-up hint keeps the same message ownership in state and replay."""
+
+    async def test_wakeup_hint_stays_with_the_new_reply(self) -> None:
+        """An empty-input wake-up puts the hint in the reply it emits for."""
+        model = MockModel(context_size=100_000)
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="first reply")],
+                        is_last=False,
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="second reply")],
+                        is_last=False,
+                    ),
+                ],
+            ],
+        )
+        async with InMemoryMessageBus() as bus:
+            agent = Agent(
+                name="A",
+                system_prompt="sys",
+                model=model,
+                toolkit=Toolkit(),
+                middlewares=[InboxMiddleware(bus)],
+            )
+            agent.state.session_id = "session-1"
+            first = await agent.reply(UserMsg("user", "hello"))
+            previous = agent.state.get_reply_message("A")
+            assert previous is not None and previous.id == first.id
+
+            def block_projection(block: Any) -> tuple[type, str, str, str]:
+                if isinstance(block, HintBlock):
+                    return (type(block), block.id, block.source, block.hint)
+                if isinstance(block, TextBlock):
+                    return (type(block), "", "", block.text)
+                return (type(block), block.id, "", "")
+
+            previous_blocks = [
+                block_projection(block) for block in previous.content
+            ]
+
+            hint = HintBlock(hint="background result", source="tool")
+            await bus.queue_push(
+                MessageBusKeys.inbox("session-1"),
+                hint.model_dump(mode="json"),
+            )
+            replayed = None
+            async for event in agent.reply_stream(
+                inputs=None,
+                yield_final_msg=True,
+            ):
+                if isinstance(event, ReplyStartEvent):
+                    replayed = AssistantMsg(
+                        id=event.reply_id,
+                        name="A",
+                        content=[],
+                    )
+                elif isinstance(event, Msg):
+                    continue
+                elif replayed is not None:
+                    replayed.append_event(event)
+
+            current = agent.state.get_reply_message("A")
+            assert current is not None and replayed is not None
+            self.assertNotEqual(current.id, first.id)
+            self.assertNotIn(hint.id, [block.id for block in previous.content])
+            self.assertEqual(
+                previous_blocks,
+                [block_projection(block) for block in previous.content],
+            )
+            self.assertEqual(
+                [block.type for block in current.content],
+                ["hint", "text"],
+            )
+            self.assertEqual(
+                [block_projection(block) for block in current.content],
+                [block_projection(block) for block in replayed.content],
+            )
+            hint_block = current.content[0]
+            self.assertEqual(
+                (hint_block.id, hint_block.source, hint_block.hint),
+                (hint.id, hint.source, hint.hint),
+            )
+            self.assertEqual(current.get_text_content(), "second reply")
+            self.assertEqual(replayed.get_text_content(), "second reply")
