@@ -33,7 +33,8 @@ from utils import AnyString, FakeWorkspaceManager
 
 from agentscope.app import create_app
 from agentscope.app._manager import SchedulerManager
-from agentscope.app.message_bus import RedisMessageBus
+from agentscope.app.message_bus import MessageBusKeys, RedisMessageBus
+from agentscope.message import UserMsg
 from agentscope.app.storage import (
     ChatModelConfig,
     RedisStorage,
@@ -87,6 +88,7 @@ def _make_record(
     enabled: bool = True,
     stateful: bool = False,
     description: str = "run nightly summary",
+    permission_mode: PermissionMode = PermissionMode.DONT_ASK,
 ) -> ScheduleRecord:
     """Build a minimal :class:`ScheduleRecord` for the trigger test."""
     return ScheduleRecord(
@@ -105,7 +107,7 @@ def _make_record(
                 parameters={},
             ),
             stateful=stateful,
-            permission_mode=PermissionMode.DONT_ASK,
+            permission_mode=permission_mode,
         ),
     )
 
@@ -253,6 +255,119 @@ class TestSchedulerFireStatefulMode(_SchedulerFireTestBase):
                 },
             ],
         )
+
+    async def test_stateful_reuse_syncs_updated_permission_mode(
+        self,
+    ) -> None:
+        """Reusing a stateful session picks up an edited permission_mode."""
+        first = _make_record(
+            stateful=True,
+            permission_mode=PermissionMode.BYPASS,
+        )
+        await self.manager._build_trigger(first)()
+
+        session_id = f"{first.id}_stateful"
+        session = await self.storage.get_session(
+            first.user_id,
+            first.agent_id,
+            session_id,
+        )
+        self.assertIsNotNone(session)
+        self.assertEqual(
+            session.state.permission_context.mode,
+            PermissionMode.BYPASS,
+        )
+
+        updated = _make_record(
+            stateful=True,
+            permission_mode=PermissionMode.DEFAULT,
+        )
+        # Keep the same schedule id so the stateful session is reused.
+        updated.id = first.id
+        updated.updated_at = datetime(2025, 1, 2)
+        await self.manager._build_trigger(updated)()
+
+        session = await self.storage.get_session(
+            first.user_id,
+            first.agent_id,
+            session_id,
+        )
+        self.assertIsNotNone(session)
+        self.assertEqual(
+            session.state.permission_context.mode,
+            PermissionMode.DEFAULT,
+        )
+
+        # Still a single reused session.
+        sessions = await self.storage.list_sessions(
+            first.user_id,
+            first.agent_id,
+        )
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].id, session_id)
+
+    async def test_stateful_reuse_does_not_overwrite_running_session(
+        self,
+    ) -> None:
+        """A fire that overlaps a running turn must not rewrite session state.
+
+        The edited permission_mode is carried on the inbox payload so the
+        locked turn can apply it in memory.
+        """
+        first = _make_record(
+            stateful=True,
+            permission_mode=PermissionMode.BYPASS,
+        )
+        await self.manager._build_trigger(first)()
+
+        session_id = f"{first.id}_stateful"
+        session = await self.storage.get_session(
+            first.user_id,
+            first.agent_id,
+            session_id,
+        )
+        self.assertIsNotNone(session)
+        session.state.context.append(UserMsg(name="user", content="kept"))
+        await self.storage.update_session_state(
+            user_id=first.user_id,
+            agent_id=first.agent_id,
+            session_id=session_id,
+            state=session.state,
+        )
+
+        updated = _make_record(
+            stateful=True,
+            permission_mode=PermissionMode.DEFAULT,
+        )
+        updated.id = first.id
+        updated.updated_at = datetime(2025, 1, 2)
+
+        async with self.bus.acquire_lock(
+            MessageBusKeys.session_lock(session_id),
+        ):
+            await self.manager._build_trigger(updated)()
+            stored = await self.storage.get_session(
+                first.user_id,
+                first.agent_id,
+                session_id,
+            )
+
+        self.assertIsNotNone(stored)
+        self.assertEqual(
+            stored.state.permission_context.mode,
+            PermissionMode.BYPASS,
+        )
+        self.assertEqual(
+            [msg.get_text_content() for msg in stored.state.context],
+            ["kept"],
+        )
+
+        inbox = await self.bus.inbox_drain(session_id, max_count=10)
+        modes = [
+            payload.get("schedule_permission_mode")
+            for _entry_id, payload in inbox
+        ]
+        self.assertIn(PermissionMode.DEFAULT.value, modes)
 
 
 class TestSchedulerFireNonStatefulMode(_SchedulerFireTestBase):

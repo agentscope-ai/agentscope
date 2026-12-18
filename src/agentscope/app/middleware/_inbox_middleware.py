@@ -18,6 +18,7 @@ from ..._logging import logger
 from ...agent import Agent
 from ...event import HintBlockEvent
 from ...message import AssistantMsg, HintBlock
+from ...permission import PermissionMode
 from ...middleware import MiddlewareBase
 
 
@@ -84,6 +85,29 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         )
 
         if entries:
+            # A stateful schedule fire may attach the schedule's current
+            # permission_mode to the inbox payload. Apply it here, while
+            # the chat run holds the session lock, so an overlapping turn
+            # cannot checkpoint an older mode over the edit, and so this
+            # turn's permission checks see the edited mode. The key is
+            # not part of HintBlock and is dropped on validation.
+            for _entry_id, payload in entries:
+                raw_mode = payload.get("schedule_permission_mode")
+                if raw_mode is None:
+                    continue
+                try:
+                    desired = PermissionMode(raw_mode)
+                except ValueError:
+                    logger.warning(
+                        "InboxMiddleware: ignoring invalid "
+                        "schedule_permission_mode %r for session %s",
+                        raw_mode,
+                        agent.state.session_id,
+                    )
+                    continue
+                if agent.state.permission_context.mode != desired:
+                    agent.state.permission_context.mode = desired
+
             hint_blocks = [
                 HintBlock.model_validate(payload)
                 for _entry_id, payload in entries
