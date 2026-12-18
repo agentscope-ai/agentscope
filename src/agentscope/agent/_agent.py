@@ -3109,6 +3109,34 @@ class Agent:
     # Context management related methods
     # =======================================================================
 
+    @staticmethod
+    def _get_split_thinking_start(
+        content: Sequence[Any],
+        block_index: int,
+    ) -> int | None:
+        """Return the index of the first thinking block that would be
+        separated from the response blocks it leads when splitting the
+        content after ``block_index``, or ``None`` if the split keeps every
+        thinking block with its response."""
+        if block_index < 0 or block_index + 1 >= len(content):
+            return None
+        if not isinstance(content[block_index], ThinkingBlock) and isinstance(
+            content[block_index + 1],
+            (ToolResultBlock, HintBlock, ThinkingBlock),
+        ):
+            return None
+        index = block_index
+        while index >= 0 and not isinstance(
+            content[index],
+            (ToolResultBlock, HintBlock, ThinkingBlock),
+        ):
+            index -= 1
+        if index < 0 or not isinstance(content[index], ThinkingBlock):
+            return None
+        while index > 0 and isinstance(content[index - 1], ThinkingBlock):
+            index -= 1
+        return index
+
     async def _split_context_for_compression(
         self,
         to_reserved_tokens: float,
@@ -3205,9 +3233,12 @@ class Agent:
         if unfinished_block_indexes:
             block_index = min(block_index, min(unfinished_block_indexes) - 1)
 
-        # Adjust the block_index to avoid splitting tool call and result pairs.
-        # Moving the boundary can bring another tool call into the compressed
-        # part while leaving its result reserved, so repeat until it is stable.
+        # Adjust the block_index to avoid splitting tool call/result pairs or
+        # thinking blocks from the response blocks they lead. Moving the
+        # boundary can expose another split pair, so repeat until stable. Once
+        # the boundary moves back to keep an unfinished tool call reserved, it
+        # never moves forward again, guaranteeing termination.
+        reserve_only = False
         while True:
             # Check if the reserved part has tool results that don't have the
             # corresponding tool calls
@@ -3223,28 +3254,62 @@ class Agent:
                 elif isinstance(block, ToolCallBlock):
                     remain_result_ids.pop(block.id, None)
 
-            # All tool result blocks in the reserved part are paired.
-            if not remain_result_ids:
-                break
-
-            # Move unmatched results into the compressed part and recheck,
-            # because this move can split another tool call/result pair.
-            new_block_index = max(remain_result_ids.values())
-
-            if unfinished_block_indexes and new_block_index >= min(
-                unfinished_block_indexes,
-            ):
-                # The move would compress an unfinished tool call, so reserve
-                # the calls of the unmatched results instead
-                block_index = (
-                    min(
+            if remain_result_ids:
+                # Move unmatched results into the compressed part and recheck,
+                # because this move can split another tool call/result pair.
+                new_block_index = max(remain_result_ids.values())
+                if reserve_only or (
+                    unfinished_block_indexes
+                    and new_block_index >= min(unfinished_block_indexes)
+                ):
+                    # The move would compress an unfinished tool call, so
+                    # reserve the calls of the unmatched results instead.
+                    # Ignore orphan results whose calls are not compressed.
+                    reserve_only = True
+                    call_indexes = [
                         index
-                        for index, block in enumerate(boundary_msg_content)
+                        for index, block in enumerate(
+                            boundary_msg_content[: block_index + 1],
+                        )
                         if isinstance(block, ToolCallBlock)
                         and block.id in remain_result_ids
-                    )
-                    - 1
-                )
+                    ]
+                    if call_indexes:
+                        block_index = min(call_indexes) - 1
+                        continue
+                else:
+                    block_index = new_block_index
+                    continue
+
+            # Keep thinking blocks on the same side as the response blocks
+            # they lead so the compressed part never ends with a thinking-only
+            # turn and reserved tool calls never lose their thinking blocks.
+            thinking_start = self._get_split_thinking_start(
+                boundary_msg_content,
+                block_index,
+            )
+            if thinking_start is None:
+                break
+
+            end = block_index + 1
+            while end < len(boundary_msg_content) and isinstance(
+                boundary_msg_content[end],
+                ThinkingBlock,
+            ):
+                end += 1
+            while end < len(boundary_msg_content) and not isinstance(
+                boundary_msg_content[end],
+                (ToolResultBlock, HintBlock, ThinkingBlock),
+            ):
+                end += 1
+            new_block_index = max(end - 1, block_index + 1)
+
+            if reserve_only or (
+                unfinished_block_indexes
+                and new_block_index >= min(unfinished_block_indexes)
+            ):
+                reserve_only = True
+                block_index = thinking_start - 1
             else:
                 block_index = new_block_index
 

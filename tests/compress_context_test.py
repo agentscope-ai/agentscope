@@ -25,11 +25,16 @@ from agentscope.model import (
 )
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.exception import ContentBlockedError, StructuredOutputError
+from agentscope.formatter import (
+    AnthropicChatFormatter,
+    OpenAIResponseFormatter,
+)
 from agentscope.state import AgentState
 from agentscope.message import (
     UserMsg,
     AssistantMsg,
     TextBlock,
+    ThinkingBlock,
     ToolCallBlock,
     ToolResultBlock,
     ToolResultState,
@@ -300,6 +305,45 @@ def _has_instruction_hint(
             if hint_block.id == instructions.id:
                 return hint_block.hint == instructions.hint
     return False
+
+
+def _tool_pair(
+    call_id: str,
+    input_text: str,
+    output_text: str,
+) -> list[ToolCallBlock | ToolResultBlock]:
+    """Build a tool call and its finished result."""
+    return [
+        ToolCallBlock(id=call_id, name="Read", input=input_text),
+        ToolResultBlock(
+            id=call_id,
+            name="Read",
+            output=[TextBlock(text=output_text)],
+            state=ToolResultState.SUCCESS,
+        ),
+    ]
+
+
+def _make_split_agent(
+    context: list[Msg],
+    reply_id: str | None = None,
+) -> Agent:
+    """Build an agent for split tests with an empty system prompt."""
+    agent = Agent(
+        name="Friday",
+        system_prompt="",
+        model=MockModel(context_size=1_000),
+        state=AgentState(session_id="think-split", context=context),
+        toolkit=Toolkit(),
+    )
+    if reply_id is not None:
+        agent.state.reply_id = reply_id
+    return agent
+
+
+def _split_block_labels(msg: Msg) -> list[tuple[str, str]]:
+    """Return the truncated block type name and id for each content block."""
+    return [(type(block).__name__, block.id) for block in msg.content]
 
 
 class ContextCompressionTest(IsolatedAsyncioTestCase):
@@ -1991,6 +2035,716 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 ("ToolCallBlock", "a"),
                 ("ToolCallBlock", "compress-1"),
                 ("ToolResultBlock", "a"),
+            ],
+        )
+
+    async def test_split_keeps_thinking_with_response_at_boundary(
+        self,
+    ) -> None:
+        """A token boundary landing on a thinking block keeps that thinking
+        block with the response blocks it leads."""
+        agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 8,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        *_tool_pair("tc2", "c" * 8, "d" * 8),
+                        ThinkingBlock(
+                            thinking="3" * 8,
+                            signature="sig-3",
+                            id="th3",
+                        ),
+                        TextBlock(text="e" * 8, id="final"),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        to_compress, to_reserve = await agent._split_context_for_compression(
+            to_reserved_tokens=8,
+            tools=[],
+        )
+
+        self.assertListEqual(
+            [msg.id for msg in to_compress],
+            ["old", "reply-1"],
+        )
+        self.assertListEqual(
+            _split_block_labels(to_compress[-1]),
+            [
+                ("ThinkingBlock", "th1"),
+                ("ToolCallBlock", "tc1"),
+                ("ToolResultBlock", "tc1"),
+                ("ThinkingBlock", "th2"),
+                ("ToolCallBlock", "tc2"),
+                ("ToolResultBlock", "tc2"),
+            ],
+        )
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [
+                ("ThinkingBlock", "th3"),
+                ("TextBlock", "final"),
+            ],
+        )
+        self.assertLessEqual(
+            await agent.model.count_tokens(to_reserve, []),
+            8,
+        )
+
+    async def test_split_keeps_consecutive_thinking_blocks_together(
+        self,
+    ) -> None:
+        """Visible thinking and its redacted companion stay on the same side
+        as the tool call they lead."""
+        agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc1",
+                            id="rd1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 12,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc2",
+                            id="rd2",
+                        ),
+                        *_tool_pair("tc2", "c" * 8, "d" * 8),
+                        TextBlock(text="e" * 8, id="final"),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        to_compress, to_reserve = await agent._split_context_for_compression(
+            to_reserved_tokens=6,
+            tools=[],
+        )
+
+        self.assertListEqual(
+            _split_block_labels(to_compress[-1]),
+            [
+                ("ThinkingBlock", "th1"),
+                ("ThinkingBlock", "rd1"),
+                ("ToolCallBlock", "tc1"),
+                ("ToolResultBlock", "tc1"),
+                ("ThinkingBlock", "th2"),
+                ("ThinkingBlock", "rd2"),
+                ("ToolCallBlock", "tc2"),
+                ("ToolResultBlock", "tc2"),
+            ],
+        )
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [("TextBlock", "final")],
+        )
+        self.assertLessEqual(
+            await agent.model.count_tokens(to_reserve, []),
+            6,
+        )
+
+        acting_agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc1",
+                            id="rd1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 12,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc2",
+                            id="rd2",
+                        ),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="c" * 8,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        (
+            to_compress,
+            to_reserve,
+        ) = await acting_agent._split_context_for_compression(
+            to_reserved_tokens=1,
+            tools=[],
+        )
+
+        self.assertListEqual(
+            _split_block_labels(to_compress[-1]),
+            [
+                ("ThinkingBlock", "th1"),
+                ("ThinkingBlock", "rd1"),
+                ("ToolCallBlock", "tc1"),
+                ("ToolResultBlock", "tc1"),
+            ],
+        )
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [
+                ("ThinkingBlock", "th2"),
+                ("ThinkingBlock", "rd2"),
+                ("ToolCallBlock", "tc-unf"),
+            ],
+        )
+
+    async def test_split_acting_keeps_unfinished_call_with_thinking(
+        self,
+    ) -> None:
+        """Compressing during acting keeps the thinking leading the
+        unfinished tool call in the reserved part."""
+        agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 8,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="c" * 8,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        to_compress, to_reserve = await agent._split_context_for_compression(
+            to_reserved_tokens=1,
+            tools=[],
+        )
+
+        self.assertListEqual(
+            [msg.id for msg in to_compress],
+            ["old", "reply-1"],
+        )
+        self.assertListEqual(
+            _split_block_labels(to_compress[-1]),
+            [
+                ("ThinkingBlock", "th1"),
+                ("ToolCallBlock", "tc1"),
+                ("ToolResultBlock", "tc1"),
+            ],
+        )
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [
+                ("ThinkingBlock", "th2"),
+                ("ToolCallBlock", "tc-unf"),
+            ],
+        )
+
+    async def test_split_keeps_thinking_with_parallel_calls(self) -> None:
+        """Parallel finished and unfinished calls stay with the thinking
+        block that leads them."""
+        agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        ToolCallBlock(id="tc-a", name="Read", input="a" * 8),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="b" * 8,
+                        ),
+                        ToolResultBlock(
+                            id="tc-a",
+                            name="Read",
+                            output=[TextBlock(text="c" * 8)],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        to_compress, to_reserve = await agent._split_context_for_compression(
+            to_reserved_tokens=1,
+            tools=[],
+        )
+
+        self.assertListEqual(
+            [msg.id for msg in to_compress],
+            ["old"],
+        )
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [
+                ("ThinkingBlock", "th1"),
+                ("ToolCallBlock", "tc-a"),
+                ("ToolCallBlock", "tc-unf"),
+                ("ToolResultBlock", "tc-a"),
+            ],
+        )
+
+    async def test_split_outputs_format_valid_for_anthropic(self) -> None:
+        """Split outputs never leave Anthropic thinking blocks separated
+        from the response blocks they lead."""
+        cases = []
+
+        threshold_agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 8,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        *_tool_pair("tc2", "c" * 8, "d" * 8),
+                        ThinkingBlock(
+                            thinking="3" * 8,
+                            signature="sig-3",
+                            id="th3",
+                        ),
+                        TextBlock(text="e" * 8, id="final"),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+        cases.append(
+            await threshold_agent._split_context_for_compression(
+                to_reserved_tokens=8,
+                tools=[],
+            ),
+        )
+
+        redacted_agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc1",
+                            id="rd1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 12,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc2",
+                            id="rd2",
+                        ),
+                        *_tool_pair("tc2", "c" * 8, "d" * 8),
+                        TextBlock(text="e" * 8, id="final"),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+        cases.append(
+            await redacted_agent._split_context_for_compression(
+                to_reserved_tokens=6,
+                tools=[],
+            ),
+        )
+
+        acting_agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc1",
+                            id="rd1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 12,
+                            signature="sig-2",
+                            id="th2",
+                        ),
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="enc2",
+                            id="rd2",
+                        ),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="c" * 8,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+        cases.append(
+            await acting_agent._split_context_for_compression(
+                to_reserved_tokens=1,
+                tools=[],
+            ),
+        )
+
+        formatter = AnthropicChatFormatter()
+        for to_compress, to_reserve in cases:
+            for msgs in (
+                to_compress,
+                to_compress + [UserMsg("user", "Summarize")],
+            ):
+                formatted = await formatter.format(msgs)
+                for message in formatted:
+                    if message["role"] != "assistant":
+                        continue
+                    block_types = [
+                        block["type"] for block in message["content"]
+                    ]
+                    self.assertTrue(
+                        any(
+                            block_type not in ("thinking", "redacted_thinking")
+                            for block_type in block_types
+                        ),
+                        f"Thinking-only assistant message: {message}",
+                    )
+
+            formatted_reserve = await formatter.format(to_reserve)
+            for message in formatted_reserve:
+                if message["role"] != "assistant":
+                    continue
+                block_types = [block["type"] for block in message["content"]]
+                if "tool_use" not in block_types:
+                    continue
+                first_tool_use = block_types.index("tool_use")
+                self.assertTrue(
+                    any(
+                        block_type in ("thinking", "redacted_thinking")
+                        for block_type in block_types[:first_tool_use]
+                    ),
+                    f"tool_use without preceding thinking: {message}",
+                )
+
+    async def test_split_outputs_format_valid_for_openai_response(
+        self,
+    ) -> None:
+        """Split outputs never leave OpenAI Responses reasoning items
+        detached from their function calls."""
+        cases = []
+
+        threshold_agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            reasoning_item_id="rs-1",
+                            id="th1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 8,
+                            reasoning_item_id="rs-2",
+                            id="th2",
+                        ),
+                        *_tool_pair("tc2", "c" * 8, "d" * 8),
+                        ThinkingBlock(
+                            thinking="3" * 8,
+                            reasoning_item_id="rs-3",
+                            id="th3",
+                        ),
+                        TextBlock(text="e" * 8, id="final"),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+        cases.append(
+            await threshold_agent._split_context_for_compression(
+                to_reserved_tokens=8,
+                tools=[],
+            ),
+        )
+
+        acting_agent = _make_split_agent(
+            [
+                UserMsg("User", "old question", id="old"),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            reasoning_item_id="rs-1",
+                            id="th1",
+                        ),
+                        *_tool_pair("tc1", "a" * 8, "b" * 8),
+                        ThinkingBlock(
+                            thinking="2" * 8,
+                            reasoning_item_id="rs-2",
+                            id="th2",
+                        ),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="c" * 8,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+        cases.append(
+            await acting_agent._split_context_for_compression(
+                to_reserved_tokens=1,
+                tools=[],
+            ),
+        )
+
+        formatter = OpenAIResponseFormatter()
+        for to_compress, to_reserve in cases:
+            for msgs in (
+                to_compress,
+                to_compress + [UserMsg("user", "Summarize")],
+            ):
+                items = await formatter.format(msgs)
+                for index, item in enumerate(items):
+                    if item.get("type") != "reasoning":
+                        continue
+                    self.assertLess(
+                        index + 1,
+                        len(items),
+                        f"Reasoning item at the end: {items}",
+                    )
+                    next_item = items[index + 1]
+                    self.assertNotEqual(
+                        next_item.get("type"),
+                        "function_call_output",
+                        f"Reasoning followed by tool output: {items}",
+                    )
+                    if "role" in next_item:
+                        self.assertNotEqual(
+                            next_item["role"],
+                            "user",
+                            f"Reasoning followed by user: {items}",
+                        )
+
+            reserved_items = await formatter.format(to_reserve)
+            seen_reasoning = False
+            for item in reserved_items:
+                item_type = item.get("type")
+                if item_type == "reasoning":
+                    seen_reasoning = True
+                elif item_type == "function_call":
+                    self.assertTrue(
+                        seen_reasoning,
+                        "Function call without preceding reasoning: "
+                        f"{reserved_items}",
+                    )
+                elif item_type == "function_call_output" or "role" in item:
+                    seen_reasoning = False
+
+    async def test_split_orphan_result_with_unfinished_call_keeps_thinking(
+        self,
+    ) -> None:
+        """An orphan tool result beside an unfinished call reserves the
+        whole message instead of raising from an empty min()."""
+        agent = _make_split_agent(
+            [
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ThinkingBlock(
+                            thinking="1" * 8,
+                            signature="sig-1",
+                            id="th1",
+                        ),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="a" * 8,
+                        ),
+                        ToolResultBlock(
+                            id="orphan",
+                            name="Read",
+                            output=[TextBlock(text="b" * 8)],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        to_compress, to_reserve = await agent._split_context_for_compression(
+            to_reserved_tokens=1,
+            tools=[],
+        )
+
+        self.assertListEqual(to_compress, [])
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [
+                ("ThinkingBlock", "th1"),
+                ("ToolCallBlock", "tc-unf"),
+                ("ToolResultBlock", "orphan"),
+            ],
+        )
+
+    async def test_split_orphan_result_unfinished_call_no_oscillation(
+        self,
+    ) -> None:
+        """An orphan result beside an unfinished call terminates with the
+        whole message reserved instead of oscillating forever."""
+        agent = _make_split_agent(
+            [
+                AssistantMsg(
+                    "Friday",
+                    [
+                        ToolCallBlock(
+                            id="tc-a",
+                            name="Read",
+                            input="a" * 8,
+                        ),
+                        ToolResultBlock(
+                            id="orphan",
+                            name="Read",
+                            output=[TextBlock(text="b" * 8)],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                        ToolCallBlock(
+                            id="tc-unf",
+                            name="Read",
+                            input="c" * 8,
+                        ),
+                        ToolResultBlock(
+                            id="tc-a",
+                            name="Read",
+                            output=[TextBlock(text="d" * 8)],
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                    id="reply-1",
+                ),
+            ],
+            reply_id="reply-1",
+        )
+
+        to_compress, to_reserve = await agent._split_context_for_compression(
+            to_reserved_tokens=1,
+            tools=[],
+        )
+
+        self.assertListEqual(to_compress, [])
+        self.assertEqual(len(to_reserve), 1)
+        self.assertListEqual(
+            _split_block_labels(to_reserve[0]),
+            [
+                ("ToolCallBlock", "tc-a"),
+                ("ToolResultBlock", "orphan"),
+                ("ToolCallBlock", "tc-unf"),
+                ("ToolResultBlock", "tc-a"),
             ],
         )
 
