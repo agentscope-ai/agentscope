@@ -3,6 +3,11 @@
 import asyncio
 import base64
 import json
+import time
+from collections import deque
+from collections.abc import Callable
+from importlib.util import find_spec
+from io import BytesIO
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlencode, urlsplit
 
@@ -16,7 +21,25 @@ from ...credential import DashScopeCredential
 from ...message import TextBlock, ToolCallBlock, ToolResultBlock
 
 _SESSION_READY_TIMEOUT_S = 15.0
+_COMMIT_TIMEOUT_S = 5.0
+_MAX_JPEG_BYTES = 256 * 1024 // 4 * 3
+_IMAGE_INTERVAL_S = 1.0
 _REALTIME_PATH = "/api-ws/v1/realtime"
+
+
+def _validate_jpeg(data: bytes) -> None:
+    """Check dimensions before decoding the full image in a worker."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data), formats=["JPEG"]) as image:
+            short, long = sorted(image.size)
+            if short > 1080 or long > 1920:
+                raise ValueError("Image exceeds 1080p.")
+            # A truncated JPEG can still have a valid header.
+            image.load()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Invalid JPEG image.") from exc
 
 
 def _realtime_url(base_url: str, model: str) -> str:
@@ -104,12 +127,22 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 The model card, looked up by name if omitted.
         """
         super().__init__(model, credential, parameters, model_card)
+        self.supports_image_input = (
+            "image/jpeg" in self.card.input_types
+            and find_spec("PIL") is not None
+        )
         self.parameters: DashScopeRealtimeModel.Parameters
         self._ws: Any = None
         self._reader: asyncio.Task | None = None
         self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
         self._session_ready = asyncio.Event()
         self._session_setup_error: Exception | None = None
+        self._buffer_has_audio = False
+        self._buffer_has_image = False
+        self._next_image_at = 0.0
+        self._manual_commit_generation: int | None = None
+        # Each manual commit consumes one ACK, even after interruption.
+        self._commits: deque[tuple[asyncio.Future[str | None], bool]] = deque()
         self._item_id = ""
         self._tool_args: dict[str, str] = {}
         self._tool_names: dict[str, str] = {}
@@ -188,6 +221,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def _stop_connection(self) -> None:
         """Stop the current reader and socket without reusing its queue."""
+        self._reset_input()
         websocket = self._ws
         self._ws = None
 
@@ -215,10 +249,61 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def push_audio(self, pcm: bytes) -> None:
         """Append PCM16 mono audio at 16 kHz to the input buffer."""
+        generation = self.input_buffer_generation
         await self._send(
             {
                 "type": "input_audio_buffer.append",
                 "audio": base64.b64encode(pcm).decode("ascii"),
+            },
+        )
+        # Server VAD can commit the buffer while the socket drains.
+        if pcm and generation == self.input_buffer_generation:
+            self._buffer_has_audio = True
+
+    @property
+    def image_input_delay(self) -> float | None:
+        """Require audio per buffer and pace images across turns."""
+        if not self._buffer_has_audio:
+            return None
+        return max(0.0, self._next_image_at - time.monotonic())
+
+    async def push_image(
+        self,
+        data: bytes,
+        media_type: str = "image/jpeg",
+    ) -> None:
+        """Append a JPEG to the current audio buffer without transcoding."""
+        if not self.supports_image_input:
+            if "image/jpeg" in self.card.input_types:
+                raise ImportError(
+                    "Install agentscope[realtime] for JPEG input.",
+                )
+            raise NotImplementedError("This model accepts no images.")
+        if media_type != "image/jpeg":
+            raise ValueError("DashScope realtime requires image/jpeg.")
+        if self._ws is None:
+            raise ModelDisconnectedError("Not connected.")
+        if self.image_input_delay != 0:
+            raise ValueError("Wait for audio and the image input interval.")
+        if len(data) > _MAX_JPEG_BYTES:
+            raise ValueError("Base64 image exceeds 256 KiB.")
+
+        generation = self.input_buffer_generation
+        websocket = self._ws
+        await asyncio.to_thread(_validate_jpeg, data)
+        if (
+            self._ws is not websocket
+            or self.input_buffer_generation != generation
+            or self.image_input_delay != 0
+        ):
+            return
+        self._next_image_at = time.monotonic() + _IMAGE_INTERVAL_S
+        # The reader can receive an error or a VAD commit during send.
+        self._buffer_has_image = True
+        await self._send(
+            {
+                "type": "input_image_buffer.append",
+                "image": base64.b64encode(data).decode("ascii"),
             },
         )
 
@@ -249,8 +334,72 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         )
 
     async def commit_turn(self) -> None:
-        """Commit the input buffer as one user turn."""
-        await self._send({"type": "input_audio_buffer.commit"})
+        """Wait for Omni to confirm the joint audio and image commit."""
+        ack = await self.submit_turn()
+        if ack is not None:
+            await ack
+
+    async def submit_turn(self) -> asyncio.Future[None] | None:
+        """Send the commit in wire order and let audio continue during ACK."""
+        payload = {"type": "input_audio_buffer.commit"}
+        if "image/jpeg" not in self.card.input_types:
+            await self._send(payload)
+            return None
+        websocket = self._ws
+        future = asyncio.get_running_loop().create_future()
+        self._commits.append((future, self._buffer_has_image))
+        # A manual commit starts the next buffer at send time. Its ACK
+        # may arrive after the next turn has already supplied audio.
+        self._advance_input_buffer()
+        self._manual_commit_generation = self.input_buffer_generation
+        try:
+            await self._send(payload)
+        except (Exception, asyncio.CancelledError):
+            future.cancel()
+            if self._ws is websocket:
+                await self._stop_connection()
+            raise
+        return asyncio.create_task(self._wait_for_commit(future, websocket))
+
+    async def _wait_for_commit(
+        self,
+        future: asyncio.Future[str | None],
+        websocket: Any,
+    ) -> None:
+        """A missing ACK invalidates the remaining untagged confirmations."""
+        try:
+            error = await asyncio.wait_for(future, timeout=_COMMIT_TIMEOUT_S)
+            if error is not None:
+                raise ModelDisconnectedError(error)
+        except asyncio.TimeoutError as exc:
+            if self._ws is websocket:
+                await self._stop_connection()
+            raise ModelDisconnectedError(
+                "Timed out waiting for DashScope turn commit.",
+            ) from exc
+        except (asyncio.CancelledError, ModelDisconnectedError):
+            if self._ws is websocket:
+                await self._stop_connection()
+            raise
+
+    def _advance_input_buffer(self) -> None:
+        """Invalidate outstanding work while preserving image pacing."""
+        self.input_buffer_generation += 1
+        self._buffer_has_audio = False
+        self._buffer_has_image = False
+
+    def _reset_input(self) -> None:
+        """Forget audio readiness and release any pending commit."""
+        self._advance_input_buffer()
+        self._next_image_at = 0.0
+        self._fail_commits("Session closed during commit.")
+
+    def _fail_commits(self, message: str) -> None:
+        """Reject outstanding commits when attribution is ambiguous."""
+        while self._commits:
+            future, _ = self._commits.popleft()
+            if not future.done():
+                future.set_result(message)
 
     # ------------------------------------------------------------------
     # Response control
@@ -258,9 +407,27 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def request_response(self) -> None:
         """Ask for a reply, cancelling one already in flight first."""
+        await self.request_response_if_current()
+
+    async def request_response_if_current(
+        self,
+        is_current: Callable[[], bool] | None = None,
+    ) -> None:
+        """A slow cancel can outlive the turn or its connection."""
+
+        def valid() -> bool:
+            return is_current is None or (
+                self._manual_commit_generation == self.input_buffer_generation
+                and is_current()
+            )
+
+        if not valid():
+            return
+        websocket = self._ws
         if self._item_id:
             await self.cancel_response()
-        await self._send({"type": "response.create"})
+        if self._ws is websocket and valid():
+            await self._send({"type": "response.create"})
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
@@ -312,12 +479,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """
         from websockets.exceptions import ConnectionClosed
 
-        if self._ws is None:
+        websocket = self._ws
+        if websocket is None:
             raise ModelDisconnectedError("Not connected.")
         try:
-            await self._ws.send(json.dumps(payload, ensure_ascii=False))
+            await websocket.send(json.dumps(payload, ensure_ascii=False))
         except ConnectionClosed as exc:
-            self._ws = None
+            if self._ws is websocket:
+                self._ws = None
+                self._reset_input()
             raise ModelDisconnectedError(str(exc.rcvd or exc)) from exc
 
     async def _read(
@@ -342,6 +512,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         finally:
             if self._ws is websocket:
                 self._ws = None
+                self._reset_input()
             self._fail_session_setup(
                 "Connection closed before session setup completed.",
             )
@@ -355,6 +526,43 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_setup_error = ModelDisconnectedError(message)
         self._session_ready.set()
 
+    def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
+        """Route errors by their parameter, independent of arrival order."""
+        message = error.get("message") or ""
+        param = error.get("param")
+        ready = self._session_ready.is_set()
+        if not ready:
+            self._fail_session_setup(
+                f"DashScope session setup failed: {message}",
+            )
+        elif (
+            self.supports_image_input
+            and isinstance(param, str)
+            and param.partition(".")[0] in ("image", "input_image_buffer")
+        ):
+            # A model error would also discard the user's audio turn.
+            logger.warning("DashScope rejected an image: %s", message)
+            return None
+        elif param == "input_audio_buffer.commit":
+            self._fail_commits(message)
+        # An unscoped error may reject just the image, even before commit.
+        recoverable = param in (None, "") and (
+            self._buffer_has_image
+            or any(has_image for _, has_image in self._commits)
+        )
+        generation = None
+        if ready and not recoverable and "image/jpeg" in self.card.input_types:
+            # The ACK can wake the response task before downlink sees this
+            # error. Invalidate input now, keeping the ACK slots in order.
+            self._advance_input_buffer()
+            generation = self.input_buffer_generation
+        return me.ModelErrorEvent(
+            code=error.get("code", ""),
+            message=message,
+            recoverable=recoverable,
+            input_buffer_generation=generation,
+        )
+
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict) -> me.ModelEvent | None:
         """Translate one server frame into a model event."""
@@ -362,6 +570,16 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         item_id = data.get("item_id", "")
 
         match kind:
+            case "input_audio_buffer.committed":
+                if self._commits:
+                    future, _ = self._commits.popleft()
+                    if not future.done():
+                        future.set_result(None)
+                else:
+                    # Only server VAD advances the buffer on receipt.
+                    self._advance_input_buffer()
+                return None
+
             case "session.updated":
                 self._session_ready.set()
                 return None
@@ -373,13 +591,22 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             case "response.done":
                 response = data.get("response", {})
                 usage = response.get("usage") or {}
-                event = me.ResponseDoneEvent(
+                done = me.ResponseDoneEvent(
                     item_id=response.get("id") or self._item_id,
-                    input_tokens=usage.get("input_tokens", 0),
-                    output_tokens=usage.get("output_tokens", 0),
+                    input_tokens=usage.get("input_tokens") or 0,
+                    output_tokens=usage.get("output_tokens") or 0,
                 )
-                self._item_id = ""
-                return event
+                if done.item_id == self._item_id:
+                    self._item_id = ""
+                if response.get("status") == "failed":
+                    details = response.get("status_details") or {}
+                    error = details.get("error") or {}
+                    return me.ModelErrorEvent(
+                        response=done,
+                        code=error.get("code") or "response_failed",
+                        message=error.get("message") or "",
+                    )
+                return done
 
             case "response.audio.delta":
                 delta = data.get("delta")
@@ -419,6 +646,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 return me.SpeechEndedEvent(
                     item_id=item_id,
                     at_ms=data.get("audio_end_ms", 0),
+                    input_buffer_generation=self.input_buffer_generation,
                 )
 
             case "response.output_item.added":
@@ -459,17 +687,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 )
 
             case "error":
-                err = data.get("error", {})
-                message = err.get("message", "")
-                if not self._session_ready.is_set():
-                    self._session_setup_error = ModelDisconnectedError(
-                        f"DashScope session setup failed: {message}",
-                    )
-                    self._session_ready.set()
-                return me.ModelErrorEvent(
-                    code=err.get("code", ""),
-                    message=message,
-                )
+                return self._parse_error(data.get("error", {}))
 
             case _:
                 logger.debug("DashScopeRealtimeModel: ignoring %s", kind)

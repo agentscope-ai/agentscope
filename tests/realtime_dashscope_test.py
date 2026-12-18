@@ -5,27 +5,48 @@ and frame parsing. Nothing here opens a connection."""
 import asyncio
 import base64
 import json
+import threading
 import unittest
+from contextlib import asynccontextmanager
+from importlib.util import find_spec
+from io import BytesIO
+from typing import AsyncIterator
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
+from agentscope.agent import RealtimeAgent
 from agentscope.credential import DashScopeCredential
+from agentscope.event import (
+    ReplyEndEvent,
+    ReplyStartEvent,
+    TextBlockDeltaEvent,
+)
 from agentscope.realtime import (
+    AudioFrame,
+    ControlFrame,
+    ControlFrameType,
     DashScopeAudioRealtimeModel,
     DashScopeRealtimeModel,
+    ImageFrame,
     ModelDisconnectedError,
+    SpeechTransition,
+    TransportBase,
+    TransportFrame,
+    VADBase,
 )
 from agentscope.realtime import _events as me
-from agentscope.realtime._dashscope._model import _realtime_url
+from agentscope.realtime._dashscope._model import _realtime_url, _validate_jpeg
 from agentscope.message import (
     AssistantMsg,
     SystemMsg,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    Usage,
     UserMsg,
 )
+from agentscope.types import ReplyFinishedReason
 
 CRED = DashScopeCredential(api_key="sk-x")
 WORKSPACE_HOST = "https://llm-workspace.cn-beijing.maas.aliyuncs.com"
@@ -46,6 +67,8 @@ class _OpenSocket:
         self.first_sent = False
         self.closed = False
         self.sent: list[str] = []
+        self.incoming: asyncio.Queue[str] = asyncio.Queue()
+        self.commit_sent = asyncio.Event()
 
     def __aiter__(self) -> "_OpenSocket":
         return self
@@ -54,12 +77,13 @@ class _OpenSocket:
         if not self.first_sent:
             self.first_sent = True
             return json.dumps(self.first_frame)
-        await asyncio.Future()
-        raise StopAsyncIteration
+        return await self.incoming.get()
 
     async def send(self, payload: str) -> None:
         """Capture an outgoing WebSocket frame."""
         self.sent.append(payload)
+        if json.loads(payload)["type"] == "input_audio_buffer.commit":
+            self.commit_sent.set()
 
     async def close(self) -> None:
         """Record that the socket was closed."""
@@ -737,6 +761,59 @@ class DashScopeParseTest(unittest.TestCase):
             ],
         )
 
+    def test_failed_response_keeps_details_and_usage(self) -> None:
+        """A terminal failure needs no preceding error event."""
+        event = self.model._parse(
+            {
+                "type": "response.done",
+                "response": {
+                    "id": "r1",
+                    "status": "failed",
+                    "status_details": {
+                        "error": {"code": "server_error", "message": "bad"},
+                    },
+                    "usage": {"input_tokens": 5, "output_tokens": 9},
+                },
+            },
+        )
+        self.assertEqual(
+            event,
+            me.ModelErrorEvent(
+                code="server_error",
+                message="bad",
+                response=me.ResponseDoneEvent(
+                    item_id="r1",
+                    input_tokens=5,
+                    output_tokens=9,
+                ),
+            ),
+        )
+        self.assertEqual(self.model._item_id, "")
+
+    def test_stale_failure_keeps_current_response(self) -> None:
+        """A previous failure must not detach deltas from the active reply."""
+        self.model._parse(
+            {
+                "type": "response.done",
+                "response": {"id": "older", "status": "failed"},
+            },
+        )
+        self.assertEqual(
+            self.model._parse(
+                {"type": "response.audio_transcript.delta", "delta": "A"},
+            ),
+            me.TranscriptDeltaEvent(item_id="r1", delta="A"),
+        )
+        self.assertEqual(
+            self.model._parse(
+                {"type": "response.done", "response": {"status": "failed"}},
+            ),
+            me.ModelErrorEvent(
+                code="response_failed",
+                response=me.ResponseDoneEvent(item_id="r1"),
+            ),
+        )
+
     def test_tool_call_done_frame_is_authoritative(self) -> None:
         """Accumulated deltas are only a fallback for a done frame that
         omits ``arguments``."""
@@ -808,6 +885,1384 @@ class DashScopeParseTest(unittest.TestCase):
             ],
             [None, None, me.ModelErrorEvent(code="E1", message="boom")],
         )
+
+
+class _DashScopeSocketCase(IsolatedAsyncioTestCase):
+    """Exercise the image and audio protocol on an in-memory socket."""
+
+    async def asyncSetUp(self) -> None:
+        """Start the adapter with a real reader and a mock connection."""
+        self.model = DashScopeRealtimeModel(
+            "qwen3.8-omni-flash-realtime",
+            CRED,
+        )
+        self.socket = _OpenSocket()
+        self.connect = self.enterContext(
+            patch("websockets.connect", new=AsyncMock()),
+        )
+        self.connect.return_value = self.socket
+        self.addAsyncCleanup(self.model.close)
+
+    @staticmethod
+    def _jpeg(width: int = 8) -> bytes:
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new("RGB", (width, 8)).save(buffer, format="JPEG")
+        return buffer.getvalue()
+
+    def _sent(self) -> list[dict]:
+        return [json.loads(s) for s in self.socket.sent[1:]]
+
+
+class DashScopeUplinkTest(_DashScopeSocketCase):
+    """Delayed acknowledgements must not stall local VAD or controls."""
+
+    async def _interrupt_before_ack(self, jpeg: bytes | None) -> None:
+        vad = Mock(spec=VADBase)
+        vad.push.side_effect = [
+            SpeechTransition.STARTED,
+            SpeechTransition.ENDED,
+            None,
+        ]
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        forwarded = asyncio.Event()
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            if jpeg:
+                yield ImageFrame(data=jpeg)
+            yield audio
+            yield ControlFrame(type=ControlFrameType.INTERRUPT)
+            yield AudioFrame(pcm=b"ab")
+            forwarded.set()
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            task = asyncio.create_task(agent._pump_uplink(transport))
+            self.addCleanup(task.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            try:
+                await asyncio.wait_for(forwarded.wait(), 1)
+                self.assertEqual(
+                    self._sent()[-1],
+                    {"type": "input_audio_buffer.append", "audio": "YWI="},
+                )
+            finally:
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                await asyncio.wait_for(task, 1)
+                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertFalse(self.socket.closed)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
+    async def test_audio_and_interrupt_before_ack(self) -> None:
+        """A voice-only Omni turn leaves the uplink responsive."""
+        await self._interrupt_before_ack(None)
+
+    @unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
+    async def test_image_turn_interrupted_before_ack(self) -> None:
+        """A late joint commit cannot start a stopped response."""
+        await self._interrupt_before_ack(self._jpeg())
+        self.assertEqual(self._sent()[1]["type"], "input_image_buffer.append")
+
+    async def test_interrupt_during_commit_send(self) -> None:
+        """A stop during socket backpressure also suppresses the reply."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        send = self.socket.send
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            if json.loads(payload)["type"] == "input_audio_buffer.commit":
+                await agent.interrupt()
+
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            with patch.object(self.socket, "send", capture):
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
+    @asynccontextmanager
+    async def _blocked_cancel(self) -> AsyncIterator[RealtimeAgent]:
+        """Pause the second cancel while the prior response is still open."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        send = self.socket.send
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            if json.loads(payload)["type"] == "response.cancel":
+                blocked.set()
+                await release.wait()
+
+        async with agent:
+            created = self.model._parse(
+                {"type": "response.created", "response": {"id": "previous"}},
+            )
+            assert created is not None
+            await agent._on_model_event(created)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            with patch.object(self.socket, "send", capture):
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+                done = agent._commit_done
+                assert done is not None
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                await asyncio.wait_for(blocked.wait(), 1)
+                expected = [
+                    {"type": "response.cancel"},
+                    {"type": "input_audio_buffer.append", "audio": "AAA="},
+                    {"type": "input_audio_buffer.commit"},
+                    {"type": "input_audio_buffer.append", "audio": "AAA="},
+                    {"type": "response.cancel"},
+                ]
+                self.assertEqual(self._sent(), expected)
+                try:
+                    yield agent
+                finally:
+                    release.set()
+                    await asyncio.wait_for(done.wait(), 1)
+
+    async def test_normal_reply_after_cancel(self) -> None:
+        """An uninterrupted turn requests exactly one new reply."""
+        async with self._blocked_cancel():
+            before = self._sent()
+        self.assertEqual(self._sent(), [*before, {"type": "response.create"}])
+
+    async def test_interrupt_during_cancel(self) -> None:
+        """Stop returns before the delayed cancel and suppresses create."""
+        async with self._blocked_cancel() as agent:
+            before = self._sent()
+            await asyncio.wait_for(agent.interrupt(), 1)
+        self.assertEqual(self._sent(), before)
+
+    async def test_speech_during_cancel(self) -> None:
+        """Fresh speech supersedes the confirmed turn."""
+        async with self._blocked_cancel() as agent:
+            before = self._sent()
+            await asyncio.wait_for(
+                agent._forward_audio(b"ab", SpeechTransition.STARTED),
+                1,
+            )
+        self.assertEqual(
+            self._sent(),
+            [*before, {"type": "input_audio_buffer.append", "audio": "YWI="}],
+        )
+
+    async def test_input_error_during_cancel(self) -> None:
+        """A reader-side rejection also invalidates a confirmed reply."""
+        async with self._blocked_cancel():
+            before = self._sent()
+            self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+        self.assertEqual(self._sent(), before)
+
+    async def test_reconnect_during_cancel(self) -> None:
+        """A delayed cancel cannot create a reply on the new connection."""
+        async with self._blocked_cancel() as agent:
+            before = self._sent()
+            agent._mark_disconnected()
+            new_socket = _OpenSocket()
+            self.connect.return_value = new_socket
+            await agent.connect()
+        self.assertEqual(self._sent(), before)
+        self.assertEqual(new_socket.sent[1:], [])
+
+    async def test_overlapping_commits_require_both_acks(self) -> None:
+        """An old ACK cannot authorize the new turn or erase its audio."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            waiters = []
+            for _ in range(2):
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                await asyncio.wait_for(
+                    agent._forward_audio(bytes(2), SpeechTransition.ENDED),
+                    1,
+                )
+                assert agent._commit_done is not None
+                waiters.append(agent._commit_done)
+            self.assertEqual(
+                [item["type"] for item in self._sent()],
+                [
+                    "input_audio_buffer.append",
+                    "input_audio_buffer.commit",
+                    "input_audio_buffer.append",
+                ]
+                * 2,
+            )
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(waiters[0].wait(), 1)
+            self.assertFalse(waiters[1].is_set())
+            self.assertNotIn({"type": "response.create"}, self._sent())
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(waiters[1].wait(), 1)
+            self.assertEqual(self.model.image_input_delay, 0)
+            self.assertEqual(
+                self._sent().count({"type": "response.create"}),
+                1,
+            )
+
+    async def _check_input_error(self, *, delayed: bool) -> None:
+        """A rejected audio append must suppress the reply, not its ACK."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            done = agent._commit_done
+            assert done is not None
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            if not delayed:
+                with self.assertLogs("as", level="ERROR"):
+                    await agent._on_model_event(error)
+                self.assertIsNone(agent._user_turn)
+                self.assertIsNone(agent._commit_done)
+            self.assertFalse(done.is_set())
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(done.wait(), 1)
+            if delayed:
+                with self.assertLogs("as", level="ERROR"):
+                    await agent._on_model_event(error)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+            self.assertFalse(self.socket.closed)
+
+    async def test_input_error_before_ack(self) -> None:
+        """A late ACK cannot reopen the turn cleared by the agent."""
+        await self._check_input_error(delayed=False)
+
+    async def test_ack_before_input_error_delivery(self) -> None:
+        """The reader can resolve the ACK before downlink sees the error."""
+        await self._check_input_error(delayed=True)
+
+    async def test_input_error_followed_by_new_commit(self) -> None:
+        """The first ACK stays reserved even when its reply is suppressed."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            first = agent._commit_done
+            assert first is not None
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            second = agent._commit_done
+            assert second is not None
+            current = agent._user_turn
+            assert current is not None
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(first.wait(), 1)
+            self.assertFalse(second.is_set())
+            self.assertNotIn({"type": "response.create"}, self._sent())
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(second.wait(), 1)
+            self.assertEqual(
+                self._sent().count({"type": "response.create"}),
+                1,
+            )
+            self.assertEqual(
+                list(agent._pending_user_turns),
+                [current.reply_id],
+            )
+            await agent._on_model_event(
+                me.InputTranscriptionEvent(item_id="u2", text="second"),
+            )
+            self.assertEqual(
+                [(m.id, m.get_text_content()) for m in agent.state.context],
+                [(current.reply_id, "second")],
+            )
+
+    async def test_stale_response_failure_preserves_commit(self) -> None:
+        """A response-specific failure cannot invalidate a newer input."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            done = agent._commit_done
+            assert done is not None
+            event = self.model._parse(
+                {
+                    "type": "response.done",
+                    "response": {"id": "old", "status": "failed"},
+                },
+            )
+            assert isinstance(event, me.ModelErrorEvent)
+            await agent._on_model_event(event)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(done.wait(), 1)
+            self.assertEqual(self._sent()[-1], {"type": "response.create"})
+
+    async def test_commit_timeout_after_interrupt(self) -> None:
+        """A stopped turn still times out if its confirmation is lost."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            with patch(
+                "agentscope.realtime._dashscope._model._COMMIT_TIMEOUT_S",
+                0,
+            ):
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+                await agent.interrupt()
+                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertFalse(agent._connected)
+            self.assertTrue(self.socket.closed)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
+    async def test_reconnect_during_commit(self) -> None:
+        """The old waiter cannot disconnect or answer on a new socket."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            agent._mark_disconnected()
+            previous = self.socket
+            self.socket = _OpenSocket()
+            self.connect.return_value = self.socket
+            await agent.connect()
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertTrue(previous.closed)
+            self.assertTrue(agent._connected)
+            self.assertFalse(self.socket.closed)
+            self.assertEqual(self._sent(), [])
+
+    async def test_commit_rejection_invalidates_both_waiters(self) -> None:
+        """An untagged failure cannot authorize the remaining response."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            for _ in range(2):
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            self.socket.incoming.put_nowait(
+                '{"type":"error","error":{"message":"rejected",'
+                '"param":"input_audio_buffer.commit"}}',
+            )
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertTrue(self.socket.closed)
+            self.assertFalse(agent._connected)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
+
+@unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
+class DashScopeValidationTest(_DashScopeSocketCase):
+    """Pause one JPEG in the worker without relying on decode speed."""
+
+    def _block_validation(
+        self,
+        jpeg: bytes,
+    ) -> tuple[asyncio.Event, threading.Event]:
+        loop = asyncio.get_running_loop()
+        owner = threading.current_thread()
+        started = asyncio.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def validate(data: bytes) -> None:
+            if data == jpeg:
+                self.assertIsNot(threading.current_thread(), owner)
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError("JPEG validation was not released.")
+            _validate_jpeg(data)
+
+        self.enterContext(
+            patch(
+                "agentscope.realtime._dashscope._model._validate_jpeg",
+                validate,
+            ),
+        )
+        return started, release
+
+    async def _check_image_at_boundary(
+        self,
+        *,
+        manual: bool,
+        truncated: bool,
+    ) -> None:
+        """Release the first JPEG only once the uplink starts draining."""
+        first, latest = self._jpeg(), self._jpeg(16)
+        if truncated:
+            first = first[:-2]
+        vad = None
+        if manual:
+            vad = Mock(spec=VADBase)
+            vad.push.side_effect = [
+                SpeechTransition.STARTED,
+                SpeechTransition.ENDED,
+            ]
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        started, release = self._block_validation(first)
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            yield ImageFrame(data=first)
+            await started.wait()
+            yield ImageFrame(data=self._jpeg(32))
+            yield ImageFrame(data=latest)
+            asyncio.get_running_loop().call_soon(release.set)
+            if manual:
+                yield audio
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        expected_image = latest if truncated else first
+        expected = [
+            {"type": "input_audio_buffer.append", "audio": "AAA="},
+            {
+                "type": "input_image_buffer.append",
+                "image": base64.b64encode(expected_image).decode("ascii"),
+            },
+        ]
+        async with agent:
+            task = asyncio.create_task(agent._pump_uplink(transport))
+            self.addCleanup(task.cancel)
+            if manual:
+                await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                expected += [
+                    {"type": "input_audio_buffer.commit"},
+                    expected[0],
+                    {"type": "response.create"},
+                ]
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(self._sent(), expected)
+
+    async def test_invalid_image_at_manual_commit(self) -> None:
+        """The newest valid frame can still precede the audio commit."""
+        await self._check_image_at_boundary(manual=True, truncated=True)
+
+    async def test_invalid_image_at_transport_end(self) -> None:
+        """Normal transport end preserves the latest eligible frame."""
+        await self._check_image_at_boundary(manual=False, truncated=True)
+
+    async def test_successful_image_skips_pacing_at_commit(self) -> None:
+        """A successful upload must not start a rate-limit wait."""
+        with (
+            patch(
+                "agentscope.agent._realtime._agent._IMAGE_DRAIN_TIMEOUT_S",
+                60.0,
+            ),
+            patch(
+                "agentscope.realtime._dashscope._model._IMAGE_INTERVAL_S",
+                60.0,
+            ),
+        ):
+            await self._check_image_at_boundary(manual=True, truncated=False)
+
+    async def test_audio_and_interrupt_during_validation(self) -> None:
+        """Audio and stop proceed while the worker is blocked."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=jpeg)
+            await started.wait()
+            yield AudioFrame(pcm=bytes(2))
+            yield ControlFrame(type=ControlFrameType.INTERRUPT)
+            self.assertIsNone(agent._image_task)
+            release.set()
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
+        )
+
+    async def test_slow_validation_does_not_hold_manual_commit(self) -> None:
+        """Commit audio when the deadline expires with a blocked worker."""
+        vad = Mock(spec=VADBase)
+        vad.push.side_effect = [
+            SpeechTransition.STARTED,
+            SpeechTransition.ENDED,
+        ]
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=jpeg)
+            await started.wait()
+            yield AudioFrame(pcm=bytes(2))
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            task = asyncio.create_task(agent._pump_uplink(transport))
+            self.addCleanup(task.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            release.set()
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "input_audio_buffer.commit"},
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "response.create"},
+            ],
+        )
+
+    async def _check_late_speech_end(self, *, decoding: bool) -> None:
+        """Deliver the previous stop after the reader advances the buffer."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            await agent._on_model_event(me.SpeechStartedEvent(item_id="u1"))
+            turn = agent._user_turn
+            assert turn is not None
+            stopped = self.model._parse(
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+            )
+            assert stopped is not None
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            yield ImageFrame(data=jpeg)
+            if decoding:
+                yield audio
+                await started.wait()
+            await agent._on_model_event(stopped)
+            self.assertTrue(turn.speech_ended)
+            if not decoding:
+                yield audio
+            release.set()
+            if agent._image_task is not None:
+                await agent._image_task
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+
+    async def test_late_speech_end_preserves_queued_image(self) -> None:
+        """A new snapshot can still wait for the first audio frame."""
+        await self._check_late_speech_end(decoding=False)
+
+    async def test_late_speech_end_preserves_decoding_image(self) -> None:
+        """The new buffer's worker must survive the old stop event."""
+        await self._check_late_speech_end(decoding=True)
+
+    async def test_input_error_discards_active_and_queued_images(self) -> None:
+        """A rejected append stops the worker and removes its replacement."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=jpeg)
+            await started.wait()
+            yield ImageFrame(data=self._jpeg(16))
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertIsNone(agent._pending_image)
+            self.assertIsNone(agent._image_task)
+            release.set()
+            yield AudioFrame(pcm=bytes(2))
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
+        )
+
+    async def test_validation_cannot_cross_buffer_boundary(self) -> None:
+        """New audio cannot authorize a snapshot from the old buffer."""
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.push_image(jpeg))
+        await asyncio.wait_for(started.wait(), 1)
+        self.model._parse({"type": "input_audio_buffer.committed"})
+        await self.model.push_audio(bytes(2))
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
+        )
+        self.assertEqual(self.model.image_input_delay, 0)
+
+    async def test_validation_cannot_cross_reconnect(self) -> None:
+        """Discard a decoded frame even if the new socket has audio."""
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.push_image(jpeg))
+        await asyncio.wait_for(started.wait(), 1)
+        self.socket = _OpenSocket()
+        self.connect.return_value = self.socket
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}],
+        )
+
+    async def test_concurrent_validation_respects_pacing(self) -> None:
+        """Only one frame can consume the available send interval."""
+        slow, fast = self._jpeg(), self._jpeg(16)
+        started, release = self._block_validation(slow)
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.push_image(slow))
+        await asyncio.wait_for(started.wait(), 1)
+        with patch("agentscope.realtime._dashscope._model.time") as clock:
+            clock.monotonic.return_value = 1.0
+            await self.model.push_image(fast)
+            release.set()
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(fast).decode("ascii"),
+                },
+            ],
+        )
+
+
+@unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
+class DashScopeImagesTest(_DashScopeSocketCase):
+    """Exercise the image and audio protocol on an in-memory socket."""
+
+    async def test_server_vad_and_reconnect(self) -> None:
+        """No client commit, no image before audio, no stale readiness."""
+        jpeg = self._jpeg()
+        await self.model.connect("test")
+        with self.assertRaises(ValueError):
+            await self.model.push_image(jpeg)
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(jpeg)
+        with self.assertRaises(ValueError):
+            await self.model.push_image(jpeg)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+        self.connect.return_value = _OpenSocket()
+        await self.model.connect("test")
+        self.assertIsNone(self.model.image_input_delay)
+        await self.model.push_audio(bytes(2))
+        self.assertEqual(self.model.image_input_delay, 0)
+
+    async def test_manual_commit_keeps_rate_limit_but_requires_audio(
+        self,
+    ) -> None:
+        """Every buffer needs audio, even after the image interval expires."""
+        await self.model.connect("test", turn_detection_disabled=True)
+        jpeg = self._jpeg()
+        with patch("agentscope.realtime._dashscope._model.time") as clock:
+            clock.monotonic.return_value = 10.0
+            for turn in range(2):
+                self.assertIsNone(self.model.image_input_delay)
+                await self.model.push_audio(bytes(2))
+                self.assertEqual(self.model.image_input_delay, turn * 0.75)
+                clock.monotonic.return_value = 10.0 + turn
+                await self.model.push_image(jpeg)
+                self.socket.commit_sent.clear()
+                task = asyncio.create_task(self.model.commit_turn())
+                await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                await asyncio.wait_for(task, 1)
+                clock.monotonic.return_value += 0.25
+            clock.monotonic.return_value = 13.0
+            with self.assertRaises(ValueError):
+                await self.model.push_image(jpeg)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+                {"type": "input_audio_buffer.commit"},
+            ]
+            * 2,
+        )
+
+    async def test_server_commit_invalidates_paced_image(self) -> None:
+        """A frame queued after speech stop belongs to the old buffer."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        first = self._jpeg()
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            await self.model.push_image(first)
+            await agent._on_model_event(me.SpeechEndedEvent(item_id="u"))
+            clock.monotonic.return_value = 1.99
+            yield ImageFrame(data=self._jpeg(16))
+            sender = agent._image_task
+            assert sender is not None
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            yield audio
+            clock.monotonic.return_value = 2.0
+            await sender
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            with patch("agentscope.realtime._dashscope._model.time") as clock:
+                clock.monotonic.return_value = 1.0
+                await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(first).decode("ascii"),
+                },
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+            ],
+        )
+
+    async def test_server_commit_holds_images_until_next_audio(self) -> None:
+        """A VAD commit closes the gate even without a local commit waiter."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        latest = self._jpeg(16)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            yield ImageFrame(data=self._jpeg())
+            yield ImageFrame(data=latest)
+            yield AudioFrame(pcm=bytes(2))
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await agent._pump_uplink(transport)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(latest).decode("ascii"),
+                },
+            ],
+        )
+
+    async def test_bad_image_does_not_consume_interval(self) -> None:
+        """Reject bad JPEG headers, oversize data and excessive dimensions."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        for data, error in [
+            (b"not a JPEG", "Invalid JPEG"),
+            (bytes(192 * 1024 + 1), "256 KiB"),
+            (self._jpeg(1921), "1080p"),
+        ]:
+            with self.subTest(error=error), self.assertRaisesRegex(
+                ValueError,
+                error,
+            ):
+                await self.model.push_image(data)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}],
+        )
+        self.assertEqual(self.model.image_input_delay, 0)
+
+    async def test_truncated_jpeg_does_not_delay_next_image(self) -> None:
+        """A readable header alone is insufficient to send a JPEG."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        jpeg = self._jpeg()
+        with self.assertRaisesRegex(ValueError, "Invalid JPEG"):
+            await self.model.push_image(jpeg[:-2])
+        self.assertEqual(self.model.image_input_delay, 0)
+        await self.model.push_image(jpeg)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+
+    async def test_only_jpeg_reaches_dashscope(self) -> None:
+        """Reject other media types before sending or using the interval."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        jpeg = self._jpeg()
+        for media_type in ("image/png", "image/webp"):
+            with self.subTest(media_type=media_type), self.assertRaisesRegex(
+                ValueError,
+                "image/jpeg",
+            ):
+                await self.model.push_image(jpeg, media_type=media_type)
+        await self.model.push_image(jpeg, media_type="image/jpeg")
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+            ],
+        )
+
+    async def test_audio_only_model(self) -> None:
+        """Qwen Audio does not inherit Omni image capability."""
+        model = DashScopeAudioRealtimeModel(
+            "qwen-audio-3.1-realtime-plus",
+            CRED,
+        )
+        self.assertFalse(model.supports_image_input)
+        with self.assertRaises(NotImplementedError):
+            await model.push_image(self._jpeg())
+
+    async def test_manual_commit_waits_for_ack(self) -> None:
+        """A pre-audio burst contributes just its newest frame to the turn."""
+        vad = Mock(spec=VADBase)
+        vad.push.side_effect = [
+            SpeechTransition.STARTED,
+            SpeechTransition.ENDED,
+        ]
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        jpeg = self._jpeg()
+        audio = AudioFrame(pcm=bytes(2))
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield ImageFrame(data=self._jpeg(16))
+            yield ImageFrame(data=jpeg)
+            yield audio
+            yield audio
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            end = asyncio.create_task(agent._pump_uplink(transport))
+            self.addCleanup(end.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), timeout=1)
+            setup = json.loads(self.socket.sent[0])
+            self.assertIsNone(setup["session"]["turn_detection"])
+            expected = [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+                {"type": "input_audio_buffer.commit"},
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+            ]
+            self.assertEqual(self._sent(), expected)
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(end, timeout=1)
+            self.assertEqual(
+                self._sent(),
+                [*expected, {"type": "response.create"}],
+            )
+
+    async def test_rate_limit_and_vad_boundary(self) -> None:
+        """Coalesce images while paced and drop leftovers on speech end."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        first, latest = self._jpeg(), self._jpeg(16)
+        first_sent = asyncio.Event()
+        sent = asyncio.Event()
+        stale = self._jpeg(32)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=first)
+            await first_sent.wait()
+            clock.monotonic.return_value = 1.99
+            yield ImageFrame(data=stale)
+            yield ImageFrame(data=latest)
+            clock.monotonic.return_value = 2.0
+            await sent.wait()
+            yield ImageFrame(data=stale)
+            stopped = self.model._parse(
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u"},
+            )
+            assert stopped is not None
+            await agent._on_model_event(stopped)
+            self.assertIsNone(agent._pending_image)
+
+        async def capture(payload: str) -> None:
+            self.socket.sent.append(payload)
+            image = json.loads(payload).get("image")
+            if image == encoded[0]:
+                first_sent.set()
+            elif image == encoded[-1]:
+                sent.set()
+
+        encoded = [base64.b64encode(j).decode() for j in (first, latest)]
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            with (
+                patch.object(self.socket, "send", capture),
+                patch("agentscope.realtime._dashscope._model.time") as clock,
+            ):
+                clock.monotonic.return_value = 1.0
+                await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "input_audio_buffer.append", "audio": "AAA="},
+                {"type": "input_image_buffer.append", "image": encoded[0]},
+                {"type": "input_image_buffer.append", "image": encoded[1]},
+            ],
+        )
+
+    async def test_image_error_preserves_audio_turn(self) -> None:
+        """A delayed image rejection cannot cancel a valid audio commit."""
+        vad = Mock(spec=VADBase)
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            turn = agent._user_turn
+            self.assertIsNotNone(turn)
+            await self.model.push_image(self._jpeg())
+            end = asyncio.create_task(
+                agent._forward_audio(bytes(2), SpeechTransition.ENDED),
+            )
+            self.addCleanup(end.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            self.socket.incoming.put_nowait(
+                '{"type":"error","error":{"param":"image","message":"bad"}}',
+            )
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(end, 1)
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertFalse(self.socket.closed)
+            self.assertIs(agent._user_turn, turn)
+            self.assertEqual(
+                [frame["type"] for frame in self._sent()],
+                [
+                    "input_audio_buffer.append",
+                    "input_image_buffer.append",
+                    "input_audio_buffer.commit",
+                    "input_audio_buffer.append",
+                    "response.create",
+                ],
+            )
+
+    async def test_unscoped_error_preserves_late_transcript(self) -> None:
+        """A late transcript belongs to the original audio and image turn."""
+        vad = Mock(spec=VADBase)
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            first = agent._user_turn
+            assert first is not None
+            await self.model.push_image(self._jpeg())
+            end = asyncio.create_task(
+                agent._forward_audio(bytes(2), SpeechTransition.ENDED),
+            )
+            self.addCleanup(end.cancel)
+            await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+            with self.assertLogs("as", level="ERROR") as logs:
+                self.socket.incoming.put_nowait(
+                    '{"type":"error","error":{"param":null,'
+                    '"code":"E1","message":"bad"}}',
+                )
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                await asyncio.wait_for(end, 1)
+                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                self.assertEqual(self._sent()[-1], {"type": "response.create"})
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                second = agent._user_turn
+                assert second is not None
+                self.socket.incoming.put_nowait(
+                    '{"type":"conversation.item.input_audio_transcription.'
+                    'completed","item_id":"u1","transcript":"first"}',
+                )
+                while True:
+                    queued = await asyncio.wait_for(agent._out.get(), 1)
+                    event = queued.event
+                    if isinstance(event, TextBlockDeltaEvent):
+                        break
+            self.assertIn("E1: bad", logs.output[0])
+            self.assertEqual(
+                (event.reply_id, event.delta, list(agent._pending_user_turns)),
+                (first.reply_id, "first", [second.reply_id]),
+            )
+            self.assertEqual(
+                [
+                    (msg.id, msg.get_text_content())
+                    for msg in agent.state.context
+                ],
+                [(first.reply_id, "first")],
+            )
+
+    async def test_unscoped_error_before_server_commit(self) -> None:
+        """An error before speech stops must not end and reopen the turn."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await agent._on_model_event(me.SpeechStartedEvent(item_id="u1"))
+            await self.model.push_audio(bytes(2))
+            await self.model.push_image(self._jpeg())
+            frames: list[dict] = [
+                {"type": "error", "error": {"param": None}},
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+                {"type": "input_audio_buffer.committed", "item_id": "u1"},
+                {
+                    "type": TRANSCRIPTION_DONE,
+                    "item_id": "u1",
+                    "transcript": "first",
+                },
+            ]
+            with self.assertLogs("as", level="ERROR"):
+                for frame in frames:
+                    event = self.model._parse(frame)
+                    if event is not None:
+                        await agent._on_model_event(event)
+
+            events: list[tuple] = []
+            while not agent._out.empty():
+                output = agent._out.get_nowait().event
+                if isinstance(output, ReplyStartEvent):
+                    events.append(("start", output.reply_id))
+                elif isinstance(output, TextBlockDeltaEvent):
+                    events.append(("text", output.reply_id, output.delta))
+                elif isinstance(output, ReplyEndEvent):
+                    events.append(("end", output.reply_id))
+            self.assertEqual(
+                events,
+                [("start", "u1"), ("text", "u1", "first"), ("end", "u1")],
+            )
+
+    async def test_unscoped_error_preserves_streaming_reply(self) -> None:
+        """Deliver both sides of an image error under one assistant reply."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        transport = AsyncMock(spec=TransportBase)
+        async with agent:
+            agent._transport = transport
+            await self.model.push_audio(bytes(2))
+            await self.model.push_image(self._jpeg())
+            frames: list[dict] = [
+                {"type": "response.created", "response": {"id": "r1"}},
+                {"type": "response.audio.delta", "delta": "AQA="},
+                {"type": "response.audio_transcript.delta", "delta": "A"},
+                {"type": "error", "error": {"param": None, "code": "E1"}},
+                {"type": "response.audio.delta", "delta": "AgA="},
+                {"type": "response.audio_transcript.delta", "delta": "B"},
+                {
+                    "type": "response.done",
+                    "response": {
+                        "id": "r1",
+                        "status": "completed",
+                        "usage": {"input_tokens": 5, "output_tokens": 9},
+                    },
+                },
+            ]
+            with self.assertLogs("as", level="ERROR"):
+                for frame in frames:
+                    event = self.model._parse(frame)
+                    assert event is not None
+                    await agent._on_model_event(event)
+            self.assertEqual(
+                transport.send_audio.await_args_list,
+                [call(b"\x01\x00", "r1"), call(b"\x02\x00", "r1")],
+            )
+            self.assertEqual(
+                [
+                    (msg.id, msg.get_text_content(), msg.usage)
+                    for msg in agent.state.context
+                ],
+                [("r1", "AB", Usage(input_tokens=5, output_tokens=9))],
+            )
+            ends = []
+            while not agent._out.empty():
+                output = agent._out.get_nowait().event
+                if isinstance(output, ReplyEndEvent):
+                    ends.append((output.reply_id, output.finished_reason))
+            self.assertEqual(ends, [("r1", ReplyFinishedReason.COMPLETED)])
+
+    async def test_unscoped_error_keeps_pending_tools(self) -> None:
+        """A pending tool survives until the response actually finishes."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await self.model.push_audio(bytes(2))
+            await self.model.push_image(self._jpeg())
+            tool = ToolCallBlock(id="c1", name="lookup", input="{}")
+            await agent._on_model_event(
+                me.ToolCallEvent(item_id="r1", tool_call=tool),
+            )
+            error = self.model._parse_error({"message": "bad"})
+            assert error is not None
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertEqual(agent._pending_tools, {"c1": tool})
+            failed = self.model._parse(
+                {
+                    "type": "response.done",
+                    "response": {"id": "r1", "status": "failed"},
+                },
+            )
+            assert failed is not None
+            with (
+                patch.object(agent, "toolkit", Mock()),
+                patch.object(agent, "_schedule_tools") as schedule,
+            ):
+                await agent._on_model_event(failed)
+            schedule.assert_not_called()
+            self.assertEqual(agent._pending_tools, {})
+            self.assertEqual(
+                agent.state.context[0].finished_reason,
+                ReplyFinishedReason.ERROR,
+            )
+
+    async def test_failed_response_after_unscoped_error(self) -> None:
+        """Preserve late transcription and account for a failed reply once."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            turn = agent._user_turn
+            assert turn is not None
+            await self.model.push_image(self._jpeg())
+            frames: list[dict] = [
+                {"type": "response.created", "response": {"id": "r1"}},
+                {"type": "response.audio_transcript.delta", "delta": "A"},
+                {"type": "error", "error": {"param": None, "code": "E1"}},
+                {
+                    "type": "response.done",
+                    "response": {
+                        "id": "r1",
+                        "status": "failed",
+                        "usage": {"input_tokens": 5, "output_tokens": 9},
+                    },
+                },
+                {
+                    "type": TRANSCRIPTION_DONE,
+                    "item_id": "u1",
+                    "transcript": "Hi",
+                },
+            ]
+            with self.assertLogs("as", level="ERROR"):
+                for frame in frames:
+                    event = self.model._parse(frame)
+                    assert event is not None
+                    await agent._on_model_event(event)
+            ends = []
+            while not agent._out.empty():
+                output = agent._out.get_nowait().event
+                if isinstance(output, ReplyEndEvent):
+                    ends.append((output.reply_id, output.finished_reason))
+            self.assertEqual(
+                ends,
+                [
+                    ("r1", ReplyFinishedReason.ERROR),
+                    (turn.reply_id, ReplyFinishedReason.COMPLETED),
+                ],
+            )
+            reply, user = agent.state.context
+            self.assertEqual(
+                (reply.get_text_content(), reply.finished_reason, reply.usage),
+                (
+                    "A",
+                    ReplyFinishedReason.ERROR,
+                    Usage(input_tokens=5, output_tokens=9),
+                ),
+            )
+            self.assertEqual(
+                (user.id, user.get_text_content()),
+                (turn.reply_id, "Hi"),
+            )
+
+    async def test_server_commit_during_audio_send(self) -> None:
+        """A send returning after a VAD commit cannot enable a new image."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        send = self.socket.send
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            self.assertIsNone(self.model.image_input_delay)
+
+        with patch.object(self.socket, "send", capture):
+            await self.model.push_audio(bytes(2))
+        self.assertIsNone(self.model.image_input_delay)
+        with self.assertRaises(ValueError):
+            await self.model.push_image(self._jpeg())
+        await self.model.push_audio(b"")
+        self.assertIsNone(self.model.image_input_delay)
+        await self.model.push_audio(bytes(2))
+        self.assertEqual(self.model.image_input_delay, 0)
+
+    async def test_server_commit_during_image_send(self) -> None:
+        """A delayed image send cannot affect the next audio buffer."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        error = {"type": "error", "error": {"message": "bad"}}
+        send = self.socket.send
+        errors = []
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            if json.loads(payload)["type"] == "input_image_buffer.append":
+                errors.append(self.model._parse(error))
+                self.model._parse({"type": "input_audio_buffer.committed"})
+                await self.model.push_audio(bytes(2))
+
+        with patch.object(self.socket, "send", capture):
+            await self.model.push_image(self._jpeg())
+        generation = self.model.input_buffer_generation
+        errors.append(self.model._parse(error))
+        self.assertEqual(
+            errors,
+            [
+                me.ModelErrorEvent(message="bad", recoverable=True),
+                me.ModelErrorEvent(
+                    message="bad",
+                    input_buffer_generation=generation + 1,
+                ),
+            ],
+        )
+
+    async def test_unscoped_error_does_not_settle_commit(self) -> None:
+        """An earlier image cannot protect a later audio-only commit."""
+        await self.model.connect("test", turn_detection_disabled=True)
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(self._jpeg())
+        error = {"type": "error", "error": {"code": "E1", "message": "bad"}}
+        self.assertEqual(
+            self.model._parse(error),
+            me.ModelErrorEvent(code="E1", message="bad", recoverable=True),
+        )
+        self.model._parse({"type": "input_audio_buffer.committed"})
+        await self.model.push_audio(bytes(2))
+        task = asyncio.create_task(self.model.commit_turn())
+        self.addCleanup(task.cancel)
+        await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+        generation = self.model.input_buffer_generation
+        self.socket.incoming.put_nowait(json.dumps(error))
+        self.assertEqual(
+            await asyncio.wait_for(anext(self.model.events()), 1),
+            me.ModelErrorEvent(
+                code="E1",
+                message="bad",
+                input_buffer_generation=generation + 1,
+            ),
+        )
+        self.assertFalse(task.done())
+        self.socket.incoming.put_nowait(
+            '{"type":"input_audio_buffer.committed"}',
+        )
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.socket.closed)
+
+    async def test_commit_failure(self) -> None:
+        """A commit rejection or close wakes the waiter without a reply."""
+        for reason in ("error", "close", "timeout"):
+            with self.subTest(reason=reason):
+                self.socket = _OpenSocket()
+                self.connect.return_value = self.socket
+                await self.model.connect("test", turn_detection_disabled=True)
+                await self.model.push_audio(bytes(2))
+                with patch(
+                    "agentscope.realtime._dashscope._model._COMMIT_TIMEOUT_S",
+                    0 if reason == "timeout" else 5,
+                ):
+                    task = asyncio.create_task(self.model.commit_turn())
+                    await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+                    if reason == "error":
+                        self.socket.incoming.put_nowait(
+                            '{"type":"error","error":{"message":"bad",'
+                            '"param":"input_audio_buffer.commit"}}',
+                        )
+                    elif reason == "close":
+                        await self.model.close()
+                    with self.assertRaises(ModelDisconnectedError):
+                        await asyncio.wait_for(task, timeout=1)
+                self.assertEqual(
+                    self._sent(),
+                    [
+                        {"type": "input_audio_buffer.append", "audio": "AAA="},
+                        {"type": "input_audio_buffer.commit"},
+                    ],
+                )
 
 
 class DashScopeResponseControlTest(IsolatedAsyncioTestCase):
@@ -1111,6 +2566,27 @@ class DashScopeDisconnectTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_audio_send_outlives_connection(self) -> None:
+        """A delayed old send cannot grant image access on a new socket."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED)
+        old = _OpenSocket()
+        new = _OpenSocket()
+        self.addAsyncCleanup(model.close)
+        connect = AsyncMock(side_effect=[old, new])
+        with patch("websockets.connect", new=connect):
+            await model.connect("test")
+            send = old.send
+
+            async def reconnect(payload: str) -> None:
+                await send(payload)
+                await model.connect("test")
+
+            with patch.object(old, "send", reconnect):
+                await model.push_audio(bytes(2))
+        self.assertTrue(old.closed)
+        self.assertIs(model._ws, new)
+        self.assertIsNone(model.image_input_delay)
+
     async def test_send_on_closed_socket(self) -> None:
         """websockets' ConnectionClosed becomes the realtime-level error
         and the socket reference is dropped."""
@@ -1130,6 +2606,7 @@ class DashScopeDisconnectTest(IsolatedAsyncioTestCase):
 
         with self.assertRaises(ModelDisconnectedError) as ctx:
             await model.push_audio(b"\x00\x00")
+        self.assertIsNone(model.image_input_delay)
         self.assertEqual(
             (str(ctx.exception), model._ws),
             (

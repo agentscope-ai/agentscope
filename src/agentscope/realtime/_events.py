@@ -55,6 +55,8 @@ class SpeechEndedEvent(ModelEvent):
 
     item_id: str = ""
     at_ms: int = 0
+    input_buffer_generation: int | None = None
+    """Input buffer at detection time, when tracked by the adapter."""
 
 
 class InputTranscriptionEvent(ModelEvent):
@@ -157,3 +159,9 @@ class ModelErrorEvent(ModelEvent):
     message: str = ""
     response: ResponseDoneEvent | None = None
     """The terminal response when the error is scoped to one reply."""
+
+    recoverable: bool = False
+    """Whether input and the active reply can continue after this error."""
+
+    input_buffer_generation: int | None = None
+    """Buffer generation after the adapter invalidated rejected input."""

@@ -9,7 +9,13 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncIterator,
+    Protocol,
+    runtime_checkable,
+    TYPE_CHECKING,
+)
 
 from ...realtime import _events as me
 from ._aggregator import TurnAggregator
@@ -23,6 +29,7 @@ from ...realtime._transport._base import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    ImageFrame,
     TransportBase,
 )
 from ...realtime._vad import SpeechTransition, VADBase
@@ -76,11 +83,26 @@ if TYPE_CHECKING:
 
 # Audio buffered while the model is being reconnected: 10 s at 100 ms chunks.
 _BACKLOG_FRAMES = 100
+_IMAGE_DRAIN_TIMEOUT_S = 0.05
 _HISTORY_MAX_MESSAGES = 100
 _HISTORY_MAX_TEXT_CHARS = 32_000
 _LIVE_SEGMENT_MAX_TEXT_CHARS = 4_000
 _LIVE_CHECKPOINT_INTERVAL_SECS = 2.0
 _DELEGATION_INPUT_TIMEOUT_SECS = 300.0
+
+
+@runtime_checkable
+class _DeferredCommitModel(Protocol):
+    """An adapter that accepts new audio while confirming a manual turn."""
+
+    async def submit_turn(self) -> asyncio.Future[None] | None:
+        """Send the commit and return any pending acknowledgement."""
+
+    async def request_response_if_current(
+        self,
+        is_current: Callable[[], bool],
+    ) -> None:
+        """Recheck the turn after any waits before sending the request."""
 
 
 @dataclass
@@ -105,6 +127,7 @@ class _UserTurn:
     """One user reply, retained until its transcription settles."""
 
     reply_id: str
+    input_buffer_generation: int
     item_id: str = ""
     open: bool = True
     speech_ended: bool = False
@@ -292,6 +315,10 @@ class RealtimeAgent:
         self._connection_generation = 0
         self._downlink: asyncio.Task | None = None
         self._backlog: list[bytes] = []
+        self._pending_image: tuple[ImageFrame, int] | None = None
+        self._image_task: asyncio.Task | None = None
+        self._draining_images = False
+        self._commit_done: asyncio.Event | None = None
         self._retry_at = 0.0
         self._backoff = 1.0
 
@@ -418,6 +445,8 @@ class RealtimeAgent:
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
         self._closing = True
+        self._commit_done = None
+        self._discard_images()
         if self._downlink is not None:
             self._downlink.cancel()
             await asyncio.gather(self._downlink, return_exceptions=True)
@@ -463,8 +492,7 @@ class RealtimeAgent:
         if task.cancelled() or task.exception() is None:
             return
         self._downlink = None
-        self._connected = False
-        self._connected_event.clear()
+        self._mark_disconnected()
         logger.error(
             "RealtimeAgent: downlink pump crashed",
             exc_info=task.exception(),
@@ -632,7 +660,7 @@ class RealtimeAgent:
             | UserInterruptEvent
         ),
     ) -> None:
-        """Feed the agent anything that is not audio.
+        """Feed the agent a text turn, external result or interrupt.
 
         Mirrors :meth:`Agent.reply`'s ``inputs``: a text turn (which cuts
         off any reply in progress first), the outcome of a permission
@@ -646,6 +674,7 @@ class RealtimeAgent:
         """
         match inputs:
             case UserInterruptEvent():
+                self._discard_images()
                 await self._barge_in()
 
             case UserConfirmResultEvent():
@@ -732,12 +761,98 @@ class RealtimeAgent:
     # ------------------------------------------------------------------
 
     async def _pump_uplink(self, transport: TransportBase) -> None:
-        """Forward user audio and control frames until *transport* ends."""
-        async for frame in transport.incoming():
-            if isinstance(frame, AudioFrame):
-                await self._on_audio(frame)
-            else:
-                await self._on_control(frame)
+        """Forward audio and controls without waiting for image uploads."""
+        try:
+            async for frame in transport.incoming():
+                if isinstance(frame, AudioFrame):
+                    await self._on_audio(frame)
+                elif isinstance(frame, ImageFrame):
+                    if (
+                        self._connected
+                        and not self._closing
+                        and self.model.supports_image_input
+                    ):
+                        self._pending_image = (
+                            frame,
+                            self.model.input_buffer_generation,
+                        )
+                else:
+                    await self._on_control(frame)
+                if self._pending_image is not None:
+                    await self._start_image_upload()
+            await self._wait_for_image_upload()
+            if self._commit_done is not None:
+                await self._commit_done.wait()
+        finally:
+            self._commit_done = None
+            self._discard_images()
+
+    async def _start_image_upload(self) -> None:
+        """Start one sender once the provider can accept images."""
+        if self._image_task is not None and not self._image_task.done():
+            return
+        if self.model.image_input_delay is None:
+            return
+        task = asyncio.create_task(self._send_images(), name="rt-images")
+        self._image_task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        # Give a ready image a chance to precede the next VAD boundary.
+        await asyncio.sleep(0)
+
+    async def _send_images(self) -> None:
+        """Take the latest snapshot only after the rate limit expires."""
+        while self._pending_image is not None:
+            frame, generation = self._pending_image
+            if generation != self.model.input_buffer_generation:
+                self._pending_image = None
+                return
+            delay = self.model.image_input_delay
+            if delay is None:
+                return
+            if delay > 0:
+                if self._draining_images:
+                    return
+                await asyncio.sleep(delay)
+                continue
+            self._pending_image = None
+            try:
+                await self.model.push_image(
+                    frame.data,
+                    media_type=frame.media_type,
+                )
+            except ModelDisconnectedError:
+                self._mark_disconnected()
+                return
+            except ValueError as exc:
+                logger.warning("RealtimeAgent: dropped image (%s)", exc)
+            except Exception:  # noqa: BLE001
+                logger.exception("RealtimeAgent: image upload failed")
+
+    async def _wait_for_image_upload(self) -> None:
+        """Give an active upload a short grace period at a clean boundary."""
+        task = self._image_task
+        if task is None or task.done():
+            return
+        # A paced sender still has a queued frame. Never wait for its timer.
+        if (
+            self._pending_image is not None
+            and self.model.image_input_delay != 0
+        ):
+            return
+        # If validation fails, the latest frame can use the remaining time.
+        self._draining_images = True
+        try:
+            await asyncio.wait({task}, timeout=_IMAGE_DRAIN_TIMEOUT_S)
+        finally:
+            self._draining_images = False
+
+    def _discard_images(self) -> None:
+        """Prevent queued frames crossing a turn or connection boundary."""
+        self._pending_image = None
+        task, self._image_task = self._image_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def _on_audio(self, frame: AudioFrame) -> None:
         """Run our VAD if we own it, reconnect if needed, forward audio."""
@@ -758,6 +873,8 @@ class RealtimeAgent:
 
     def _mark_disconnected(self) -> None:
         """Forget the model session so the next input reconnects."""
+        self._commit_done = None
+        self._discard_images()
         self._connected = False
         self._connected_event.clear()
 
@@ -786,14 +903,68 @@ class RealtimeAgent:
                 self._end_user_turn()
             now = time.monotonic()
             self._metrics.user_speech_end_at = now
-            await self.model.commit_turn()
-            self._metrics.turn_committed_at = time.monotonic()
-            # With turn detection off nothing answers a committed turn
-            # by itself; providers that reply on commit make this a no-op.
-            await self.model.request_response()
+            await self._commit_user_turn()
 
         if not pushed:
             await self.model.push_audio(pcm)
+
+    async def _commit_user_turn(self) -> None:
+        """Keep commit writes ordered without blocking input on an ACK."""
+        # A stop can arrive while draining the image or writing the commit.
+        done = self._commit_done = asyncio.Event()
+        generation = self._connection_generation
+        await self._wait_for_image_upload()
+        self._discard_images()
+        if isinstance(self.model, _DeferredCommitModel):
+            ack = await self.model.submit_turn()
+            if ack is not None:
+                task = asyncio.create_task(
+                    self._respond_after_commit(
+                        self.model,
+                        ack,
+                        done,
+                        generation,
+                    ),
+                    name="rt-commit",
+                )
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                return
+        else:
+            await self.model.commit_turn()
+        if self._commit_done is done:
+            self._commit_done = None
+            self._metrics.turn_committed_at = time.monotonic()
+            await self.model.request_response()
+
+    async def _respond_after_commit(
+        self,
+        model: _DeferredCommitModel,
+        ack: asyncio.Future[None],
+        done: asyncio.Event,
+        generation: int,
+    ) -> None:
+        """Consume every ACK but only answer the latest uninterrupted turn."""
+
+        def is_current() -> bool:
+            return (
+                self._commit_done is done
+                and self._connection_generation == generation
+            )
+
+        try:
+            await ack
+            if is_current():
+                self._metrics.turn_committed_at = time.monotonic()
+                await model.request_response_if_current(is_current)
+        except ModelDisconnectedError as exc:
+            if generation == self._connection_generation:
+                self._mark_disconnected()
+                logger.info("RealtimeAgent: commit failed: %s", exc)
+        finally:
+            done.set()
+            if self._commit_done is done:
+                self._commit_done = None
 
     async def _on_control(self, frame: ControlFrame) -> None:
         """Translate one upstream control frame into :meth:`send`.
@@ -851,6 +1022,8 @@ class RealtimeAgent:
         the exit of :meth:`reply_stream`, so it is serialised; the losers
         find the reply already closed and return.
         """
+        # Leave the ACK waiter alive so a late ACK cannot settle a new turn.
+        self._commit_done = None
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             await self._interrupt_live_speech()
             return
@@ -928,6 +1101,13 @@ class RealtimeAgent:
                 await self._barge_in()
 
             case me.SpeechEndedEvent():
+                # The reader may already have opened the next input buffer.
+                generation = event.input_buffer_generation
+                if (
+                    generation is None
+                    or generation == self.model.input_buffer_generation
+                ):
+                    self._discard_images()
                 turn = (
                     self._find_user_turn(event.item_id)
                     if event.item_id
@@ -995,9 +1175,14 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
-                response=me.ResponseDoneEvent() as done,
+            case me.ResponseDoneEvent() | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent(),
             ):
+                done = (
+                    event.response
+                    if isinstance(event, me.ModelErrorEvent)
+                    else event
+                )
                 async with self._barge_lock:
                     reply = self._reply
                     if reply is None or reply.item_id != done.item_id:
@@ -1040,9 +1225,9 @@ class RealtimeAgent:
                     event.code,
                     event.message,
                 )
-                async with self._barge_lock:
-                    self._reset_user_turns()
-                    self._finish_reply(ReplyFinishedReason.ERROR)
+                if event.recoverable:
+                    return
+                await self._handle_input_error(event.input_buffer_generation)
 
             case me.SessionEndedEvent():
                 # The events() iterator ends right after this.
@@ -1050,6 +1235,28 @@ class RealtimeAgent:
                     "RealtimeAgent: model closed the session (%s)",
                     event.reason,
                 )
+
+    async def _handle_input_error(self, generation: int | None) -> None:
+        """Retire rejected input without claiming the next turn's ACK."""
+        # Invalidate the reply before waiting for the lock. Its waiter
+        # must still consume the acknowledgement in submission order.
+        if (
+            generation is None
+            or generation == self.model.input_buffer_generation
+        ):
+            self._commit_done = None
+            self._discard_images()
+        async with self._barge_lock:
+            if generation is None:
+                self._reset_user_turns()
+            else:
+                # Otherwise an old unbound turn could take a new transcript.
+                for turn in list(self._pending_user_turns.values()):
+                    if turn.input_buffer_generation < generation:
+                        self._finish_transcription(turn)
+                if generation != self.model.input_buffer_generation:
+                    return
+            self._finish_reply(ReplyFinishedReason.ERROR)
 
     async def _on_live_event(self, event: me.ModelEvent) -> None:
         """Project one full-duplex timeline event into public events."""
@@ -1973,7 +2180,11 @@ class RealtimeAgent:
 
     def _new_user_turn(self, item_id: str) -> _UserTurn:
         """Create a reply without changing another turn's identity."""
-        turn = _UserTurn(reply_id=item_id or uuid.uuid4().hex, item_id=item_id)
+        turn = _UserTurn(
+            reply_id=item_id or uuid.uuid4().hex,
+            input_buffer_generation=self.model.input_buffer_generation,
+            item_id=item_id,
+        )
         self._pending_user_turns[turn.reply_id] = turn
         self._emit(
             ReplyStartEvent(
