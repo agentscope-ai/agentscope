@@ -7,6 +7,7 @@ import base64
 import json
 import threading
 import unittest
+from contextlib import asynccontextmanager
 from importlib.util import find_spec
 from io import BytesIO
 from typing import AsyncIterator
@@ -985,6 +986,86 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
             self.model._parse({"type": "input_audio_buffer.committed"})
             await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
             self.assertNotIn({"type": "response.create"}, self._sent())
+
+    @asynccontextmanager
+    async def _blocked_cancel(self) -> AsyncIterator[RealtimeAgent]:
+        """Pause the second cancel while the prior response is still open."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        send = self.socket.send
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            if json.loads(payload)["type"] == "response.cancel":
+                blocked.set()
+                await release.wait()
+
+        async with agent:
+            created = self.model._parse(
+                {"type": "response.created", "response": {"id": "previous"}},
+            )
+            assert created is not None
+            await agent._on_model_event(created)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            with patch.object(self.socket, "send", capture):
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+                done = agent._commit_done
+                assert done is not None
+                self.socket.incoming.put_nowait(
+                    '{"type":"input_audio_buffer.committed"}',
+                )
+                await asyncio.wait_for(blocked.wait(), 1)
+                expected = [
+                    {"type": "response.cancel"},
+                    {"type": "input_audio_buffer.append", "audio": "AAA="},
+                    {"type": "input_audio_buffer.commit"},
+                    {"type": "input_audio_buffer.append", "audio": "AAA="},
+                    {"type": "response.cancel"},
+                ]
+                self.assertEqual(self._sent(), expected)
+                try:
+                    yield agent
+                finally:
+                    release.set()
+                    await asyncio.wait_for(done.wait(), 1)
+
+    async def test_normal_reply_after_cancel(self) -> None:
+        """An uninterrupted turn requests exactly one new reply."""
+        async with self._blocked_cancel():
+            before = self._sent()
+        self.assertEqual(self._sent(), [*before, {"type": "response.create"}])
+
+    async def test_interrupt_during_cancel(self) -> None:
+        """Stop returns before the delayed cancel and suppresses create."""
+        async with self._blocked_cancel() as agent:
+            before = self._sent()
+            await asyncio.wait_for(agent.interrupt(), 1)
+        self.assertEqual(self._sent(), before)
+
+    async def test_speech_during_cancel(self) -> None:
+        """Fresh speech supersedes the confirmed turn."""
+        async with self._blocked_cancel() as agent:
+            before = self._sent()
+            await asyncio.wait_for(
+                agent._forward_audio(b"ab", SpeechTransition.STARTED),
+                1,
+            )
+        self.assertEqual(
+            self._sent(),
+            [*before, {"type": "input_audio_buffer.append", "audio": "YWI="}],
+        )
+
+    async def test_reconnect_during_cancel(self) -> None:
+        """A delayed cancel cannot create a reply on the new connection."""
+        async with self._blocked_cancel() as agent:
+            before = self._sent()
+            agent._mark_disconnected()
+            new_socket = _OpenSocket()
+            self.connect.return_value = new_socket
+            await agent.connect()
+        self.assertEqual(self._sent(), before)
+        self.assertEqual(new_socket.sent[1:], [])
 
     async def test_overlapping_commits_require_both_acks(self) -> None:
         """An old ACK cannot authorize the new turn or erase its audio."""

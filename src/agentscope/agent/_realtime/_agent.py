@@ -98,6 +98,12 @@ class _DeferredCommitModel(Protocol):
     async def submit_turn(self) -> asyncio.Future[None] | None:
         """Send the commit and return any pending acknowledgement."""
 
+    async def request_response_if_current(
+        self,
+        is_current: Callable[[], bool],
+    ) -> None:
+        """Recheck the turn after any waits before sending the request."""
+
 
 @dataclass
 class _Reply:
@@ -912,7 +918,12 @@ class RealtimeAgent:
             ack = await self.model.submit_turn()
             if ack is not None:
                 task = asyncio.create_task(
-                    self._respond_after_commit(ack, done, generation),
+                    self._respond_after_commit(
+                        self.model,
+                        ack,
+                        done,
+                        generation,
+                    ),
                     name="rt-commit",
                 )
                 self._tasks.add(task)
@@ -927,16 +938,24 @@ class RealtimeAgent:
 
     async def _respond_after_commit(
         self,
+        model: _DeferredCommitModel,
         ack: asyncio.Future[None],
         done: asyncio.Event,
         generation: int,
     ) -> None:
         """Consume every ACK but only answer the latest uninterrupted turn."""
+
+        def is_current() -> bool:
+            return (
+                self._commit_done is done
+                and self._connection_generation == generation
+            )
+
         try:
             await ack
-            if self._commit_done is done:
+            if is_current():
                 self._metrics.turn_committed_at = time.monotonic()
-                await self.model.request_response()
+                await model.request_response_if_current(is_current)
         except ModelDisconnectedError as exc:
             if generation == self._connection_generation:
                 self._mark_disconnected()

@@ -5,6 +5,7 @@ import base64
 import json
 import time
 from collections import deque
+from collections.abc import Callable
 from importlib.util import find_spec
 from io import BytesIO
 from typing import Any, AsyncIterator, Literal
@@ -404,9 +405,18 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def request_response(self) -> None:
         """Ask for a reply, cancelling one already in flight first."""
+        await self.request_response_if_current(lambda: True)
+
+    async def request_response_if_current(
+        self,
+        is_current: Callable[[], bool],
+    ) -> None:
+        """A slow cancel can outlive the turn or its connection."""
+        websocket = self._ws
         if self._item_id:
             await self.cancel_response()
-        await self._send({"type": "response.create"})
+        if self._ws is websocket and is_current():
+            await self._send({"type": "response.create"})
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
