@@ -158,9 +158,9 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
     and resolving ``..`` segments to the parent directory.
     Supports ``*`` (any characters within a segment),
     ``?`` (single character), and ``**`` (zero or more directories).
-    Absolute patterns start at the filesystem or drive root. The
-    filesystem resolves directory links in the literal prefix, but
-    wildcard traversal does not follow directory links.
+    Absolute patterns start at the filesystem or drive root. For both
+    relative and absolute patterns, the filesystem resolves directory
+    links in the literal prefix. Wildcard traversal skips directory links.
 
     Args:
         pattern: Glob pattern such as ``"**/*.py"`` or
@@ -178,12 +178,17 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         base_dir = drive + os.sep
     parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
     start = 0
-    if absolute:
-        for part in parts[:-1]:
-            if "*" in part or "?" in part:
-                break
-            base_dir = os.path.join(base_dir, part)
-            start += 1
+    for part in parts[:-1]:
+        # Joining a drive-relative segment like D:src on Windows could
+        # replace the search directory with a different drive's cwd.
+        if "*" in part or "?" in part or os.path.splitdrive(part)[0]:
+            break
+        # Windows can collapse missing/.. before checking the directory
+        # that relative traversal used to visit.
+        if not absolute and part == ".." and not os.path.isdir(base_dir):
+            return []
+        base_dir = os.path.join(base_dir, part)
+        start += 1
 
     results: list[str] = []
     _match_parts(parts, start, base_dir, results)
