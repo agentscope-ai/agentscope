@@ -95,6 +95,8 @@ const REALTIME_EXCLUDED_ENUM_VALUES: Record<string, unknown[]> = {
 	turn_detection: ['none'],
 };
 
+type SessionPermissions = PermissionContext & PermissionConstraints;
+
 interface ChatViewportProps {
 	onBackToLatest: () => void;
 	/**
@@ -236,12 +238,40 @@ export function ChatViewport({
 	);
 	const [selectedKnowledgeConfig, setSelectedKnowledgeConfig] =
 		useState<SessionKnowledgeConfig | null>(null);
-	const [selectedPermissionMode, setSelectedPermissionMode] = useState<PermissionMode>('ask');
 	const [credentialOpen, setCredentialOpen] = useState(false);
 	const [tasksContext, setTasksContext] = useState<TaskContext | null>(null);
-	const [permissionContext, setPermissionContext] = useState<
-		(PermissionContext & PermissionConstraints) | null
-	>(null);
+	const [livePolicy, setLivePolicy] = useState<{
+		agentId: string | null;
+		sessionId: string;
+		updatedAt?: string;
+		context: SessionPermissions;
+	} | null>(null);
+	const snapshot = view?.session;
+	const sameSession = livePolicy?.sessionId === sessionId && livePolicy?.agentId === agentId;
+	const permissionContext =
+		sameSession && livePolicy
+			? livePolicy.context
+			: ((snapshot?.state.permission_context as SessionPermissions | undefined) ?? null);
+
+	// A running session can still list pre-run permissions. Keep SSE state
+	// until a newer persisted snapshot is available outside that run.
+	useLayoutEffect(() => {
+		if (!livePolicy) return;
+		if (!sameSession) {
+			setLivePolicy(null);
+		} else if (snapshot && !livePolicy.updatedAt) {
+			// SSE arrived before the first list response. Use it as a baseline.
+			setLivePolicy({ ...livePolicy, updatedAt: snapshot.updated_at });
+		} else if (
+			view &&
+			view.status !== 'running' &&
+			livePolicy.updatedAt &&
+			view.session.updated_at > livePolicy.updatedAt
+		) {
+			setLivePolicy(null);
+		}
+	}, [livePolicy, sameSession, snapshot, view]);
+
 	const [configPending, setConfigPending] = useState(false);
 	const configWrite = useRef<symbol | null>(null);
 	useLayoutEffect(() => {
@@ -335,11 +365,16 @@ export function ChatViewport({
 					setPanelLayout((layout) => openPanelInLayout(layout, 'plan'));
 				}
 			}
-			if (value.permission_context) {
-				setPermissionContext(value.permission_context as PermissionContext);
+			if (value.permission_context && sessionId) {
+				setLivePolicy({
+					agentId,
+					sessionId,
+					updatedAt: snapshot?.updated_at,
+					context: value.permission_context as SessionPermissions,
+				});
 			}
 		},
-		[sessionId],
+		[agentId, sessionId, snapshot?.updated_at],
 	);
 
 	const realtimeVoice = useRealtimeVoice(agentId, sessionId);
@@ -862,30 +897,18 @@ export function ChatViewport({
 		};
 	};
 
-	// Seed tasks + permission from the session snapshot ONCE per
-	// session, then leave them to the CustomEvent(name="state_updated")
-	// stream via `handleStateUpdated`.
-	//
-	// Seeding on every `view` change would be wrong: storage is only
-	// written when a run ends, so mid-run the snapshot still holds the
-	// run-start values. `view` gets a new identity on every
-	// `refetchSessions()` — which `team_updated` triggers — and
-	// re-seeding then would silently roll both panels back to where the
-	// reply started. Clearing on `!view` still matters so switching
-	// sessions cannot leak the previous session's tasks or rules.
+	// Seed tasks once. Mid-run refreshes must not roll back live task updates.
 	const seededSessionRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!view) {
 			seededSessionRef.current = null;
 			setTasksContext(null);
-			setPermissionContext(null);
 			return;
 		}
 		if (seededSessionRef.current === view.session.id) return;
 		seededSessionRef.current = view.session.id;
 		const state = view.session.state as Record<string, unknown> | undefined;
 		setTasksContext((state?.tasks_context as TaskContext) ?? null);
-		setPermissionContext((state?.permission_context as PermissionContext) ?? null);
 	}, [view]);
 
 	// Sync selectedModel + selectedFallbackModel from the session
@@ -933,16 +956,6 @@ export function ChatViewport({
 		setSelectedRealtimeModel(view.session.config.realtime_model_config ?? null);
 		setSelectedKnowledgeConfig(view.session.config.knowledge_config ?? null);
 	}, [view, groups, sessionId, agentId]);
-
-	// Sync selectedPermissionMode when the session changes. Same
-	// loading-window guard as above — don't reset the displayed mode
-	// to "default" while the new session view is still on the wire.
-	useEffect(() => {
-		if (!view) return;
-		const mode = (view.session.state?.permission_context as Record<string, unknown>)
-			?.mode as string;
-		setSelectedPermissionMode((mode as PermissionMode) ?? 'ask');
-	}, [sessionId, view]);
 
 	/**
 	 * Persist a model change to the session and refetch so the local
@@ -1056,15 +1069,7 @@ export function ChatViewport({
 		}
 	};
 
-	const updatePermissions = async (updates: UpdateSessionRequest) => {
-		await patchConfig(updates, (saved) => {
-			if (seededSessionRef.current !== saved.id) return;
-			const policy = saved.state.permission_context as PermissionContext &
-				PermissionConstraints;
-			setPermissionContext(policy);
-			setSelectedPermissionMode(policy.mode as PermissionMode);
-		});
-	};
+	const updatePermissions = (updates: UpdateSessionRequest) => patchConfig(updates);
 
 	return (
 		<>
@@ -1191,7 +1196,11 @@ export function ChatViewport({
 										id="tour-permission-mode"
 										variant={'ghost'}
 										className="font-mono text-muted-foreground hover:text-foreground"
-										value={selectedPermissionMode}
+										value={
+											(permissionContext?.mode as
+												| PermissionMode
+												| undefined) ?? 'ask'
+										}
 										disabled={!view || configPending}
 										onChange={(permission_mode) =>
 											updatePermissions({ permission_mode })

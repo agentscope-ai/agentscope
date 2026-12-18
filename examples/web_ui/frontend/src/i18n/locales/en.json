@@ -827,6 +827,8 @@
 		"auto": "Auto review",
 		"bypass": "Bypass approvals",
 		"ask-tooltip": "Apply permission rules and ask you when approval is required. Explicit denials and environment restrictions still apply.",
+		"ask-unattended": "Run only authorized actions",
+		"ask-unattended-tooltip": "Run only actions allowed by the permission rules. Actions that need your approval are denied without prompting you.",
 		"auto-tooltip": "Apply rules and let a model review pending approvals. Failed reviews require human approval or are denied when unattended.",
 		"bypass-tooltip": "Approve pending requests automatically. Explicit denials and environment restrictions still apply.",
 		"read-only": "Allow only read-only operations",

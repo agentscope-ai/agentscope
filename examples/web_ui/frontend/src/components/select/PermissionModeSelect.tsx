@@ -40,7 +40,12 @@ export function PermissionModeSelect({
 }: Props) {
 	const { t } = useTranslation();
 
-	const displayLabel = value ? t(`permission-mode.${value}`) : t('permission-mode.placeholder');
+	const cannotAsk = unattended || constraints?.interactive === false;
+	const modeKey = (mode: PermissionMode) =>
+		mode === 'ask' && cannotAsk ? 'ask-unattended' : mode;
+	const displayLabel = value
+		? t(`permission-mode.${modeKey(value)}`)
+		: t('permission-mode.placeholder');
 
 	const options = [
 		{ field: 'read_only', label: 'read-only', inactive: false },
@@ -80,11 +85,11 @@ export function PermissionModeSelect({
 						<Tooltip key={mode}>
 							<TooltipTrigger asChild>
 								<DropdownMenuItem onSelect={() => onChange?.(mode)}>
-									{t(`permission-mode.${mode}`)}
+									{t(`permission-mode.${modeKey(mode)}`)}
 								</DropdownMenuItem>
 							</TooltipTrigger>
 							<TooltipContent side="right">
-								{t(`permission-mode.${mode}-tooltip`)}
+								{t(`permission-mode.${modeKey(mode)}-tooltip`)}
 							</TooltipContent>
 						</Tooltip>
 					))}
