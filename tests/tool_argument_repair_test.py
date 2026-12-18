@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """Unittests for the schema-guided repair of the tool call arguments."""
+
+import json
 import unittest
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -89,6 +92,63 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             {"count": "42"},
         )
 
+    def test_reject_bare_values_that_absorb_separators(self) -> None:
+        """Reject a separator captured as part of an unquoted value."""
+        for raw in (
+            '{"enabled": tru, "count": 3}',
+            '{"unit": celsius, "count": 3}',
+            '{"a": {"b": nul}}',
+        ):
+            for schema in (None, {"type": "object"}):
+                with self.subTest(raw=raw, schema=schema):
+                    with self.assertRaises(ToolJSONDecodeError):
+                        _json_loads_with_repair(raw, schema)
+
+    def test_reference_errors_fall_back_to_repair(self) -> None:
+        """A failed reference parse must not interrupt argument repair."""
+        loads = json.loads
+
+        def parse(text: str) -> Any:
+            if text == '{"value": "celsius"}':
+                raise error
+            return loads(text)
+
+        with patch("json.loads", side_effect=parse):
+            for error in (ValueError, RecursionError):
+                with self.subTest(error=error):
+                    self.assertDictEqual(
+                        _json_loads_with_repair('{"value": celsius}'),
+                        {"value": "celsius"},
+                    )
+
+    def test_keep_faithful_repairs(self) -> None:
+        """Allow quoted punctuation, truncation and schema coercion."""
+        cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                '{"quoted":"tru, ","items":[tru,2]}',
+                {"quoted": "tru, ", "items": ["tru", 2]},
+            ),
+            ('{"enabled": False, "n": 3}', {"enabled": False, "n": 3}),
+            ('{"value": None, "count": 3}', {"value": None, "count": 3}),
+            ('{"value": "None", "count": 3}', {"value": "None", "count": 3}),
+            ('{"value": tru', {"value": "tru"}),
+            ('{"a": 1, "b": [1, 2', {"a": 1, "b": [1, 2]}),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertDictEqual(_json_loads_with_repair(raw), expected)
+
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"count": "7", "unit": celsius}',
+                {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                },
+            ),
+            {"count": 7, "unit": "celsius"},
+        )
+
     def test_keep_unrepairable_arguments(self) -> None:
         """Test that unrepairable arguments are left to the validation."""
         self.assertDictEqual(
@@ -113,6 +173,107 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             ),
             {"count": "42", "verbse": True},
         )
+        # ...also when the dropped argument sits in a nested object
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"opts": {"unit": "C", "verbse": true}}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "opts": {
+                            "type": "object",
+                            "properties": {"unit": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+            ),
+            {"opts": {"unit": "C", "verbse": True}},
+        )
+        # ...or in an object inside an array
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"items": [{"unit": "C", "verbse": true}]}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"unit": {"type": "string"}},
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                },
+            ),
+            {"items": [{"unit": "C", "verbse": True}]},
+        )
+        # ...and when the repair truncates an array itself
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"items": [1, 2, 3], "name": "x"}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "prefixItems": [{"type": "integer"}],
+                            "items": False,
+                        },
+                    },
+                },
+            ),
+            {"items": [1, 2, 3], "name": "x"},
+        )
+        # Type repairs inside a nested object still happen
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"opts": {"unit": 123}}',
+                {
+                    "type": "object",
+                    "properties": {
+                        "opts": {
+                            "type": "object",
+                            "properties": {"unit": {"type": "string"}},
+                        },
+                    },
+                },
+            ),
+            {"opts": {"unit": "123"}},
+        )
+
+    def test_keep_arguments_when_repair_truncates_arrays(self) -> None:
+        """Preserve arguments when repair drops array elements."""
+        cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+            (
+                "truncated",
+                {"items": [1, 2, 3], "name": "x"},
+                {"items": [1], "name": "x"},
+            ),
+            (
+                "emptied",
+                {"items": [1]},
+                {"items": []},
+            ),
+            (
+                "nested",
+                {"groups": [{"items": [1, 2]}]},
+                {"groups": [{"items": [1]}]},
+            ),
+        ]
+        for case_name, original, repaired in cases:
+            with self.subTest(case_name=case_name):
+                # Schema repair behavior varies across dependency versions.
+                with patch("json_repair.repair_json", return_value=repaired):
+                    self.assertDictEqual(
+                        _json_loads_with_repair(
+                            json.dumps(original),
+                            {"type": "object"},
+                        ),
+                        original,
+                    )
 
     def test_empty_arguments_are_an_empty_object(self) -> None:
         """Test that an empty argument payload is parsed as no arguments."""
@@ -122,7 +283,7 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
 
     def test_reject_invalid_arguments(self) -> None:
         """Test the arguments that cannot be loaded into a valid dict."""
-        for json_str in ['"hello"', "[1, 2]"]:
+        for json_str in ['"hello"', "[1, 2]", '{"a": 1}{"b": 2}']:
             with self.subTest(json_str=json_str):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
@@ -140,9 +301,67 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                         },
                     )
 
+        # The same guard applies on the schema-less path: its early return
+        # used to bypass it, letting NaN reserialize into invalid JSON
+        for json_str in ['{"ratio": NaN}', '{"ratio": Infinity}']:
+            with self.subTest(json_str=json_str, schema=None):
+                with self.assertRaises(ToolJSONDecodeError):
+                    _json_loads_with_repair(json_str)
+
 
 class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
     """Unittest for repairing the arguments within an agent reply."""
+
+    async def test_syntax_errors_do_not_dispatch_partial_values(self) -> None:
+        """Validate or repair the whole input before dispatching the tool."""
+        cases: list[tuple[str, dict[str, Any], list[Any]]] = [
+            ('{"value":{"b":nul}}', {"type": "object"}, []),
+            ('{"value":truee}', {"type": "boolean"}, []),
+            ('{"value":None}', {"type": "null"}, [None]),
+            ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
+            (
+                r'{"value":{"content":"line\n","items":[1 2,3]}}',
+                {"type": "object"},
+                [{"content": "line\n", "items": [1, 2, 3]}],
+            ),
+            (r'{"value":"line\n",}', {"type": "string"}, ["line\n"]),
+        ]
+        for raw, schema, expected in cases:
+            with self.subTest(raw=raw):
+                tool = _RecordTool(schema)
+                call = ToolCallBlock(id="call_0", name="record", input=raw)
+                model = MockModel()
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="Done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="Record the value.",
+                    model=model,
+                    toolkit=Toolkit(tools=[tool]),
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+                await agent.reply(UserMsg(name="user", content="Record"))
+                result = agent.state.context[-1].get_content_blocks(
+                    "tool_result",
+                )[0]
+                self.assertEqual(
+                    result.state,
+                    "success" if expected else "error",
+                )
+                self.assertListEqual(tool.executed, expected)
+                self.assertListEqual(
+                    tool.permission_inputs,
+                    [{"value": value} for value in expected],
+                )
 
     async def test_repaired_arguments_reach_permission_and_execution(
         self,

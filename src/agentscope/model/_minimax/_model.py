@@ -13,6 +13,8 @@ from ...formatter import FormatterBase, MiniMaxChatFormatter
 class MiniMaxChatModel(AnthropicChatModel):
     """Chat model for MiniMax's Anthropic-compatible API."""
 
+    _content_block_provider = "minimax"
+
     type: Literal["minimax_chat"] = "minimax_chat"
     """The type of the chat model."""
 
@@ -35,8 +37,8 @@ class MiniMaxChatModel(AnthropicChatModel):
             description=(
                 "None omits the thinking configuration and uses the "
                 "provider default. True sends thinking.type='adaptive'. "
-                "False sends thinking.type='disabled'; whether disabling "
-                "thinking is supported depends on the model."
+                "False sends thinking.type='disabled' to MiniMax. "
+                "MiniMax-M4 rejects this setting because it always thinks."
             ),
         )
 
@@ -51,6 +53,9 @@ class MiniMaxChatModel(AnthropicChatModel):
         context_size: int = 1_000_000,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        raise_on_refusal: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the MiniMax chat model.
 
@@ -62,6 +67,8 @@ class MiniMaxChatModel(AnthropicChatModel):
             parameters (`MiniMaxChatModel.Parameters | None`, defaults to \
             `None`):
                 The MiniMax API parameters.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -74,6 +81,9 @@ class MiniMaxChatModel(AnthropicChatModel):
                 The formatter used to serialize messages.
             client_kwargs (`dict[str, Any] | None`, defaults to `None`):
                 Extra arguments forwarded to ``anthropic.AsyncAnthropic``.
+            raise_on_refusal (`bool`, defaults to `False`):
+                Whether an explicit MiniMax refusal should raise a
+                ``ContentBlockedError`` instead of remaining normal output.
         """
         super().__init__(
             credential=credential,
@@ -81,10 +91,12 @@ class MiniMaxChatModel(AnthropicChatModel):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             formatter=formatter or MiniMaxChatFormatter(),
             client_kwargs=client_kwargs,
+            raise_on_refusal=raise_on_refusal,
         )
 
     def _build_thinking_config(
@@ -93,7 +105,7 @@ class MiniMaxChatModel(AnthropicChatModel):
     ) -> tuple[dict[str, Any] | None, int]:
         """Send adaptive or disabled thinking, without a token budget.
 
-        MiniMax-M3 accepts disabled; M3.1-Flash rejects it. See:
+        MiniMax-M3 accepts disabled. M3.1-Flash and M4 reject it.
         https://platform.minimax.io/docs/api-reference/text-anthropic-api
         """
         if self.parameters.thinking_enable is False:
