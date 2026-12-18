@@ -990,6 +990,46 @@ class Agent:
 
     @staticmethod
     def interrupt_reply(
+        state: AgentState, name: str, **kwargs: Any
+    ) -> Iterator[AgentEvent]:
+        """Close pending calls, including results already opened by replay."""
+        reply = state.get_reply_message(name)
+        if reply is None:
+            yield from Agent._interrupt_pending_reply(state, name, **kwargs)
+            return
+
+        running = {
+            result.id
+            for result in reply.get_content_blocks("tool_result")
+            if result.state == ToolResultState.RUNNING
+        }
+        events: list[AgentEvent] = []
+        for call in state.get_unfinished_tool_calls(name):
+            if call.id not in running:
+                continue
+            delta = ToolResultTextDeltaEvent(
+                reply_id=state.reply_id,
+                tool_call_id=call.id,
+                delta=(
+                    "<system-reminder>The tool call has been interrupted by "
+                    "the user.</system-reminder>"
+                ),
+            )
+            end = ToolResultEndEvent(
+                reply_id=state.reply_id,
+                tool_call_id=call.id,
+                state=ToolResultState.INTERRUPTED,
+            )
+            reply.append_event(delta)
+            reply.append_event(end)
+            events.extend((delta, end))
+
+        # Commit the entire batch before exposing the first event.
+        events.extend(Agent._interrupt_pending_reply(state, name, **kwargs))
+        yield from events
+
+    @staticmethod
+    def _interrupt_pending_reply(
         state: AgentState,
         name: str,
     ) -> Iterator[AgentEvent]:
@@ -2003,7 +2043,13 @@ class Agent:
                     confirmed_tool_calls.pop(tool_call.id)
 
         elif isinstance(event, ExternalExecutionResultEvent):
-            # Directly append the execution results into context
+            # Replayed replies already contain a block for each START.
+            running_indices = {
+                block.id: index
+                for index, block in enumerate(last_msg.content)
+                if isinstance(block, ToolResultBlock)
+                and block.state == ToolResultState.RUNNING
+            }
             for tool_result in event.execution_results:
                 # Whoever executed this promised a shape; a result that
                 # breaks it is their bug to fix, and the reply stays
@@ -2036,7 +2082,11 @@ class Agent:
                     metadata=tool_result.metadata,
                 )
 
-                self._save_to_context([tool_result])
+                index = running_indices.get(tool_result.id)
+                if index is None:
+                    self._save_to_context([tool_result])
+                else:
+                    last_msg.content[index] = tool_result
 
                 # Update the state according to the execution result state
                 self._update_tool_call_state(

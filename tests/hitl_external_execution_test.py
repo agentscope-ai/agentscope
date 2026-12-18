@@ -21,6 +21,8 @@ from agentscope.permission import (
     PermissionContext,
 )
 from agentscope.message import (
+    AssistantMsg,
+    Msg,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -30,6 +32,7 @@ from agentscope.message import (
 from agentscope.event import (
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
+    UserInterruptEvent,
 )
 
 
@@ -1530,6 +1533,113 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             {**msg_base, **_} for _ in expected_context_final
         ]
         self.assertListEqual(context_dicts, expected_context_final)
+
+    async def _park_external_call(self) -> Msg:
+        """Return the message reconstructed from the parked reply stream."""
+        self.agent.toolkit = Toolkit(tools=[MockExternalConcurrentTool()])
+        call = ToolCallBlock(
+            id=self.tool_call_id_1,
+            name=self.concurrent_tool_name,
+            input=self.tool_input_1,
+        )
+        self.model.set_responses(
+            [
+                ChatResponse(content=[call], is_last=True),
+                self.final_mock_responses,
+            ],
+        )
+        events = [
+            event
+            async for event in self.agent.reply_stream(
+                UserMsg(name="user", content=self.user_input_text),
+            )
+        ]
+        reply = AssistantMsg(
+            id=self.agent.state.reply_id,
+            name=self.agent.name,
+            content=[],
+        )
+        for event in events:
+            reply.append_event(event)
+        return reply
+
+    async def test_default_result_counts_toward_iteration_budget(self) -> None:
+        """An external receipt can omit its result state."""
+        self.agent.react_config.max_iters = 1
+        await self._park_external_call()
+        state = self.agent.state
+        result = await self.agent.reply(
+            ExternalExecutionResultEvent(
+                reply_id=state.reply_id,
+                execution_results=[
+                    ToolResultBlock(
+                        id=self.tool_call_id_1,
+                        name=self.concurrent_tool_name,
+                        output=self.concurrent_result_1,
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(
+            (
+                result.finished_reason,
+                state.cur_iter,
+                state.get_unfinished_tool_calls(self.agent.name),
+            ),
+            ("exceed_max_iters", 2, []),
+        )
+
+    async def test_resume_replayed_external_call(self) -> None:
+        """A final receipt replaces the result opened by the stream."""
+        reply = await self._park_external_call()
+        state = self.agent.state
+        state.context[-1] = reply
+        call = reply.get_content_blocks("tool_call")[0]
+        self.assertEqual(state.get_awaiting_tool_calls(), [call])
+        self.assertEqual(
+            state.get_unfinished_tool_calls(self.agent.name),
+            [call],
+        )
+        result = ToolResultBlock(
+            id=call.id,
+            name=call.name,
+            output=self.concurrent_result_1,
+            state=ToolResultState.SUCCESS,
+        )
+        await self.agent.reply(
+            ExternalExecutionResultEvent(
+                reply_id=state.reply_id,
+                execution_results=[result],
+            ),
+        )
+        self.assertEqual(reply.get_content_blocks("tool_result"), [result])
+        messages = await self.model.formatter.format([reply])
+        self.assertEqual(
+            [m["tool_call_id"] for m in messages if m["role"] == "tool"],
+            [call.id],
+        )
+
+    async def test_interrupt_replayed_external_call(self) -> None:
+        """Interrupting a replayed call closes its existing result once."""
+        reply = await self._park_external_call()
+        state = self.agent.state
+        state.context[-1] = reply
+        events = [
+            event
+            async for event in self.agent.reply_stream(
+                UserInterruptEvent(reply_id=state.reply_id),
+            )
+        ]
+        self.assertEqual(
+            [event.type for event in events],
+            ["TOOL_RESULT_TEXT_DELTA", "TOOL_RESULT_END", "REPLY_END"],
+        )
+        self.assertEqual(
+            [(b.id, b.state) for b in reply.get_content_blocks("tool_result")],
+            [(self.tool_call_id_1, ToolResultState.INTERRUPTED)],
+        )
+        self.assertEqual(state.get_awaiting_tool_calls(), [])
+        self.assertEqual(state.get_unfinished_tool_calls(self.agent.name), [])
 
     async def test_external_resumptions_enforce_iteration_budget(self) -> None:
         """Each resumed round counts toward the iteration budget."""
