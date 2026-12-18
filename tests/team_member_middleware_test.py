@@ -18,7 +18,7 @@ from agentscope.app.middleware import TeamMemberLoopMiddleware
 from agentscope.event import ReplyEndEvent
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
 from agentscope.message import UserMsg
-from agentscope.model import ChatResponse
+from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
@@ -265,6 +265,20 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
                 "team_say_calls": [],
                 "model_calls": 3,
             },
+        )
+
+    async def test_unreported_length_reaches_chat_service(self) -> None:
+        """Let the service handle a truncated reply without a report."""
+        reply = _text("partial")
+        reply.finished_reason = FinishedReason.LENGTH
+        items = await self._run([reply])
+        self.assertEqual(
+            (
+                [e.finished_reason for e in self._end_events(items)],
+                self.team_say.calls,
+                self.model.cnt,
+            ),
+            ([ReplyFinishedReason.LENGTH], [], 1),
         )
 
     async def test_exceed_max_iters_is_nudged_then_failed(self) -> None:
