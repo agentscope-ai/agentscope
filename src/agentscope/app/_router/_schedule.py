@@ -195,7 +195,12 @@ async def update_schedule(
             detail=str(exc),
         ) from exc
 
-    await storage.upsert_schedule(user_id, updated_record)
+    updated = await storage.update_schedule(user_id, updated_record)
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Schedule '{schedule_id}' not found.",
+        )
     await scheduler.notify_changed(schedule_id)
 
     return updated_record

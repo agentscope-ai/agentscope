@@ -131,7 +131,9 @@ class ChannelService:
             updated.channel_type,
             updated.credentials,
         )
-        await self._storage.upsert_channel(updated, bot_id)
+        updated_ok = await self._storage.update_channel(updated, bot_id)
+        if not updated_ok:
+            raise ChannelError(f"Channel '{channel_id}' not found.", 404)
         await self._notify(channel_id)
         return updated
 

@@ -75,6 +75,19 @@ class _Storage:
         self.upserted.append(record)
         return record.id
 
+    async def update_schedule(
+        self,
+        user_id: str,
+        record: ScheduleRecord,
+    ) -> bool:
+        """Record the conditional update when the fixture exists."""
+        _ = user_id
+        if self.existing is None or self.existing.id != record.id:
+            return False
+        self.existing = record
+        self.upserted.append(record)
+        return True
+
     async def list_schedules(self, user_id: str) -> list[ScheduleRecord]:
         """Return records persisted through the route under test."""
         return [r for r in self.upserted if r.user_id == user_id]
