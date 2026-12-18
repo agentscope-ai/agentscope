@@ -825,6 +825,36 @@ class TestLockPrimitive(IsolatedAsyncioTestCase):
                     async with self.bus.acquire_lock("stalled", ttl_secs=1):
                         await asyncio.Event().wait()
 
+    async def test_try_lock_heartbeat_survives_renewal_errors(self) -> None:
+        """A burst of failures logs once and retries with the same token."""
+        evaluate = self.fr.eval
+        renewed = asyncio.Event()
+        tokens = []
+
+        async def flaky(script: str, *args: Any) -> Any:
+            if "EXPIRE" not in script:
+                return await evaluate(script, *args)
+            tokens.append(args[2])
+            if len(tokens) <= 2:
+                raise ConnectionError("redis blip")
+            result = await evaluate(script, *args)
+            renewed.set()
+            return result
+
+        with patch.object(self.fr, "eval", flaky), patch(
+            "agentscope.app.message_bus._redis_message_bus.logger.warning",
+        ) as warning:
+            async with self.bus.acquire_lock_if_available(
+                "retry-try-lock",
+                ttl_secs=2,
+            ) as acquired:
+                self.assertTrue(acquired)
+                await asyncio.wait_for(renewed.wait(), 3)
+                owner = await self.fr.get("retry-try-lock")
+                self.assertIsNotNone(owner)
+                self.assertEqual(tokens, [owner] * 3)
+                warning.assert_called_once()
+
     async def test_transient_renewal_failure_retries_before_expiry(
         self,
     ) -> None:
