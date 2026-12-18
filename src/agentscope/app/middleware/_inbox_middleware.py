@@ -12,11 +12,11 @@ Each injected HintBlock also yields a one-shot ``HintBlockEvent``
 so the front-end SSE stream can render it in real time.
 """
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from typing import Any, AsyncGenerator, Callable
 
-from .._bus_ops import CHANNEL_USER_INBOX_SOURCE
+from .._bus_ops import CHANNEL_USER_INBOX_SOURCE, SCHEDULE_POLICY_ID
 from ..message_bus import MessageBus, MessageBusKeys
 from ..._logging import logger
 from ...agent import Agent
@@ -62,6 +62,70 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         """
         self._bus = message_bus
         self._max_count = max_count
+        self.needs_refresh = False
+
+    async def _scheduled_entries(
+        self,
+        agent: Agent,
+        policy: str,
+        *,
+        peek: bool,
+    ) -> list[tuple[str, dict]]:
+        """Skip outdated fires without consuming work for a newer run."""
+        sid = agent.state.session_id
+        key = MessageBusKeys.inbox(sid)
+
+        def matches(payload: dict) -> bool:
+            if SCHEDULE_POLICY_ID in payload:
+                return bool(policy) and payload[SCHEDULE_POLICY_ID] == policy
+            # Pre-upgrade fires have no proof of their original grants.
+            hint = payload.get("hint")
+            return not (
+                isinstance(hint, str) and hint.startswith("<scheduled-task>")
+            )
+
+        async with self._bus.acquire_lock(
+            MessageBusKeys.inbox_lock(sid),
+            ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+        ):
+            while entries := await self._bus.queue_read(
+                key,
+                max_count=self._max_count,
+            ):
+                # A newer fire may already be queued behind the old one.
+                # Leave it for a fresh session load if our policy changed.
+                # pylint: disable-next=protected-access
+                guard = agent.state._permission_guard
+                if policy and guard and not await guard():
+                    self.needs_refresh = True
+                    return []
+                current = [e for e in entries if matches(e[1])]
+                if not peek or not current:
+                    await self._bus.queue_drain(key, max_count=len(entries))
+                if current:
+                    return current
+                logger.info("Skipped stale schedule deliveries for %s", sid)
+            return []
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+    ) -> AsyncGenerator:
+        """Do not start a model turn for a discarded scheduled wakeup."""
+        # pylint: disable-next=protected-access
+        policy = agent.state._schedule_policy_id
+        if (
+            policy is not None
+            and input_kwargs["inputs"] is None
+            and not agent.state.has_awaiting_tool_calls(agent.name)
+            and not await self._scheduled_entries(agent, policy, peek=True)
+        ):
+            return
+        async with aclosing(next_handler(**input_kwargs)) as stream:
+            async for event in stream:
+                yield event
 
     async def _pending_reason(self, session_id: str) -> str | None:
         limit = max(1, self._max_count)
@@ -152,10 +216,15 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 One ``HintBlockEvent`` per drained inbox entry,
                 followed by events from downstream.
         """
-        entries = await self._bus.queue_drain(
-            MessageBusKeys.inbox(agent.state.session_id),
-            max_count=self._max_count,
-        )
+        # pylint: disable-next=protected-access
+        policy = agent.state._schedule_policy_id
+        if policy is None:
+            entries = await self._bus.queue_drain(
+                MessageBusKeys.inbox(agent.state.session_id),
+                max_count=self._max_count,
+            )
+        else:
+            entries = await self._scheduled_entries(agent, policy, peek=False)
 
         if entries:
             # Only the gateway producer can attach this session-bound marker.

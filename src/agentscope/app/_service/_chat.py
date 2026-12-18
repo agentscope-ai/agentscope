@@ -1690,9 +1690,10 @@ class ChatService:
                 # dispatcher (any process) wakes an idle session — no
                 # in-process retrigger plumbing is needed here.
                 # -------------------------------------------------------------
+                inbox = InboxMiddleware(self._message_bus)
                 middlewares: list = [
                     SteeringMiddleware(self._message_bus),
-                    InboxMiddleware(self._message_bus),
+                    inbox,
                     StateChangeMiddleware(
                         message_bus=self._message_bus,
                         session_id=session_id,
@@ -2450,6 +2451,10 @@ class ChatService:
 
                     if reply_msg is not None:
                         reply_msgs.append(reply_msg)
+
+                    # Hand a newer schedule back to a freshly loaded run.
+                    if inbox.needs_refresh:
+                        break
 
                     # Still holding the session lock: anything that
                     # landed in the inbox after this turn's last drain

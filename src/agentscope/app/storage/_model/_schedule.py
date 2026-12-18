@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """The schedule storage model."""
+import hashlib
+import json
 from copy import deepcopy
 from datetime import datetime
 from enum import Enum
@@ -134,6 +136,24 @@ class ScheduleRecord(_RecordBase):
     )
 
     data: ScheduleData = Field(description="Schedule configuration.")
+
+    def policy_id(self) -> str:
+        """Identify the task and grants independently of cosmetic edits."""
+        policy = self.data.model_dump(
+            mode="json",
+            include={
+                "enabled",
+                "permission_mode",
+                "read_only",
+                "allow_workspace_edits",
+                "deny_rules",
+            },
+        )
+        policy["authorization"] = self.review_authorization().model_dump(
+            mode="json",
+        )
+        encoded = json.dumps(policy, sort_keys=True).encode()
+        return hashlib.sha256(encoded).hexdigest()
 
     def apply_to_session(
         self,

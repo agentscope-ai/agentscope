@@ -364,6 +364,8 @@ class AgentState(BaseModel):
     authorization_version: Literal[0, 1] = 0
     """Unversioned checkpoints start at zero and are saved as version one."""
 
+    # Bound at run start, never restored from a previous checkpoint.
+    _schedule_policy_id: str | None = PrivateAttr(default=None)
     _permission_guard: Callable[[], Awaitable[bool]] | None = PrivateAttr(
         default=None,
     )

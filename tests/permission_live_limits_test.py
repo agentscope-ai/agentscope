@@ -14,18 +14,31 @@ from service_scheduler_test import _SchedulerFireTestBase, _make_record
 from schedule_router_test import _Scheduler
 from utils import MockModel
 
-from agentscope.agent import Agent, RealtimeAgent
+from agentscope.agent import Agent, InjectionConfig, RealtimeAgent
 from agentscope.app._manager._scheduler._tools._schedule_create import (
     ScheduleCreate,
 )
 from agentscope.app._service._session_permissions import (
     refresh_session_permissions,
 )
+from agentscope.app.message_bus import MessageBusKeys
+from agentscope.app.middleware import InboxMiddleware
 from agentscope.app.storage import ScheduleRecord
 from agentscope.app._router._schedule import update_schedule
 from agentscope.app._router._schema._schedule import UpdateScheduleRequest
-from agentscope.event import RequireUserConfirmEvent, ToolResultEndEvent
-from agentscope.message import AssistantMsg, ToolCallBlock, ToolResultState
+from agentscope.event import (
+    HintBlockEvent,
+    RequireUserConfirmEvent,
+    ToolResultEndEvent,
+)
+from agentscope.message import (
+    AssistantMsg,
+    HintBlock,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+)
+from agentscope.model import ChatResponse
 from agentscope.permission import (
     AdditionalWorkingDirectory,
     PermissionBehavior,
@@ -466,6 +479,118 @@ class LiveApprovalLimitsTest(IsolatedAsyncioTestCase):
 
 class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
     """Inherited rules survive storage and fresh or reused schedule runs."""
+
+    async def test_schedule_changes_before_inbox_delivery(self) -> None:
+        """Old work cannot borrow a new task or a more permissive mode."""
+        for stateful, change in product(
+            (False, True),
+            ("description", "permission", "rename"),
+        ):
+            with self.subTest(stateful=stateful, change=change):
+                record = _make_record(stateful=stateful, description="A")
+                record.data.permission_mode = PermissionMode.ASK
+                await self.storage.upsert_schedule("u", record)
+                await self.manager._build_trigger(record)()
+                patch_body = {
+                    "description": {"description": "B"},
+                    "permission": {"permission_mode": "bypass"},
+                    "rename": {"name": "New name"},
+                }[change]
+                await update_schedule(
+                    record.id,
+                    UpdateScheduleRequest(**patch_body),
+                    "u",
+                    self.storage,
+                    _Scheduler(),
+                    self.bus,
+                )
+                self.assertEqual(
+                    await self._consume_fires(record),
+                    (["<scheduled-task>\nA\n</scheduled-task>"], 1)
+                    if change == "rename"
+                    else ([], 0),
+                )
+
+    async def test_schedule_backlog_preserves_current_fires(self) -> None:
+        """Each fire in the same session carries its own approval basis."""
+        record = _make_record(stateful=True, description="Old")
+        await self.storage.upsert_schedule("u", record)
+        old = self.manager._build_trigger(record)
+        await old()
+        (session,) = await self.storage.list_sessions_by_schedule(
+            "u",
+            record.id,
+        )
+        await refresh_session_permissions(self.storage, "u", session)
+        session.state.session_id = session.id
+        updated = await update_schedule(
+            record.id,
+            UpdateScheduleRequest(description="New", permission_mode="bypass"),
+            "u",
+            self.storage,
+            _Scheduler(),
+            self.bus,
+        )
+        new = self.manager._build_trigger(updated)
+        await new()
+        await old()
+        await new()
+        for text in ("<scheduled-task>\nLegacy\n</scheduled-task>", "Note"):
+            await self.bus.queue_push(
+                MessageBusKeys.inbox(session.id),
+                HintBlock(hint=text).model_dump(mode="json"),
+            )
+
+        # The old consumer must hand the queue back to the next run.
+        inbox = InboxMiddleware(self.bus)
+        agent = Agent(
+            "agent",
+            "Help",
+            MockModel(),
+            state=session.state,
+            middlewares=[inbox],
+        )
+        self.assertEqual(
+            ([e async for e in agent.reply_stream(None)], inbox.needs_refresh),
+            ([], True),
+        )
+        self.assertEqual(
+            await self._consume_fires(record),
+            (["<scheduled-task>\nNew\n</scheduled-task>"] * 2 + ["Note"], 1),
+        )
+
+    async def _consume_fires(
+        self,
+        record: ScheduleRecord,
+    ) -> tuple[list[str], int]:
+        (session,) = await self.storage.list_sessions_by_schedule(
+            "u",
+            record.id,
+        )
+        await refresh_session_permissions(self.storage, "u", session)
+        session.state.session_id = session.id
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="done")], is_last=True)],
+        )
+        agent = Agent(
+            "agent",
+            "Help",
+            model,
+            state=session.state,
+            middlewares=[InboxMiddleware(self.bus)],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        hints = [
+            event.hint
+            async for event in agent.reply_stream(None)
+            if isinstance(event, HintBlockEvent)
+        ]
+        self.assertEqual(
+            await self.bus.queue_read(MessageBusKeys.inbox(session.id)),
+            [],
+        )
+        return hints, model.cnt
 
     async def test_schedule_patch_during_approval(self) -> None:
         """A live write needs the current schedule policy at dispatch."""

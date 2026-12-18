@@ -163,6 +163,7 @@ class TestSchedulerFireDelivery(_SchedulerFireTestBase):
             hint,
             {
                 "type": "hint",
+                "_schedule_policy_id": record.policy_id(),
                 "source_role": None,
                 "id": AnyString(),
                 "created_at": AnyString(),
