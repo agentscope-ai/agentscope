@@ -187,14 +187,17 @@ Set up task dependencies:
                 for _ in add_blocks
                 if _ not in current_blocks and _ in existed_ids
             ]
-            if new_blocks:
+            added = [
+                block_id
+                for block_id in new_blocks
+                if self._update_block_relation(
+                    task_id,
+                    block_id,
+                    _agent_state,
+                )
+            ]
+            if added:
                 updated_fields.append("add_blocks")
-                for block_id in new_blocks:
-                    self._update_block_relation(
-                        task_id,
-                        block_id,
-                        _agent_state,
-                    )
 
         if add_blocked_by is not None:
             current_blocked_by = _agent_state.tasks_context.tasks[
@@ -205,14 +208,17 @@ Set up task dependencies:
                 for _ in add_blocked_by
                 if _ not in current_blocked_by and _ in existed_ids
             ]
-            if new_blocked_by:
+            added = [
+                blocked_by_id
+                for blocked_by_id in new_blocked_by
+                if self._update_block_relation(
+                    blocked_by_id,
+                    task_id,
+                    _agent_state,
+                )
+            ]
+            if added:
                 updated_fields.append("add_blocked_by")
-                for blocked_by_id in new_blocked_by:
-                    self._update_block_relation(
-                        blocked_by_id,
-                        task_id,
-                        _agent_state,
-                    )
 
         if status:
             if status == "deleted":
@@ -278,8 +284,13 @@ Set up task dependencies:
         block_id: str,
         blocked_by_id: str,
         _agent_state: AgentState,
-    ) -> None:
+    ) -> bool:
         """Update the block relationship between the tasks.
+
+        A relation that would make a task wait on itself, directly or
+        through a chain of blocked tasks, is refused: every task in
+        such a cycle stays blocked forever, because none of them can
+        complete first.
 
         Args:
             block_id (`str`):
@@ -288,11 +299,31 @@ Set up task dependencies:
                 The id of the task blocked by the task of `block_id`.
             _agent_state (`AgentState`):
                 The agent state to update.
+
+        Returns:
+            `bool`:
+                Whether the relation was added.
         """
+        tasks = _agent_state.tasks_context.tasks
+        blocks = {task.id: task.blocks for task in tasks}
+        # Walk what the blocked task already blocks. Reaching the
+        # blocking task means the new relation closes a cycle.
+        pending = [blocked_by_id]
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current == block_id:
+                return False
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(blocks.get(current, []))
+
         # Update the blocks
-        for task in _agent_state.tasks_context.tasks:
+        for task in tasks:
             if task.id == block_id and blocked_by_id not in task.blocks:
                 task.blocks.append(blocked_by_id)
 
             if task.id == blocked_by_id and block_id not in task.blocked_by:
                 task.blocked_by.append(block_id)
+        return True
