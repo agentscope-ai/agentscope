@@ -545,6 +545,7 @@ class SessionConfigPatchTest(TestCase):
                     "id",
                     "created_at",
                     "updated_at",
+                    "generation",
                     "user_id",
                     "agent_id",
                     "origin",

@@ -86,7 +86,10 @@ export const chatApi = {
 					getEnabledClientBuiltinTools(toolSession.agent_id, toolSession.session_id),
 				client_external_tools:
 					body.client_external_tools ??
-					getEnabledClientExternalToolDefinitions(toolSession.agent_id, toolSession.session_id),
+					getEnabledClientExternalToolDefinitions(
+						toolSession.agent_id,
+						toolSession.session_id,
+					),
 			},
 			undefined,
 			options,

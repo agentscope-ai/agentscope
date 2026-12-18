@@ -108,6 +108,7 @@ export class UnacknowledgedToolSubmission extends Error {
 }
 
 interface ExternalSubmission {
+	realtime: boolean;
 	sourceSession: string;
 	replyId: string;
 	pendingResults: Map<string, ToolResultBlock>;
@@ -128,7 +129,7 @@ function settleToolResult(
 	if (!expected || state === 'running') return false;
 	submission.pendingResults.delete(callId);
 	const owner = metadata?.[EXTERNAL_REQUEST_ID];
-	if (state !== expected.state) {
+	if (state !== expected.state || (!submission.realtime && owner !== requestId)) {
 		submission.finish('rejected');
 		return true;
 	}
@@ -375,10 +376,19 @@ export function useMessages(
 						!pending.pendingResults.has(result.tool_call_id)
 					)
 						continue;
-					const metadata = result.external_request_id
-						? { ...result.metadata, [EXTERNAL_REQUEST_ID]: result.external_request_id }
-						: result.metadata;
-					if (settleToolResult(pending, requestId, result.tool_call_id, { ...result, metadata })) {
+					const metadata =
+						!pending.realtime || result.external_request_id
+							? {
+									...result.metadata,
+									[EXTERNAL_REQUEST_ID]: result.external_request_id,
+								}
+							: result.metadata;
+					if (
+						settleToolResult(pending, requestId, result.tool_call_id, {
+							...result,
+							metadata,
+						})
+					) {
 						externalSubmissionsRef.current.delete(requestId);
 					}
 				}
@@ -683,30 +693,30 @@ export function useMessages(
 		setMsgs([...messages]);
 	}, []);
 
-	const reconcileReceipts = useCallback(
-		(messages: Msg[], sourceSession: string) => {
-			const submissions = externalSubmissionsRef.current;
-			for (const [id, pending] of submissions) {
-				if (pending.sourceSession !== sourceSession) continue;
-				const reply = messages.find((m) => m.id === pending.replyId);
-				const accepted = reply?.metadata?.external_result_receipts as
-					| Record<string, string>
-					| undefined;
-				const terminal = reply
-					? getContentBlocks(reply, 'tool_result').filter((r) => r.state !== 'running')
-					: [];
-				for (const block of terminal) {
-					const owner = accepted?.[block.id];
-					const metadata = owner ? { ...block.metadata, [EXTERNAL_REQUEST_ID]: owner } : block.metadata;
-					if (settleToolResult(pending, id, block.id, { ...block, metadata })) {
-						submissions.delete(id);
-						break;
-					}
+	const reconcileReceipts = useCallback((messages: Msg[], sourceSession: string) => {
+		const submissions = externalSubmissionsRef.current;
+		for (const [id, pending] of submissions) {
+			if (pending.sourceSession !== sourceSession) continue;
+			const reply = messages.find((m) => m.id === pending.replyId);
+			const accepted = reply?.metadata?.external_result_receipts as
+				| Record<string, string>
+				| undefined;
+			const terminal = reply
+				? getContentBlocks(reply, 'tool_result').filter((r) => r.state !== 'running')
+				: [];
+			for (const block of terminal) {
+				const owner = accepted?.[block.id];
+				const metadata =
+					!pending.realtime || owner
+						? { ...block.metadata, [EXTERNAL_REQUEST_ID]: owner }
+						: block.metadata;
+				if (settleToolResult(pending, id, block.id, { ...block, metadata })) {
+					submissions.delete(id);
+					break;
 				}
 			}
-		},
-		[t],
-	);
+		}
+	}, []);
 
 	// ── Lifecycle: fetch history + open SSE stream ──────────────────
 	useEffect(() => {
@@ -1192,12 +1202,23 @@ export function useMessages(
 	);
 
 	const onExternalExecutionResult = useCallback(
-		async (event: ExternalExecutionResultEvent, member?: SubagentHitlEntry, onUnconfirmed?: (error: Error) => void) => {
+		async (
+			event: ExternalExecutionResultEvent,
+			member?: SubagentHitlEntry,
+			onUnconfirmed?: (error: Error) => void,
+		) => {
 			if (!agentId || !sessionId || activeSessionRef.current !== session) return;
 
 			const watcher = new AbortController();
 			let timeout: ReturnType<typeof setTimeout> | undefined;
 			try {
+				const options = optionsRef.current;
+				const sendRealtime =
+					!member && options?.isRealtimeAudioActive?.()
+						? options.sendRealtimeExternalExecutionResult
+						: undefined;
+				if (sendRealtime && !streamConnected)
+					throw new Error(t('chat.externalExecution.reconnecting'));
 				// Both transports acknowledge acceptance on the session event stream.
 				const receipt = new Promise<void>((resolve, reject) => {
 					let notice: Error | undefined;
@@ -1207,7 +1228,11 @@ export function useMessages(
 					const ambiguousCalls = new Set<string>();
 					// An untagged legacy result stays ambiguous even after one attempt settles.
 					for (const previous of externalSubmissionsRef.current.values()) {
-						if (previous.sourceSession !== (member?.worker_session_id ?? sessionId) || previous.replyId !== event.reply_id) continue;
+						if (
+							previous.sourceSession !== (member?.worker_session_id ?? sessionId) ||
+							previous.replyId !== event.reply_id
+						)
+							continue;
 						for (const callId of pendingResults.keys()) {
 							if (previous.pendingResults.has(callId)) {
 								previous.ambiguousCalls.add(callId);
@@ -1216,6 +1241,7 @@ export function useMessages(
 						}
 					}
 					externalSubmissionsRef.current.set(event.id, {
+						realtime: !!sendRealtime,
 						replyId: event.reply_id,
 						sourceSession: member?.worker_session_id ?? sessionId,
 						pendingResults,
@@ -1251,13 +1277,12 @@ export function useMessages(
 						reject,
 					});
 				});
-				const options = optionsRef.current;
-				const send =
-					!member &&
-					options?.isRealtimeAudioActive?.() &&
-					options.sendRealtimeExternalExecutionResult
-						? options.sendRealtimeExternalExecutionResult({ ...event, metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id } })
-						: postToolReceipt(agentId, sessionId, event, member);
+				const send = sendRealtime
+					? sendRealtime({
+							...event,
+							metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id },
+						})
+					: postToolReceipt(agentId, sessionId, event, member);
 				if (member) void watchMemberReceipt(member, event.id, watcher.signal);
 				await Promise.all([
 					receipt,
@@ -1284,7 +1309,7 @@ export function useMessages(
 				externalSubmissionsRef.current.delete(event.id);
 			}
 		},
-		[agentId, sessionId, session, t, watchMemberReceipt],
+		[agentId, sessionId, session, streamConnected, t, watchMemberReceipt],
 	);
 
 	/** Return a client-executed tool result and resume the parked reply. */

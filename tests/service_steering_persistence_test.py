@@ -9,7 +9,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 from hitl_mixed_test import MockMixedSequentialTool
-from utils import MockModel
+from utils import FakeWorkspaceManager, MockModel
 
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.app import _bus_ops
@@ -86,13 +86,19 @@ class TestSteeringPersistence(IsolatedAsyncioTestCase):
             upsert_message=AsyncMock(side_effect=save_message),
             update_session_state=AsyncMock(side_effect=save_state),
         )
-        self.service = ChatService(
-            storage=storage,
-            workspace_manager=SimpleNamespace(
-                get_workspace=AsyncMock(
+        workspace_manager = FakeWorkspaceManager()
+        self.enterContext(
+            patch.object(
+                workspace_manager,
+                "get_workspace",
+                AsyncMock(
                     return_value=SimpleNamespace(workdir=str(Path.cwd())),
                 ),
             ),
+        )
+        self.service = ChatService(
+            storage=storage,
+            workspace_manager=workspace_manager,
             scheduler_manager=object(),
             background_task_manager=object(),
             message_bus=self.bus,
@@ -245,6 +251,9 @@ class TestSteeringPersistence(IsolatedAsyncioTestCase):
         state = self.session.state
         state.reply_id = reply.id
         state.context = [reply.model_copy(deep=True)]
+        state.reply_context.approval_for(
+            call.id,
+        ).confirmation_target = tool.confirmation_identity()
         self.service._storage.get_message = AsyncMock(return_value=reply)
         result = ConfirmResult(
             request_id="card",
@@ -333,12 +342,19 @@ class TestSteeringPersistence(IsolatedAsyncioTestCase):
             state=ToolCallState.ASKING,
         )
         reply = AssistantMsg(id="reply", name="agent", content=[call])
+        reply.set_confirmation_request(call.id, "card")
         self.session.state.context = [reply.model_copy(deep=True)]
         self.session.state.reply_context = ReplyContext(reply_id="reply")
         self.service._storage.get_message = AsyncMock(return_value=reply)
         self.input_msg = UserConfirmResultEvent(
             reply_id="reply",
-            confirm_results=[ConfirmResult(confirmed=True, tool_call=call)],
+            confirm_results=[
+                ConfirmResult(
+                    request_id="card",
+                    confirmed=True,
+                    tool_call=call,
+                ),
+            ],
         )
         entered = asyncio.Event()
 

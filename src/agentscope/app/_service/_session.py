@@ -321,7 +321,7 @@ class SessionService:
         deadline = asyncio.get_event_loop().time() + timeout
         while True:
             if not await self._bus.is_locked(
-                MessageBusKeys.session_lock(session_id),
+                MessageBusKeys.session_execution_lock(session_id),
             ):
                 return True
             if asyncio.get_event_loop().time() >= deadline:

@@ -1189,7 +1189,9 @@ class ChatService:
         if session is None:
             raise LookupError(f"Session '{session_id}' not found.")
 
-        parked = session.state.has_awaiting_tool_calls(None)
+        parked = (
+            reply_id is None or reply_id == session.state.reply_id
+        ) and session.state.has_awaiting_tool_calls(None)
         if parked:
             await self._message_bus.registry_set(
                 MessageBusKeys.session_interrupts(session_id),

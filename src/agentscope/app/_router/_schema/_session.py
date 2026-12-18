@@ -205,6 +205,7 @@ class SessionListState(BaseModel):
 class ListedSession(_RecordBase):
     """Session metadata and the sidebar projection of runtime state."""
 
+    generation: str = "legacy"
     user_id: str
     agent_id: str
     origin: SessionOrigin = Field(default_factory=UserOrigin)
