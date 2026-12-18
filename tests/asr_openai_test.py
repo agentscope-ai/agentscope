@@ -6,6 +6,8 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
+import httpx
+import openai
 from openai.types.audio import Transcription
 from pydantic import BaseModel, ConfigDict
 
@@ -368,6 +370,20 @@ class TestOpenAIASRModel(IsolatedAsyncioTestCase):
             return_value=MagicMock(text="Hello world"),
         )
         return model
+
+    async def test_preserves_sdk_errors(self) -> None:
+        """Direct callers can still handle the original SDK exception."""
+        model = self.make_model()
+        request = httpx.Request("POST", "https://example.invalid")
+        error = openai.RateLimitError(
+            "rate limited",
+            response=httpx.Response(429, request=request),
+            body=None,
+        )
+        model.client.audio.transcriptions.create.side_effect = error
+        with self.assertRaises(openai.RateLimitError) as raised:
+            await model.transcribe(b"audio")
+        self.assertIs(raised.exception, error)
 
     async def test_transcribes_audio(self) -> None:
         """Transcribe audio and send the default model and format."""

@@ -15,7 +15,6 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi import status
-import openai
 from pydantic import ValidationError
 
 from ..deps import (
@@ -37,7 +36,10 @@ from ._schema import (
     RealtimeASRTokenResponse,
     TranscriptionResponse,
 )
+from ...asr import ASRModelBase
 from ...credential import CredentialFactory
+from ...exception._classification import _classify_error, _extract_status
+from ...types import ErrorType
 
 
 asr_router = APIRouter(
@@ -170,41 +172,39 @@ async def transcribe_audio(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(error),
         ) from error
+    provider_errors = getattr(
+        asr_model,
+        "get_provider_exceptions",
+        ASRModelBase.get_provider_exceptions,
+    )()
     try:
         result = await asr_model.transcribe(
             audio=audio,
             filename=file.filename or "audio.webm",
         )
+    except provider_errors as error:
+        code = _extract_status(error) or getattr(error, "http_code", None)
+        info = _classify_error(error)
+        if code not in (
+            status.HTTP_401_UNAUTHORIZED,
+            status.HTTP_403_FORBIDDEN,
+            status.HTTP_404_NOT_FOUND,
+            status.HTTP_429_TOO_MANY_REQUESTS,
+        ):
+            code = status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(
+            status_code=code,
+            detail=(
+                "Speech recognition provider failed."
+                if info.type is ErrorType.UNKNOWN
+                else info.message
+            ),
+        ) from error
     except ValueError as error:
         # A filename the model cannot encode is the caller's problem; every
         # other user-input failure on this route is already a 400.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(error),
-        ) from error
-    except openai.APIError as error:
-        # A provider-side failure is not this service's fault and must
-        # not read as a 500: pass through the provider's own 401/403/
-        # 404/429, and report anything else as a bad gateway.
-        raise HTTPException(
-            status_code=(
-                error.status_code
-                if error.status_code
-                in {
-                    status.HTTP_401_UNAUTHORIZED,
-                    status.HTTP_403_FORBIDDEN,
-                    status.HTTP_404_NOT_FOUND,
-                    status.HTTP_429_TOO_MANY_REQUESTS,
-                }
-                else status.HTTP_502_BAD_GATEWAY
-            ),
-            detail=str(error),
-        ) from error
-    except RuntimeError as error:
-        # Providers that surface failures as RuntimeError (e.g. DashScope
-        # non-200 responses) are likewise upstream failures.
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(error),
         ) from error
     return TranscriptionResponse(

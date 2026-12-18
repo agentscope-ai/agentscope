@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """OpenAI Audio Transcriptions API implementation."""
 
-from typing import Any, Literal
+from json import JSONDecodeError
+from typing import Any, Literal, Type
 
 from pydantic import BaseModel, Field
 
 from ...credential import OpenAICredential
 from ...message import TextBlock
 from ...types import JSONSerializableObject
-from .._asr_base import ASRModelBase
+from .._asr_base import ASRModelBase, ASRProviderError
 from .._asr_response import ASRResponse
 
 
@@ -49,6 +50,13 @@ class OpenAIASRModel(ASRModelBase):
             base_url=credential.base_url,
         )
 
+    @staticmethod
+    def get_provider_exceptions() -> tuple[Type[Exception], ...]:
+        """Expose SDK failures without changing exceptions for callers."""
+        from openai import APIError
+
+        return (ASRProviderError, APIError, JSONDecodeError)
+
     async def transcribe(
         self,
         audio: bytes | None = None,
@@ -73,7 +81,9 @@ class OpenAIASRModel(ASRModelBase):
             **kwargs,
         }
         result = await self.client.audio.transcriptions.create(**api_kwargs)
-        text = result if isinstance(result, str) else result.text
+        text = getattr(result, "text", result)
+        if not isinstance(text, str):
+            raise ASRProviderError("OpenAI ASR response did not contain text")
 
         metadata: dict[str, JSONSerializableObject] = {}
         request_id = getattr(result, "_request_id", None)
