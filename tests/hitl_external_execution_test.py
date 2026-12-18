@@ -1589,6 +1589,29 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             ("exceed_max_iters", 2, []),
         )
 
+    async def test_running_then_terminal_results(self) -> None:
+        """Keep a submitted call pending until its result ends."""
+        reply = await self._park_external_call()
+        state = self.agent.state
+        name = self.agent.name
+        for terminal in (
+            ToolResultState.SUCCESS,
+            ToolResultState.ERROR,
+            ToolResultState.INTERRUPTED,
+            ToolResultState.DENIED,
+        ):
+            with self.subTest(terminal=terminal):
+                message = reply.model_copy(deep=True)
+                state.context[-1] = message
+                call = message.get_content_blocks("tool_call")[0]
+                result = message.get_content_blocks("tool_result")[0]
+                self.assertEqual(result.state, ToolResultState.RUNNING)
+                self.assertEqual(state.get_awaiting_tool_calls(name), [call])
+                self.assertEqual(state.get_unfinished_tool_calls(name), [call])
+                result.state = terminal
+                self.assertEqual(state.get_awaiting_tool_calls(name), [])
+                self.assertEqual(state.get_unfinished_tool_calls(name), [])
+
     async def test_resume_replayed_external_call(self) -> None:
         """A final receipt replaces the result opened by the stream."""
         reply = await self._park_external_call()
@@ -1596,10 +1619,6 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         state.context[-1] = reply
         call = reply.get_content_blocks("tool_call")[0]
         self.assertEqual(state.get_awaiting_tool_calls(), [call])
-        self.assertEqual(
-            state.get_unfinished_tool_calls(self.agent.name),
-            [call],
-        )
         result = ToolResultBlock(
             id=call.id,
             name=call.name,
