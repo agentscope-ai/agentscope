@@ -121,6 +121,69 @@ def _embedding_error(api: str, response: Any) -> RuntimeError:
     return error
 
 
+def _order_multimodal_embeddings(
+    entries: Any,
+    input_count: int,
+) -> list[Any]:
+    """Validate and order multimodal embedding entries by input position."""
+    if not isinstance(entries, list) or len(entries) != input_count:
+        count = (
+            len(entries)
+            if isinstance(entries, list)
+            else "an invalid number of"
+        )
+        raise ValueError(
+            f"DashScope multimodal embedding API returned {count} "
+            f"embedding(s) for {input_count} input(s).",
+        )
+
+    indexed = [
+        isinstance(entry, dict) and "index" in entry for entry in entries
+    ]
+    if any(indexed):
+        if not all(indexed):
+            raise ValueError(
+                "DashScope multimodal embedding API returned entries with "
+                "mixed indexed and positional embeddings.",
+            )
+        ordered: list[Any] = [None] * input_count
+        seen: set[int] = set()
+        for entry in entries:
+            index = entry["index"]
+            if (
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or not 0 <= index < input_count
+            ):
+                raise ValueError(
+                    f"DashScope multimodal embedding API returned invalid "
+                    f"index {index!r} for {input_count} input(s).",
+                )
+            if index in seen:
+                raise ValueError(
+                    f"DashScope multimodal embedding API returned duplicate "
+                    f"index {index} for {input_count} input(s).",
+                )
+            if "embedding" not in entry:
+                raise ValueError(
+                    "DashScope multimodal embedding API returned an entry "
+                    "without an embedding vector.",
+                )
+            seen.add(index)
+            ordered[index] = entry["embedding"]
+        return ordered
+
+    ordered = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "embedding" not in entry:
+            raise ValueError(
+                "DashScope multimodal embedding API returned an entry "
+                "without an embedding vector.",
+            )
+        ordered.append(entry["embedding"])
+    return ordered
+
+
 class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
     """Unified DashScope embedding model.
 
@@ -522,11 +585,12 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             {k: v for k, v in api_kwargs.items() if k != "api_key"},
         )
 
+        cached = None
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached:
+            if cached is not None and len(cached) == len(inputs):
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -545,17 +609,17 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         if res.status_code != 200:
             raise _embedding_error("multimodal", res)
 
-        embeddings = [
-            entry["embedding"]
-            for _, entry in sorted(
-                enumerate(res.output["embeddings"]),
-                key=lambda item: item[1].get("index", item[0]),
-            )
-        ]
+        entries = (
+            res.output.get("embeddings")
+            if isinstance(res.output, dict)
+            else None
+        )
+        embeddings = _order_multimodal_embeddings(entries, len(inputs))
         if self.embedding_cache:
             await self.embedding_cache.store(
                 identifier=cache_identifier,
                 embeddings=embeddings,
+                overwrite=cached is not None,
             )
         return EmbeddingResponse(
             embeddings=embeddings,
