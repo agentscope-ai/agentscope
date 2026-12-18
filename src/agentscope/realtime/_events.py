@@ -162,3 +162,6 @@ class ModelErrorEvent(ModelEvent):
 
     recoverable: bool = False
     """Whether input and the active reply can continue after this error."""
+
+    input_buffer_generation: int | None = None
+    """Buffer generation after the adapter invalidated rejected input."""

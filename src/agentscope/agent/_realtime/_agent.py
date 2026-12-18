@@ -127,6 +127,7 @@ class _UserTurn:
     """One user reply, retained until its transcription settles."""
 
     reply_id: str
+    input_buffer_generation: int
     item_id: str = ""
     open: bool = True
     speech_ended: bool = False
@@ -1226,9 +1227,7 @@ class RealtimeAgent:
                 )
                 if event.recoverable:
                     return
-                async with self._barge_lock:
-                    self._reset_user_turns()
-                    self._finish_reply(ReplyFinishedReason.ERROR)
+                await self._handle_input_error(event.input_buffer_generation)
 
             case me.SessionEndedEvent():
                 # The events() iterator ends right after this.
@@ -1236,6 +1235,28 @@ class RealtimeAgent:
                     "RealtimeAgent: model closed the session (%s)",
                     event.reason,
                 )
+
+    async def _handle_input_error(self, generation: int | None) -> None:
+        """Retire rejected input without claiming the next turn's ACK."""
+        # Invalidate the reply before waiting for the lock. Its waiter
+        # must still consume the acknowledgement in submission order.
+        if (
+            generation is None
+            or generation == self.model.input_buffer_generation
+        ):
+            self._commit_done = None
+            self._discard_images()
+        async with self._barge_lock:
+            if generation is None:
+                self._reset_user_turns()
+            else:
+                # Otherwise an old unbound turn could take a new transcript.
+                for turn in list(self._pending_user_turns.values()):
+                    if turn.input_buffer_generation < generation:
+                        self._finish_transcription(turn)
+                if generation != self.model.input_buffer_generation:
+                    return
+            self._finish_reply(ReplyFinishedReason.ERROR)
 
     async def _on_live_event(self, event: me.ModelEvent) -> None:
         """Project one full-duplex timeline event into public events."""
@@ -2159,7 +2180,11 @@ class RealtimeAgent:
 
     def _new_user_turn(self, item_id: str) -> _UserTurn:
         """Create a reply without changing another turn's identity."""
-        turn = _UserTurn(reply_id=item_id or uuid.uuid4().hex, item_id=item_id)
+        turn = _UserTurn(
+            reply_id=item_id or uuid.uuid4().hex,
+            input_buffer_generation=self.model.input_buffer_generation,
+            item_id=item_id,
+        )
         self._pending_user_turns[turn.reply_id] = turn
         self._emit(
             ReplyStartEvent(

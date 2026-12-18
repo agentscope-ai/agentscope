@@ -1056,6 +1056,18 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
             [*before, {"type": "input_audio_buffer.append", "audio": "YWI="}],
         )
 
+    async def test_input_error_during_cancel(self) -> None:
+        """A reader-side rejection also invalidates a confirmed reply."""
+        async with self._blocked_cancel():
+            before = self._sent()
+            self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+        self.assertEqual(self._sent(), before)
+
     async def test_reconnect_during_cancel(self) -> None:
         """A delayed cancel cannot create a reply on the new connection."""
         async with self._blocked_cancel() as agent:
@@ -1100,6 +1112,108 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 self._sent().count({"type": "response.create"}),
                 1,
             )
+
+    async def _check_input_error(self, *, delayed: bool) -> None:
+        """A rejected audio append must suppress the reply, not its ACK."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            done = agent._commit_done
+            assert done is not None
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            if not delayed:
+                with self.assertLogs("as", level="ERROR"):
+                    await agent._on_model_event(error)
+                self.assertIsNone(agent._user_turn)
+                self.assertIsNone(agent._commit_done)
+            self.assertFalse(done.is_set())
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(done.wait(), 1)
+            if delayed:
+                with self.assertLogs("as", level="ERROR"):
+                    await agent._on_model_event(error)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+            self.assertFalse(self.socket.closed)
+
+    async def test_input_error_before_ack(self) -> None:
+        """A late ACK cannot reopen the turn cleared by the agent."""
+        await self._check_input_error(delayed=False)
+
+    async def test_ack_before_input_error_delivery(self) -> None:
+        """The reader can resolve the ACK before downlink sees the error."""
+        await self._check_input_error(delayed=True)
+
+    async def test_input_error_followed_by_new_commit(self) -> None:
+        """The first ACK stays reserved even when its reply is suppressed."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            first = agent._commit_done
+            assert first is not None
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            second = agent._commit_done
+            assert second is not None
+            current = agent._user_turn
+            assert current is not None
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(first.wait(), 1)
+            self.assertFalse(second.is_set())
+            self.assertNotIn({"type": "response.create"}, self._sent())
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(second.wait(), 1)
+            self.assertEqual(
+                self._sent().count({"type": "response.create"}),
+                1,
+            )
+            self.assertEqual(
+                list(agent._pending_user_turns),
+                [current.reply_id],
+            )
+            await agent._on_model_event(
+                me.InputTranscriptionEvent(item_id="u2", text="second"),
+            )
+            self.assertEqual(
+                [(m.id, m.get_text_content()) for m in agent.state.context],
+                [(current.reply_id, "second")],
+            )
+
+    async def test_stale_response_failure_preserves_commit(self) -> None:
+        """A response-specific failure cannot invalidate a newer input."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            done = agent._commit_done
+            assert done is not None
+            event = self.model._parse(
+                {
+                    "type": "response.done",
+                    "response": {"id": "old", "status": "failed"},
+                },
+            )
+            assert isinstance(event, me.ModelErrorEvent)
+            await agent._on_model_event(event)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(done.wait(), 1)
+            self.assertEqual(self._sent()[-1], {"type": "response.create"})
 
     async def test_commit_timeout_after_interrupt(self) -> None:
         """A stopped turn still times out if its confirmation is lost."""
@@ -1377,6 +1491,40 @@ class DashScopeValidationTest(_DashScopeSocketCase):
     async def test_late_speech_end_preserves_decoding_image(self) -> None:
         """The new buffer's worker must survive the old stop event."""
         await self._check_late_speech_end(decoding=True)
+
+    async def test_input_error_discards_active_and_queued_images(self) -> None:
+        """A rejected append stops the worker and removes its replacement."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield AudioFrame(pcm=bytes(2))
+            yield ImageFrame(data=jpeg)
+            await started.wait()
+            yield ImageFrame(data=self._jpeg(16))
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertIsNone(agent._pending_image)
+            self.assertIsNone(agent._image_task)
+            release.set()
+            yield AudioFrame(pcm=bytes(2))
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        self.assertEqual(
+            self._sent(),
+            [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
+        )
 
     async def test_validation_cannot_cross_buffer_boundary(self) -> None:
         """New audio cannot authorize a snapshot from the old buffer."""
@@ -1800,6 +1948,8 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                     '{"type":"input_audio_buffer.committed"}',
                 )
                 await asyncio.wait_for(end, 1)
+                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                self.assertEqual(self._sent()[-1], {"type": "response.create"})
                 await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
                 second = agent._user_turn
                 assert second is not None
@@ -2038,12 +2188,16 @@ class DashScopeImagesTest(_DashScopeSocketCase):
 
         with patch.object(self.socket, "send", capture):
             await self.model.push_image(self._jpeg())
+        generation = self.model.input_buffer_generation
         errors.append(self.model._parse(error))
         self.assertEqual(
             errors,
             [
                 me.ModelErrorEvent(message="bad", recoverable=True),
-                me.ModelErrorEvent(message="bad"),
+                me.ModelErrorEvent(
+                    message="bad",
+                    input_buffer_generation=generation + 1,
+                ),
             ],
         )
 
@@ -2053,7 +2207,6 @@ class DashScopeImagesTest(_DashScopeSocketCase):
         await self.model.push_audio(bytes(2))
         await self.model.push_image(self._jpeg())
         error = {"type": "error", "error": {"code": "E1", "message": "bad"}}
-        expected = me.ModelErrorEvent(code="E1", message="bad")
         self.assertEqual(
             self.model._parse(error),
             me.ModelErrorEvent(code="E1", message="bad", recoverable=True),
@@ -2063,10 +2216,15 @@ class DashScopeImagesTest(_DashScopeSocketCase):
         task = asyncio.create_task(self.model.commit_turn())
         self.addCleanup(task.cancel)
         await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
+        generation = self.model.input_buffer_generation
         self.socket.incoming.put_nowait(json.dumps(error))
         self.assertEqual(
             await asyncio.wait_for(anext(self.model.events()), 1),
-            expected,
+            me.ModelErrorEvent(
+                code="E1",
+                message="bad",
+                input_buffer_generation=generation + 1,
+            ),
         )
         self.assertFalse(task.done())
         self.socket.incoming.put_nowait(

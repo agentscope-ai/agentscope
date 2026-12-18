@@ -140,6 +140,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._buffer_has_audio = False
         self._buffer_has_image = False
         self._next_image_at = 0.0
+        self._manual_commit_generation: int | None = None
         # Each manual commit consumes one ACK, even after interruption.
         self._commits: deque[tuple[asyncio.Future[str | None], bool]] = deque()
         self._item_id = ""
@@ -350,6 +351,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         # A manual commit starts the next buffer at send time. Its ACK
         # may arrive after the next turn has already supplied audio.
         self._advance_input_buffer()
+        self._manual_commit_generation = self.input_buffer_generation
         try:
             await self._send(payload)
         except (Exception, asyncio.CancelledError):
@@ -405,17 +407,26 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def request_response(self) -> None:
         """Ask for a reply, cancelling one already in flight first."""
-        await self.request_response_if_current(lambda: True)
+        await self.request_response_if_current()
 
     async def request_response_if_current(
         self,
-        is_current: Callable[[], bool],
+        is_current: Callable[[], bool] | None = None,
     ) -> None:
         """A slow cancel can outlive the turn or its connection."""
+
+        def valid() -> bool:
+            return is_current is None or (
+                self._manual_commit_generation == self.input_buffer_generation
+                and is_current()
+            )
+
+        if not valid():
+            return
         websocket = self._ws
         if self._item_id:
             await self.cancel_response()
-        if self._ws is websocket and is_current():
+        if self._ws is websocket and valid():
             await self._send({"type": "response.create"})
 
     async def cancel_response(self) -> None:
@@ -519,7 +530,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Route errors by their parameter, independent of arrival order."""
         message = error.get("message") or ""
         param = error.get("param")
-        if not self._session_ready.is_set():
+        ready = self._session_ready.is_set()
+        if not ready:
             self._fail_session_setup(
                 f"DashScope session setup failed: {message}",
             )
@@ -534,14 +546,21 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
         # An unscoped error may reject just the image, even before commit.
+        recoverable = param in (None, "") and (
+            self._buffer_has_image
+            or any(has_image for _, has_image in self._commits)
+        )
+        generation = None
+        if ready and not recoverable and "image/jpeg" in self.card.input_types:
+            # The ACK can wake the response task before downlink sees this
+            # error. Invalidate input now, keeping the ACK slots in order.
+            self._advance_input_buffer()
+            generation = self.input_buffer_generation
         return me.ModelErrorEvent(
             code=error.get("code", ""),
             message=message,
-            recoverable=param in (None, "")
-            and (
-                self._buffer_has_image
-                or any(has_image for _, has_image in self._commits)
-            ),
+            recoverable=recoverable,
+            input_buffer_generation=generation,
         )
 
     # pylint: disable=too-many-return-statements
