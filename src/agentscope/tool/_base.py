@@ -111,6 +111,8 @@ class ToolMiddlewareBase(ABC):
             `ToolChunk`:
                 The chunks produced by this tool invocation.
         """
+        raise NotImplementedError
+        yield  # pylint: disable=unreachable
 
 
 async def _run_tool_middlewares(
