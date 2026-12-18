@@ -171,6 +171,13 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
     """
     results: list[str] = []
     parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
+    # Consecutive ``**`` segments match the same directories as one,
+    # but recursing through each of them reports files repeatedly.
+    parts = [
+        part
+        for index, part in enumerate(parts)
+        if part != "**" or index == 0 or parts[index - 1] != "**"
+    ]
     _match_parts(parts, 0, base_dir, results)
     return results
 
