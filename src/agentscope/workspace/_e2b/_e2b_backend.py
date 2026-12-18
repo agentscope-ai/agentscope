@@ -166,7 +166,7 @@ class E2BBackend(BackendBase):
             `SandboxLeaseLost`:
                 If renewal reports the sandbox is gone before or during use.
         """
-        from e2b import CommandExitException
+        from e2b import CommandExitException, TimeoutException
 
         await self._renew_lease()
         command_line = " ".join(shlex.quote(arg) for arg in command)
@@ -188,6 +188,10 @@ class E2BBackend(BackendBase):
                 stdout=(e.stdout or "").encode("utf-8"),
                 stderr=(e.stderr or "").encode("utf-8"),
             )
+        except TimeoutException:
+            # The command stream's deadline expired; use the sentinel the
+            # builtin tools recognise as a timeout.
+            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
         except Exception as e:  # noqa: BLE001
             return ExecResult(
                 exit_code=-1,
