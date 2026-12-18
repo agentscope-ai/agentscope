@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """The agent state class."""
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Literal, Type, TYPE_CHECKING
@@ -27,7 +27,13 @@ from ..message import (
     ToolResultState,
     HintBlock,
 )
-from ..permission import PermissionContext, PermissionRule, PermissionMode
+from ..permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionDecision,
+    PermissionRule,
+    PermissionMode,
+)
 from ..permission._evidence import (
     AuthorizationEvidence,
     has_unreviewable_input,
@@ -357,6 +363,28 @@ class AgentState(BaseModel):
 
     authorization_version: Literal[0, 1] = 0
     """Unversioned checkpoints start at zero and are saved as version one."""
+
+    _permission_guard: Callable[[], Awaitable[bool]] | None = PrivateAttr(
+        default=None,
+    )
+
+    async def check_dispatch_policy(
+        self,
+        decision: PermissionDecision,
+    ) -> PermissionDecision:
+        """Reject a grant if its persisted policy changed during approval."""
+        if decision.behavior != PermissionBehavior.ALLOW:
+            return decision
+        if self._delegation_parent is not None:
+            return await self._delegation_parent().check_dispatch_policy(
+                decision,
+            )
+        if self._permission_guard and not await self._permission_guard():
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message="Authorization changed before tool dispatch.",
+            )
+        return decision
 
     _delegation_parent: Callable[[], "AgentState"] | None = PrivateAttr(
         default=None,

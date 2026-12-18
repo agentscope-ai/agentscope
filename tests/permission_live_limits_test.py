@@ -18,6 +18,9 @@ from agentscope.agent import Agent, RealtimeAgent
 from agentscope.app._manager._scheduler._tools._schedule_create import (
     ScheduleCreate,
 )
+from agentscope.app._service._session_permissions import (
+    refresh_session_permissions,
+)
 from agentscope.app.storage import ScheduleRecord
 from agentscope.app._router._schedule import update_schedule
 from agentscope.app._router._schema._schedule import UpdateScheduleRequest
@@ -463,6 +466,78 @@ class LiveApprovalLimitsTest(IsolatedAsyncioTestCase):
 
 class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
     """Inherited rules survive storage and fresh or reused schedule runs."""
+
+    async def test_schedule_patch_during_approval(self) -> None:
+        """A live write needs the current schedule policy at dispatch."""
+        for realtime, restrict in product((False, True), repeat=2):
+            with self.subTest(realtime=realtime, restrict=restrict):
+                await self._patch_during_review(realtime, restrict)
+
+    async def _patch_during_review(
+        self,
+        realtime: bool,
+        restrict: bool,
+    ) -> None:
+        record = _make_record()
+        record.data.permission_mode = PermissionMode.AUTO
+        await self.storage.upsert_schedule("u", record)
+        await self.manager._build_trigger(record)()
+        (session,) = await self.storage.list_sessions_by_schedule(
+            "u",
+            record.id,
+        )
+        await refresh_session_permissions(self.storage, "u", session)
+        executed = []
+
+        def write() -> str:
+            executed.append(True)
+            return "done"
+
+        async def review(_request: dict) -> object:
+            body = (
+                UpdateScheduleRequest(read_only=True)
+                if restrict
+                else UpdateScheduleRequest(name="Renamed")
+            )
+            await update_schedule(
+                record.id,
+                body,
+                user_id="u",
+                storage=self.storage,
+                scheduler=_Scheduler(),
+                message_bus=self.bus,
+            )
+            return _review()
+
+        reviewer = AsyncMock(side_effect=review)
+        agent_cls = RealtimeAgent if realtime else Agent
+        agent = agent_cls(
+            "agent",
+            "Help",
+            ScriptedModel([[]]) if realtime else MockModel(),
+            toolkit=Toolkit(tools=[FunctionTool(write)]),
+            state=session.state,
+            permission_reviewer=reviewer,
+        )
+        call = ToolCallBlock(id="call", name="write", input="{}")
+        if realtime:
+            async with agent:
+                msg = AssistantMsg(name=agent.name, content=[call])
+                agent.state.context.append(msg)
+                agent._reply_id = msg.id
+                await agent._run_tool(msg.id, call)
+        else:
+            agent.state.append_context(agent.name, [call])
+            results = [
+                event.state
+                async for event in agent._execute_tool_call(call)
+                if isinstance(event, ToolResultEndEvent)
+            ]
+            self.assertEqual(results, ["denied" if restrict else "success"])
+        self.assertEqual(
+            (reviewer.await_count, executed),
+            (1, [] if restrict else [True]),
+        )
 
     async def test_schedule_permission_increase_requires_review(self) -> None:
         """An ordinary schedule grant cannot silently authorize escalation."""

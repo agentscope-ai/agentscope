@@ -2842,6 +2842,9 @@ class RealtimeAgent:
                     else PermissionBehavior.DENY,
                     message="Authorization changed before tool dispatch",
                 )
+            current = await self.state.check_dispatch_policy(
+                current,
+            )
             current = self._engine.recheck_tool_identity(
                 current,
                 target,

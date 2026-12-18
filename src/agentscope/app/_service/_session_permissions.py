@@ -1,6 +1,23 @@
 # -*- coding: utf-8 -*-
 """Resolve session policy before chat or realtime execution."""
-from ..storage import ScheduleOrigin, SessionRecord, SOPOrigin, StorageBase
+from ..storage import (
+    ScheduleOrigin,
+    ScheduleRecord,
+    SessionRecord,
+    SOPOrigin,
+    StorageBase,
+)
+
+
+def _schedule_policy(schedule: ScheduleRecord) -> tuple:
+    """Compare only inputs to schedule permissions and review."""
+    return (
+        schedule.data.permission_mode,
+        schedule.data.read_only,
+        schedule.data.allow_workspace_edits,
+        schedule.data.deny_rules,
+        schedule.review_authorization(),
+    )
 
 
 async def refresh_session_permissions(
@@ -18,7 +35,17 @@ async def refresh_session_permissions(
         return
     if not isinstance(session.origin, ScheduleOrigin):
         return
-    schedule = await storage.get_schedule(user_id, session.origin.schedule_id)
+    schedule_id = session.origin.schedule_id
+    schedule = await storage.get_schedule(user_id, schedule_id)
+    policy = _schedule_policy(schedule) if schedule is not None else None
+
+    async def still_current() -> bool:
+        current = await storage.get_schedule(user_id, schedule_id)
+        return current is not None and _schedule_policy(current) == policy
+
+    # Runtime-only callbacks must never enter persisted checkpoints.
+    # pylint: disable-next=protected-access
+    session.state._permission_guard = still_current
     if schedule is not None:
         schedule.apply_to_session(session.state)
     else:
