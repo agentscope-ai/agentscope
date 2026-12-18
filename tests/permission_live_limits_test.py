@@ -14,7 +14,7 @@ from service_scheduler_test import _SchedulerFireTestBase, _make_record
 from schedule_router_test import _Scheduler
 from utils import MockModel
 
-from agentscope.agent import Agent, InjectionConfig, RealtimeAgent
+from agentscope.agent import Agent, InjectionConfig, ReActConfig, RealtimeAgent
 from agentscope.app._manager._scheduler._tools._schedule_create import (
     ScheduleCreate,
 )
@@ -28,6 +28,8 @@ from agentscope.app._router._schedule import update_schedule
 from agentscope.app._router._schema._schedule import UpdateScheduleRequest
 from agentscope.event import (
     HintBlockEvent,
+    ReplyEndEvent,
+    ReplyStartEvent,
     RequireUserConfirmEvent,
     ToolResultEndEvent,
 )
@@ -559,16 +561,69 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
             (["<scheduled-task>\nNew\n</scheduled-task>"] * 2 + ["Note"], 1),
         )
 
-    async def _consume_fires(
+    async def test_schedule_changes_after_reply_start(self) -> None:
+        """A stale wakeup must not send prior history to the model."""
+        for propagate, refire in product((False, True), repeat=2):
+            with self.subTest(propagate=propagate, refire=refire):
+                await self._change_after_reply_start(propagate, refire)
+
+    async def _change_after_reply_start(
+        self,
+        propagate: bool,
+        refire: bool,
+    ) -> None:
+        record = _make_record(stateful=True, description="A")
+        await self.storage.upsert_schedule("u", record)
+        await self.manager._build_trigger(record)()
+        agent, model, inbox = await self._schedule_agent(record, propagate)
+        agent.state.context.append(AssistantMsg("agent", "prior reply"))
+        history = [msg.model_dump() for msg in agent.state.context]
+        events = []
+        async for event in agent.reply_stream(None):
+            events.append(event)
+            if isinstance(event, ReplyStartEvent):
+                updated = await update_schedule(
+                    record.id,
+                    UpdateScheduleRequest(description="B"),
+                    "u",
+                    self.storage,
+                    _Scheduler(),
+                    self.bus,
+                )
+                if refire:
+                    await self.manager._build_trigger(updated)()
+
+        self.assertEqual(
+            ([type(e) for e in events], model.cnt, inbox.needs_refresh),
+            ([ReplyStartEvent, ReplyEndEvent], 0, True),
+        )
+        self.assertEqual(
+            (events[-1].reply_id, events[-1].finished_reason),
+            (events[0].reply_id, "interrupted"),
+        )
+        self.assertEqual(
+            [msg.model_dump() for msg in agent.state.context],
+            history,
+        )
+        self.assertEqual(
+            await self._consume_fires(record),
+            (["<scheduled-task>\nB\n</scheduled-task>"], 1)
+            if refire
+            else ([], 0),
+        )
+
+    async def _schedule_agent(
         self,
         record: ScheduleRecord,
-    ) -> tuple[list[str], int]:
+        propagate: bool = False,
+    ) -> tuple[Agent, MockModel, InboxMiddleware]:
         (session,) = await self.storage.list_sessions_by_schedule(
             "u",
             record.id,
         )
         await refresh_session_permissions(self.storage, "u", session)
         session.state.session_id = session.id
+        inbox = InboxMiddleware(self.bus)
         model = MockModel()
         model.set_responses(
             [ChatResponse(content=[TextBlock(text="done")], is_last=True)],
@@ -578,16 +633,28 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
             "Help",
             model,
             state=session.state,
-            middlewares=[InboxMiddleware(self.bus)],
+            middlewares=[inbox],
             injection_config=InjectionConfig(inject_runtime_state=False),
+            react_config=ReActConfig(
+                interruption_raise_cancelled_error=propagate,
+            ),
         )
+        return agent, model, inbox
+
+    async def _consume_fires(
+        self,
+        record: ScheduleRecord,
+    ) -> tuple[list[str], int]:
+        agent, model, _ = await self._schedule_agent(record)
         hints = [
             event.hint
             async for event in agent.reply_stream(None)
             if isinstance(event, HintBlockEvent)
         ]
         self.assertEqual(
-            await self.bus.queue_read(MessageBusKeys.inbox(session.id)),
+            await self.bus.queue_read(
+                MessageBusKeys.inbox(agent.state.session_id),
+            ),
             [],
         )
         return hints, model.cnt

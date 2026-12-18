@@ -12,7 +12,7 @@ Each injected HintBlock also yields a one-shot ``HintBlockEvent``
 so the front-end SSE stream can render it in real time.
 """
 import asyncio
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from typing import Any, AsyncGenerator, Callable
 
@@ -28,6 +28,10 @@ from ...permission import (
     PermissionDecision,
     PermissionMode,
 )
+
+
+class _StaleSchedule(asyncio.CancelledError):
+    """Interrupt the stale reply without cancelling the consumer."""
 
 
 class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
@@ -123,9 +127,11 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             and not await self._scheduled_entries(agent, policy, peek=True)
         ):
             return
-        async with aclosing(next_handler(**input_kwargs)) as stream:
-            async for event in stream:
-                yield event
+        # Agent may re-raise the interruption after emitting ReplyEndEvent.
+        with suppress(_StaleSchedule):
+            async with aclosing(next_handler(**input_kwargs)) as stream:
+                async for event in stream:
+                    yield event
 
     async def _pending_reason(self, session_id: str) -> str | None:
         limit = max(1, self._max_count)
@@ -225,6 +231,9 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             )
         else:
             entries = await self._scheduled_entries(agent, policy, peek=False)
+            if self.needs_refresh:
+                # An empty stream would start another reasoning step.
+                raise _StaleSchedule()
 
         if entries:
             # Only the gateway producer can attach this session-bound marker.
