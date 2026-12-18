@@ -5,6 +5,29 @@ import { ASK_USER_TOOL_NAME, parseAskUserResult } from './ask-user.ts';
 
 export const EXTERNAL_REQUEST_ID = '_agentscope_external_request_id';
 
+const EXTERNAL_RECEIPT_TIMEOUT_MS = 60_000;
+
+/** HTTP acceptance alone does not confirm execution. A receipt is final
+ * even when the transport has not returned yet. */
+export async function waitForExternalReceipt(
+	receipt: Promise<void>,
+	send: (signal: AbortSignal) => Promise<unknown>,
+	timeoutError: Error,
+): Promise<void> {
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			timer = setTimeout(() => reject(timeoutError), EXTERNAL_RECEIPT_TIMEOUT_MS);
+			receipt.then(resolve, reject);
+			send(controller.signal).catch(reject);
+		});
+	} finally {
+		clearTimeout(timer);
+		controller.abort();
+	}
+}
+
 export type ToolSubmissionIssue = 'superseded' | 'unconfirmed' | 'rejected';
 
 export interface ExternalSubmission {

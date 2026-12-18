@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { EXTERNAL_REQUEST_ID, settleToolResult } from '../src/lib/external-receipt.ts';
+import {
+	EXTERNAL_REQUEST_ID,
+	settleToolResult,
+	waitForExternalReceipt,
+} from '../src/lib/external-receipt.ts';
 
 const answer = (id) => ({ answers: [{ question: 'Which?', selected: [id], other: null }] });
 
@@ -31,6 +35,59 @@ test('a retry after reconnect supersedes the old answer without a failure toast'
 		['A', 'superseded'],
 		['B', 'accepted'],
 	]);
+});
+
+test('one deadline covers a stalled POST and the wait after HTTP acceptance', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	for (const stalled of [true, false]) {
+		const post = Promise.withResolvers();
+		const timeout = new Error('unconfirmed');
+		let signal;
+		const result = waitForExternalReceipt(
+			new Promise(() => {}),
+			(current) => {
+				signal = current;
+				return post.promise;
+			},
+			timeout,
+		);
+		t.mock.timers.tick(59_999);
+		if (!stalled) post.resolve();
+		await Promise.resolve();
+		assert.equal(signal.aborted, false);
+		t.mock.timers.tick(1);
+		await assert.rejects(result, timeout);
+		assert.equal(signal.aborted, true);
+	}
+});
+
+test('a matching receipt completes a pending POST and wins over a late failure', async () => {
+	const receipt = Promise.withResolvers();
+	const post = Promise.withResolvers();
+	let signal;
+	const result = waitForExternalReceipt(
+		receipt.promise,
+		(current) => {
+			signal = current;
+			return post.promise;
+		},
+		new Error('timeout'),
+	);
+	receipt.resolve();
+	await result;
+	assert.equal(signal.aborted, true);
+	post.reject(new Error('late transport failure'));
+});
+
+test('a definitive submission error ends the wait without a receipt', async () => {
+	await assert.rejects(
+		waitForExternalReceipt(
+			new Promise(() => {}),
+			() => Promise.reject(new Error('denied')),
+			new Error('timeout'),
+		),
+		/denied/,
+	);
 });
 
 test('missing chat receipts are unconfirmed even for matching answers', () => {

@@ -19,7 +19,7 @@ import { toast } from 'sonner';
 
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
-import { ApiError } from '@/api/client';
+import { ApiError, type ApiRequestOptions } from '@/api/client';
 import { useAudioManager } from '@/context/AudioContext';
 import {
 	getQueueMessages,
@@ -34,6 +34,7 @@ import type { ClientExternalToolResult } from '@/lib/client-external-tools';
 import {
 	EXTERNAL_REQUEST_ID,
 	settleToolResult,
+	waitForExternalReceipt,
 	type ExternalSubmission,
 	type ToolSubmissionIssue,
 } from '@/lib/external-receipt';
@@ -64,10 +65,11 @@ function postToolReceipt(
 	sessionId: string,
 	input: UserConfirmResultEvent | ExternalExecutionResultEvent,
 	member?: SubagentHitlEntry,
+	options?: ApiRequestOptions,
 ) {
 	return chatApi.trigger(
 		{ agent_id: agentId, session_id: sessionId, input },
-		undefined,
+		options,
 		member && { agent_id: member.worker_agent_id, session_id: member.worker_session_id },
 	);
 }
@@ -100,7 +102,6 @@ export type ReplyPhase = 'idle' | 'streaming' | 'interrupting';
 
 /** Safety fallback: force phase back to idle if REPLY_END is not seen. */
 const INTERRUPT_TIMEOUT_MS = 10_000;
-const EXTERNAL_RECEIPT_TIMEOUT_MS = 60_000;
 
 /** The tool call has finished, but this submission has no success receipt. */
 export class UnacknowledgedToolSubmission extends Error {
@@ -1122,7 +1123,10 @@ export function useMessages(
 			const { worker_session_id: sid, worker_agent_id: aid } = member;
 			while (!signal.aborted) {
 				try {
-					const history = await sessionApi.messages(sid, aid);
+					const history = await sessionApi.messages(sid, aid, undefined, {
+						signal,
+						silent: true,
+					});
 					if (signal.aborted) return;
 					reconcileReceipts(history.messages, sid);
 					if (!externalSubmissionsRef.current.has(requestId)) return;
@@ -1155,8 +1159,7 @@ export function useMessages(
 		) => {
 			if (!agentId || !sessionId || activeSessionRef.current !== session) return;
 
-			const watcher = new AbortController();
-			let timeout: ReturnType<typeof setTimeout> | undefined;
+			const timeoutError = new Error(t('chat.externalExecution.unconfirmed'));
 			try {
 				const options = optionsRef.current;
 				const sendRealtime =
@@ -1223,35 +1226,45 @@ export function useMessages(
 						reject,
 					});
 				});
-				const send = sendRealtime
-					? sendRealtime({
-							...event,
-							metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id },
-						})
-					: postToolReceipt(agentId, sessionId, event, member);
-				if (member) void watchMemberReceipt(member, event.id, watcher.signal);
-				await Promise.all([
+				await waitForExternalReceipt(
 					receipt,
-					send.then(() => {
-						const pending = externalSubmissionsRef.current.get(event.id);
-						if (!pending) return;
-						timeout = setTimeout(() => {
-							const error = new Error(t('chat.externalExecution.unconfirmed'));
-							pending.reject(error);
-							toast.error(error.message);
-						}, EXTERNAL_RECEIPT_TIMEOUT_MS);
-					}),
-				]);
+					async (signal) => {
+						if (sendRealtime) {
+							return sendRealtime({
+								...event,
+								metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id },
+							});
+						}
+						if (member) void watchMemberReceipt(member, event.id, signal);
+						try {
+							await postToolReceipt(agentId, sessionId, event, member, {
+								signal,
+								silent: true,
+							});
+						} catch (error) {
+							// A lost response doesn't tell us whether the server accepted
+							// the result. Leave the receipt listener alive until the deadline.
+							if (
+								error instanceof ApiError &&
+								(error.status === 0 || error.status === 408 || error.status >= 500)
+							)
+								return;
+							throw error;
+						}
+					},
+					timeoutError,
+				);
 			} catch (e) {
 				if (
 					activeSessionRef.current === session &&
 					!(e instanceof UnacknowledgedToolSubmission)
-				)
+				) {
+					if (e === timeoutError) toast.error(timeoutError.message);
+					else if (e instanceof ApiError) toast.error(e.message);
 					setError(e as Error);
+				}
 				throw e;
 			} finally {
-				watcher.abort();
-				clearTimeout(timeout);
 				externalSubmissionsRef.current.delete(event.id);
 			}
 		},
