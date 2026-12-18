@@ -1040,7 +1040,17 @@ class IndexWorker:
         document_id: str,
         lease_token: str,
     ) -> None:
-        """Stop on renewal failure even when ownership is uncertain."""
+        """Retry a transient error once within the current renewal window."""
+
+        async def renew() -> bool:
+            return await self._storage.renew_knowledge_document_lease(
+                user_id=user_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                processing_node=lease_token,
+                lease_ttl=self._lease_ttl,
+            )
+
         interval_seconds = self._renew_interval.total_seconds()
         task = asyncio.current_task()
         assert task is not None
@@ -1048,13 +1058,20 @@ class IndexWorker:
         while not task.cancelling():
             try:
                 await asyncio.sleep(interval_seconds)
-                ok = await self._storage.renew_knowledge_document_lease(
-                    user_id=user_id,
-                    knowledge_base_id=knowledge_base_id,
-                    document_id=document_id,
-                    processing_node=lease_token,
-                    lease_ttl=self._lease_ttl,
-                )
+                async with asyncio.timeout(interval_seconds):
+                    try:
+                        ok = await renew()
+                    except TimeoutError:
+                        raise
+                    except Exception:
+                        if task.cancelling():
+                            return
+                        logger.warning(
+                            "Retrying lease renewal for %s.",
+                            document_id,
+                            exc_info=True,
+                        )
+                        ok = await renew()
             except asyncio.CancelledError:
                 return
             except Exception:
