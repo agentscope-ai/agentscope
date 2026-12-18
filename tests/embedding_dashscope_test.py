@@ -735,6 +735,32 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
             },
         )
 
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_invalid_multimodal_batch_is_not_cached(
+        self,
+        sdk: Any,
+    ) -> None:
+        """Retry malformed batches and cache only a complete response."""
+        inputs = ["first", "second"]
+        for indices in ([0], [0, 0], [-1, 1], [0, 2], [0, True], [0, 1, 2]):
+            with self.subTest(indices=indices), TemporaryDirectory() as path:
+                model = _multimodal_model(
+                    1,
+                    "qwen3-vl-embedding",
+                    FileEmbeddingCache(path),
+                )
+                invalid = _multimodal_resp(input=indices, dimension=1)
+                for row, index in zip(invalid.output["embeddings"], indices):
+                    row["index"] = index
+                sdk.side_effect = [
+                    invalid,
+                    _multimodal_resp(input=inputs, dimension=1),
+                ]
+                with self.assertRaises(ValueError):
+                    await model(inputs)
+                self.assertEqual((await model(inputs)).source, "api")
+                self.assertEqual((await model(inputs)).source, "cache")
+
     async def test_multimodal_batching_by_image_limit(self) -> None:
         """8 images with max_images=5 produces 2 batches (5+3)."""
         model = DashScopeEmbeddingModel(
