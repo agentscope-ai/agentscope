@@ -201,10 +201,16 @@ class AnthropicChatModel(ChatModelBase):
 
         import anthropic
 
+        # ChatModelBase owns the retry budget; disable the SDK's own
+        # retries unless client_kwargs explicitly overrides it.
+        client_options: dict[str, Any] = {
+            "max_retries": 0,
+            **self.client_kwargs,
+        }
         self.client: anthropic.AsyncAnthropic = anthropic.AsyncAnthropic(
             api_key=self.credential.api_key.get_secret_value(),
             base_url=self.credential.base_url,
-            **self.client_kwargs,
+            **client_options,
         )
 
     @classmethod
