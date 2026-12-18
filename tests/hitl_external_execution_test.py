@@ -32,6 +32,7 @@ from agentscope.message import (
 from agentscope.event import (
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
+    UserInterruptEvent,
 )
 
 
@@ -1622,6 +1623,65 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                         model_call.call_args.kwargs["tool_choice"].mode,
                         "none",
                     )
+
+    async def test_late_result_after_tool_call_id_reuse(self) -> None:
+        """An interrupted reply's result cannot finish a newer call."""
+        self.agent.toolkit = Toolkit(tools=[MockExternalConcurrentTool()])
+        self.model.set_responses(
+            [
+                *[
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.concurrent_tool_name,
+                                input=tool_input,
+                            ),
+                        ],
+                        is_last=True,
+                    )
+                    for tool_input in (self.tool_input_1, self.tool_input_2)
+                ],
+                self.final_mock_responses,
+            ],
+        )
+        first = await self.agent.reply(UserMsg(name="user", content="first"))
+        await self.agent.reply(UserInterruptEvent(reply_id=first.id))
+        second = await self.agent.reply(UserMsg(name="user", content="second"))
+        self.assertNotEqual(first.id, second.id)
+
+        def result(reply_id: str, output: str) -> ExternalExecutionResultEvent:
+            return ExternalExecutionResultEvent(
+                reply_id=reply_id,
+                execution_results=[
+                    ToolResultBlock(
+                        id=self.tool_call_id_1,
+                        name=self.concurrent_tool_name,
+                        output=output,
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            )
+
+        before = self.agent.state.model_dump()
+        events = []
+        with self.assertRaises(ValueError):
+            async for event in self.agent.reply_stream(
+                result(first.id, "old"),
+            ):
+                events.append(event)
+        self.assertEqual(events, [])
+        self.assertEqual(self.agent.state.model_dump(), before)
+        self.assertEqual(self.model.cnt, 2)
+
+        final = await self.agent.reply(result(second.id, "current"))
+        self.assertEqual(final.finished_reason, "completed")
+        self.assertEqual(self.model.cnt, 3)
+        self.assertFalse(self.agent.state.has_awaiting_tool_calls())
+        reply = self.agent.state.get_reply_message()
+        self.assertIsNotNone(reply)
+        results = reply.get_content_blocks("tool_result")
+        self.assertEqual([block.output for block in results], ["current"])
 
     async def test_partial_external_resumption_counts_round_once(self) -> None:
         """Partial results count only when the last tool call completes."""
