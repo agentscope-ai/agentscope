@@ -16,6 +16,7 @@ import asyncio
 import base64
 from concurrent.futures import TimeoutError as FutureTimeoutError
 import json
+import re
 import threading
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, TYPE_CHECKING
@@ -48,7 +49,11 @@ from ._card_templates import (
 
 if TYPE_CHECKING:
     import httpx
-    from lark_oapi.api.im.v1 import EventMessage, P2ImMessageReceiveV1
+    from lark_oapi.api.im.v1 import (
+        EventMessage,
+        MentionEvent,
+        P2ImMessageReceiveV1,
+    )
     from lark_oapi.event.callback.model.p2_card_action_trigger import (
         P2CardActionTrigger,
         P2CardActionTriggerResponse,
@@ -64,6 +69,12 @@ _STREAM_ELEMENT_ID = "md"
 _STREAM_MIN_INTERVAL = 0.7
 # Leave one second of Feishu's three-second callback window for transport.
 _AUTHORIZATION_TIMEOUT_SECS = 2.0
+
+
+def _object_field(response: dict | None, key: str) -> dict:
+    """Read a JSON object field that may be missing, null or malformed."""
+    value = (response or {}).get(key)
+    return value if isinstance(value, dict) else {}
 
 
 class _ThreadLoopProxy:
@@ -211,21 +222,29 @@ class FeishuChannel(ChannelBase):
                 uptime = 0.0
                 try:
                     await self._refresh_token()
-                    if self._bot_open_id is None:
-                        info = await self._api("GET", f"{_API}/bot/v3/info")
-                        self._bot_open_id = (
-                            (info or {}).get("bot", {}).get("open_id")
-                        )
+                    if not self._bot_open_id:
+                        await self._refresh_bot_id()
+                    next_bot_retry = 5.0
                     self._ws_thread = self._launch_ws_thread()
                     while (
                         not self._stop.is_set() and self._ws_thread.is_alive()
                     ):
                         await asyncio.sleep(5.0)
+                        if (
+                            self._stop.is_set()
+                            or not self._ws_thread.is_alive()
+                        ):
+                            break
                         uptime += 5.0
                         self.status.state = "connected"
                         self.status.last_error = ""
                         ever_connected = True
                         attempts = 0
+                        # Keep DMs live while group mentions cannot be
+                        # verified. Retry once after 5s, then once a minute.
+                        if not self._bot_open_id and uptime >= next_bot_retry:
+                            await self._refresh_bot_id()
+                            next_bot_retry = uptime + 60.0
                 except Exception as e:  # pylint: disable=broad-except
                     self.status.state = "retrying"
                     self.status.last_error = str(e)
@@ -279,6 +298,12 @@ class FeishuChannel(ChannelBase):
             if self._http:
                 await self._http.aclose()
                 self._http = None
+
+    async def _refresh_bot_id(self) -> None:
+        """Resolve the bot identity for group mention checks."""
+        info = await self._api("GET", f"{_API}/bot/v3/info")
+        open_id = _object_field(info, "bot").get("open_id")
+        self._bot_open_id = open_id if isinstance(open_id, str) else None
 
     def _launch_ws_thread(self) -> threading.Thread:
         """Start the lark WS client on a daemon thread with its own loop.
@@ -438,9 +463,8 @@ class FeishuChannel(ChannelBase):
             text = (
                 json.loads(message.content or "{}").get("text") or ""
             ).strip()
-            if chat_type == "group" and self._config.only_at_reply:
-                for mention in message.mentions or []:
-                    text = text.replace(mention.key or "", "").strip()
+            if chat_type == "group" and message.mentions:
+                text = self._resolve_mentions(text, message.mentions)
             content = [TextBlock(text=text)] if text else []
         elif message_id or chat_id:
             await self._send(
@@ -465,6 +489,26 @@ class FeishuChannel(ChannelBase):
             metadata=meta,
         )
 
+    def _resolve_mentions(
+        self,
+        text: str,
+        mentions: list["MentionEvent"],
+    ) -> str:
+        """Remove bot mentions and render group members by name or open ID."""
+        replacements = {}
+        for mention in mentions:
+            open_id = mention.id.open_id if mention.id else None
+            if open_id and open_id == self._bot_open_id:
+                replacements[mention.key] = ""
+            elif name := mention.name or open_id:
+                replacements[mention.key] = f"@{name}"
+
+        return re.sub(
+            r"@_user_[0-9]+",
+            lambda match: replacements.get(match[0], match[0]),
+            text,
+        ).strip()
+
     async def chat_name(self, chat_id: str) -> str:
         """The chat's title (cached per chat); ``""`` when unavailable —
         a 1:1 chat, a not-yet-named group, or a missing ``im:chat`` scope.
@@ -480,7 +524,7 @@ class FeishuChannel(ChannelBase):
         # Only cache a non-empty result, so a missing scope / not-yet-named
         # group is retried on the next message rather than stuck empty.
         data = await self._api("GET", f"{_API}/im/v1/chats/{chat_id}")
-        name = (data or {}).get("data", {}).get("name", "") or ""
+        name = _object_field(data, "data").get("name") or ""
         if name:
             self._chat_name_cache[chat_id] = name
         return name
@@ -498,7 +542,9 @@ class FeishuChannel(ChannelBase):
         if cached is not None:
             return cached
         data = await self._api("GET", f"{_API}/im/v1/chats/{chat_id}")
-        mode = (data or {}).get("data", {}).get("chat_mode", "")
+        mode = _object_field(data, "data").get("chat_mode")
+        if not isinstance(mode, str):
+            return None
         kind = {"group": ChatKind.GROUP, "p2p": ChatKind.PRIVATE}.get(mode)
         if kind is not None:
             self._chat_kind_cache[chat_id] = kind
@@ -519,8 +565,9 @@ class FeishuChannel(ChannelBase):
             "GET",
             f"{_API}/contact/v3/users/{open_id}?user_id_type=open_id",
         )
-        name = (data or {}).get("data", {}).get("user", {}).get("name", "")
-        name = name or ""
+        payload = _object_field(data, "data")
+        user = _object_field(payload, "user")
+        name = user.get("name") or ""
         if name:
             self._user_name_cache[open_id] = name
         else:
@@ -596,8 +643,20 @@ class FeishuChannel(ChannelBase):
                     parts.append(
                         element.get("text") or element.get("href") or "",
                     )
+                elif tag == "code_block":
+                    _flush()
+                    code = element.get("text") or ""
+                    if code.strip():
+                        blocks.append(TextBlock(text=code))
                 elif tag in ("img", "media"):
-                    key = element.get("image_key") or element.get("file_key")
+                    if tag == "img":
+                        key = element.get("image_key") or element.get(
+                            "file_key",
+                        )
+                    else:
+                        key = element.get("file_key") or element.get(
+                            "image_key",
+                        )
                     if not key:
                         continue
                     _flush()
@@ -859,7 +918,7 @@ class FeishuChannel(ChannelBase):
         )
         if not created or created.get("code") != 0:
             return None
-        card_id = created.get("data", {}).get("card_id")
+        card_id = _object_field(created, "data").get("card_id")
         if not card_id:
             return None
         sent = await self._send(
@@ -962,7 +1021,7 @@ class FeishuChannel(ChannelBase):
             {"reaction_type": {"emoji_type": emoji_type}},
         )
         if data and data.get("code") == 0:
-            return data.get("data", {}).get("reaction_id")
+            return _object_field(data, "data").get("reaction_id")
         return None
 
     async def remove_reaction(
@@ -995,8 +1054,10 @@ class FeishuChannel(ChannelBase):
             data = await self._api("GET", url)
             if not data or data.get("code") != 0:
                 break
-            payload = data.get("data", {})
-            for item in payload.get("items", []):
+            payload = _object_field(data, "data")
+            for item in payload.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
                 results.append(
                     {
                         "chat_id": item.get("chat_id", ""),
@@ -1004,9 +1065,9 @@ class FeishuChannel(ChannelBase):
                         "chat_type": item.get("chat_type", ""),
                     },
                 )
-            if not payload.get("has_more"):
+            if not payload.get("has_more") or not payload.get("page_token"):
                 break
-            page_token = payload.get("page_token", "")
+            page_token = payload["page_token"]
         return results
 
     async def list_tools(
@@ -1162,17 +1223,19 @@ class FeishuChannel(ChannelBase):
             data = await self._api("GET", url)
             if not data or data.get("code") != 0:
                 break
-            payload = data.get("data", {})
-            for item in payload.get("items", []):
+            payload = _object_field(data, "data")
+            for item in payload.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
                 results.append(
                     {
                         "open_id": item.get("member_id", ""),
                         "name": item.get("name", ""),
                     },
                 )
-            if not payload.get("has_more"):
+            if not payload.get("has_more") or not payload.get("page_token"):
                 break
-            page_token = payload.get("page_token", "")
+            page_token = payload["page_token"]
         return results
 
     # -- Feishu API helpers --
@@ -1377,7 +1440,11 @@ class FeishuChannel(ChannelBase):
             `DataBlock | None`: The downloaded block, or ``None`` on error.
         """
         content = json.loads(getattr(message, "content", None) or "{}")
-        key = content.get("image_key") or content.get("file_key") or ""
+        # For videos, file_key identifies the clip and image_key its cover.
+        if msg_type == "image":
+            key = content.get("image_key") or content.get("file_key")
+        else:
+            key = content.get("file_key") or content.get("image_key")
         if not key:
             return None
         default_mime = {

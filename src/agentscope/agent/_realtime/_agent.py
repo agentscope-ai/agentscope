@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TYPE_CHECKING
 
-from ...realtime import _events as me
+from ...realtime import PlayoutPosition, _events as me
 from ._aggregator import TurnAggregator
 from ...realtime._base import (
     InteractionMode,
@@ -258,6 +258,9 @@ class RealtimeAgent:
         # The agent's open logical reply. Multiple provider responses may
         # belong to it when tools are involved.
         self._reply_id = ""
+        # Provider item ids that belong to the open reply; playback of
+        # any of them counts towards the reply's first-audio metric.
+        self._reply_item_ids: set[str] = set()
         # The user's turn in flight, reported as a reply of its own.
         self._user_turn: _UserTurn | None = None
         self._pending_user_turns: dict[str, _UserTurn] = {}
@@ -793,14 +796,41 @@ class RealtimeAgent:
             await self.model.push_audio(pcm)
 
     async def _on_control(self, frame: ControlFrame) -> None:
-        """Translate one upstream control frame into :meth:`send`."""
+        """Translate one upstream control frame into :meth:`send`.
+
+        The transport is an untrusted input boundary, so a malformed
+        remote frame is dropped with a warning rather than allowed to
+        fail the uplink and end the voice session with it.
+        """
         match frame.type:
             case ControlFrameType.TEXT:
-                await self.send(frame.data.get("text", ""))
+                text = frame.data.get("text")
+                if not isinstance(text, str) or not text:
+                    logger.warning(
+                        "RealtimeAgent: ignored a text frame with no text.",
+                    )
+                    return
+                await self.send(text)
             case ControlFrameType.USER_CONFIRM:
-                await self.send(UserConfirmResultEvent(**frame.data))
+                try:
+                    event = UserConfirmResultEvent(**frame.data)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "RealtimeAgent: ignored a malformed confirmation "
+                        "frame.",
+                    )
+                    return
+                await self.send(event)
             case ControlFrameType.EXTERNAL_EXECUTION_RESULT:
-                await self.send(ExternalExecutionResultEvent(**frame.data))
+                try:
+                    event = ExternalExecutionResultEvent(**frame.data)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "RealtimeAgent: ignored a malformed external "
+                        "result frame.",
+                    )
+                    return
+                await self.send(event)
             case ControlFrameType.INTERRUPT:
                 await self.send(UserInterruptEvent(reply_id=self._reply_id))
             case _:
@@ -843,20 +873,12 @@ class RealtimeAgent:
     async def _barge_in_locked(self) -> None:
         """Body of :meth:`_barge_in`, run under the lock."""
         active_reply = self._reply
-        cleared = None
         if self._transport is not None and self._audio_pending:
+            # Clearing resets the transport's playout counters.
+            self._capture_first_playback()
             cleared = await self._transport.clear_audio()
+            self._capture_first_playback(cleared)
             self._audio_pending = False
-        if (
-            cleared is not None
-            and cleared.first_played_at is not None
-            and active_reply is not None
-            and cleared.item_id == active_reply.item_id
-        ):
-            # Some transports reset their playout record on clear; the
-            # position the cut returned is the last word on when this
-            # reply's audio reached the speaker.
-            self._metrics.first_audio_played_at = cleared.first_played_at
 
         if self._connected and (
             active_reply is not None
@@ -944,12 +966,16 @@ class RealtimeAgent:
                 reply = self._start_reply(event.item_id)
                 if reply is None:
                     return
+                if self._metrics.backend_first_audio_at is None:
+                    self._metrics.backend_first_audio_at = time.monotonic()
+                # Sending a new item resets the transport's per-item
+                # playout counters, so sample the previous item of this
+                # reply first: it may only have started playing while a
+                # tool was running, after its response had closed.
+                self._capture_first_playback()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, rate)
-                self._metrics.backend_first_audio_at = (
-                    self._metrics.backend_first_audio_at or time.monotonic()
-                )
 
             case me.TranscriptDeltaEvent():
                 reply = self._start_reply(event.item_id)
@@ -970,22 +996,32 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case me.ResponseDoneEvent():
+            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent() as done,
+            ):
                 async with self._barge_lock:
                     reply = self._reply
-                    if reply is None or reply.item_id != event.item_id:
+                    if reply is None or reply.item_id != done.item_id:
                         return
-                    self._metrics.input_tokens = event.input_tokens
-                    self._metrics.output_tokens = event.output_tokens
+                    self._metrics.input_tokens = done.input_tokens
+                    self._metrics.output_tokens = done.output_tokens
                     message = self._find_reply_message(self._reply_id)
                     if message is not None:
                         message.append_usage(
                             Usage(
-                                input_tokens=event.input_tokens,
-                                output_tokens=event.output_tokens,
+                                input_tokens=done.input_tokens,
+                                output_tokens=done.output_tokens,
                             ),
                         )
-                    if self._pending_tools and self.toolkit is not None:
+                    if isinstance(event, me.ModelErrorEvent):
+                        logger.error(
+                            "RealtimeAgent: response %s failed (%s): %s",
+                            done.item_id,
+                            event.code,
+                            event.message,
+                        )
+                        self._finish_reply(ReplyFinishedReason.ERROR)
+                    elif self._pending_tools and self.toolkit is not None:
                         # The reply goes on: tools run, then the next
                         # response answers with their results.
                         reply_id = reply.reply_id
@@ -2162,6 +2198,9 @@ class RealtimeAgent:
             return self._reply
         if item_id == self._finished_item:
             return None
+        # A continuing reply (after tool results) may have started
+        # playing its previous item only after that response closed.
+        self._capture_first_playback()
         if self._reply is not None:
             self._finish_response()
 
@@ -2170,6 +2209,7 @@ class RealtimeAgent:
             # response so that every event of the turn shares one id.
             self._reply_id = item_id
             self.state.reply_id = item_id
+            self._reply_item_ids = set()
             self._metrics = TurnMetrics(
                 user_speech_end_at=self._metrics.user_speech_end_at,
                 turn_committed_at=self._metrics.turn_committed_at,
@@ -2182,6 +2222,7 @@ class RealtimeAgent:
                 ),
             )
         self._reply = _Reply(item_id=item_id, reply_id=self._reply_id)
+        self._reply_item_ids.add(item_id)
         if work := self._background_tools.get(self._reply_id):
             work.model_done = False
         self._emit(
@@ -2192,16 +2233,39 @@ class RealtimeAgent:
         )
         return self._reply
 
+    def _capture_first_playback(
+        self,
+        position: PlayoutPosition | None = None,
+    ) -> None:
+        """Record the open reply's first playback time, if it has played.
+
+        One reply can span several provider responses (tool calls in
+        between), and an item may only start playing after its response
+        closed. Sampling at every transition that would discard the
+        transport's per-item counters — and never overwriting an
+        earlier sample — keeps the metric at the first actual playback
+        of the whole reply instead of the last response's.
+        """
+        if (
+            not self._reply_id
+            or self._transport is None
+            or self._metrics.first_audio_played_at is not None
+        ):
+            return
+        if position is None:
+            position = self._transport.playout()
+        if (
+            position.item_id in self._reply_item_ids
+            and position.first_played_at is not None
+        ):
+            self._metrics.first_audio_played_at = position.first_played_at
+
     def _finish_response(self) -> None:
         """Close the open response: its blocks and the model call."""
         reply = self._reply
         if reply is None:
             return
-        position = None
-        if self._transport is not None:
-            position = self._transport.playout()
-            if position.item_id == reply.item_id:
-                self._metrics.first_audio_played_at = position.first_played_at
+        self._capture_first_playback()
         if reply.text_started:
             self._emit(
                 TextBlockEndEvent(
@@ -2229,6 +2293,9 @@ class RealtimeAgent:
     def _finish_reply(self, reason: ReplyFinishedReason) -> None:
         """Close the open reply, if any, response included."""
         self._finish_response()
+        # The last response may have closed before its audio played
+        # (e.g. a tool was running); sample once more before closing.
+        self._capture_first_playback()
         self._pending_tools.clear()
         if not self._reply_id:
             return
@@ -2247,6 +2314,7 @@ class RealtimeAgent:
             message.append_event(event)
         self._emit(event)
         self._reply_id = ""
+        self._reply_item_ids = set()
 
     def _find_reply_message(self, reply_id: str) -> Msg | None:
         """Find a logical reply even after user transcription was appended."""
@@ -2427,7 +2495,9 @@ class RealtimeAgent:
             async with lock:
                 for call in calls:
                     async with self._barge_lock:
-                        interrupted = self._reply_id != reply_id
+                        interrupted = (
+                            self._closing or self._reply_id != reply_id
+                        )
                     if interrupted:
                         await self._report_tool(
                             reply_id,
@@ -2439,12 +2509,16 @@ class RealtimeAgent:
                     await self._run_tool(reply_id, call)
             # Unless the user cut the reply short while the tools ran.
             async with self._barge_lock:
-                if request_response and self._reply_id == reply_id:
+                if (
+                    request_response
+                    and not self._closing
+                    and self._reply_id == reply_id
+                ):
                     await self.model.request_response()
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool execution failed")
             async with self._barge_lock:
-                if self._reply_id == reply_id:
+                if not self._closing and self._reply_id == reply_id:
                     self._finish_reply(ReplyFinishedReason.ERROR)
         finally:
             if not request_response:
@@ -2491,12 +2565,16 @@ class RealtimeAgent:
             return
 
         decision = await self._engine.check_permission(tool, tool_input)
-        if self._reply_id != reply_id:
+        if self._closing or self._reply_id != reply_id:
             await self._report_tool(
                 reply_id,
                 call,
                 "Reply interrupted before tool execution.",
-                state=ToolResultState.DENIED,
+                state=(
+                    ToolResultState.INTERRUPTED
+                    if self._closing
+                    else ToolResultState.DENIED
+                ),
             )
             return
         if decision.behavior in (
@@ -2504,6 +2582,14 @@ class RealtimeAgent:
             PermissionBehavior.PASSTHROUGH,
         ):
             confirmed = await self._ask_user(reply_id, call, decision)
+            if self._closing:
+                await self._report_tool(
+                    reply_id,
+                    call,
+                    "Reply interrupted before tool execution.",
+                    state=ToolResultState.INTERRUPTED,
+                )
+                return
             if not confirmed:
                 await self._report_tool(
                     reply_id,
@@ -2600,7 +2686,7 @@ class RealtimeAgent:
             self._confirmations.pop(call.id, None)
             self._confirmation_replies.pop(call.id, None)
 
-        if self._reply_id != reply_id:
+        if self._closing or self._reply_id != reply_id:
             return False
         for rule in result.rules or []:
             self._engine.add_rule(rule)
@@ -2652,11 +2738,12 @@ class RealtimeAgent:
                 state=state,
             ),
         )
-        # The result starts more model work. An IDLE received before this
-        # send cannot complete the reply, and a completion received during
-        # the send must not be overwritten after it returns.
+        # An IDLE preceding this result cannot acknowledge it, even if close
+        # skips the send. Preserve any completion received during the send.
         if work := self._background_tools.get(reply_id):
             work.model_done = False
+        if self._closing:
+            return
         if self._reply_id == reply_id:
             await self.model.push_tool_result(block)
         else:

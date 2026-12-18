@@ -7,7 +7,13 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ReActConfig
+from agentscope.event import DataBlockStartEvent
 from agentscope.model import ChatResponse, ChatUsage, FinishedReason
+from agentscope.event import (
+    DataBlockDeltaEvent,
+    ToolCallEndEvent,
+    ToolCallStartEvent,
+)
 from agentscope.tool import (
     ToolBase,
     Toolkit,
@@ -19,6 +25,7 @@ from agentscope.permission import (
     PermissionContext,
 )
 from agentscope.message import (
+    AssistantMsg,
     Base64Source,
     DataBlock,
     URLSource,
@@ -130,6 +137,35 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "metadata": {},
             "reply_id": reply_id,
         }
+
+    async def test_failed_reply_stream(self) -> None:
+        """Close the started reply with a safe error before propagating."""
+        failure = TimeoutError("private provider detail")
+        self.model.set_responses([failure])
+        events = []
+        with self.assertRaises(TimeoutError) as caught:
+            async for event in self.agent.reply_stream(UserMsg("user", "hi")):
+                events.append(event)
+
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(
+            [event.type for event in events],
+            ["REPLY_START", "MODEL_CALL_START", "REPLY_END"],
+        )
+        self.assertEqual(
+            events[-1].model_dump(),
+            {
+                **self._get_event_base(events[0].reply_id),
+                "type": "REPLY_END",
+                "session_id": self.agent.state.session_id,
+                "finished_reason": "error",
+                "error": {
+                    "type": "connection",
+                    "message": "Could not reach the model service "
+                    "— network error or timeout.",
+                },
+            },
+        )
 
     def _get_msg_base(self) -> dict:
         """Get the dict with the basic fields for message assertion."""
@@ -264,16 +300,21 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             [
                 [
                     ChatResponse(
-                        content=[TextBlock(text="Hello")],
+                        content=[TextBlock(id="greeting", text="Hello")],
                         is_last=False,
                     ),
                     ChatResponse(
-                        content=[TextBlock(text=" world")],
+                        content=[TextBlock(id="greeting", text=" world")],
                         is_last=False,
                     ),
-                    ChatResponse(content=[TextBlock(text="!")], is_last=False),
                     ChatResponse(
-                        content=[TextBlock(text="Hello world!")],
+                        content=[TextBlock(id="greeting", text="!")],
+                        is_last=False,
+                    ),
+                    ChatResponse(
+                        content=[
+                            TextBlock(id="greeting", text="Hello world!"),
+                        ],
                         is_last=True,
                     ),
                 ],
@@ -1364,7 +1405,6 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 "tool_call_id": tool_call_id_1,
                 "delta": '{"input": ',
             },
-            {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "TOOL_CALL_DELTA",
                 "tool_call_id": tool_call_id_1,
@@ -1381,6 +1421,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 "delta": '{"input": "test2"}',
             },
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_1},
+            {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_2},
             {
                 "type": "MODEL_CALL_END",
@@ -1550,6 +1591,56 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
         expected_context = [{**msg_base, **_} for _ in expected_context]
         self.assertListEqual(context_dicts, expected_context)
         self.assertEqual(self.agent.state.cur_iter, 2)
+
+    async def test_tool_call_boundaries_with_audio_chunks(self) -> None:
+        """Keep A open across audio and close it when B arrives with audio."""
+        tool = MockSequentialTool()
+        self.agent.toolkit = Toolkit(tools=[tool])
+        first = ToolCallBlock(id="a", name=tool.name, input='{"input": "abc"}')
+        first_part = first.model_copy(update={"input": '{"input": '})
+        last_part = first.model_copy(update={"input": '"abc"}'})
+        second = ToolCallBlock(id="b", name=tool.name, input='{"input": "b"}')
+        audio = DataBlock(
+            id="audio",
+            source=Base64Source(data="AAAA", media_type="audio/pcm"),
+        )
+        done = TextBlock(text="done")
+        self.model.set_responses(
+            [
+                [
+                    ChatResponse(content=[first_part], is_last=False),
+                    ChatResponse(content=[audio], is_last=False),
+                    ChatResponse(content=[last_part], is_last=False),
+                    ChatResponse(content=[second, audio], is_last=False),
+                    ChatResponse(content=[first, audio, second], is_last=True),
+                ],
+                [
+                    ChatResponse(content=[done], is_last=False),
+                    ChatResponse(content=[done], is_last=True),
+                ],
+            ],
+        )
+
+        boundaries = []
+        async for event in self.agent.reply_stream(
+            UserMsg(name="user", content="Test"),
+        ):
+            if isinstance(event, (ToolCallStartEvent, ToolCallEndEvent)):
+                boundaries.append((event.type.value, event.tool_call_id))
+            elif isinstance(event, DataBlockDeltaEvent):
+                boundaries.append((event.type.value, event.block_id))
+
+        self.assertListEqual(
+            boundaries,
+            [
+                ("TOOL_CALL_START", "a"),
+                ("DATA_BLOCK_DELTA", "audio"),
+                ("TOOL_CALL_START", "b"),
+                ("TOOL_CALL_END", "a"),
+                ("DATA_BLOCK_DELTA", "audio"),
+                ("TOOL_CALL_END", "b"),
+            ],
+        )
 
     async def test_streaming_concurrent_tool_calls(self) -> None:
         """Test the streaming model inference with tool calls generated.
@@ -2159,8 +2250,64 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
         self.assertListEqual(context_dicts, expected_context)
         self.assertEqual(self.agent.state.cur_iter, 2)
 
+    async def test_model_data_block_name_on_start_and_replay(self) -> None:
+        """Replay names and omit unset names from serialized start events."""
+        blocks = [
+            DataBlock(
+                id=block_id,
+                name=name,
+                source=Base64Source(data="YQ==", media_type="audio/wav"),
+            )
+            for block_id, name in (
+                ("named", "voice.wav"),
+                ("unnamed", None),
+                ("empty", ""),
+            )
+        ]
+        self.model.set_responses(
+            [
+                [
+                    ChatResponse(content=blocks, is_last=False),
+                    ChatResponse(content=blocks, is_last=True),
+                ],
+            ],
+        )
+        events = [
+            event
+            async for event in self.agent.reply_stream(
+                UserMsg(name="user", content="Send audio"),
+            )
+        ]
+        reply = AssistantMsg(
+            id=self.agent.state.reply_id,
+            name=self.agent.name,
+            content=[],
+        )
+        starts = []
+        for event in events:
+            reply.append_event(event)
+            if isinstance(event, DataBlockStartEvent):
+                starts.append(
+                    event.model_dump(
+                        include={"block_id", "name"},
+                        exclude_unset=True,
+                    ),
+                )
+        self.assertListEqual(
+            starts,
+            [
+                {"block_id": "named", "name": "voice.wav"},
+                {"block_id": "unnamed"},
+                {"block_id": "empty", "name": ""},
+            ],
+        )
+        self.assertListEqual(
+            [block.name for block in reply.content],
+            ["voice.wav", None, ""],
+        )
+
     async def test_event_block_id_matches_data_block_id(self) -> None:
-        """Base64 and URL DataBlocks keep their id on the emitted event."""
+        """Base64 and URL data blocks keep their ID and name on the event."""
         agent = Agent(
             name="test",
             system_prompt="",
@@ -2171,6 +2318,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
         chunks = [
             DataBlock(
                 id="b64-block",
+                name="recording.wav",
                 source=Base64Source(
                     data=base64.b64encode(b"hello").decode("ascii"),
                     media_type="audio/wav",
@@ -2178,6 +2326,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             ),
             DataBlock(
                 id="url-block",
+                name="linked.wav",
                 source=URLSource(
                     url="https://example.com/a.wav",
                     media_type="audio/wav",
@@ -2193,10 +2342,10 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             )
         ]
         self.assertListEqual(
-            [(type(e).__name__, e.block_id) for e in events],
+            [(type(e).__name__, e.block_id, e.name) for e in events],
             [
-                ("ToolResultDataDeltaEvent", "b64-block"),
-                ("ToolResultDataDeltaEvent", "url-block"),
+                ("ToolResultDataDeltaEvent", "b64-block", "recording.wav"),
+                ("ToolResultDataDeltaEvent", "url-block", "linked.wav"),
             ],
         )
 

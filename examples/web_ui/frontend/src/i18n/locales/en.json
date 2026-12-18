@@ -1,4 +1,70 @@
 {
+	"artifacts": {
+		"editSessionChanged": "The session has changed. Copy any unsaved draft, then close and reopen this file.",
+		"editPathChanged": "The file path has changed. Copy any unsaved draft, then close and reopen this file.",
+		"editLineEndings": "This file has mixed line endings. Editing is disabled to preserve its format. Download it and use a local editor.",
+		"editForbidden": "This file is outside the allowed editing scope, or access is denied.",
+		"editOutsideRoots": "Read-only: this file is outside the allowed editing scope. Selecting a filesystem root or home directory does not grant additional editing access.",
+		"editAccessChecking": "Checking editing access…",
+		"editAccessFailed": "Could not check editing access. Retry to enable editing.",
+		"editResolverUnavailable": "Editing requires python3 in the workspace environment. Check the environment configuration.",
+		"draftPreview": "Previewing unsaved changes.",
+		"downloadSaved": "Download saved file",
+		"imageBlocked": "Images are not loaded automatically in previews",
+		"edit": "Edit",
+		"editor": "File content editor",
+		"editorUnavailable": "The code editor could not load. You can continue editing as plain text.",
+		"save": "Save",
+		"saving": "Saving",
+		"saved": "File saved",
+		"unsaved": "Unsaved",
+		"discardConfirm": "Discard your unsaved changes?",
+		"savingWait": "Please wait for the file to finish saving.",
+		"editEncoding": "Only UTF-8 text can be edited. This file may use another encoding or contain binary data.",
+		"editLoadFailed": "Could not load editable content. Please try again.",
+		"editTooLarge": "Editing and saving are limited to 2 MiB. Reduce the content or use a local editor.",
+		"saveFailed": "Could not save. Your changes are preserved; please try again.",
+		"saveUnconfirmed": "Could not confirm the save. Your draft is still here. Copy any changes you want to keep, then reload the file to check what was saved.",
+		"editConflict": "The file was changed elsewhere. Your draft is preserved. Copy any changes you want to keep before reloading.",
+		"reloadFile": "Reload file",
+		"fileUpdated": "The workspace file has changed. Your current content is preserved. Reload to view the latest version.",
+		"browseFiles": "Files",
+		"browseDescription": "Browse files and folders in this session's workspace.",
+		"backToFiles": "Back to files",
+		"directoryPath": "Directory path",
+		"goToPath": "Open directory",
+		"parentDirectory": "Up",
+		"workingDirectory": "Working directory",
+		"refresh": "Refresh",
+		"directoryContents": "Directory contents",
+		"directoryEmpty": "This folder is empty.",
+		"directoryMissing": "This directory no longer exists. Enter another path or return to the working directory.",
+		"directoryError": "Could not open this directory. Check the path, connection and access permissions.",
+		"folder": "Folder",
+		"title": "Files",
+		"written": "Written",
+		"modified": "Modified",
+		"expand": "Show more",
+		"collapse": "Show less",
+		"currentFile": "Agent Write/Edit changes update this preview. Refresh manually for other changes.",
+		"reference": "Reference in chat",
+		"referenceText": "File: {{path}}",
+		"download": "Download",
+		"downloadFailed": "Could not download the file.",
+		"copied": "Content copied",
+		"copyFailed": "Could not copy the content.",
+		"preview": "Preview",
+		"source": "Source",
+		"unsupported": "Preview is not available for this file type. You can still download it.",
+		"large": "This file is too large to preview. Download it to view the full content.",
+		"officeEncrypted": "This Office file is encrypted. Download it and open it with its password.",
+		"officeInvalid": "Could not read the Office document. It may be damaged or contain unsupported content.",
+		"missing": "This file is no longer available in the workspace.",
+		"error": "Could not load this file. Check your connection and access, then try again.",
+		"retry": "Try again",
+		"staticHtml": "Static preview. Scripts, external resources and interactive controls are disabled.",
+		"csvLimited": "The table preview may be incomplete. Use Source or Download to view the original CSV."
+	},
 	"common": {
 		"add": "Add",
 		"agent": "Agent",
@@ -217,6 +283,7 @@
 		"thinkingFor": "Thinking for {{duration}}",
 		"audioGenerating": "Generating audio…",
 		"playAudio": "Play audio",
+		"replayAfterPipelineVoice": "End pipeline voice to replay audio.",
 		"pauseAudio": "Pause audio",
 		"running": "Running...",
 		"hintSource": {
@@ -249,8 +316,17 @@
 		"copyMarkdown": "Copy Markdown source"
 	},
 	"chat": {
+		"history": {
+			"label": "Conversation history",
+			"turn": "Turn {{number}}",
+			"noText": "No message text",
+			"noReplyText": "No reply text yet",
+			"jump": "Jump to turn"
+		},
 		"ttsFailed": "Speech generation failed. Text replies will continue.",
 		"inputPlaceholder": "Type a message...",
+		"sendFailedInSession": "Message to “{{session}}” failed. You can resend it from the draft in that chat.",
+		"continueFailedInSession": "Couldn’t continue the conversation in “{{session}}”. Return to that chat and click Continue again.",
 		"confirmToolCall": "Allow this action?",
 		"subagentConfirmTitle": "{{name}} requests confirmation",
 		"askUser": {
@@ -263,6 +339,10 @@
 		"externalExecution": {
 			"title": "{{name}} is waiting for an external executor",
 			"rejected": "The result was not accepted. Please check your answer and submit again.",
+			"unconfirmed": "The connection closed before your result was confirmed. If the tool is still waiting, you can submit again.",
+			"endedWithoutResult": "The tool call ended without accepting your submitted result.",
+			"unknownAnswer": "The tool call finished. The server did not identify which answer it accepted.",
+			"reconnecting": "Wait for the chat to reconnect, then submit the tool result again.",
 			"description": "This tool must be completed by an integration provided by the host application."
 		},
 		"newSession": "New Session",
@@ -284,6 +364,18 @@
 			"emptyTitle": "No sessions",
 			"emptyNoAgent": "Select an agent first.",
 			"emptyHasAgent": "Create a session to start chatting.",
+			"search": "Search sessions and messages",
+			"clearSearch": "Clear search",
+			"noMatches": "No matching sessions.",
+			"searchError": "Couldn’t search sessions.",
+			"openError": "Couldn’t open this session.",
+			"loadingMatch": "Loading the matching message…",
+			"jumpError": "Couldn’t open the matching message.",
+			"messageMissing": "This message no longer exists.",
+			"pageUnavailable": "Chat history changed. Go back to the latest messages and reopen the search result to continue.",
+			"backToLatest": "Back to latest",
+			"loadOlder": "Load earlier messages",
+			"loadNewer": "Load later messages",
 			"today": "Today",
 			"earlier": "Earlier"
 		}
@@ -428,7 +520,7 @@
 	},
 	"dialog-knowledge-base-edit": {
 		"title": "Edit knowledge base",
-		"description": "Update the knowledge base name and description.",
+		"description": "Update knowledge-base details and chunking.",
 		"name": {
 			"label": "Name",
 			"placeholder": "My knowledge base"
@@ -443,8 +535,15 @@
 		"chunker": {
 			"label": "Chunker"
 		},
+		"reindex": {
+			"title": "The knowledge base will be reindexed",
+			"description": "Saving reindexes all existing documents and may incur embedding charges. Search results may be incomplete while chunks are replaced. If replacement fails partway through, some or all of that document may remain missing from search results. Select Retry in the document list to reindex it.",
+			"submit": "Save and reindex"
+		},
 		"errors": {
-			"nameRequired": "Please give the knowledge base a name."
+			"nameRequired": "Please give the knowledge base a name.",
+			"chunkerRequired": "Please pick a chunking strategy.",
+			"chunkerNotSaved": "The server did not save the requested chunking settings. Your edits are still here."
 		}
 	},
 	"dialog-knowledge-base-delete": {
@@ -494,6 +593,7 @@
 			"deleteConfirmTitle": "Delete document",
 			"deleteConfirmDescription": "Delete \"{{name}}\"? This removes the document and every indexed chunk. This action cannot be undone.",
 			"deleteError": "Could not delete document.",
+			"indexFailureHint": "Some or all of this document may be missing from search results. An editor can select Retry to index it again.",
 			"dropHintIdle": "or drop files here",
 			"unsupportedExtension": "\"{{name}}\" was skipped — file type not supported.",
 			"status": {
@@ -511,6 +611,7 @@
 				"cancel": "Cancel",
 				"dismiss": "Dismiss",
 				"remove": "Remove",
+				"retry": "Retry",
 				"clearFinished": "Clear finished"
 			},
 			"title": "Documents"
@@ -537,6 +638,7 @@
 			"counts": "Contents",
 			"countsValue": "{{documents}} documents · {{chunks}} chunks",
 			"status": "Indexing",
+			"preparingReindex": "Preparing to reindex documents",
 			"statusValue": "{{ready}} ready · {{indexing}} in progress · {{failed}} failed",
 			"createdAt": "Created"
 		},
@@ -568,6 +670,36 @@
 		"addCredential": "Add Credential",
 		"clear": "Clear selection",
 		"noFallback": "No fallback"
+	},
+	"pipelineVoice": {
+		"selectASR": "Select ASR model",
+		"selectTTS": "Select TTS model",
+		"modelSettings": "Model settings",
+		"followChat": "Follow chat model",
+		"followingModel": "Following: {{model}}. Editing LLM parameters creates a separate voice configuration.",
+		"llm": "Pipeline voice LLM",
+		"parameters": "Pipeline voice parameters",
+		"models": "Pipeline voice models",
+		"mode": "Voice mode",
+		"realtime": "Native realtime voice",
+		"pipeline": "Pipeline voice",
+		"unsupportedPCM": "Pipeline voice does not support raw PCM. Change the TTS output format to WAV or MP3 in model settings.",
+		"configure": "Configure ASR, LLM and TTS in Model settings. LLM can follow the chat model.",
+		"description": "Speech is sent automatically. Listening resumes after playback. End voice at any time to interrupt.",
+		"busy": "Wait for replies and queued turns to finish, and complete pending confirmations.",
+		"failed": "Pipeline voice stopped",
+		"disconnected": "The session disconnected. Pipeline voice has stopped.",
+		"states": {
+			"idle": "ASR + Chat + TTS",
+			"connecting": "Preparing microphone and recognition…",
+			"listening": "Listening",
+			"transcribing": "Transcribing…",
+			"thinking": "Thinking…",
+			"speaking": "Speaking",
+			"awaiting_confirmation": "Complete the confirmation below",
+			"stopping": "Ending voice, waiting for turn completion…",
+			"error": "Voice stopped. You can retry."
+		}
 	},
 	"realtime": {
 		"selectModel": "Voice model",
@@ -608,6 +740,73 @@
 					"description": "Number of approximate tokens shared between consecutive chunks."
 				}
 			}
+		},
+		"markdown_header": {
+			"label": "Markdown Header",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum approximate tokens per chunk, including the heading path."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Maximum overlap in approximate tokens within a chapter, up to half the chunk size."
+				},
+				"max_header_level": {
+					"label": "Maximum Heading Level",
+					"description": "Split at headings from level 1 through this level (1–6). Deeper headings stay in the body."
+				},
+				"include_headers": {
+					"label": "Include Heading Path",
+					"description": "Prepend headings to each chunk. The path stays in metadata even when this is off."
+				}
+			}
+		},
+		"recursive_token": {
+			"label": "Recursive Token",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum number of approximate tokens per chunk."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Number of approximate tokens shared between consecutive chunks, up to 50% of the chunk size."
+				},
+				"separators": {
+					"label": "Separator Priority",
+					"description": "Applied from coarse to fine; use \\n for newlines and \\\\ for a literal backslash."
+				}
+			}
+		}
+	},
+	"chunker-summary": {
+		"automaticFallback": "Oversized text is automatically split at character boundaries.",
+		"enterSeparator": "Enter separator",
+		"separators": "Separators",
+		"count_one": "{{count}} item",
+		"count_other": "{{count}} items",
+		"expand": "Expand",
+		"collapse": "Collapse",
+		"priority": "Listed from highest to lowest priority",
+		"labels": {
+			"paragraph": "Paragraph",
+			"newline": "Newline",
+			"carriageReturn": "Carriage return",
+			"tab": "Tab",
+			"periodSpace": "Period + space",
+			"exclamationSpace": "Exclamation + space",
+			"questionSpace": "Question + space",
+			"semicolonSpace": "Semicolon + space",
+			"commaSpace": "Comma + space",
+			"space": "Space"
+		}
+	},
+	"schema-form": {
+		"array": {
+			"emptyString": "Empty string",
+			"add": "Add item",
+			"remove": "Remove item {{index}}"
 		}
 	},
 	"dimension-select": {
@@ -794,9 +993,43 @@
 			"add": "Add MCP",
 			"addDescription": "Reuse one you have already installed, or paste a configuration.",
 			"fromConfig": "From configuration",
-			"tools": "{{count}} tools",
+			"parameters": {
+				"title": "Input parameters",
+				"required": "Required",
+				"optional": "Optional",
+				"prohibited": "Must be omitted",
+				"choices": "Allowed values: {{values}}",
+				"default": "Default: {{value}}",
+				"raw": "View original definition",
+				"none": "No input required",
+				"seeDefinition": "See the original definition for input requirements.",
+				"types": {
+					"string": "Text",
+					"integer": "Whole number",
+					"number": "Number",
+					"boolean": "Yes or no",
+					"array": "List",
+					"object": "Object",
+					"null": "Null"
+				}
+			},
+			"toolsCount": "{{enabled}} of {{total}} tools enabled",
+			"enableTool": "Enable tool {{name}}",
+			"paused": "Paused",
+			"checking": "Checking",
+			"healthUnknown": "Connection status unknown",
+			"pausedTools": "This server is paused. Resume it to use the selected tools.",
+			"noCatalogYet": "No tool list yet. Enable the server to load it.",
+			"serverSwitch": "Enable MCP server {{name}}",
+			"disableTool": "Disable tool {{name}}",
+			"allowlistMode": "Allowlist mode",
+			"allowlistModeDescription": "New tools are disabled by default",
+			"allToolsDisabled": "All tools are disabled. The agent cannot use this MCP.",
+			"readOnlyCatalog": "Showing enabled tools only. Check the sandbox gateway version to manage tool availability.",
+			"refreshing": "Refreshing",
 			"unhealthy": "This MCP could not be reached",
 			"healthy": "Connected",
+			"loadFailed": "Could not load MCP servers",
 			"emptyTitle": "No MCP servers",
 			"emptyDescription": "Add an MCP server to equip the workspace with tools.",
 			"fromInstalled": "Installed MCPs",
