@@ -206,13 +206,18 @@ class AnthropicChatModel(ChatModelBase):
         # init), so carry the Bearer in ``default_headers`` instead: every
         # SDK version accepts it, endpoints that only read ``x-api-key``
         # ignore it, and an explicit caller-provided header still wins.
+        # HTTP header names are case-insensitive, so the "already provided"
+        # check must be too — a lowercase ``authorization`` from the caller
+        # would otherwise be shadowed by the injected ``Authorization``.
         client_kwargs = dict(self.client_kwargs)
         if self.credential.base_url:
             default_headers = dict(client_kwargs.get("default_headers") or {})
-            default_headers.setdefault(
-                "Authorization",
-                f"Bearer {self.credential.api_key.get_secret_value()}",
-            )
+            if not any(
+                key.lower() == "authorization" for key in default_headers
+            ):
+                default_headers[
+                    "Authorization"
+                ] = f"Bearer {self.credential.api_key.get_secret_value()}"
             client_kwargs["default_headers"] = default_headers
 
         self.client: anthropic.AsyncAnthropic = anthropic.AsyncAnthropic(

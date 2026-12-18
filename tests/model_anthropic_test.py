@@ -2006,7 +2006,8 @@ class TestAnthropicGatewayBearerHeader(unittest.TestCase):
     """
 
     def _make_model(
-        self, **kwargs: Any
+        self,
+        **kwargs: Any,
     ) -> tuple[AnthropicChatModel, MagicMock]:
         defaults: dict[str, Any] = {
             "credential": AnthropicCredential(api_key="test-key"),
@@ -2049,6 +2050,7 @@ class TestAnthropicGatewayBearerHeader(unittest.TestCase):
     def test_no_header_injection_without_base_url(self) -> None:
         """Without base_url the SDK's own auth handling stays untouched."""
         model, spy = self._make_model()
+        self.assertIsNotNone(model.client)
         self.assertNotIn("default_headers", spy.call_args.kwargs)
 
     def test_explicit_default_headers_win(self) -> None:
@@ -2062,8 +2064,32 @@ class TestAnthropicGatewayBearerHeader(unittest.TestCase):
                 "default_headers": {"Authorization": "Bearer explicit"},
             },
         )
+        self.assertIsNotNone(model.client)
         kwargs = spy.call_args.kwargs
         self.assertEqual(
             kwargs.get("default_headers", {}).get("Authorization"),
             "Bearer explicit",
         )
+
+    def test_explicit_lowercase_header_wins(self) -> None:
+        """Header matching is case-insensitive, as HTTP requires.
+
+        A lowercase caller-provided ``authorization`` must also win —
+        injecting a capitalized ``Authorization`` on top of it would
+        shadow it on the wire.
+        """
+        model, spy = self._make_model(
+            credential=AnthropicCredential(
+                api_key="test-key",
+                base_url="https://gateway.example.com/anthropic",
+            ),
+            client_kwargs={
+                "default_headers": {"authorization": "Bearer other"},
+            },
+        )
+        self.assertIsInstance(model, AnthropicChatModel)
+        kwargs = spy.call_args.kwargs
+        headers = kwargs.get("default_headers", {})
+        self.assertEqual(headers.get("authorization"), "Bearer other")
+        # No shadowing duplicate was injected.
+        self.assertNotIn("Authorization", headers)
