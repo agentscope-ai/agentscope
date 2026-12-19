@@ -216,16 +216,33 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
 
         ``sandbox.stop(force=False)`` — not force stop / archive — so
         the next :meth:`initialize` can reattach via labels and reuse
-        the persistent filesystem. Errors are swallowed.
+        the persistent filesystem. A sandbox created by an initialization
+        that then failed is the exception: nothing was ever handed out
+        from it, so it is deleted instead of parked, and the next start
+        builds a clean one. Errors are swallowed.
         """
         if self._sandbox is not None:
-            try:
-                await self._sandbox.stop(
-                    timeout=self.timeout_seconds,
-                    force=False,
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("DaytonaWorkspace: stop failed: %s", e)
+            if (
+                self._init_failed
+                and self._sandbox_created
+                and self._daytona is not None
+            ):
+                try:
+                    await self._daytona.delete(self._sandbox)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "DaytonaWorkspace: delete of an unclaimed sandbox "
+                        "failed: %s",
+                        e,
+                    )
+            else:
+                try:
+                    await self._sandbox.stop(
+                        timeout=self.timeout_seconds,
+                        force=False,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("DaytonaWorkspace: stop failed: %s", e)
             self._sandbox = None
 
         if self._daytona is not None:
