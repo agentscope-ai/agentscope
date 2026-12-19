@@ -140,7 +140,7 @@ class DashScopeVoiceCloningClient(VoiceCloningClientBase):
             if isinstance(output, dict)
             else None
         )
-        if not isinstance(voice_id, str) or not voice_id:
+        if not isinstance(voice_id, str) or not voice_id.strip():
             raise VoiceCloningError(
                 "DashScope returned success but no "
                 f"voice found in response: {str(result)[:500]}",
