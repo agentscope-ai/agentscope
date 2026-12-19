@@ -176,6 +176,10 @@ class TestMiniMaxVoiceCloning(IsolatedAsyncioTestCase):
         failures = [
             httpx.Response(200, json={}),
             httpx.Response(200, json={"base_resp": []}),
+            httpx.Response(
+                200,
+                json={**_UPLOAD, "base_resp": {"status_code": False}},
+            ),
             httpx.Response(200, json={"base_resp": {}}),
             httpx.Response(
                 200,
