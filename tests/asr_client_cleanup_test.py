@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 """ASR model resources are released after use."""
 import asyncio
+from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import AsyncMock, patch
 
-from fastapi import HTTPException
-
-from agentscope.app._router._asr import transcribe_audio
 from agentscope.asr import ASRResponse, OpenAIASRModel
 from agentscope.credential import OpenAICredential
 from agentscope.message import TextBlock
@@ -25,18 +23,24 @@ class ASRClientCleanupTest(IsolatedAsyncioTestCase):
             pass
         client.close.assert_awaited_once()
 
+    @skipUnless(find_spec("fastapi"), "FastAPI is required for ASR routes")
     async def test_route_closes_on_success_failure_and_cancellation(
         self,
     ) -> None:
         """Every transcription exit path releases the request's model."""
+        from fastapi import HTTPException
+
+        from agentscope.app._router._asr import transcribe_audio
+
         for error in (None, ValueError("bad audio"), asyncio.CancelledError()):
             with self.subTest(error=error):
                 response = ASRResponse(content=TextBlock(text="hello"))
-                transcribe = AsyncMock(
-                    return_value=response, side_effect=error
-                )
                 model = SimpleNamespace(
-                    transcribe=transcribe, close=AsyncMock()
+                    transcribe=AsyncMock(
+                        return_value=response,
+                        side_effect=error,
+                    ),
+                    close=AsyncMock(),
                 )
                 upload = SimpleNamespace(
                     size=5,

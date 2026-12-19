@@ -13,6 +13,7 @@ import type {
 import { AssistantMsg, UserMsg } from '@agentscope-ai/agentscope/message';
 import type { Msg, ContentBlock } from '@agentscope-ai/agentscope/message';
 import type { ToolCallBlock, ToolResultBlock } from '@agentscope-ai/agentscope/message';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState, useCallback, useRef, useEffect, useMemo, useLayoutEffect } from 'react';
 import { toast } from 'sonner';
 
@@ -26,6 +27,7 @@ import {
 	type ChatInputTerminalValue,
 	useChatQueue,
 } from '@/hooks/useChatQueue';
+import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
@@ -165,6 +167,7 @@ export function useMessages(
 	sessionId: string | null,
 	options?: {
 		sessionName?: string | null;
+		onSendAccepted?: () => void;
 		/** Route playback, including deferred ownership or a pending block end. */
 		onVoiceEvent?: (event: AgentEvent) => VoicePlayback;
 		onStreamClosed?: () => void;
@@ -200,7 +203,9 @@ export function useMessages(
 	},
 ) {
 	const { t } = useTranslation();
+	const queryClient = useQueryClient();
 	const sessionName = options?.sessionName || sessionId;
+	const onSendAccepted = options?.onSendAccepted;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const pendingChatPosts = useRef(
@@ -229,6 +234,7 @@ export function useMessages(
 	// is still `false` for one frame — long enough to paint the empty
 	// state over a session that does have messages.
 	const [loadedKey, setLoadedKey] = useState<string | null>(null);
+	const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
 	const [phase, setPhase] = useState<ReplyPhase>('idle');
 	const [streamConnected, setStreamConnected] = useState(false);
 	const [startingInputId, setStartingInputId] = useState<string | null>(null);
@@ -343,8 +349,16 @@ export function useMessages(
 					optionsRef.current?.onTeamUpdated?.();
 				} else if (custom.name === 'state_updated' && custom.value) {
 					optionsRef.current?.onStateUpdated?.(custom.value as Record<string, unknown>);
-				} else if (custom.name === 'session_updated') {
-					optionsRef.current?.onSessionUpdated?.();
+				} else if (custom.name === 'session_updated' || custom.name === 'messages_saved') {
+					if (custom.name === 'session_updated') optionsRef.current?.onSessionUpdated?.();
+					const filters = {
+						queryKey: sessionSearchKey(agentId),
+						type: 'active' as const,
+					};
+					// An initial search in flight may have read the previous snapshot.
+					void queryClient
+						.cancelQueries(filters)
+						.then(() => queryClient.invalidateQueries(filters));
 				} else if (custom.name === 'subagent_require_user_confirm') {
 					// A team member is asking for confirmation; show (or
 					// refresh) its card on this leader view. Dedup by
@@ -564,6 +578,7 @@ export function useMessages(
 			clearInterruptTimer,
 			startItem,
 			applyQueueSnapshot,
+			queryClient,
 			retireItem,
 			removeUnstartedInput,
 			t,
@@ -575,6 +590,7 @@ export function useMessages(
 	// ── Lifecycle: fetch history + open SSE stream ──────────────────
 	useEffect(() => {
 		setLoadedKey(null);
+		setHasEarlierMessages(false);
 		setStreamConnected(false);
 		setStartingInputId(null);
 		msgsRef.current = [];
@@ -597,6 +613,7 @@ export function useMessages(
 		let retryDelay = 1000;
 		let oldestVisible: string | null | undefined;
 		let savedHistory: Msg[] = [];
+		let savedHasEarlier = false;
 		let savedCursor: string | null = null;
 		let waitingForCheckpoint: string | null | undefined;
 
@@ -610,6 +627,7 @@ export function useMessages(
 			let connected = false;
 			try {
 				let eventCursor: string | null = null;
+				let unfinishedTailId: string | undefined;
 				let restoreHistory: (() => void) | undefined;
 				const requests = new Map(reconnecting ? externalSubmissionsRef.current : []);
 				if (reconnecting || !takeFreshlyCreated(sessionId)) {
@@ -629,6 +647,7 @@ export function useMessages(
 					const { is_running } = latest;
 					const pages = [latest.messages];
 					let page = latest;
+					let hasEarlier = latest.has_more;
 					while (
 						oldestVisible !== undefined &&
 						page.has_more &&
@@ -646,6 +665,7 @@ export function useMessages(
 								const visible = new Set(msgsRef.current);
 								if (prefix.every((msg) => visible.has(msg))) {
 									pages.push(prefix);
+									hasEarlier = savedHasEarlier;
 									break;
 								}
 							}
@@ -661,6 +681,7 @@ export function useMessages(
 						);
 						if (controller.signal.aborted) return;
 						const floor = page.messages.findIndex((msg) => msg.id === oldestVisible);
+						hasEarlier = page.has_more || floor > 0;
 						pages.push(floor < 0 ? page.messages : page.messages.slice(floor));
 					}
 					const messages = pages.reverse().flat();
@@ -679,6 +700,8 @@ export function useMessages(
 					waitingForCheckpoint = undefined;
 					restoreHistory = () => {
 						savedHistory = messages;
+						savedHasEarlier = hasEarlier;
+						setHasEarlierMessages(hasEarlier);
 						savedCursor = eventCursor;
 						const tail = messages.at(-1);
 						if (reconnecting) {
@@ -713,6 +736,14 @@ export function useMessages(
 						setStartingInputId(null);
 						clearInterruptTimer();
 						const parked = getPendingHitlCalls(messages)[0];
+						if (
+							!is_running &&
+							!parked &&
+							tail?.role === 'assistant' &&
+							!tail.finished_at
+						) {
+							unfinishedTailId = tail.id;
+						}
 						const active =
 							is_running &&
 							!parked &&
@@ -736,6 +767,23 @@ export function useMessages(
 				setLoadedKey(`${agentId}:${sessionId}`);
 				const finishReplay = () => {
 					if (controller.signal.aborted) return;
+					// Deltas replace the message object. Check its state by ID
+					// after replay so a partial reply keeps the replayed content.
+					if (unfinishedTailId && currentReplyRef.current?.id !== unfinishedTailId) {
+						msgsRef.current = msgsRef.current.map((msg) =>
+							msg.id === unfinishedTailId &&
+							!msg.finished_at &&
+							!getPendingHitlCalls([msg]).length
+								? {
+										...msg,
+										finished_at: new Date().toISOString(),
+										finished_reason:
+											msg.finished_reason ?? ReplyFinishedReason.ERROR,
+									}
+								: msg,
+						);
+						scheduleUpdate();
+					}
 					for (const [id, request] of requests) {
 						if (externalSubmissionsRef.current.get(id) !== request) continue;
 						request.allowRetry();
@@ -760,7 +808,7 @@ export function useMessages(
 							setStreamConnected(true);
 							if (reconnecting) setError(null);
 						},
-						onReplayComplete: requests.size ? finishReplay : undefined,
+						onReplayComplete: finishReplay,
 					},
 				)) {
 					if (controller.signal.aborted) return;
@@ -794,6 +842,7 @@ export function useMessages(
 		sessionId,
 		processEvent,
 		restoreConversation,
+		scheduleUpdate,
 		audioManager,
 		clearInterruptTimer,
 		t,
@@ -880,6 +929,7 @@ export function useMessages(
 					return;
 				if (queueId) confirmQueue(queueId);
 				observer?.accepted(queueId);
+				if (activeSessionRef.current === session) onSendAccepted?.();
 			} catch (e) {
 				if (activeSessionRef.current !== session) {
 					if (!observer) {
@@ -925,6 +975,7 @@ export function useMessages(
 			addOptimistic,
 			acceptOptimistic,
 			rollbackOptimistic,
+			onSendAccepted,
 			sessionName,
 			t,
 		],
@@ -1244,6 +1295,7 @@ export function useMessages(
 
 	return {
 		msgs: ownsConversation ? msgs : [],
+		hasEarlierMessages: ownsConversation && hasEarlierMessages,
 		loading,
 		streamConnected: ownsConversation && streamConnected,
 		queuedItems: ownsConversation ? queuedItems : [],

@@ -5,8 +5,13 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, call, patch
 
+import httpx
+import openai
+from dashscope.common.error import RequestFailure
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from requests.exceptions import ReadTimeout
+from starlette.websockets import WebSocketDisconnect
 
 from agentscope.app._router import asr_router
 from agentscope.app._service import get_asr_model
@@ -14,7 +19,13 @@ from agentscope.app.deps import (
     get_current_user_id,
     get_resource_access_service,
 )
-from agentscope.asr import ASRResponse, DashScopeASRModel
+from agentscope.asr import (
+    ASRModelBase,
+    ASRResponse,
+    DashScopeASRModel,
+    DashScopeRealtimeASRModel,
+    OpenAIASRModel,
+)
 from agentscope.credential import DashScopeCredential, OpenAICredential
 from agentscope.message import TextBlock
 
@@ -127,10 +138,121 @@ class ASRRouterTest(TestCase):
             filename="speech.webm",
         )
 
+    def _post_transcription(
+        self,
+        model: ASRModelBase | SimpleNamespace,
+        filename: str = "speech.webm",
+    ) -> httpx.Response:
+        """Send a recording through the route with a resolved model."""
+        with patch(
+            "agentscope.app._router._asr.get_asr_model",
+            new=AsyncMock(return_value=model),
+        ):
+            return self.client.post(
+                "/asr/transcriptions",
+                data={"credential_id": "credential-1", "model": model.model},
+                files={"file": (filename, b"audio")},
+            )
+
+    def test_openai_provider_failures(self) -> None:
+        """Keep selected upstream statuses and hide SDK diagnostics."""
+        upstream = AsyncMock()
+
+        def post_transcription() -> httpx.Response:
+            sdk = openai.AsyncOpenAI(
+                api_key="test",
+                max_retries=0,
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(upstream),
+                ),
+            )
+            with patch("openai.AsyncClient", return_value=sdk):
+                model = OpenAIASRModel(OpenAICredential(api_key="test"))
+            response = self._post_transcription(model)
+            self.assertTrue(sdk.is_closed())
+            return response
+
+        for code in (401, 403, 404, 429, 400, 503):
+            with self.subTest(status=code):
+                upstream.return_value = httpx.Response(
+                    code,
+                    json={"error": {"message": "private diagnostic"}},
+                )
+                response = post_transcription()
+                expected = 502 if code in (400, 503) else code
+                self.assertEqual(response.status_code, expected)
+                self.assertNotIn("private diagnostic", response.text)
+
+        for error in (httpx.ConnectError, httpx.ReadTimeout):
+            with self.subTest(error=error):
+                upstream.side_effect = error("private diagnostic")
+                response = post_transcription()
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(
+                    response.json(),
+                    {
+                        "detail": "Could not reach the model service — "
+                        "network error or timeout.",
+                    },
+                )
+
+        upstream.side_effect = None
+        for content_type, body in (
+            ("application/json", b""),
+            ("application/json", b"\xff"),
+            ("application/json", b'{"text":'),
+            ("application/json", b"{}"),
+            ("application/json", b'{"text":null}'),
+            ("application/json", b'{"text":{"value":"private diagnostic"}}'),
+            ("text/html", b"<html>maintenance</html>"),
+            ("text/plain", b"private diagnostic"),
+        ):
+            with self.subTest(content_type=content_type, body=body):
+                upstream.return_value = httpx.Response(
+                    200,
+                    headers={"Content-Type": content_type},
+                    content=body,
+                )
+                response = post_transcription()
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(
+                    response.json(),
+                    {"detail": "Speech recognition provider failed."},
+                )
+
+    def test_dashscope_provider_failures(self) -> None:
+        """Keep rate limits distinct from other upstream failures."""
+        model = DashScopeASRModel(DashScopeCredential(api_key="test"))
+        with patch("dashscope.MultiModalConversation.call") as provider:
+            for code, expected in ((429, 429), (400, 502), (200, 502)):
+                with self.subTest(status=code):
+                    provider.return_value = SimpleNamespace(
+                        status_code=code,
+                        message="private diagnostic",
+                        output=None,
+                    )
+                    response = self._post_transcription(model)
+                    self.assertEqual(response.status_code, expected)
+                    self.assertNotIn("private diagnostic", response.text)
+
+            for error, expected in (
+                (RequestFailure(http_code=403), 403),
+                (ReadTimeout("private diagnostic"), 502),
+            ):
+                with self.subTest(error=type(error)):
+                    provider.side_effect = error
+                    response = self._post_transcription(model)
+                    self.assertEqual(response.status_code, expected)
+                    self.assertNotIn("private diagnostic", response.text)
+
+            provider.side_effect = RuntimeError("internal failure")
+            with self.assertRaisesRegex(RuntimeError, "internal failure"):
+                self._post_transcription(model)
+
     def test_rejects_unsupported_audio_format(self) -> None:
-        """A filename the model cannot encode is the caller's error, not an
-        internal server error."""
+        """Preserve errors for models without a provider exception hook."""
         model = SimpleNamespace(
+            model="asr-1",
             close=AsyncMock(),
             transcribe=AsyncMock(
                 side_effect=ValueError(
@@ -138,34 +260,18 @@ class ASRRouterTest(TestCase):
                 ),
             ),
         )
-        client = self.enterContext(
-            TestClient(
-                self.client.app,
-                raise_server_exceptions=False,
-            ),
-        )
-
-        with patch(
-            "agentscope.app._router._asr.get_asr_model",
-            new=AsyncMock(return_value=model),
-        ):
-            response = client.post(
-                "/asr/transcriptions",
-                data={
-                    "credential_id": "credential-1",
-                    "model": "asr-1",
-                    "parameters": "{}",
-                },
-                files={
-                    "file": ("speech.aiff", b"audio", "audio/aiff"),
-                },
-            )
-
+        response = self._post_transcription(model, "speech.aiff")
         self.assertEqual(response.status_code, 400)
         self.assertEqual(
             response.json(),
             {"detail": "Unsupported audio file format: .aiff"},
         )
+
+        failure = RuntimeError("internal failure")
+        model.transcribe.side_effect = failure
+        with self.assertRaises(RuntimeError) as raised:
+            self._post_transcription(model)
+        self.assertIs(raised.exception, failure)
 
     def test_rejects_empty_audio(self) -> None:
         """Reject an empty recording before constructing an ASR model."""
@@ -387,9 +493,142 @@ class ASRRouterTest(TestCase):
         with self.client.websocket_connect("/asr/realtime") as websocket:
             websocket.send_json({"type": "start"})
             event = websocket.receive_json()
+            with self.assertRaises(WebSocketDisconnect) as ctx:
+                websocket.receive_json()
 
+        self.assertEqual(ctx.exception.code, 1008)
         self.assertEqual(event["type"], "error")
         self.assertIn("validation error", event["detail"])
+
+    def test_rejects_binary_realtime_start(self) -> None:
+        """Require the first frame to be a JSON text object."""
+        with self.client.websocket_connect("/asr/realtime") as websocket:
+            websocket.send_bytes(b"pcm")
+            self.assertEqual(
+                websocket.receive_json(),
+                {"type": "error", "detail": "Expected a JSON text frame."},
+            )
+            with self.assertRaises(WebSocketDisconnect) as ctx:
+                websocket.receive_json()
+        self.assertEqual(ctx.exception.code, 1008)
+
+    def _realtime_session(self) -> tuple[str, dict]:
+        """Mint a token for a stored DashScope credential."""
+        record = SimpleNamespace(
+            data={"type": "dashscope_credential", "api_key": "test-key"},
+        )
+        self.access = SimpleNamespace(
+            resolve_credential=AsyncMock(return_value=record),
+        )
+        self.client.app.state.resource_access_service = self.access
+        config = {
+            "credential_id": "credential-1",
+            "model": DashScopeRealtimeASRModel.list_models()[0].name,
+        }
+        response = self.client.post("/asr/realtime/token", json=config)
+        self.assertEqual(response.status_code, 200)
+        url = f"/asr/realtime?token={response.json()['token']}"
+        return url, {**config, "type": "start", "sample_rate": 16000}
+
+    def test_rejects_malformed_realtime_control(self) -> None:
+        """Malformed JSON and non-object controls are client errors."""
+        url, start = self._realtime_session()
+        with patch.object(DashScopeRealtimeASRModel, "connect"):
+            for frame in ("{", "[]", "null", '{"type":"other"}'):
+                with self.subTest(frame=frame):
+                    with self.client.websocket_connect(url) as websocket:
+                        websocket.send_json(start)
+                        self.assertEqual(
+                            websocket.receive_json(),
+                            {"type": "ready"},
+                        )
+                        websocket.send_text(frame)
+                        self.assertEqual(
+                            websocket.receive_json()["type"],
+                            "error",
+                        )
+                        with self.assertRaises(WebSocketDisconnect) as ctx:
+                            websocket.receive_json()
+                    self.assertEqual(ctx.exception.code, 1008)
+
+    def test_rejects_invalid_realtime_model_parameters(self) -> None:
+        """Treat invalid user-supplied model parameters as client errors."""
+        url, start = self._realtime_session()
+        with self.client.websocket_connect(url) as websocket:
+            websocket.send_json({**start, "parameters": {"vad_model": "x"}})
+            event = websocket.receive_json()
+            self.assertEqual(event["type"], "error")
+            self.assertIn("vad_model", event["detail"])
+            with self.assertRaises(WebSocketDisconnect) as ctx:
+                websocket.receive_json()
+        self.assertEqual(ctx.exception.code, 1008)
+
+    def test_realtime_provider_value_error_closes_with_1011(self) -> None:
+        """An upstream connection error is a server failure."""
+        url, start = self._realtime_session()
+        with (
+            patch.object(
+                DashScopeRealtimeASRModel,
+                "connect",
+                side_effect=ValueError("Invalid upstream port."),
+            ),
+            self.client.websocket_connect(url) as websocket,
+        ):
+            websocket.send_json(start)
+            self.assertEqual(
+                websocket.receive_json(),
+                {"type": "error", "detail": "Invalid upstream port."},
+            )
+            with self.assertRaises(WebSocketDisconnect) as ctx:
+                websocket.receive_json()
+        self.assertEqual(ctx.exception.code, 1011)
+
+    def test_realtime_client_error_closes_with_1008(self) -> None:
+        """A client error (e.g. unknown credential) must close the
+        realtime socket with 1008, not 1011 internal error."""
+        calls = {"count": 0}
+
+        async def _factory(*_args: object, **_kwargs: object) -> object:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                # Token minting succeeds; model resolution on the
+                # WebSocket fails with a client error.
+                return object()
+            raise HTTPException(
+                status_code=404,
+                detail="Credential not found.",
+            )
+
+        with patch(
+            "agentscope.app._router._asr.get_asr_model",
+            new=_factory,
+        ):
+            token_response = self.client.post(
+                "/asr/realtime/token",
+                json={
+                    "credential_id": "credential-1",
+                    "model": "streaming-asr",
+                },
+            )
+            self.assertEqual(token_response.status_code, 200)
+            with self.client.websocket_connect(
+                f"/asr/realtime?token={token_response.json()['token']}",
+            ) as websocket:
+                websocket.send_json(
+                    {
+                        "type": "start",
+                        "credential_id": "credential-1",
+                        "model": "streaming-asr",
+                        "parameters": {"language_hints": ["en"]},
+                        "sample_rate": 48000,
+                    },
+                )
+                event = websocket.receive_json()
+                self.assertEqual(event["type"], "error")
+                self.assertEqual(event["detail"], "Credential not found.")
+                with self.assertRaises(WebSocketDisconnect) as ctx:
+                    websocket.receive_json()
+            self.assertEqual(ctx.exception.code, 1008)
 
     def test_rejects_invalid_parameters(self) -> None:
         """Reject non-object ASR parameters before model construction."""

@@ -36,7 +36,10 @@ from ._schema import (
     RealtimeASRTokenResponse,
     TranscriptionResponse,
 )
+from ...asr import ASRModelBase
 from ...credential import CredentialFactory
+from ...exception._classification import _classify_error, _extract_status
+from ...types import ErrorType
 
 
 asr_router = APIRouter(
@@ -169,11 +172,34 @@ async def transcribe_audio(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(error),
         ) from error
+    provider_errors = getattr(
+        asr_model,
+        "get_provider_exceptions",
+        ASRModelBase.get_provider_exceptions,
+    )()
     try:
         result = await asr_model.transcribe(
             audio=audio,
             filename=file.filename or "audio.webm",
         )
+    except provider_errors as error:
+        code = _extract_status(error) or getattr(error, "http_code", None)
+        info = _classify_error(error)
+        if code not in (
+            status.HTTP_401_UNAUTHORIZED,
+            status.HTTP_403_FORBIDDEN,
+            status.HTTP_404_NOT_FOUND,
+            status.HTTP_429_TOO_MANY_REQUESTS,
+        ):
+            code = status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(
+            status_code=code,
+            detail=(
+                "Speech recognition provider failed."
+                if info.type is ErrorType.UNKNOWN
+                else info.message
+            ),
+        ) from error
     except ValueError as error:
         # A filename the model cannot encode is the caller's problem; every
         # other user-input failure on this route is already a 400.
@@ -259,9 +285,17 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
     """
     await websocket.accept()
     try:
-        start = RealtimeASRStartRequest.model_validate(
-            await websocket.receive_json(),
-        )
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+        payload = _parse_realtime_frame(message.get("text"))
+        try:
+            start = RealtimeASRStartRequest.model_validate(payload)
+        except ValidationError as error:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(error),
+            ) from error
         token = websocket.query_params.get("token")
         if token is None:
             raise HTTPException(
@@ -300,28 +334,25 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
                     response = await asr_model.push(audio)
                     await _send_transcript(websocket, response)
                     continue
-                text = message.get("text")
-                if text is None:
-                    continue
-                control = json.loads(text)
+                control = _parse_realtime_frame(message.get("text"))
                 if control.get("type") != "stop":
-                    raise ValueError("Unsupported realtime ASR control frame.")
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Unsupported realtime ASR control frame.",
+                    )
                 response = await asr_model.transcribe()
                 await _send_transcript(websocket, response)
                 await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
                 return
     except WebSocketDisconnect:
         return
-    except ValidationError as error:
-        await _send_realtime_error(websocket, str(error))
     except HTTPException as error:
+        # Client errors (4xx, e.g. unknown credential or model) are the
+        # caller's fault and must not read as an internal server error;
+        # only 5xx and unknown statuses keep WS_1011_INTERNAL_ERROR.
         close_code = (
             status.WS_1008_POLICY_VIOLATION
-            if error.status_code
-            in {
-                status.HTTP_401_UNAUTHORIZED,
-                status.HTTP_403_FORBIDDEN,
-            }
+            if 400 <= error.status_code < 500
             else status.WS_1011_INTERNAL_ERROR
         )
         await _send_realtime_error(
@@ -329,10 +360,30 @@ async def transcribe_realtime(websocket: WebSocket) -> None:
             str(error.detail),
             close_code=close_code,
         )
-    except (json.JSONDecodeError, ValueError) as error:
-        await _send_realtime_error(websocket, str(error))
     except Exception as error:  # pylint: disable=broad-exception-caught
         await _send_realtime_error(websocket, str(error))
+
+
+def _parse_realtime_frame(text: str | None) -> dict:
+    """Decode a browser text frame containing a JSON object."""
+    if text is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expected a JSON text frame.",
+        )
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expected a JSON object.",
+        )
+    return payload
 
 
 async def _send_transcript(websocket: WebSocket, response: object) -> None:

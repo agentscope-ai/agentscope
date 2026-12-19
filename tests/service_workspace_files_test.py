@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import FastAPI, HTTPException, status
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
+from pytest import MonkeyPatch
 
 from agentscope.app._router._asr import _realtime_token_scope
 from agentscope.app._router._knowledge_base import _document_token_path
@@ -2125,6 +2126,8 @@ class WorkspaceEditorLocalPathTests(_WorkspaceTextFixture):
     async def test_remote_realpath_uses_argument_vector(self) -> None:
         """Backend resolution neither interpolates paths nor uses host I/O."""
         backend = LocalBackend()
+        # The mock sandbox returns POSIX paths on every host.
+        self.enterContext(patch.object(backend, "_path_module", posixpath))
         path = "/sandbox/中文 $(echo bad) #%.txt\n"
         paths = ["/sandbox", path]
         with patch.object(
@@ -2223,9 +2226,10 @@ class WorkspaceEditorLocalPathTests(_WorkspaceTextFixture):
             )
 
         with (
-            patch.dict(os.environ, {"PYTHONIOENCODING": "iso8859-1"}),
+            MonkeyPatch.context() as env,
             patch.object(backend, "exec_shell", execute),
         ):
+            env.setenv("PYTHONIOENCODING", "iso8859-1")
             self.assertEqual(
                 await BackendBase.realpaths(
                     backend,
