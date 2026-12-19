@@ -551,7 +551,11 @@ class Toolkit:
             group for group in self.tool_groups if group.name in groups_filter
         ]
         tools_by_group = {
-            group.name: list(group.tools) for group in active_groups
+            group.name: [
+                RegisteredTool(tool=tool, group=group.name)
+                for tool in group.tools
+            ]
+            for group in active_groups
         }
         tasks = [
             asyncio.create_task(_list_mcp_tools(group.name, client))
@@ -579,21 +583,30 @@ class Toolkit:
                         continue
             raise
         for group_name, tools in listings:
-            tools_by_group[group_name].extend(tools)
-
-        for group_name, tools in tools_by_group.items():
             for tool in tools:
-                if tool.name in available_tools:
+                try:
+                    entry = RegisteredTool(tool=tool, group=group_name)
+                except ValueError:
                     logger.warning(
-                        "Duplicate tool name '%s' found in group '%s', "
-                        "overwriting it.",
+                        "Skipping MCP tool '%s' in group '%s': "
+                        "invalid input schema.",
                         tool.name,
                         group_name,
                     )
-                available_tools[tool.name] = RegisteredTool(
-                    tool=tool,
-                    group=group_name,
-                )
+                    continue
+                tools_by_group[group_name].append(entry)
+
+        for group_name, entries in tools_by_group.items():
+            for entry in entries:
+                name = entry.tool.name
+                if name in available_tools:
+                    logger.warning(
+                        "Duplicate tool name '%s' found in group '%s', "
+                        "overwriting it.",
+                        name,
+                        group_name,
+                    )
+                available_tools[name] = entry
 
         return available_tools
 
