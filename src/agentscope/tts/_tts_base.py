@@ -96,9 +96,14 @@ class TTSModelBase(ABC):
         exc_value: Any,
         traceback: Any,
     ) -> None:
-        """Exit the async context manager and clean up resources if needed."""
-        if self.realtime:
-            await self.close()
+        """Exit the async context manager and clean up resources.
+
+        ``close`` always runs: a non-realtime model can own a client too
+        (the OpenAI one constructs an ``AsyncClient`` in its constructor),
+        and the default implementation is a no-op, so realtime models keep
+        their previous behavior.
+        """
+        await self.close()
 
     async def connect(self) -> None:
         """Connect to the TTS model and initialize resources.
@@ -113,9 +118,10 @@ class TTSModelBase(ABC):
     async def close(self) -> None:
         """Close the connection to the TTS model and clean up resources.
 
-        .. note:: Only relevant for realtime TTS models — realtime subclasses
-              must override this. See :meth:`connect` for the rationale behind
-              the no-op default.
+        .. note:: Realtime subclasses must override this to tear down their
+              session; subclasses that keep an HTTP client alive should
+              override it too. The default is a no-op so a model that owns
+              nothing needs no cleanup.
         """
         return
 
