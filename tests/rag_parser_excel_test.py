@@ -358,6 +358,7 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                 "S1": [
                     ["A|B", r"Path \| label"],
                     ["1|2", "Line 1\nLine 2"],
+                    ["Line 1<br>Line 2", "A &lt; B"],
                 ],
             },
         )
@@ -370,6 +371,7 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     r"| A\|B | Path \\\| label |",
                     "| --- | --- |",
                     r"| 1\|2 | Line 1<br>Line 2 |",
+                    "| Line 1&lt;br&gt;Line 2 | A &amp;lt; B |",
                 ],
             )
             + "\n"

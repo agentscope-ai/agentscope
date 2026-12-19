@@ -14,6 +14,7 @@ and :class:`PPTParser`:
   caller picks ``table_format="json"`` to preserve the extracted cell
   strings instead of Markdown rendering.
 """
+import html
 import json
 
 
@@ -77,7 +78,8 @@ def _format_markdown_table_cell(cell: str) -> str:
             The escaped single-line Markdown cell content.
     """
     normalised = cell.replace("\r\n", "\n").replace("\r", "\n")
-    escaped = normalised.replace("\\", "\\\\").replace("|", "\\|")
+    escaped = html.escape(normalised, quote=False)
+    escaped = escaped.replace("\\", "\\\\").replace("|", "\\|")
     return escaped.replace("\n", "<br>")
 
 
