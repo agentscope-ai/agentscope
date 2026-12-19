@@ -2991,9 +2991,8 @@ class TestWakeupDispatcherResubscribe(IsolatedAsyncioTestCase):
 
         with patch.object(bus, "subscribe", subscribe):
             with self.assertRaisesRegex(RuntimeError, "subscription"):
-                await asyncio.wait_for(
-                    self._dispatcher(bus, _FakeChatService()).__aenter__(),
-                    timeout=1,
-                )
+                async with asyncio.timeout(1):
+                    async with self._dispatcher(bus, _FakeChatService()):
+                        pass
 
         self.assertEqual(len(calls), 1)
