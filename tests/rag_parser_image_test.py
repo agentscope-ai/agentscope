@@ -14,6 +14,14 @@ from agentscope.rag._parser._utils import _guess_image_media_type
 class ImageParserTest(IsolatedAsyncioTestCase):
     """Behavioural coverage for :class:`ImageParser`."""
 
+    def test_advertises_tiff_and_avif(self) -> None:
+        """Allow detected image types in the knowledge base picker."""
+        parser = ImageParser()
+        for ext in (".tif", ".tiff", ".avif"):
+            self.assertIn(ext, parser.supported_extensions())
+        for media_type in ("image/tiff", "image/avif"):
+            self.assertIn(media_type, parser.supported_media_types)
+
     async def test_wraps_bytes_in_data_block(self) -> None:
         """A single Section is emitted with the image as a DataBlock."""
         parser = ImageParser()
