@@ -522,11 +522,18 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             {k: v for k, v in api_kwargs.items() if k != "api_key"},
         )
 
+        # Explicit Qwen3 fusion produces one vector per SDK request.
+        fused = (
+            self.model == "qwen3-vl-embedding"
+            and kwargs.get("enable_fusion") is True
+        )
+        expected_count = 1 if fused else len(formatted)
+        cached = None
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached:
+            if cached and len(cached) == expected_count:
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -545,17 +552,30 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         if res.status_code != 200:
             raise _embedding_error("multimodal", res)
 
-        embeddings = [
-            entry["embedding"]
-            for _, entry in sorted(
-                enumerate(res.output["embeddings"]),
-                key=lambda item: item[1].get("index", item[0]),
+        rows = res.output["embeddings"]
+        if len(rows) != expected_count:
+            raise ValueError(
+                f"Expected {expected_count} multimodal embeddings, "
+                f"received {len(rows)}.",
             )
-        ]
+        by_index = {}
+        for position, row in enumerate(rows):
+            index = row.get("index", position)
+            if (
+                type(index) is not int
+                or not 0 <= index < len(rows)
+                or index in by_index
+            ):
+                raise ValueError(
+                    f"Invalid multimodal embedding index: {index!r}.",
+                )
+            by_index[index] = row["embedding"]
+        embeddings = [by_index[i] for i in range(len(rows))]
         if self.embedding_cache:
             await self.embedding_cache.store(
                 identifier=cache_identifier,
                 embeddings=embeddings,
+                overwrite=cached is not None,
             )
         return EmbeddingResponse(
             embeddings=embeddings,

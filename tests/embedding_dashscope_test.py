@@ -735,6 +735,90 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
             },
         )
 
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_invalid_multimodal_batch_is_not_cached(
+        self,
+        sdk: Any,
+    ) -> None:
+        """Retry malformed batches and cache only a complete response."""
+        inputs = ["first", "second"]
+        for indices in ([0], [0, 0], [-1, 1], [0, 2], [0, True], [0, 1, 2]):
+            with self.subTest(indices=indices), TemporaryDirectory() as path:
+                model = _multimodal_model(
+                    1,
+                    "qwen3-vl-embedding",
+                    FileEmbeddingCache(path),
+                )
+                invalid = _multimodal_resp(input=indices, dimension=1)
+                for row, index in zip(invalid.output["embeddings"], indices):
+                    row["index"] = index
+                sdk.side_effect = [
+                    invalid,
+                    _multimodal_resp(input=inputs, dimension=1),
+                ]
+                with self.assertRaises(ValueError):
+                    await model(inputs)
+                self.assertEqual((await model(inputs)).source, "api")
+                self.assertEqual((await model(inputs)).source, "cache")
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_explicit_qwen3_fusion(self, sdk: Any) -> None:
+        """Reuse a fused vector separately from independent embeddings."""
+        inputs = ["describe this", _img()]
+        fused = _multimodal_resp(input=["combined"], dimension=1)
+        fused.output["embeddings"][0]["index"] = 0
+        sdk.side_effect = [fused, _multimodal_resp(input=inputs, dimension=1)]
+        with TemporaryDirectory() as path:
+            model = _multimodal_model(
+                1,
+                "qwen3-vl-embedding",
+                FileEmbeddingCache(path),
+            )
+            first = await model(inputs, enable_fusion=True)
+            self.assertTrue(sdk.call_args.kwargs["enable_fusion"])
+            self.assertEqual(first.embeddings, [[0.25]])
+            cached = await model(inputs, enable_fusion=True)
+            self.assertEqual(cached.source, "cache")
+            self.assertEqual(cached.embeddings, first.embeddings)
+            self.assertEqual(len((await model(inputs)).embeddings), 2)
+            self.assertEqual(sdk.call_count, 2)
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_refresh_short_multimodal_cache(self, sdk: Any) -> None:
+        """Replace an incomplete cache entry after a successful retry."""
+        inputs = ["first", "second"]
+        sdk.side_effect = _multimodal_resp
+        with TemporaryDirectory() as path:
+            cache = FileEmbeddingCache(path)
+            model = _multimodal_model(1, "qwen3-vl-embedding", cache)
+            await model(inputs)
+            identifier = dict(sdk.call_args.kwargs)
+            identifier.pop("api_key")
+            await cache.store(
+                embeddings=[[0.5]],
+                identifier=identifier,
+                overwrite=True,
+            )
+            refreshed = await model(inputs)
+            self.assertEqual(refreshed.source, "api")
+            self.assertEqual(refreshed.embeddings, [[0.25], [0.25]])
+            self.assertEqual((await model(inputs)).source, "cache")
+            self.assertEqual(sdk.call_count, 2)
+
+    @patch("dashscope.MultiModalEmbedding.call")
+    async def test_mixed_multimodal_indices(self, sdk: Any) -> None:
+        """Missing indices use their position unless it is already taken."""
+        model = _multimodal_model(1, "qwen3-vl-embedding")
+        response = _multimodal_resp(input=["a", "b"], dimension=1)
+        rows = response.output["embeddings"]
+        rows[0].update(index=0, embedding=[0.5])
+        sdk.return_value = response
+        result = await model(["a", "b"])
+        self.assertEqual(result.embeddings, [[0.5], [0.25]])
+        rows[0]["index"] = 1
+        with self.assertRaises(ValueError):
+            await model(["a", "b"])
+
     async def test_multimodal_batching_by_image_limit(self) -> None:
         """8 images with max_images=5 produces 2 batches (5+3)."""
         model = DashScopeEmbeddingModel(
