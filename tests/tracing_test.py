@@ -20,6 +20,7 @@ from utils import MockModel
 
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.credential import (
+    DashScopeCredential,
     MiniMaxCredential,
     OpenAICredential,
     VolcengineCredential,
@@ -50,6 +51,7 @@ from agentscope.middleware._tracing._utils import _serialize_to_str
 from agentscope.model import (
     ChatResponse,
     ChatUsage,
+    DashScopeChatModel,
     FinishedReason,
     MiniMaxChatModel,
     OpenAIChatModel,
@@ -1431,3 +1433,115 @@ class TracingTest(IsolatedAsyncioTestCase):
                     [event.name for event in spans[0].events],
                     ["exception"],
                 )
+
+    async def test_chat_span_records_model_parameters(self) -> None:
+        """Chat spans record generation settings from model.parameters."""
+
+        class _StubOpenAIModel(OpenAIChatModel):
+            async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+                return _make_text_response("ok")
+
+        class _StubDashScopeModel(DashScopeChatModel):
+            async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+                return _make_text_response("ok")
+
+        cases = [
+            (
+                "openai",
+                _StubOpenAIModel(
+                    credential=OpenAICredential(api_key="test"),
+                    model="gpt-4o",
+                    parameters=OpenAIChatModel.Parameters(
+                        temperature=0.3,
+                        top_p=0.8,
+                        max_tokens=512,
+                    ),
+                ),
+                {
+                    SpanAttributes.GEN_AI_REQUEST_MODEL: "gpt-4o",
+                    SpanAttributes.GEN_AI_REQUEST_TEMPERATURE: 0.3,
+                    SpanAttributes.GEN_AI_REQUEST_TOP_P: 0.8,
+                    SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS: 512,
+                },
+            ),
+            (
+                "dashscope_zero_temp",
+                _StubDashScopeModel(
+                    credential=DashScopeCredential(api_key="test"),
+                    model="qwen-plus",
+                    parameters=DashScopeChatModel.Parameters(
+                        temperature=0.0,
+                        top_p=0.9,
+                        top_k=40,
+                        max_tokens=256,
+                    ),
+                ),
+                {
+                    SpanAttributes.GEN_AI_REQUEST_MODEL: "qwen-plus",
+                    SpanAttributes.GEN_AI_REQUEST_TEMPERATURE: 0.0,
+                    SpanAttributes.GEN_AI_REQUEST_TOP_P: 0.9,
+                    SpanAttributes.GEN_AI_REQUEST_TOP_K: 40,
+                    SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS: 256,
+                },
+            ),
+        ]
+
+        for label, model, expected in cases:
+            with self.subTest(case=label):
+                self.exporter.clear()
+                agent = Agent(
+                    name="param-agent",
+                    system_prompt="You are a test assistant.",
+                    model=model,
+                    middlewares=[TracingMiddleware()],
+                )
+                await agent.reply(UserMsg(name="user", content="hello"))
+
+                chat_spans = self._spans_by_name("chat ")
+                self.assertEqual(len(chat_spans), 1)
+                attrs = dict(chat_spans[0].attributes or {})
+                request_attrs = {
+                    k: v
+                    for k, v in attrs.items()
+                    if k.startswith("gen_ai.request.")
+                }
+                self.assertEqual(request_attrs, expected)
+
+    async def test_chat_span_input_kwargs_override_model_parameters(
+        self,
+    ) -> None:
+        """Per-call kwargs take precedence over configured model.parameters."""
+        model = OpenAIChatModel(
+            credential=OpenAICredential(api_key="test"),
+            model="gpt-4o",
+            parameters=OpenAIChatModel.Parameters(
+                temperature=0.3,
+                top_p=0.8,
+                max_tokens=512,
+            ),
+        )
+
+        async def next_handler(**_kwargs: Any) -> ChatResponse:
+            return _make_text_response("ok")
+
+        await TracingMiddleware().on_model_call(
+            self.agent,
+            {"current_model": model, "temperature": 0.9},
+            next_handler,
+        )
+
+        chat_spans = self._spans_by_name("chat ")
+        self.assertEqual(len(chat_spans), 1)
+        attrs = dict(chat_spans[0].attributes or {})
+        request_attrs = {
+            k: v for k, v in attrs.items() if k.startswith("gen_ai.request.")
+        }
+        self.assertEqual(
+            request_attrs,
+            {
+                SpanAttributes.GEN_AI_REQUEST_MODEL: "gpt-4o",
+                SpanAttributes.GEN_AI_REQUEST_TEMPERATURE: 0.9,
+                SpanAttributes.GEN_AI_REQUEST_TOP_P: 0.8,
+                SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS: 512,
+            },
+        )
