@@ -597,6 +597,46 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
+    async def test_denied_call_is_finished_at_its_result_end(self) -> None:
+        """A consumer that stops at the denied call's TOOL_RESULT_END must not
+        leave the call awaiting confirmation."""
+        tool = MockUserConfirmSequentialTool()
+        self.agent.toolkit = Toolkit(tools=[tool])
+        call = ToolCallBlock(
+            id=self.tool_call_id_1,
+            name=tool.name,
+            input=self.tool_input_1,
+        )
+        self.model.set_responses([ChatResponse(content=[call], is_last=True)])
+        await self.agent.reply(UserMsg(name="user", content="Run"))
+
+        stream = self.agent.reply_stream(
+            UserConfirmResultEvent(
+                reply_id=self.agent.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(confirmed=False, tool_call=call),
+                ],
+            ),
+        )
+        async for event in stream:
+            if event.type == "TOOL_RESULT_END":
+                await stream.aclose()
+                break
+
+        msg = self.agent.state.get_reply_message("Friday")
+        self.assertEqual(
+            [b.state for b in msg.get_content_blocks("tool_call")],
+            ["finished"],
+        )
+        self.assertEqual(
+            [b.state for b in msg.get_content_blocks("tool_result")],
+            ["denied"],
+        )
+        self.assertEqual(
+            self.agent.state.get_awaiting_tool_calls("Friday"),
+            [],
+        )
+
     async def test_sequential_user_confirmation(self) -> None:
         """Test multiple user confirmation tool calls in sequential execution.
 

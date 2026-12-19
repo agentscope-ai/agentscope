@@ -3094,15 +3094,18 @@ class Agent:
         ):
             yield evt
 
+        # Ends the tool call lifecycle before the end event, as the local tool
+        # path does, so a consumer that stops at the end event does not leave
+        # the call awaiting confirmation.
+        self._update_tool_call_state(
+            tool_call.id,
+            ToolCallState.FINISHED,
+        )
+
         yield ToolResultEndEvent(
             reply_id=self.state.reply_id,
             tool_call_id=tool_call.id,
             state=state,
-        )
-
-        self._update_tool_call_state(
-            tool_call.id,
-            ToolCallState.FINISHED,
         )
 
     # =======================================================================
