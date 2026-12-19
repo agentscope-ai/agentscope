@@ -356,6 +356,7 @@ class OpenAIRealtimeModel(RealtimeModelBase):
                         "error",
                     ) or {}
                     event = me.ModelErrorEvent(
+                        response=event,
                         code=err.get("code") or "response_failed",
                         message=err.get("message", ""),
                     )
