@@ -150,9 +150,14 @@ class _DummyTool(ToolBase):
                 The fixed tool output.
         """
         # Let retrieval land before the next reasoning step polls it.
-        task = self.memory._retrieval_task  # pylint: disable=protected-access
-        if task is not None:
-            await asyncio.wait_for(task, timeout=10)
+        tasks = list(  # pylint: disable=protected-access
+            self.memory._retrieval_tasks.values(),
+        )
+        if tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks),
+                timeout=10,
+            )
         return ToolChunk(content=[TextBlock(text="tool result")])
 
 
@@ -418,6 +423,150 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                     retrieve.await_args_list,
                     [call(agent, text) for text in expected],
                 )
+
+    async def test_shared_retrieval_is_isolated_per_agent(self) -> None:
+        """A shared middleware must not give one agent another's retrieval."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent_a = self._make_agent(_RecordingMockModel(), middleware)
+        agent_b = self._make_agent(_RecordingMockModel(), middleware)
+        agent_a.name = "agent-a"
+        agent_b.name = "agent-b"
+        gates = {
+            "query a": asyncio.Event(),
+            "query b": asyncio.Event(),
+        }
+        finished = {
+            "query a": asyncio.Event(),
+            "query b": asyncio.Event(),
+        }
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            key = query.rsplit(": ", 1)[-1]
+            await gates[key].wait()
+            finished[key].set()
+            return f"memory for {key}"
+
+        async def empty_reasoning(**_kwargs: Any) -> AsyncGenerator:
+            for item in ():
+                yield item
+
+        async def collect(stream: AsyncGenerator) -> list[Any]:
+            return [item async for item in stream]
+
+        release_reply = asyncio.Event()
+
+        async def hold_reply(**_kwargs: Any) -> AsyncGenerator:
+            await release_reply.wait()
+            yield "done"
+
+        with patch.object(
+            middleware,
+            "_retrieve_relevant_files",
+            new=retrieve,
+        ):
+            reply_a = asyncio.create_task(
+                collect(
+                    middleware.on_reply(
+                        agent_a,
+                        {"inputs": UserMsg("user", "query a")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+            reply_b = asyncio.create_task(
+                collect(
+                    middleware.on_reply(
+                        agent_b,
+                        {"inputs": UserMsg("user", "query b")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+
+            gates["query b"].set()
+            await finished["query b"].wait()
+            await collect(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            self.assertEqual(_hint_texts(agent_a), [])
+
+            gates["query a"].set()
+            await finished["query a"].wait()
+            await collect(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            await collect(
+                middleware.on_reasoning(
+                    agent_b,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            self.assertEqual(
+                _hint_texts(agent_a),
+                ["memory for query a"],
+            )
+            self.assertEqual(
+                _hint_texts(agent_b),
+                ["memory for query b"],
+            )
+
+            release_reply.set()
+            self.assertEqual(await reply_a, ["done"])
+            self.assertEqual(await reply_b, ["done"])
+
+    async def test_overlapping_replies_only_cancel_their_own_lookup(
+        self,
+    ) -> None:
+        """An older reply ending must leave the newer lookup available."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        pending: dict[str, asyncio.Future] = {}
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            lookup = asyncio.get_running_loop().create_future()
+            pending[query] = lookup
+            return await lookup
+
+        async def pause(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.sleep(0)
+            yield "paused"
+
+        def reply(text: str) -> AsyncGenerator:
+            return middleware.on_reply(
+                agent,
+                {"inputs": UserMsg("user", text)},
+                pause,
+            )
+
+        with patch.object(middleware, "_retrieve_relevant_files", retrieve):
+            first, second = reply("a"), reply("b")
+            try:
+                await anext(first)
+                await anext(second)
+                await first.aclose()
+                self.assertFalse(pending["user: b"].cancelled())
+                self.assertTrue(pending["user: a"].cancelled())
+                pending["user: b"].set_result("memory for b")
+                await asyncio.sleep(0)
+                async for _ in middleware.on_reasoning(agent, {}, pause):
+                    pass
+                self.assertEqual(_hint_texts(agent), ["memory for b"])
+            finally:
+                await first.aclose()
+                await second.aclose()
+                for lookup in pending.values():
+                    lookup.cancel()
 
     def _make_agent(
         self,
