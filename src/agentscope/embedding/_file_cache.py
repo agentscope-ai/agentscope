@@ -142,7 +142,9 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         """Clear the cache directory by removing all files."""
         for filename in os.listdir(self.cache_dir):
             if filename.endswith(".npy"):
-                os.remove(os.path.join(self.cache_dir, filename))
+                path_file = os.path.join(self.cache_dir, filename)
+                if os.path.isfile(path_file):
+                    os.remove(path_file)
 
     def _get_cache_size(self) -> float:
         """Get the current size of the cache directory in MB."""
