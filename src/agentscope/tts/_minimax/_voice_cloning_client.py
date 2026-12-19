@@ -21,8 +21,8 @@ _AUDIO_TYPES = {
 def _check_response(result: dict) -> None:
     """Require explicit provider success, including content checks."""
     status = result.get("base_resp")
-    if not isinstance(status, dict) or status.get("status_code") != 0:
-        code = status.get("status_code") if isinstance(status, dict) else None
+    code = status.get("status_code") if isinstance(status, dict) else None
+    if isinstance(code, bool) or code != 0:
         message = (
             status.get("status_msg", "unknown error")
             if isinstance(status, dict)
