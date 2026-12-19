@@ -437,6 +437,35 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             "\n".join([expected_paths[1], expected_paths[0]]),
         )
 
+    async def test_offset_beyond_matches_is_reported(self) -> None:
+        """Paging past the last match must not look like no matches."""
+        # "**/*.py" matches test1.py, test2.py and subdir/test3.py.
+        for offset in (3, 99):
+            with self.subTest(offset=offset):
+                chunk = await self.glob_tool(
+                    pattern="**/*.py",
+                    path=self.temp_dir,
+                    offset=offset,
+                )
+                self.assertEqual(chunk.state, "running")
+                self.assertEqual(
+                    chunk.content[0].text,
+                    f"[Offset {offset} is beyond the 3 matching "
+                    "file(s); no results on this page.]",
+                )
+
+        # A pattern with no matches keeps the no-files message even
+        # when the offset is large.
+        chunk = await self.glob_tool(
+            pattern="*.rs",
+            path=self.temp_dir,
+            offset=99,
+        )
+        self.assertEqual(
+            chunk.content[0].text,
+            "No files found matching pattern: *.rs",
+        )
+
     async def test_negative_offset_returns_error(self) -> None:
         """Test a negative offset returns an error."""
         chunk = await self.glob_tool(

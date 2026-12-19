@@ -362,6 +362,22 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
                 is_last=True,
             )
 
+        # Paging past the last match would slice to an empty string,
+        # which reads the same as a search that found nothing. Report
+        # the total so the caller can page back instead.
+        if offset >= len(matches):
+            return ToolChunk(
+                content=[
+                    TextBlock(
+                        text=f"[Offset {offset} is beyond the "
+                        f"{len(matches)} matching file(s); "
+                        "no results on this page.]",
+                    ),
+                ],
+                state=ToolResultState.RUNNING,
+                is_last=True,
+            )
+
         effective_limit = (
             head_limit if head_limit is not None else DEFAULT_HEAD_LIMIT
         )
