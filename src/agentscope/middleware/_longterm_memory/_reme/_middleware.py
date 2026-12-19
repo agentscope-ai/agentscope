@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from ..._base import MiddlewareBase
 from ...._logging import logger
 from ....embedding import EmbeddingModelBase
+from ....event import ReplyStartEvent
 from ....message import AssistantMsg, HintBlock, Msg
 from ....model import ChatModelBase
 from ._config import _build_reme_app_config
@@ -355,9 +356,22 @@ class ReMeMiddleware(MiddlewareBase):
         # ``state.context`` via ``_save_to_context`` but does not all yield
         # on the stream (only the final answer is yielded).
         pre_ids = {m.id for m in agent.state.context if isinstance(m, Msg)}
+        turn_inputs: list[Msg] = []
 
         try:
             async for item in next_handler(**input_kwargs):
+                if isinstance(item, ReplyStartEvent) and query_text:
+                    # Capture the inputs admitted by the agent before the
+                    # first reasoning step can compress them into a summary.
+                    turn_inputs = [
+                        msg
+                        for msg in agent.state.context
+                        if isinstance(msg, Msg)
+                        and msg.id not in pre_ids
+                        and msg.name != _MEMORY_MSG_NAME
+                    ]
+                    # A split message can keep its ID but lose its prefix.
+                    pre_ids.update(msg.id for msg in turn_inputs)
                 yield item
         finally:
             # Retrieval may still be running (or its hint may never have been
@@ -387,7 +401,7 @@ class ReMeMiddleware(MiddlewareBase):
                 m.role == "assistant" and m.get_text_content()
                 for m in increment
             ):
-                await self._write_back(increment, session_id)
+                await self._write_back(turn_inputs + increment, session_id)
 
     # ------------------------------------------------------------------
     # Hook: on_reasoning (inject retrieved memories once ready)
