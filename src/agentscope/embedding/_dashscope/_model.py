@@ -522,11 +522,18 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             {k: v for k, v in api_kwargs.items() if k != "api_key"},
         )
 
+        # Explicit Qwen3 fusion produces one vector per SDK request.
+        fused = (
+            self.model == "qwen3-vl-embedding"
+            and kwargs.get("enable_fusion") is True
+        )
+        expected_count = 1 if fused else len(formatted)
+        cached = None
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached and len(cached) == len(formatted):
+            if cached and len(cached) == expected_count:
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -546,9 +553,9 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             raise _embedding_error("multimodal", res)
 
         rows = res.output["embeddings"]
-        if len(rows) != len(formatted):
+        if len(rows) != expected_count:
             raise ValueError(
-                f"Expected {len(formatted)} multimodal embeddings, "
+                f"Expected {expected_count} multimodal embeddings, "
                 f"received {len(rows)}.",
             )
         by_index = {}
@@ -568,6 +575,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             await self.embedding_cache.store(
                 identifier=cache_identifier,
                 embeddings=embeddings,
+                overwrite=cached is not None,
             )
         return EmbeddingResponse(
             embeddings=embeddings,
