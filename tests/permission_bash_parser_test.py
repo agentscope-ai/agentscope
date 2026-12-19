@@ -393,6 +393,33 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
                     f"Expected '{cmd}' to be read-only",
                 )
 
+    async def test_env_assignment_does_not_mask_command(self) -> None:
+        """Assignments must not make a following dangerous command read-only."""
+        disguised = [
+            'DEBUG="x echo " rm -rf /',
+            "LANG='a ls ' python3 -c 'import os'",
+            'CI="foo cat " chmod 777 /etc/passwd',
+            r"DEBUG=a\ echo rm -rf /",
+            'DEBUG="x echo "',
+        ]
+        for cmd in disguised:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(
+                    self.parser.is_read_only_command(cmd),
+                    f"Expected '{cmd}' to be non-read-only",
+                )
+
+        allowed = [
+            'DEBUG="x echo " ls -la',
+            r"DEBUG=a\ echo pwd",
+        ]
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(
+                    self.parser.is_read_only_command(cmd),
+                    f"Expected '{cmd}' to be read-only",
+                )
+
     async def test_mutating_find_commands_are_not_read_only(self) -> None:
         """Test find predicates that can modify files are not read-only."""
         mutating_find_commands = [

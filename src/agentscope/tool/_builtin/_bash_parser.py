@@ -605,22 +605,35 @@ class BashCommandParser:
             if cmd == readonly_cmd or cmd.startswith(readonly_cmd + " "):
                 return True
 
-        # Check base command for simple read-only operations
-        tokens = cmd.split()
-        if tokens:
-            base_cmd = tokens[0]
-            # Skip environment variables
-            i = 0
-            while i < len(tokens) and "=" in tokens[i]:
-                i += 1
-            if i < len(tokens):
-                base_cmd = tokens[i]
+        # Check the executable of every command node for safe operations.
+        # Splitting on whitespace would mistake an assignment's quoted value
+        # (e.g. ``DEBUG="x echo " rm -rf /``) for the command name, so parse
+        # the syntax tree and read the real executable instead.
+        try:
+            tree = self.parser.parse(bytes(cmd, "utf8"))
+        except Exception:
+            return False
+        if tree.root_node.has_error:
+            return False
 
-            # Check if base command is in safe commands
-            if base_cmd in SAFE_COMMANDS:
-                return True
+        executables = []
+        pending = [tree.root_node]
+        while pending:
+            node = pending.pop()
+            if node.type == "command":
+                name = node.child_by_field_name("name")
+                executable = (
+                    self._unquote_argument(name) if name is not None else ""
+                )
+                # A pure variable assignment has no executable command name.
+                if not executable:
+                    return False
+                executables.append(executable)
+            pending.extend(node.named_children)
 
-        return False
+        if not executables:
+            return False
+        return all(executable in SAFE_COMMANDS for executable in executables)
 
     @staticmethod
     def _has_read_only_search_options(args: Iterator[str]) -> bool:
