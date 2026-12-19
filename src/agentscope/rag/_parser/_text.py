@@ -110,9 +110,10 @@ class TextParser(ParserBase):
                 The file content.  ``bytes`` is decoded with the
                 configured encoding.  ``str`` is disambiguated at
                 runtime: if it names an existing file on disk the
-                file is read and decoded; otherwise it is used
-                verbatim as pre-decoded text — letting local-mode
-                callers skip the encode → decode round trip.
+                file is read and decoded; otherwise it is used as
+                pre-decoded text — letting local-mode callers skip
+                the encode → decode round trip. A leading byte order
+                mark is dropped either way.
             filename (`str`):
                 The source filename, copied verbatim into
                 :attr:`Section.source`.
@@ -131,7 +132,7 @@ class TextParser(ParserBase):
                 with open(file, "rb") as fp:
                     text = self._decode(fp.read(), filename)
             else:
-                text = file
+                text = file.removeprefix("\ufeff")
         else:
             text = self._decode(file, filename)
 
