@@ -4,11 +4,12 @@ import os
 import subprocess
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from pytest import MonkeyPatch
 
 from agentscope.message import ToolResultState
-from agentscope.tool import Edit, Grep, LocalBackend
+from agentscope.tool import Edit, ExecResult, Grep, LocalBackend
 from agentscope.permission import (
     PermissionContext,
     PermissionBehavior,
@@ -433,3 +434,51 @@ class GrepToolTest(IsolatedAsyncioTestCase):
         expected_pattern = os.path.abspath(cwd).rstrip("/") + "/**"
         suggestion_contents = [s.rule_content for s in suggestions]
         self.assertIn(expected_pattern, suggestion_contents)
+
+
+class GrepPathPaginationTest(IsolatedAsyncioTestCase):
+    """Check file boundaries in Grep's default output mode."""
+
+    async def test_pagination_keeps_newlines_in_filenames(self) -> None:
+        """Each matching path occupies one result even with a line feed."""
+        if os.name != "posix":
+            self.skipTest("Requires POSIX filenames")
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = os.path.join(directory, "report\n2026.txt")
+            second = os.path.join(directory, "summary.txt")
+            for path in (first, second):
+                with open(path, "w", encoding="utf-8") as stream:
+                    stream.write("quarterly")
+
+            grep = Grep()
+            pages = []
+            for offset in (0, 1):
+                result = await grep(
+                    pattern="quarterly",
+                    path=directory,
+                    head_limit=1,
+                    offset=offset,
+                )
+                self.assertEqual(result.state, ToolResultState.SUCCESS)
+                pages.append(result.content[0].text)
+
+        self.assertEqual(
+            pages,
+            [
+                first + "\n\n[Showing results with pagination = limit: 1]",
+                second,
+            ],
+        )
+
+    async def test_pagination_ignores_log_breaks_between_paths(self) -> None:
+        """A backend may join NUL-terminated log entries with a newline."""
+        backend = LocalBackend()
+        output = ExecResult(
+            exit_code=0,
+            stdout=b"/work/a\0\n/work/b\nc\0",
+            stderr=b"",
+        )
+        with patch.object(backend, "exec_shell", return_value=output):
+            result = await Grep(backend=backend)(pattern="x", offset=1)
+        self.assertEqual(result.content[0].text, "/work/b\nc")
