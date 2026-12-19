@@ -152,8 +152,11 @@ Usage:
                 message="No file path provided",
             )
 
-        # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path):
+        # 1. Check for dangerous paths (safety check, bypass-immune).
+        # Resolve paths against the backend working directory rather than
+        # the host launcher process cwd.
+        base_dir = await self._backend.getcwd()
+        if self._is_dangerous_path(file_path, base_dir=base_dir):
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
                 message=f"Permission required: Edit operation on "
@@ -170,7 +173,11 @@ Usage:
             PermissionMode.ACCEPT_EDITS,
             PermissionMode.DONT_ASK,
         ):
-            if self._path_in_allowed_working_path(file_path, context):
+            if self._path_in_allowed_working_path(
+                file_path,
+                context,
+                base_dir=base_dir,
+            ):
                 return PermissionDecision(
                     behavior=PermissionBehavior.ALLOW,
                     message=f"Permission granted for editing {file_path} "

@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 """Edit tool test case."""
 import os
+import shutil
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from agentscope.tool import Edit
+from agentscope.tool._builtin._backend import LocalBackend
 from agentscope.permission import (
+    AdditionalWorkingDirectory,
     PermissionContext,
     PermissionBehavior,
     PermissionEngine,
+    PermissionMode,
     PermissionRule,
 )
 
@@ -352,3 +356,103 @@ class EditToolTest(IsolatedAsyncioTestCase):
                         PermissionBehavior.ASK,
                     ],
                 )
+
+    async def test_launcher_cwd_not_auto_allowed_for_workspace_edit(
+        self,
+    ) -> None:
+        """The launcher cwd is not a working directory of a workspace Edit:
+        a target there is not auto-allowed, while one in the backend cwd is,
+        even without an explicit working directory."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        workdir = os.path.join(root, "ws")
+        launcher = os.path.join(root, "launcher")
+        for directory in (workdir, launcher):
+            os.makedirs(directory)
+
+        previous = os.getcwd()
+        os.chdir(launcher)
+        self.addCleanup(os.chdir, previous)
+
+        edit = Edit(backend=LocalBackend(workdir=workdir))
+        launcher_file = os.path.join(launcher, "escape.txt")
+        workspace_file = os.path.join(workdir, "inside.txt")
+
+        for mode, expected_outside in (
+            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ASK),
+            (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
+        ):
+            for working_dirs in (
+                {},
+                {
+                    workdir: AdditionalWorkingDirectory(
+                        path=workdir,
+                        source="workspace",
+                    ),
+                },
+            ):
+                with self.subTest(mode=mode, has_ws_dir=bool(working_dirs)):
+                    context = PermissionContext(
+                        mode=mode,
+                        working_directories=working_dirs,
+                    )
+                    engine = PermissionEngine(context)
+                    outside = await engine.check_permission(
+                        edit,
+                        {"file_path": launcher_file},
+                    )
+                    inside = await engine.check_permission(
+                        edit,
+                        {"file_path": workspace_file},
+                    )
+                    self.assertEqual(
+                        [outside.behavior, inside.behavior],
+                        [expected_outside, PermissionBehavior.ALLOW],
+                    )
+
+    async def test_dangerous_path_resolved_from_workspace_cwd(
+        self,
+    ) -> None:
+        """Relative targets are checked for sensitive paths against the
+        backend cwd, not the host launcher cwd."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        ssh_workdir = os.path.join(root, ".ssh")
+        workdir = os.path.join(root, "ws")
+        outside = os.path.join(root, "outside")
+        launcher = os.path.join(root, "launcher")
+        for directory in (ssh_workdir, workdir, outside, launcher):
+            os.makedirs(directory)
+        os.makedirs(os.path.join(outside, ".ssh"))
+
+        previous = os.getcwd()
+        os.chdir(launcher)
+        self.addCleanup(os.chdir, previous)
+
+        ssh_edit = Edit(backend=LocalBackend(workdir=ssh_workdir))
+        decision = await ssh_edit.check_permissions(
+            {"file_path": "config"},
+            PermissionContext(mode=PermissionMode.DEFAULT),
+        )
+        self.assertEqual(
+            (decision.behavior, decision.bypass_immune),
+            (PermissionBehavior.ASK, True),
+        )
+
+        try:
+            os.symlink(
+                os.path.join(outside, ".ssh"),
+                os.path.join(workdir, "alias"),
+            )
+        except OSError:
+            return
+
+        edit = Edit(backend=LocalBackend(workdir=workdir))
+        symlink_decision = await edit.check_permissions(
+            {"file_path": "alias/config"},
+            PermissionContext(mode=PermissionMode.DEFAULT),
+        )
+        self.assertEqual(
+            (symlink_decision.behavior, symlink_decision.bypass_immune),
+            (PermissionBehavior.ASK, True),
+        )
