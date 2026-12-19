@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Grep tool test case."""
 import os
+import shutil
 import subprocess
+import sysconfig
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
 
@@ -16,6 +18,7 @@ from agentscope.permission import (
 )
 
 
+# pylint: disable=too-many-public-methods
 class GrepToolTest(IsolatedAsyncioTestCase):
     """The grep tool test case."""
 
@@ -59,8 +62,6 @@ class GrepToolTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """Clean up temporary files."""
-        import shutil
-
         if os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir)
 
@@ -289,6 +290,74 @@ class GrepToolTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(chunk.state, ToolResultState.SUCCESS)
         self.assertIn("error42", chunk.content[0].text)
+
+    async def test_finds_bundled_ripgrep_when_not_on_path(self) -> None:
+        """The wheel-installed rg must work without activating the venv.
+
+        The ``ripgrep`` wheel installs ``rg`` next to the interpreter in
+        ``sysconfig.get_path('scripts')``.  When that directory is absent
+        from PATH, Grep still has to find the binary (issue #4741).
+        """
+        real_rg = shutil.which("rg")
+        if real_rg is None:
+            self.skipTest("ripgrep is required for the Grep tool tests")
+
+        scripts_dir = os.path.dirname(real_rg)
+        empty_path = os.path.join(self.temp_dir, "empty-path")
+        os.makedirs(empty_path)
+        target = os.path.join(self.temp_dir, "bundled-rg.txt")
+        with open(target, "w", encoding="utf-8") as stream:
+            stream.write("needle_for_bundled_rg\n")
+        original_get_path = sysconfig.get_path
+
+        with MonkeyPatch.context() as env:
+            env.setenv("PATH", empty_path)
+            env.setattr(
+                sysconfig,
+                "get_path",
+                lambda name, **kwargs: (
+                    scripts_dir
+                    if name == "scripts"
+                    else original_get_path(name, **kwargs)
+                ),
+            )
+            chunk = await self.grep_tool.call(
+                pattern="needle_for_bundled_rg",
+                path=target,
+                output_mode="content",
+            )
+
+        self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+        self.assertIn("needle_for_bundled_rg", chunk.content[0].text)
+
+    async def test_reports_error_when_ripgrep_is_truly_missing(self) -> None:
+        """A genuinely absent rg must keep the existing error contract."""
+        empty_path = os.path.join(self.temp_dir, "empty-path")
+        os.makedirs(empty_path)
+        target = os.path.join(self.temp_dir, "missing-rg.txt")
+        with open(target, "w", encoding="utf-8") as stream:
+            stream.write("needle_for_missing_rg\n")
+        original_get_path = sysconfig.get_path
+
+        with MonkeyPatch.context() as env:
+            env.setenv("PATH", empty_path)
+            env.setattr(
+                sysconfig,
+                "get_path",
+                lambda name, **kwargs: (
+                    empty_path
+                    if name == "scripts"
+                    else original_get_path(name, **kwargs)
+                ),
+            )
+            chunk = await self.grep_tool.call(
+                pattern="needle_for_missing_rg",
+                path=target,
+                output_mode="content",
+            )
+
+        self.assertEqual(chunk.state, ToolResultState.ERROR)
+        self.assertIn("ripgrep error (code 127)", chunk.content[0].text)
 
     async def test_case_insensitive(self) -> None:
         """Test case-insensitive search."""

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """The grep tool in agentscope."""
 import fnmatch
+import shutil
+import sysconfig
 from typing import Any, List, Literal
 
 from .._base import ToolBase, ToolMiddlewareBase
@@ -12,7 +14,7 @@ from ...permission import (
 )
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
-from ._backend import BackendBase
+from ._backend import BackendBase, LocalBackend
 
 # Version control system directories to exclude from searches
 VCS_DIRECTORIES_TO_EXCLUDE = [
@@ -26,6 +28,25 @@ VCS_DIRECTORIES_TO_EXCLUDE = [
 
 # Default cap on grep results when head_limit is unspecified
 DEFAULT_HEAD_LIMIT = 250
+
+
+def _resolve_ripgrep_executable() -> str:
+    """Resolve ``rg`` for a host-local ripgrep installation.
+
+    The optional ``ripgrep`` wheel installs the binary into the Python
+    interpreter's scripts directory, which is not on PATH when the venv
+    is not activated. Prefer PATH so an explicitly installed ripgrep and
+    user overrides keep working, then fall back to the bundled binary.
+    """
+    on_path = shutil.which("rg")
+    if on_path is not None:
+        return on_path
+
+    bundled = shutil.which(
+        "rg",
+        path=sysconfig.get_path("scripts"),
+    )
+    return bundled if bundled is not None else "rg"
 
 
 class RipgrepTimeoutError(Exception):
@@ -173,10 +194,9 @@ class Grep(ToolBase):
                 the same code path works for local, Docker, and E2B
                 backends.
         """
-        from ._backend import LocalBackend
-
         super().__init__(middlewares=middlewares)
         self._backend = backend or LocalBackend()
+        self._is_local = isinstance(self._backend, LocalBackend)
 
     async def check_permissions(
         self,
@@ -291,8 +311,14 @@ class Grep(ToolBase):
         file). A config that sets e.g. ``--fixed-strings`` would otherwise
         turn this tool's regular-expression search into a literal one and
         silently change the results the agent sees.
+
+        For a host-local backend, ``rg`` is resolved from PATH first and
+        then from the interpreter's scripts directory, where the
+        optional ``ripgrep`` wheel installs it. Remote backends invoke
+        ``rg`` from their own environment by name.
         """
-        command = ["rg", "--no-config", *args, "--", search_path]
+        rg = _resolve_ripgrep_executable() if self._is_local else "rg"
+        command = [rg, "--no-config", *args, "--", search_path]
 
         result = await self._backend.exec_shell(
             command,
