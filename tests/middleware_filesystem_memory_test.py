@@ -525,6 +525,49 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
             self.assertEqual(await reply_a, ["done"])
             self.assertEqual(await reply_b, ["done"])
 
+    async def test_overlapping_replies_only_cancel_their_own_lookup(
+        self,
+    ) -> None:
+        """An older reply ending must leave the newer lookup available."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        pending: dict[str, asyncio.Future] = {}
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            lookup = asyncio.get_running_loop().create_future()
+            pending[query] = lookup
+            return await lookup
+
+        async def pause(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.sleep(0)
+            yield "paused"
+
+        def reply(text: str) -> AsyncGenerator:
+            return middleware.on_reply(
+                agent,
+                {"inputs": UserMsg("user", text)},
+                pause,
+            )
+
+        with patch.object(middleware, "_retrieve_relevant_files", retrieve):
+            first, second = reply("a"), reply("b")
+            try:
+                await anext(first)
+                await anext(second)
+                await first.aclose()
+                self.assertFalse(pending["user: b"].cancelled())
+                self.assertTrue(pending["user: a"].cancelled())
+                pending["user: b"].set_result("memory for b")
+                await asyncio.sleep(0)
+                async for _ in middleware.on_reasoning(agent, {}, pause):
+                    pass
+                self.assertEqual(_hint_texts(agent), ["memory for b"])
+            finally:
+                await first.aclose()
+                await second.aclose()
+                for lookup in pending.values():
+                    lookup.cancel()
+
     def _make_agent(
         self,
         model: _RecordingMockModel,

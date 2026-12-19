@@ -593,6 +593,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         """
 
         agent_key = id(agent)
+        task: asyncio.Task | None = None
         input_text: str | None = None
         if self._parameters.retrieval_async:
             inputs = input_kwargs.get("inputs")
@@ -618,15 +619,24 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             # which memory files are relevant to the current user input. The
             # result is consumed by this agent's ``on_reasoning`` hook.
             if input_text:
-                self._retrieval_tasks[agent_key] = asyncio.create_task(
+                previous = self._retrieval_tasks.get(agent_key)
+                if previous is not None and not previous.done():
+                    previous.cancel()
+                task = asyncio.create_task(
                     self._retrieve_relevant_files(agent, input_text),
                 )
+                self._retrieval_tasks[agent_key] = task
 
         try:
             async for _ in next_handler(**input_kwargs):
                 yield _
         finally:
-            task = self._retrieval_tasks.pop(agent_key, None)
+            # A newer reply on this agent may already own the lookup.
+            if (
+                task is not None
+                and self._retrieval_tasks.get(agent_key) is task
+            ):
+                del self._retrieval_tasks[agent_key]
             if task is not None and not task.done():
                 task.cancel()
                 try:
