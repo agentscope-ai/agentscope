@@ -138,13 +138,9 @@ class ResetTools(ToolBase):
             if value:
                 to_activate.append(key)
 
-        # Reset the activated groups after validation
-        _agent_state.tool_context.activated_groups.clear()
-        _agent_state.tool_context.activated_groups.extend(to_activate)
-
         template = Template(self.response_template)
         activated_groups = [_ for _ in self.groups if _.name in to_activate]
-        return ToolChunk(
+        response = ToolChunk(
             content=[
                 TextBlock(
                     text=template.render(groups=activated_groups),
@@ -152,3 +148,5 @@ class ResetTools(ToolBase):
             ],
             state=ToolResultState.SUCCESS,
         )
+        _agent_state.tool_context.activated_groups[:] = to_activate
+        return response
