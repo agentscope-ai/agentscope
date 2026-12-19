@@ -440,18 +440,47 @@ def _get_agent_messages(
 
         formatted_msgs = []
         for m in msg:
-            parts = []
+            # Per the OTel GenAI semantic conventions, tool results belong
+            # to a "tool" role message rather than the originating
+            # assistant/user message. Split tool_call_response parts into
+            # their own "tool" messages while preserving order, and skip
+            # messages that carry no parts (e.g. empty assistant
+            # placeholders from interrupted responses).
+            role_parts = []
             for block in m.get_content_blocks():
                 part = _convert_block_to_part(block)
-                if part:
-                    parts.append(part)
-            formatted_msg = {
-                "role": m.role,
-                "parts": parts,
-                "name": m.name,
-                "finish_reason": "stop",
-            }
-            formatted_msgs.append(formatted_msg)
+                if not part:
+                    continue
+                if part.get("type") == "tool_call_response":
+                    if role_parts:
+                        formatted_msgs.append(
+                            {
+                                "role": m.role,
+                                "parts": role_parts,
+                                "name": m.name,
+                                "finish_reason": "stop",
+                            },
+                        )
+                        role_parts = []
+                    formatted_msgs.append(
+                        {
+                            "role": "tool",
+                            "parts": [part],
+                            "name": m.name,
+                            "finish_reason": "stop",
+                        },
+                    )
+                else:
+                    role_parts.append(part)
+            if role_parts:
+                formatted_msgs.append(
+                    {
+                        "role": m.role,
+                        "parts": role_parts,
+                        "name": m.name,
+                        "finish_reason": "stop",
+                    },
+                )
 
         return formatted_msgs
     except Exception:

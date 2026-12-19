@@ -33,6 +33,7 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import (
+    Msg,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -42,6 +43,7 @@ from agentscope.message import (
 from agentscope.middleware._tracing import _trace
 from agentscope.middleware._tracing._attributes import SpanAttributes
 from agentscope.middleware._tracing._extractor import (
+    _get_agent_messages,
     _get_provider_name,
     _get_llm_request_attributes,
     _get_llm_response_attributes,
@@ -350,6 +352,64 @@ class TracingExtractorTest(TestCase):
             "interrupted",
         )
 
+    def test_get_agent_messages_splits_tool_results(self) -> None:
+        """Tool results must be exported as tool role messages instead of
+        staying under the originating assistant role, with order preserved
+        (issue #4715)."""
+        msg = Msg(
+            name="assistant",
+            role="assistant",
+            content=[
+                TextBlock(text="Calling tool."),
+                ToolCallBlock(
+                    id="c1",
+                    name="get_weather",
+                    input='{"city": "Hangzhou"}',
+                ),
+                ToolResultBlock(
+                    id="c1",
+                    name="get_weather",
+                    output="Hangzhou: sunny.",
+                ),
+                ToolResultBlock(
+                    id="c2",
+                    name="get_weather",
+                    output="Shanghai: cloudy.",
+                ),
+                TextBlock(text="Done."),
+            ],
+        )
+
+        result = _get_agent_messages(msg)
+
+        self.assertEqual(
+            [(m["role"], [p["type"] for p in m["parts"]]) for m in result],
+            [
+                ("assistant", ["text", "tool_call"]),
+                ("tool", ["tool_call_response"]),
+                ("tool", ["tool_call_response"]),
+                ("assistant", ["text"]),
+            ],
+        )
+        self.assertEqual(
+            result[1]["parts"][0],
+            {
+                "type": "tool_call_response",
+                "id": "c1",
+                "response": "Hangzhou: sunny.",
+            },
+        )
+
+    def test_get_agent_messages_skips_empty_messages(self) -> None:
+        """Messages without convertible parts (e.g. empty assistant
+        placeholders from interrupted responses) must not be exported."""
+        self.assertEqual(
+            _get_agent_messages(
+                Msg(name="assistant", role="assistant", content=[]),
+            ),
+            [],
+        )
+
 
 def _make_tool_call_response(tool_id: str, city: str) -> ChatResponse:
     return ChatResponse(
@@ -624,6 +684,55 @@ class TracingTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_chat_span_tool_result_uses_tool_role(self) -> None:
+        """After a tool call, the follow-up chat span must export tool
+        results under tool role messages, not the assistant role
+        (issue #4715)."""
+        self.model.set_responses(
+            [
+                _make_tool_call_response("call-1", "Hangzhou"),
+                _make_text_response("It is sunny."),
+            ],
+        )
+        await self.agent.reply(
+            UserMsg(name="user", content="Weather in Hangzhou?"),
+        )
+
+        chat_spans = self._spans_by_name("chat")
+        self.assertEqual(len(chat_spans), 2, "Expected two chat spans")
+        second_attrs = dict(chat_spans[1].attributes or {})
+        input_raw = second_attrs.get("gen_ai.input.messages")
+        assert isinstance(
+            input_raw,
+            str,
+        ), "second chat span should carry gen_ai.input.messages"
+        messages = json.loads(input_raw)
+
+        tool_messages = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertEqual(len(tool_messages[0]["parts"]), 1)
+        tool_part = tool_messages[0]["parts"][0]
+        self.assertEqual(tool_part["type"], "tool_call_response")
+        self.assertEqual(tool_part["id"], "call-1")
+        self.assertIsInstance(tool_part["response"], str)
+        self.assertTrue(tool_part["response"])
+
+        # Tool results must not stay under the assistant role, and the
+        # tool message must come after the assistant tool_call message.
+        assistant_indexes = [
+            i
+            for i, m in enumerate(messages)
+            if m["role"] == "assistant"
+            and any(p["type"] == "tool_call" for p in m["parts"])
+        ]
+        tool_index = messages.index(tool_messages[0])
+        self.assertEqual(len(assistant_indexes), 1)
+        self.assertLess(assistant_indexes[0], tool_index)
+        for message in messages:
+            if message["role"] == "assistant":
+                for part in message["parts"]:
+                    self.assertNotEqual(part["type"], "tool_call_response")
 
     async def test_chat_span_has_output_messages(self) -> None:
         """chat span must carry gen_ai.output.messages with response
