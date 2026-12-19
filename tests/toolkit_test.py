@@ -281,6 +281,43 @@ class ToolkitTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_clear_keeps_the_basic_group(self) -> None:
+        """Clearing resets the toolkit to its initial state, so the reserved
+        "basic" group is still there and accepts tools afterwards."""
+        toolkit = Toolkit(
+            tools=[Tool1()],
+            tool_groups=[
+                ToolGroup(
+                    name="extra",
+                    description="A group for testing.",
+                    tools=[Tool2()],
+                ),
+            ],
+        )
+        self.assertListEqual(
+            [_.name for _ in toolkit.tool_groups],
+            ["basic", "extra"],
+        )
+
+        toolkit.clear()
+
+        self.assertListEqual(
+            [_.name for _ in toolkit.tool_groups],
+            ["basic"],
+        )
+        self.assertListEqual(toolkit.tool_groups[0].tools, [])
+
+        # Adding a tool still works, and the meta tool sees the reset groups
+        await toolkit.add_tool(Tool1())
+        self.assertListEqual(
+            [_.name for _ in toolkit.tool_groups[0].tools],
+            ["tool_1"],
+        )
+        self.assertNotIn(
+            "extra",
+            toolkit.builtin_meta_tool.tool.input_schema["properties"],
+        )
+
     async def test_tool_state_injection_is_opt_in(self) -> None:
         """Only tools that opt in receive the current agent state."""
         received = []
