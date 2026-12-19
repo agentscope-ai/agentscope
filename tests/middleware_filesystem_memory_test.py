@@ -29,7 +29,7 @@ from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
 )
-from agentscope.tool import ToolBase, ToolChunk, Toolkit
+from agentscope.tool import LocalBackend, ToolBase, ToolChunk, Toolkit
 
 
 class _RecordingMockModel(MockModel):
@@ -362,6 +362,46 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 # pylint: disable-next=protected-access
                 manifest = middleware._format_manifest(headers)
                 self.assertEqual(manifest, f"- {tag}tea.md (unknown){detail}")
+
+    async def test_layout_does_not_replace_concurrent_memory(self) -> None:
+        """A concurrent memory write survives layout initialization."""
+        backend = LocalBackend()
+        middleware = AgenticMemoryMiddleware(
+            workdir=self.temp_dir,
+            backend=backend,
+        )
+        path = os.path.join(self.temp_dir, "Memory", "MEMORY.md")
+        writer = LocalBackend()
+        saved = b"- [race] preserved\n"
+        original_exists = backend.file_exists
+
+        async def observe_missing_then_write(target: str) -> bool:
+            self.assertFalse(await original_exists(target))
+            await writer.write_file(target, saved)
+            return False
+
+        async def write_before_create(target: str) -> bool:
+            await observe_missing_then_write(target)
+            return await LocalBackend.create_file(backend, target)
+
+        # Pause the initializer at the backend boundary, before it writes.
+        with (
+            patch.object(
+                backend,
+                "file_exists",
+                new=observe_missing_then_write,
+            ),
+            patch.object(
+                backend,
+                "create_file",
+                new=write_before_create,
+                create=True,
+            ),
+        ):
+            # pylint: disable=protected-access
+            await middleware._ensure_layout()
+
+        self.assertEqual(await backend.read_file(path), saved)
 
     async def test_retrieval_input_skips_messages_without_text_blocks(
         self,
