@@ -221,6 +221,10 @@ class K8sBackend(BackendBase):
         Raises:
             `FileNotFoundError`:
                 If the path does not exist inside the Pod.
+            `PermissionError`:
+                If ``tar`` reports that the Pod's user cannot open it.
+            `RuntimeError`:
+                If ``tar`` fails for any other reason.
         """
         dirname = posixpath.dirname(path) or "/"
         basename = posixpath.basename(path)
@@ -240,8 +244,19 @@ class K8sBackend(BackendBase):
                 raise FileNotFoundError(
                     f"not found in Pod: {path}",
                 )
-            raise FileNotFoundError(
-                f"not found in Pod: {path} (tar stderr: {stderr_text})",
+            # ``tar`` fails for reasons other than a missing file: the
+            # Pod's user cannot open a root-owned file, ``tar`` itself is
+            # absent from the image, or the exec stream was cut off.
+            # Reporting those as "not found" tells the caller the file is
+            # gone, so it may create a replacement or give up on data that
+            # is still there, and it hides the real cause.
+            if "Permission denied" in stderr_text:
+                raise PermissionError(
+                    f"cannot read {path} from Pod: {stderr_text.strip()}",
+                )
+            raise RuntimeError(
+                f"cannot read {path} from Pod (tar exit "
+                f"{result.exit_code}): {stderr_text.strip()}",
             )
 
         try:
