@@ -37,11 +37,15 @@ _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _ROW_TAG = _W_NS + "tr"
+_CELL_TAG = _W_NS + "tc"
 _ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
-# Text boxes are read by their outer paragraph. A row deletion lives in
-# the row properties, so its paragraphs have no enclosing w:del element.
+_CELL_DELETION = _W_NS + "tcPr/" + _W_NS + "cellDel"
+# Text boxes are read by their outer paragraph. Row and cell deletions live
+# in the row/cell properties, so their paragraphs have no enclosing w:del
+# element and must be excluded by their ancestor instead.
 _TABLE_PARAGRAPHS = (
-    ".//w:p[not(ancestor::w:p or ancestor::w:tr[w:trPr/w:del])]"
+    ".//w:p[not(ancestor::w:p or ancestor::w:tr[w:trPr/w:del]"
+    " or ancestor::w:tc[w:tcPr/w:cellDel])]"
 )
 _MC_ALTERNATE_CONTENT = (
     "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
@@ -52,6 +56,19 @@ _MC_ALTERNATE_CONTENT = (
 def _is_deleted_row(element: Any) -> bool:
     """Skip a tracked-deleted row before walking its cells."""
     return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
+
+
+def _is_deleted_cell(element: Any) -> bool:
+    """Skip a tracked-deleted cell before reading its paragraphs.
+
+    Word marks a column deleted with change tracking by placing
+    ``w:cellDel`` in each affected cell's ``w:tcPr``. Like a deleted row,
+    the cell XML is only a record of removed content and Word does not
+    render it, so neither its text nor its pictures belong in the index.
+    """
+    return (
+        element.tag == _CELL_TAG and element.find(_CELL_DELETION) is not None
+    )
 
 
 def _extract_text_from_paragraph(
@@ -253,7 +270,9 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     preserve their grid positions. A row whose deletion was tracked in
     Word (``<w:del>`` directly under ``<w:trPr>``) is omitted: Word does
     not show it, and its cell XML is only a record of the removed
-    content. Vertically merged
+    content. A column tracked-deleted with ``<w:cellDel>`` under a cell's
+    ``<w:tcPr>`` is omitted the same way, so Markdown and JSON agree on
+    which columns survive. Vertically merged
     continuation cells (``w:vMerge`` without ``val="restart"``) are kept
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
@@ -286,7 +305,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
         if grid_before is not None:
             row_data.extend([""] * int(grid_before.get(qn("w:val"), "0")))
         for tc in _body_elements(tr):
-            if tc.tag != cell_tag:
+            if tc.tag != cell_tag or _is_deleted_cell(tc):
                 continue
             paragraphs: list[str] = []
             last_text_cell = None
