@@ -2,6 +2,7 @@
 """Platform-specific invocation and execution evidence for FinShield."""
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -85,6 +86,10 @@ class Runtime:
             "FINSAFE_BWRAP_HARDEN_ARGV",
             "FINSAFE_BWRAP_SECCOMP",
             "FINSAFE_BWRAP_SECCOMP_PROFILE",
+            "FINSAFE_HELPER_PATH",
+            "FINSAFE_SUPERVISOR_PATH",
+            "FINSAFE_LANDLOCK_SHIM_PATH",
+            "FINSAFE_HELPER_ALLOWED_CGROUP_ROOT",
         }
         result = {
             key: value
@@ -109,13 +114,31 @@ class Runtime:
             "darwin": "macos_seatbelt_sandbox_exec",
             "linux": "linux_bubblewrap",
         }[self.platform]
+        undegraded = evidence.get("degraded_execution") is False
+        if self.platform == "darwin":
+            # Public macOS 0.12.9 attests the requested/actual tier instead
+            # of the common degraded_execution field. Require affirmative
+            # unchanged tier and the actual enforced launcher/profile below.
+            if "degraded_execution" not in evidence:
+                undegraded = (
+                    evidence.get("requested_tier") == "b"
+                    and evidence.get("actual_tier") == "b"
+                )
         valid = (
             evidence.get("backend") == expected
-            and evidence.get("degraded_execution") is False
+            and undegraded
             and outer.get("fallback_used") is False
         )
         if self.platform == "darwin":
-            valid = valid and evidence.get("seatbelt_mode") == "enforce"
+            digest = evidence.get("seatbelt_profile_digest")
+            valid = (
+                valid
+                and evidence.get("seatbelt_mode") == "enforce"
+                and evidence.get("sandbox_status") == "sandbox_exec_launched"
+                and outer.get("resolved_host_profile") == "mac-seatbelt"
+                and isinstance(digest, str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is not None
+            )
         if self.platform == "linux":
             valid = (
                 valid

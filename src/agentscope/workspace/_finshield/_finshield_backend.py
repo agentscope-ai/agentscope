@@ -72,7 +72,11 @@ class FinShieldBackend(BackendBase):
     def request(self, **values: Any) -> tuple[str, str]:
         """Materialize POSIX control input outside argv; verify its digest."""
         payload = self.payload(**values)
+        directory = Path(self.workdir)
+        while not directory.exists():
+            directory = directory.parent
         with tempfile.NamedTemporaryFile(
+            dir=directory,
             prefix="finshield-",
             delete=False,
         ) as stream:
@@ -103,9 +107,17 @@ class FinShieldBackend(BackendBase):
                     pass
         else:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            try:
+                await asyncio.wait_for(process.communicate(), timeout=5)
+                return
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         await process.communicate()
 
     async def _invoke(

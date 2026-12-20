@@ -156,9 +156,17 @@ class WorkerFunctionTest(IsolatedAsyncioTestCase):
         async def transport(parameters: Any) -> AsyncIterator[Any]:
             self.assertNotIn("fixture", " ".join(parameters.args))
             self.assertNotIn("--json", parameters.args)
-            value = json.loads(
-                parameters.env["AGENTSCOPE_FINSHIELD_MCP_REQUEST"],
-            )
+            if sys.platform == "win32":
+                value = json.loads(
+                    parameters.env["AGENTSCOPE_FINSHIELD_MCP_REQUEST"],
+                )
+            else:
+                self.assertNotIn(
+                    "AGENTSCOPE_FINSHIELD_MCP_REQUEST",
+                    parameters.env,
+                )
+                self.assertIn("--mcp-file", parameters.args)
+                value = json.loads(Path(parameters.args[-2]).read_bytes())
             self.assertEqual(value["env"], {"EXAMPLE_KEY": "fixture"})
             self.assertEqual(value["command"], ["python", "server.py"])
             yield ("reader", "writer")
@@ -170,6 +178,7 @@ class WorkerFunctionTest(IsolatedAsyncioTestCase):
             async with client._create_stdio_transport() as streams:
                 self.assertEqual(streams, ("reader", "writer"))
         self.assertEqual(spec.mcp_config.command, "python")
+        self.assertEqual(list(self.root.glob("finshield-*")), [])
 
     async def test_worker_can_remove_workspace(self) -> None:
         """Release the current-directory handle before native removal."""

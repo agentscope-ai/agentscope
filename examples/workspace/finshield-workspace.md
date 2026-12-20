@@ -35,6 +35,16 @@ may require explicit `FINSAFE_BWRAP_USERNS`, `FINSAFE_BWRAP_HARDEN_ARGV`,
 `FINSAFE_BWRAP_SECCOMP`, and `FINSAFE_BWRAP_SECCOMP_PROFILE` launch settings;
 follow the installation and policy documentation for that exact release.
 The adapter refuses missing or degraded native execution evidence.
+Explicit helper, supervisor, Landlock shim and delegated cgroup-root settings
+are preserved when selecting an installed Linux runtime bundle. Controller
+model credentials are not inherited.
+
+The public macOS 0.12.9 runtime reports requested/actual tiers instead of the
+common `degraded_execution` field. That older schema is accepted only with both
+tiers equal to `b`, the enforced Seatbelt backend, `sandbox_exec_launched`, a
+valid profile digest, `mac-seatbelt` as the resolved profile, and no fallback.
+Explicit degradation and incomplete evidence are rejected. The worker also
+checks its own native confinement before importing AgentScope.
 
 ## Use the SDK
 
@@ -87,11 +97,18 @@ or `workspace.add_mcp()`. The adapter wraps only the live transport. The
 original server declaration remains what is persisted and restored.
 
 The protected worker consumes bootstrap configuration before launching the
-MCP server. Stdio remains a live MCP channel, not a captured JSON execution
-envelope. Explicit MCP environment entries are delivered to the protected
-server; host model and publisher credentials are excluded from the default
-launcher environment. HTTP MCP is currently rejected rather than connected
-from the ordinary host.
+MCP server. Windows keeps the existing environment bootstrap. POSIX uses a
+private request file and digest inside the workspace, so an unchanged policy
+can keep its environment passthrough list empty. Request files are removed
+after consumption or a failed launch. Initial workspace creation places the
+request in its nearest existing parent; select an already allowed parent.
+Host-private `/tmp` files need not be exposed to the sandbox.
+
+Stdio remains a live MCP channel, not a captured JSON execution envelope.
+Explicit MCP environment entries are delivered to the protected server; host
+model and publisher credentials are excluded from the default launcher
+environment. HTTP MCP is currently rejected rather than connected from the
+ordinary host.
 
 ## Verify the selected installation
 
@@ -104,15 +121,28 @@ Set these fixture inputs explicitly:
 | `FINSHIELD_POLICY_PATH` | Existing selected policy; prepared YAML on Windows |
 | `FINSHIELD_PYTHON` | Protected interpreter containing this AgentScope build |
 | `FINSHIELD_TEST_ROOT` | Existing allowed parent for owned test workspaces |
+| `FINSHIELD_DENIED_PATH` | Optional host-existing owned canary, outside policy access; its filename starts with `agentscope-denied-canary-` |
+| `FINSHIELD_NATIVE_GREP` | Set to `1` only when native `rg` is installed and executable under the policy |
 
 ```shell
 python -m pytest tests/finshield_native_test.py -q
 ```
 
-The suite checks real binary file effects, command exit status, Glob, a real
-MCP tool invocation, its file effect, and shutdown. It creates uniquely named
-test directories and removes them through the selected native runtime. Without
-the explicit fixture, tests are skipped; that is not native acceptance.
+The suite checks binary file effects, command exit status, shell/Read/Write/Edit
+tools, Glob, deadlines, task cancellation, and a real MCP tool invocation with
+an explicit server environment and marker file. It verifies that the MCP server
+and cancelled/timed-out commands have exited. POSIX also checks a child that
+inherits the command's pipes. POSIX commands own a process group; cancellation
+first lets the native worker drain that group before a forced launcher stop.
+
+The optional denial case reads only the explicitly selected owned canary,
+never a real sensitive file. Its host existence is checked first; a Linux
+namespace can make that known file invisible. The optional Grep case requires
+the installed `rg` fixture. Report skipped cases separately.
+
+The suite creates uniquely named test directories and removes them through the
+selected native runtime. Without the explicit fixture, tests are skipped; that
+is not native acceptance.
 
 File streaming and skill archive upload currently buffer each request in
 memory. There is no automatic runtime installation, policy change, retry on a

@@ -45,12 +45,17 @@ class RuntimeTest(TestCase):
                 "OPENAI_API_KEY": "test-only",
                 "FINSAFE_LICENSE_SIGNING_KEY": "test-only",
                 "PATH": "tool-path",
+                "FINSAFE_HELPER_PATH": "/protected/finsafe-helper",
             },
         ):
             environment = Runtime.environment()
         self.assertNotIn("OPENAI_API_KEY", environment)
         self.assertNotIn("FINSAFE_LICENSE_SIGNING_KEY", environment)
         self.assertEqual(environment["PATH"], "tool-path")
+        self.assertEqual(
+            environment["FINSAFE_HELPER_PATH"],
+            "/protected/finsafe-helper",
+        )
 
     def test_live_mcp_preserves_raw_stdio(self) -> None:
         """Live MCP must not receive a JSON execution envelope."""
@@ -101,6 +106,62 @@ class RuntimeTest(TestCase):
                     },
                 ),
             )
+
+    def test_macos_published_evidence_without_common_degraded_field(
+        self,
+    ) -> None:
+        """Legacy Mac evidence needs affirmative native posture."""
+        runtime = Runtime("f", "p", "python", "darwin")
+        value = json.loads(envelope("native"))
+        outer = value["envelope"]
+        outer["resolved_host_profile"] = "mac-seatbelt"
+        evidence = {
+            "backend": "macos_seatbelt_sandbox_exec",
+            "seatbelt_mode": "enforce",
+            "sandbox_status": "sandbox_exec_launched",
+            "seatbelt_profile_digest": "sha256:" + "a" * 64,
+            "requested_tier": "b",
+            "actual_tier": "b",
+        }
+        outer["inner"]["attestation"] = evidence
+        self.assertEqual(runtime.unwrap(json.dumps(value).encode()), "native")
+        for field, bad in (
+            ("degraded_execution", True),
+            ("actual_tier", "a"),
+            ("requested_tier", None),
+            ("seatbelt_mode", "audit"),
+            ("sandbox_status", None),
+            ("seatbelt_profile_digest", "sha256:invalid"),
+            ("seatbelt_profile_digest", None),
+        ):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                outer["inner"]["attestation"] = {**evidence, field: bad}
+                runtime.unwrap(json.dumps(value).encode())
+        outer["inner"]["attestation"] = evidence
+        outer["fallback_used"] = True
+        with self.assertRaises(RuntimeError):
+            runtime.unwrap(json.dumps(value).encode())
+
+    def test_linux_keeps_explicit_boundary_requirements(self) -> None:
+        """Mac legacy-schema handling must not weaken Linux evidence."""
+        runtime = Runtime("f", "p", "python", "linux")
+        value = json.loads(envelope("native"))
+        evidence = {
+            "backend": "linux_bubblewrap",
+            "degraded_execution": False,
+            "seccomp_mode": "enforce",
+            "userns_mode": "on",
+            "boundary_class": "namespace_kernel",
+        }
+        inner = value["envelope"]["inner"]
+        inner["attestation"] = evidence
+        self.assertEqual(runtime.unwrap(json.dumps(value).encode()), "native")
+        for field in evidence:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                inner["attestation"] = {
+                    key: item for key, item in evidence.items() if key != field
+                }
+                runtime.unwrap(json.dumps(value).encode())
 
 
 def envelope(
@@ -213,3 +274,14 @@ class BackendTest(IsolatedAsyncioTestCase):
             with self.assertRaises(FileNotFoundError):
                 await self.backend.read_file("file")
         self.assertEqual(list(Path(self.temp.name).iterdir()), [])
+
+    async def test_request_uses_existing_workspace_ancestor(self) -> None:
+        """Uncreated workspaces need input in their existing allowed parent."""
+        self.backend.workdir = str(Path(self.temp.name) / "new" / "workspace")
+        path, digest = self.backend.request(action="initialize", args=[])
+        try:
+            self.assertEqual(Path(path).parent, Path(self.temp.name))
+            self.assertFalse(Path(self.backend.workdir).exists())
+            self.assertEqual(len(digest), 64)
+        finally:
+            Path(path).unlink()

@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 from dataclasses import asdict, is_dataclass
@@ -112,6 +113,48 @@ def check_confinement() -> None:
     raise RuntimeError("FinShield worker requires native confinement")
 
 
+async def exec_posix(
+    command: list[str],
+    *,
+    cwd: str,
+    timeout: float | None = None,
+) -> Any:
+    """Own a command group so pipes and descendants end with the operation."""
+    from agentscope.tool import ExecResult
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=cwd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as error:
+        return ExecResult(127, b"", str(error).encode("utf-8"))
+
+    async def stop() -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.communicate()
+
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(),
+            timeout,
+        )
+    except asyncio.TimeoutError:
+        await stop()
+        return ExecResult(-1, b"", b"timed out")
+    except asyncio.CancelledError:
+        await asyncio.shield(stop())
+        raise
+    return ExecResult(process.returncode or 0, stdout, stderr)
+
+
 async def dispatch(request: dict[str, Any]) -> Any:
     """Run a fixed set of Backend operations in the protected process."""
     from agentscope.tool import LocalBackend
@@ -191,6 +234,11 @@ async def dispatch(request: dict[str, Any]) -> Any:
     if action not in allowed:
         raise ValueError(f"Unsupported FinShield worker operation: {action}")
     arguments = decode(request["args"])
+    if action == "exec_shell" and os.name == "posix":
+        return await exec_posix(
+            *arguments,
+            **decode(request.get("kwargs", {})),
+        )
     if action == "delete_path":
         # Windows cannot remove a directory held as the worker current cwd.
         arguments[0] = os.path.abspath(arguments[0])
@@ -202,18 +250,32 @@ async def dispatch(request: dict[str, Any]) -> Any:
     )
 
 
+async def run_request(request: dict[str, Any]) -> Any:
+    """Let a POSIX launcher cancellation drain the owned command group."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    if os.name == "posix" and task is not None:
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        return await dispatch(request)
+    finally:
+        if os.name == "posix":
+            loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main() -> None:
     """Consume an authenticated request, then return an operation result."""
     check_confinement()
-    mcp = sys.argv[1] == "--mcp-env"
-    if mcp:
+    mcp = sys.argv[1] in {"--mcp-env", "--mcp-file"}
+    if sys.argv[1] == "--mcp-env":
         payload = os.environ.pop("AGENTSCOPE_FINSHIELD_MCP_REQUEST").encode()
     elif sys.argv[1] == "--stdin":
         payload = sys.stdin.buffer.read()
     else:
-        path = Path(sys.argv[1])
+        arguments = sys.argv[2:] if mcp else sys.argv[1:]
+        path = Path(arguments[0])
         payload = path.read_bytes()
-        if hashlib.sha256(payload).hexdigest() != sys.argv[2]:
+        if hashlib.sha256(payload).hexdigest() != arguments[1]:
             raise RuntimeError("FinShield request digest mismatch")
         path.unlink()
     request = json.loads(payload)
@@ -232,7 +294,7 @@ def main() -> None:
     try:
         reply = {
             "confined": True,
-            "value": encode(asyncio.run(dispatch(request))),
+            "value": encode(asyncio.run(run_request(request))),
         }
     except Exception as error:
         reply = {

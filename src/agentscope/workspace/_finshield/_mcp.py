@@ -34,28 +34,38 @@ class ConfinedMCPClient(MCPClient):
         config = self.mcp_config
         if not isinstance(config, StdioMCPConfig):
             raise ValueError("FinShield supports local stdio MCP only")
-        payload = self.backend.payload(
-            command=[config.command, *(config.args or [])],
-            workdir=str(config.cwd) if config.cwd else self.backend.workdir,
-            env=config.env or {},
-        )
+        values = {
+            "command": [config.command, *(config.args or [])],
+            "workdir": str(config.cwd) if config.cwd else self.backend.workdir,
+            "env": config.env or {},
+        }
+        environment = self.backend.runtime.environment()
+        path = None
+        if self.backend.runtime.platform == "win32":
+            environment[
+                "AGENTSCOPE_FINSHIELD_MCP_REQUEST"
+            ] = self.backend.payload(**values).decode("utf-8")
+            arguments = ["--mcp-env"]
+        else:
+            path, digest = self.backend.request(**values)
+            arguments = ["--mcp-file", path, digest]
         argv = self.backend.runtime.argv(
             worker_source(),
-            ["--mcp-env"],
+            arguments,
             live=True,
         )
-        environment = self.backend.runtime.environment()
-        environment["AGENTSCOPE_FINSHIELD_MCP_REQUEST"] = payload.decode(
-            "utf-8",
-        )
-        async with stdio_client(
-            StdioServerParameters(
-                command=argv[0],
-                args=argv[1:],
-                env=environment,
-                cwd=str(Path(self.backend.runtime.python).parent),
-                encoding="utf-8",
-                encoding_error_handler=config.encoding_error_handler,
-            ),
-        ) as transport:
-            yield transport
+        try:
+            async with stdio_client(
+                StdioServerParameters(
+                    command=argv[0],
+                    args=argv[1:],
+                    env=environment,
+                    cwd=str(Path(self.backend.runtime.python).parent),
+                    encoding="utf-8",
+                    encoding_error_handler=config.encoding_error_handler,
+                ),
+            ) as transport:
+                yield transport
+        finally:
+            if path is not None:
+                Path(path).unlink(missing_ok=True)
