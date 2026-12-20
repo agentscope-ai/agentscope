@@ -6,6 +6,7 @@ import os
 from typing import Any
 
 from ...workspace import FinShieldWorkspace
+from ...workspace._finshield._discovery import workspace_root
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
 
@@ -16,10 +17,10 @@ class FinShieldWorkspaceManager(WorkspaceManagerBase):
     access. Directory separation is not a claim of cross-user kernel isolation.
 
     Args:
-        basedir: Allowed native parent for workspace directories.
-        executable: Installed FinShield CLI.
-        policy_path: Existing platform policy, prepared on Windows.
-        python: Protected interpreter with this AgentScope installed.
+        basedir: Workspace parent override; defaults to the app data directory.
+        executable: CLI override; otherwise discover the installation.
+        policy_path: Custom policy override; otherwise use workspace defaults.
+        python: Interpreter override; defaults to this Python environment.
         isolation: Existing AgentScope workspace assignment policy.
         workspace_options: Other FinShieldWorkspace options, such as skills
             and default local stdio MCPs.
@@ -27,16 +28,16 @@ class FinShieldWorkspaceManager(WorkspaceManagerBase):
 
     def __init__(
         self,
-        basedir: str,
+        basedir: str | None = None,
         *,
-        executable: str,
-        policy_path: str,
-        python: str,
+        executable: str | None = None,
+        policy_path: str | None = None,
+        python: str | None = None,
         isolation: IsolationPolicy = IsolationPolicy.PER_AGENT,
         **workspace_options: Any,
     ) -> None:
         super().__init__(isolation=isolation)
-        self._basedir = os.path.abspath(basedir)
+        self._basedir = os.path.abspath(basedir or workspace_root())
         self._options = {
             "executable": executable,
             "policy_path": policy_path,

@@ -9,6 +9,7 @@ from pydantic import PrivateAttr
 
 from ...mcp import MCPClient, StdioMCPConfig
 from ._finshield_backend import FinShieldBackend, worker_source
+from ._platform import Runtime
 
 
 class ConfinedMCPClient(MCPClient):
@@ -31,6 +32,12 @@ class ConfinedMCPClient(MCPClient):
 
     @asynccontextmanager
     async def _transport(self) -> AsyncIterator[Any]:
+        with self.backend.runtime_context() as runtime:
+            async with self._runtime_transport(runtime) as transport:
+                yield transport
+
+    @asynccontextmanager
+    async def _runtime_transport(self, runtime: Runtime) -> AsyncIterator[Any]:
         config = self.mcp_config
         if not isinstance(config, StdioMCPConfig):
             raise ValueError("FinShield supports local stdio MCP only")
@@ -39,7 +46,7 @@ class ConfinedMCPClient(MCPClient):
             "workdir": str(config.cwd) if config.cwd else self.backend.workdir,
             "env": config.env or {},
         }
-        environment = self.backend.runtime.environment()
+        environment = runtime.environment()
         path = None
         if self.backend.runtime.platform == "win32":
             environment[
@@ -49,7 +56,7 @@ class ConfinedMCPClient(MCPClient):
         else:
             path, digest = self.backend.request(**values)
             arguments = ["--mcp-file", path, digest]
-        argv = self.backend.runtime.argv(
+        argv = runtime.argv(
             worker_source(),
             arguments,
             live=True,

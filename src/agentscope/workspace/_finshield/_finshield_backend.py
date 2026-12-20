@@ -9,12 +9,15 @@ import signal
 import sys
 import tempfile
 from functools import lru_cache
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ...tool import BackendBase, ExecResult
 from ...tool._builtin._backend import DirEntry
 from ._platform import Runtime
+from . import _discovery
 from ._worker import decode, encode
 
 
@@ -28,10 +31,11 @@ class FinShieldBackend(BackendBase):
     """Run all filesystem effects and commands in installed FinShield.
 
     Args:
-        executable: Selected installed FinShield CLI.
-        policy_path: Existing policy (prepared Effective YAML on Windows).
-        python: Protected interpreter with the same AgentScope installed.
-        workdir: Native absolute workspace path, writable under the policy.
+        executable: CLI override; otherwise discover the installation.
+        policy_path: Custom policy override. Windows uses its prepared policy;
+            Unix uses an application policy or a workspace-scoped default.
+        python: Protected interpreter override; defaults to this Python.
+        workdir: Workspace override; defaults to a distinct app data directory.
         request_timeout: Finite CLI transport budget in seconds, added to
             an explicit command timeout. Native policy limits still apply.
     """
@@ -39,10 +43,10 @@ class FinShieldBackend(BackendBase):
     def __init__(
         self,
         *,
-        executable: str,
-        policy_path: str,
-        python: str,
-        workdir: str,
+        executable: str | None = None,
+        policy_path: str | None = None,
+        python: str | None = None,
+        workdir: str | None = None,
         request_timeout: float = 30.0,
     ) -> None:
         if (
@@ -52,15 +56,75 @@ class FinShieldBackend(BackendBase):
         ):
             raise ValueError("request_timeout must be positive finite seconds")
         self.runtime = Runtime(
-            executable,
-            os.path.abspath(policy_path),
-            os.path.abspath(python),
+            _discovery.executable_path(executable),
+            _discovery.policy_path(policy_path),
+            os.path.abspath(python if python is not None else sys.executable),
             sys.platform,
         )
-        self.workdir = os.path.abspath(workdir)
+        self.workdir = _discovery.workspace_path(workdir)
         self.request_timeout = request_timeout
         self._path_module = os.path
         self.os_name = os.name
+
+    @contextmanager
+    def runtime_context(self) -> Iterator[Runtime]:
+        """Prepare only this application's private default Unix policy.
+
+        Explicit policies are never rewritten. Windows delegates discovery
+        and authorization to the installed runtime.
+        """
+        if self.runtime.platform == "win32" or self.runtime.policy_path:
+            yield self.runtime
+            return
+        # Control input needs a visible directory before the confined worker
+        # can initialize it. Bootstrap creates only its own empty data dir.
+        read_only = {
+            os.path.realpath(sys.prefix),
+            os.path.realpath(sys.base_prefix),
+            str(Path(__file__).resolve().parents[2]),
+            str(Path(self.runtime.python).absolute().parent),
+        }
+        for source in read_only:
+            try:
+                common = os.path.commonpath([self.workdir, source])
+            except ValueError:
+                # Different Windows drives cannot overlap.
+                continue
+            if common in {self.workdir, source}:
+                raise ValueError(
+                    "Default FinShield workdir must be separate from Python "
+                    "and AgentScope code. Select a data directory "
+                    "with workdir=.",
+                )
+        Path(self.workdir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        policy = {
+            "schema_version": 1,
+            "kind": "local-wrapper",
+            "program_mode": "short-lived",
+            "degrade": {"allow_fallback": False},
+            "audit": {
+                "require_policy_digest": True,
+                "require_resolved_posture": True,
+            },
+            "network": "host",
+            "resources": {
+                "memory_max": "2G",
+                "pids_max": "256",
+                "cpu_max": "100000 100000",
+            },
+            "filesystem": {
+                "read_only_paths": sorted(read_only),
+                "read_write_paths": [self.workdir],
+                "skip_default_deny_read": False,
+            },
+            "environment": {"passthrough": []},
+        }
+        with tempfile.TemporaryDirectory(
+            prefix="agentscope-finshield-",
+        ) as root:
+            path = Path(root) / "policy.json"
+            path.write_text(json.dumps(policy), encoding="utf-8")
+            yield replace(self.runtime, policy_path=str(path))
 
     def payload(self, **values: Any) -> bytes:
         """Serialize operation input without putting it in argv."""
@@ -126,6 +190,21 @@ class FinShieldBackend(BackendBase):
         arguments: list[Any],
         **kwargs: Any,
     ) -> Any:
+        with self.runtime_context() as runtime:
+            return await self._invoke_with_runtime(
+                runtime,
+                action,
+                arguments,
+                **kwargs,
+            )
+
+    async def _invoke_with_runtime(
+        self,
+        runtime: Runtime,
+        action: str,
+        arguments: list[Any],
+        **kwargs: Any,
+    ) -> Any:
         path = None
         payload = None
         if self.runtime.platform == "win32":
@@ -148,9 +227,9 @@ class FinShieldBackend(BackendBase):
         )
         try:
             process = await asyncio.create_subprocess_exec(
-                *self.runtime.argv(worker_source(), worker_args),
-                cwd=os.path.dirname(self.runtime.python),
-                env=self.runtime.environment(),
+                *runtime.argv(worker_source(), worker_args),
+                cwd=os.path.dirname(runtime.python),
+                env=runtime.environment(),
                 stdin=(
                     asyncio.subprocess.PIPE
                     if payload is not None

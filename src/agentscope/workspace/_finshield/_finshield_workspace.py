@@ -19,10 +19,11 @@ class FinShieldWorkspace(WorkspaceBase):
     This class neither installs FinShield nor changes host permissions.
 
     Args:
-        executable: Path to the installed CLI.
-        policy_path: Existing policy; prepared Effective YAML on Windows.
-        python: Protected interpreter containing this AgentScope installation.
-        workdir: Native workspace directory allowed by the selected policy.
+        executable: Custom CLI path; otherwise discover the installed runtime.
+        policy_path: Custom policy; otherwise use the prepared Windows policy
+            or an application-specific Unix policy/default.
+        python: Interpreter override; defaults to this Python environment.
+        workdir: Data directory override; otherwise allocate an app workspace.
         workspace_id: Existing workspace identifier, or a new generated id.
         default_mcps: Local stdio MCP declarations, instantiated per session.
         skill_paths: Native skill directories readable under the policy.
@@ -35,10 +36,10 @@ class FinShieldWorkspace(WorkspaceBase):
     def __init__(
         self,
         *,
-        executable: str,
-        policy_path: str,
-        python: str,
-        workdir: str,
+        executable: str | None = None,
+        policy_path: str | None = None,
+        python: str | None = None,
+        workdir: str | None = None,
         workspace_id: str | None = None,
         default_mcps: list[MCPClient] | None = None,
         skill_paths: list[str] | None = None,

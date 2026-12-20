@@ -12,16 +12,16 @@ class Runtime:
     """Installed-runtime inputs, without installation or policy changes."""
 
     executable: str
-    policy_path: str
+    policy_path: str | None
     python: str
     platform: str
 
     def __post_init__(self) -> None:
         if self.platform not in {"win32", "darwin", "linux"}:
             raise ValueError("FinShield supports Windows, macOS and Linux")
-        if not all((self.executable, self.policy_path, self.python)):
+        if not all((self.executable, self.python)):
             raise ValueError(
-                "FinShield runtime, policy and Python are required",
+                "FinShield runtime and Python are required",
             )
 
     def argv(
@@ -35,10 +35,10 @@ class Runtime:
         argv = [self.executable]
         if not live:
             argv.append("--json")
-        if self.platform != "win32":
+        if self.platform != "win32" and self.policy_path is not None:
             argv.extend(["--policy", self.policy_path])
         argv.append("run")
-        if self.platform == "win32":
+        if self.platform == "win32" and self.policy_path is not None:
             argv.extend(["--yaml-path", self.policy_path])
         mode = "pipe-inherit" if self.platform == "win32" else "inherit"
         argv.extend(
@@ -82,6 +82,9 @@ class Runtime:
             "LC_ALL",
             "LC_CTYPE",
             "VIRTUAL_ENV",
+            "FINSAFE_CONFIG",
+            "FINSAFE_CONFIG_DIR",
+            "FINSAFE_POLICIES_DIR",
             "FINSAFE_BWRAP_USERNS",
             "FINSAFE_BWRAP_HARDEN_ARGV",
             "FINSAFE_BWRAP_SECCOMP",

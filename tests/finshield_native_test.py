@@ -18,6 +18,7 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import ToolResultState
 from agentscope.workspace import FinShieldWorkspace
+from agentscope.workspace._finshield._discovery import workspace_root
 
 
 SERVER = """import json, os, pathlib, sys
@@ -124,20 +125,48 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
         """Let the confined worker create its owned fixture directory."""
         self.parent = Path(os.environ["FINSHIELD_TEST_ROOT"]).absolute()
         self.root = self.parent / ("agentscope-test-" + uuid.uuid4().hex)
-        self.workspace = FinShieldWorkspace(
-            executable=os.environ["FINSHIELD_EXECUTABLE"],
-            policy_path=os.environ["FINSHIELD_POLICY_PATH"],
-            python=os.environ["FINSHIELD_PYTHON"],
-            workdir=str(self.root),
-            request_timeout=45,
-        )
+        if os.getenv("FINSHIELD_NATIVE_DEFAULTS") == "1":
+            # Exercise real discovery, not paths supplied by the test fixture.
+            saved = {
+                key: os.environ.pop(key)
+                for key in (
+                    "FINSHIELD_EXECUTABLE",
+                    "FINSHIELD_POLICY_PATH",
+                    "FINSHIELD_WORKDIR",
+                )
+                if key in os.environ
+            }
+            try:
+                self.workspace = FinShieldWorkspace()
+            finally:
+                os.environ.update(saved)
+            self.root = Path(self.workspace.workdir)
+            self.parent = Path(workspace_root()).absolute()
+            self.assertEqual(self.root.parent, self.parent)
+            self.assertEqual(len(self.root.name), 32)
+            self.assertTrue(
+                all(c in "0123456789abcdef" for c in self.root.name),
+            )
+        else:
+            self.workspace = FinShieldWorkspace(
+                executable=os.environ["FINSHIELD_EXECUTABLE"],
+                policy_path=os.environ["FINSHIELD_POLICY_PATH"],
+                python=os.environ["FINSHIELD_PYTHON"],
+                workdir=str(self.root),
+                request_timeout=45,
+            )
         await self.workspace.initialize()
 
     async def asyncTearDown(self) -> None:
         """Remove only this suite's payload through the native policy."""
         try:
-            if self.root.parent == self.parent and self.root.name.startswith(
-                "agentscope-test-",
+            if self.root.parent == self.parent and (
+                self.root.name.startswith("agentscope-test-")
+                or (
+                    os.getenv("FINSHIELD_NATIVE_DEFAULTS") == "1"
+                    and len(self.root.name) == 32
+                    and all(c in "0123456789abcdef" for c in self.root.name)
+                )
             ):
                 await self.workspace.get_backend().delete_path(str(self.root))
         finally:
