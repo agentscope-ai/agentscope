@@ -267,7 +267,9 @@ time.sleep(90)
         )
         try:
             pids = await self.wait_ready(marker, task)
+            started = time.monotonic()
             result = await task
+            self.assertLess(time.monotonic() - started, 20)
             self.assertEqual(result.exit_code, -1)
             self.assertIn(b"timed out", result.stderr)
             await self.assert_exited(pids, self.lifetime_paths(marker))
@@ -287,9 +289,11 @@ time.sleep(90)
         )
         try:
             pids = await self.wait_ready(marker, task)
+            started = time.monotonic()
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
+            self.assertLess(time.monotonic() - started, 20)
             await self.assert_exited(pids, self.lifetime_paths(marker))
         finally:
             if not task.done():
@@ -301,12 +305,28 @@ time.sleep(90)
         "needs owned denied canary",
     )
     async def test_native_policy_denial(self) -> None:
-        """A host-existing owned canary is unavailable inside the policy."""
+        """Check the explicitly selected denial against an owned canary."""
         canary = Path(os.environ["FINSHIELD_DENIED_PATH"])
         self.assertTrue(canary.name.startswith("agentscope-denied-canary-"))
         self.assertTrue(canary.is_file())
-        with self.assertRaises(OSError):
-            await self.workspace.get_backend().read_file(str(canary))
+        operation = os.getenv("FINSHIELD_DENIED_OPERATION", "read")
+        self.assertIn(operation, {"read", "write"})
+        if operation == "read":
+            with self.assertRaises(OSError):
+                await self.workspace.get_backend().read_file(str(canary))
+            return
+        original = canary.read_bytes()
+        try:
+            with self.assertRaises(OSError):
+                await self.workspace.get_backend().write_file(
+                    str(canary),
+                    b"UNAUTHORIZED_OWNED_CANARY_WRITE",
+                )
+            self.assertEqual(canary.read_bytes(), original)
+        finally:
+            # Restore only this explicitly selected owned fixture on failure.
+            if canary.read_bytes() != original:
+                canary.write_bytes(original)
 
     @skipUnless(os.getenv("FINSHIELD_NATIVE_GREP") == "1", "needs native rg")
     async def test_native_grep_tool(self) -> None:

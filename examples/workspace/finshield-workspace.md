@@ -121,7 +121,8 @@ Set these fixture inputs explicitly:
 | `FINSHIELD_POLICY_PATH` | Existing selected policy; prepared YAML on Windows |
 | `FINSHIELD_PYTHON` | Protected interpreter containing this AgentScope build |
 | `FINSHIELD_TEST_ROOT` | Existing allowed parent for owned test workspaces |
-| `FINSHIELD_DENIED_PATH` | Optional host-existing owned canary, outside policy access; its filename starts with `agentscope-denied-canary-` |
+| `FINSHIELD_DENIED_PATH` | Optional host-existing owned canary denied for the selected operation; its filename starts with `agentscope-denied-canary-` |
+| `FINSHIELD_DENIED_OPERATION` | `read` (default) or `write`, matching the selected policy |
 | `FINSHIELD_NATIVE_GREP` | Set to `1` only when native `rg` is installed and executable under the policy |
 
 ```shell
@@ -139,10 +140,13 @@ they are never used to query or signal host processes. Windows checks its global
 process IDs read-only. POSIX commands own a process group; cancellation
 first lets the native worker drain that group before a forced launcher stop.
 
-The optional denial case reads only the explicitly selected owned canary,
-never a real sensitive file. Its host existence is checked first; a Linux
-namespace can make that known file invisible. The optional Grep case requires
-the installed `rg` fixture. Report skipped cases separately.
+The optional denial case tests the explicitly selected operation on an owned
+canary. The write variant also verifies that the original content is unchanged.
+Never select a real sensitive file. Linux's read-only base can expose ordinary
+readable files outside the writable scope, so their location alone does not
+promise a read denial: choose `write` for such a fixture. Sensitive-read controls
+follow the selected native policy. The optional Grep case requires the installed
+`rg` fixture. Report skipped cases separately.
 
 The suite creates uniquely named test directories and removes them through the
 selected native runtime. Without the explicit fixture, tests are skipped; that
