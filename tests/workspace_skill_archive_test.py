@@ -319,14 +319,14 @@ class UploadManifestTest(IsolatedAsyncioTestCase):
             )
         ]
 
-        archive = tarfile.open(fileobj=io.BytesIO(b"".join(chunks)))
-        self.assertEqual(
-            sorted(m.name for m in archive.getmembers()),
-            ["pack/SKILL.md", "pack/lib/run.py"],
-        )
-        member = archive.extractfile("pack/lib/run.py")
-        assert member is not None
-        self.assertEqual(member.read(), b"print('hi')")
+        with tarfile.open(fileobj=io.BytesIO(b"".join(chunks))) as archive:
+            self.assertEqual(
+                sorted(m.name for m in archive.getmembers()),
+                ["pack/SKILL.md", "pack/lib/run.py"],
+            )
+            member = archive.extractfile("pack/lib/run.py")
+            assert member is not None
+            self.assertEqual(member.read(), b"print('hi')")
 
     async def test_backslash_upload_installs(self) -> None:
         """Backslash and mixed paths install with their nested files."""
