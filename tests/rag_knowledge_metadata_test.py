@@ -21,6 +21,7 @@ from agentscope.rag import (
     QdrantStore,
     TextParser,
     VectorRecord,
+    ZvecStore,
 )
 
 
@@ -286,3 +287,24 @@ class RecordScopeIdentityTest(TestCase):
                     alpha,
                     record_id(self._record({"tenant": "b", "project": 2})),
                 )
+        # Zvec takes the fields, since list_chunks builds ids to read.
+        with self.subTest(store=ZvecStore.__name__):
+            for unscoped in (None, {}):
+                self.assertEqual(
+                    ZvecStore._record_id("doc", 0, unscoped),
+                    legacy_hash,
+                )
+            alpha = ZvecStore._record_id(
+                "doc",
+                0,
+                {"tenant": "a", "project": 2},
+            )
+            self.assertNotEqual(alpha, legacy_hash)
+            self.assertEqual(
+                alpha,
+                ZvecStore._record_id("doc", 0, {"project": 2, "tenant": "a"}),
+            )
+            self.assertNotEqual(
+                alpha,
+                ZvecStore._record_id("doc", 0, {"tenant": "b", "project": 2}),
+            )
