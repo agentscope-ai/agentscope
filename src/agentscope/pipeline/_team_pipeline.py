@@ -4,6 +4,7 @@ import asyncio
 from asyncio import Queue
 from typing import Any, AsyncGenerator
 
+import anyio
 from pydantic import BaseModel, ConfigDict
 
 from .._logging import logger
@@ -102,6 +103,7 @@ class _TeamAssign(ToolBase):
 
 _RESULT_STATES = {
     ReplyFinishedReason.COMPLETED: ToolResultState.SUCCESS,
+    ReplyFinishedReason.LENGTH: ToolResultState.SUCCESS,
     ReplyFinishedReason.EXCEED_MAX_ITERS: ToolResultState.SUCCESS,
     ReplyFinishedReason.INTERRUPTED: ToolResultState.INTERRUPTED,
     ReplyFinishedReason.ERROR: ToolResultState.ERROR,
@@ -177,7 +179,8 @@ class TeamPipeline:
             optional):
                 Messages go to the leader. A confirmation or external
                 result is routed by ``reply_id`` to whichever participant is
-                parked on it. An interrupt aborts every parked participant.
+                parked on it. An interrupt targeting a parked participant
+                aborts the whole team. Stale interrupts are ignored.
 
         Yields:
             `AgentEvent`:
@@ -215,7 +218,17 @@ class TeamPipeline:
         """Route the inputs and drive the leader and the members, see
         :meth:`reply_stream`."""
         if isinstance(inputs, UserInterruptEvent):
-            for member in self._parked_members():
+            parked_members = self._parked_members()
+            targets_leader = (
+                inputs.reply_id == self.leader.state.reply_id
+                and self.leader.state.has_awaiting_tool_calls(self.leader.name)
+            )
+            if not targets_leader and not any(
+                member.agent.state.reply_id == inputs.reply_id
+                for member in parked_members
+            ):
+                return
+            for member in parked_members:
                 async for evt in member.agent.reply_stream(
                     UserInterruptEvent(reply_id=member.agent.state.reply_id),
                 ):
@@ -261,11 +274,12 @@ class TeamPipeline:
                 ):
                     assignments.extend(evt.tool_calls)
                     continue
-                yield evt
                 if isinstance(evt, ReplyEndEvent) and self.reset_members:
+                    # Clients may close the stream at ReplyEndEvent.
                     for member in self.members.values():
                         member.agent.state.context.clear()
                         member.agent.state.summary = ""
+                yield evt
 
             if not assignments:
                 return
@@ -359,6 +373,22 @@ class TeamPipeline:
                 await queue.put(sentinel)
 
         gather_task = asyncio.create_task(run_all())
+
+        async def stop_assignments() -> asyncio.CancelledError | None:
+            """Cancel the round once and drain it before returning."""
+            if not gather_task.done():
+                gather_task.cancel()
+            completion = asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = None
+            with anyio.CancelScope() as scope:
+                while not completion.done():
+                    try:
+                        await asyncio.shield(completion)
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                        scope.shield = True
+            return cancellation
+
         try:
             while (evt := await queue.get()) is not sentinel:
                 yield evt
@@ -366,8 +396,7 @@ class TeamPipeline:
         except asyncio.CancelledError:
             # The members close themselves as interrupted in their own tasks,
             # stream what they produced before passing the cancellation on
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            await stop_assignments()
             while not queue.empty():
                 if (evt := queue.get_nowait()) is not sentinel:
                     yield evt
@@ -391,8 +420,9 @@ class TeamPipeline:
                 )
             raise
         finally:
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = await stop_assignments()
+            if cancellation is not None:
+                raise cancellation
         # Results land in the leader's context in the order it called
         order = {_.id: i for i, _ in enumerate(tool_calls)}
         results.extend(sorted(round_results, key=lambda _: order[_.id]))

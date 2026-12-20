@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The interactive console entry for trying an agent in the terminal."""
 import asyncio
+import locale
 import signal
 
 from ._renderer import ConsoleRenderer, Verbosity
@@ -27,6 +28,13 @@ from ..tool import (
     AskUserMetadata,
     AskUserParams,
 )
+
+# Readline uses the locale encoding to edit multibyte characters.
+if locale.getencoding().lower() in {"utf-8", "utf8"}:
+    try:
+        import readline  # noqa: F401  # pylint: disable=unused-import
+    except ImportError:
+        pass
 
 
 async def _run_reply(

@@ -104,11 +104,7 @@ class GeminiRealtimeModel(RealtimeModelBase):
         """
         super().__init__(model, credential, parameters, model_card)
         self.parameters: GeminiRealtimeModel.Parameters
-        self._extended_thinking = self.card.supports_extended_thinking
-        if self.parameters.thinking_level and not self._extended_thinking:
-            raise ValueError(
-                "thinking_level requires Gemini Live Extended Thinking.",
-            )
+        self._configure_thinking()
         self.resumption_handle = ""
         """The latest handle the server offered. Not used on reconnect:
         the agent carries the transcript in the instructions instead."""
@@ -130,6 +126,19 @@ class GeminiRealtimeModel(RealtimeModelBase):
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _configure_thinking(self) -> None:
+        """Snapshot the level for setup, tool calls, and turn completion."""
+        level = self.parameters.thinking_level
+        if level is not None and not self.card.supports_extended_thinking:
+            raise ValueError(
+                "thinking_level requires Gemini Live Extended Thinking.",
+            )
+        self._thinking_level = level
+        # Legacy extended thinking stays on even without an explicit level.
+        self._extended_thinking = self.card.supports_extended_thinking and (
+            not self.card.uses_unified_live or level is not None
+        )
+
     async def connect(
         self,
         instructions: str,
@@ -148,6 +157,7 @@ class GeminiRealtimeModel(RealtimeModelBase):
             self.parameters = self.parameters.model_copy(
                 update={"turn_detection": "none"},
             )
+        self._configure_thinking()
         self._response_id, self._user_id, self._input_text = "", "", ""
         self._response_cancelled = False
         self._usage, self._activity = {}, False
@@ -157,7 +167,7 @@ class GeminiRealtimeModel(RealtimeModelBase):
         credential: GeminiCredential = self.credential  # type: ignore
         url = (
             _LIVE_URL.replace("v1beta", "v1alpha")
-            if self._extended_thinking
+            if self._extended_thinking and not self.card.uses_unified_live
             else _LIVE_URL
         )
         self._ws = await websockets.connect(
@@ -165,15 +175,22 @@ class GeminiRealtimeModel(RealtimeModelBase):
         )
         self._ready.clear()
         self._reader = asyncio.create_task(self._read(), name="gemini-rt")
-        await self._send(
-            self._setup(
-                instructions,
-                tools,
-                kwargs.get("resumption_handle", ""),
-            ),
-        )
-        # Realtime input is rejected until the server acknowledges setup.
-        await self._ready.wait()
+        try:
+            await self._send(
+                self._setup(
+                    instructions,
+                    tools,
+                    kwargs.get("resumption_handle", ""),
+                ),
+            )
+            # Realtime input is rejected until the server acknowledges
+            # setup. A caller cancelled while waiting (client disconnect,
+            # reconnect, ``async with`` torn down) must not keep the socket
+            # and the reader alive, so release them on the way out.
+            await self._ready.wait()
+        except (Exception, asyncio.CancelledError):
+            await self.close()
+            raise
         if self._ws is None:
             raise ModelDisconnectedError("Session closed during setup.")
 
@@ -380,9 +397,9 @@ class GeminiRealtimeModel(RealtimeModelBase):
         }
         if p.input_audio_transcription:
             setup["inputAudioTranscription"] = {}
-        if self._extended_thinking and p.thinking_level:
+        if self._thinking_level is not None:
             setup["generationConfig"]["thinkingConfig"] = {
-                "thinkingLevel": p.thinking_level.upper(),
+                "thinkingLevel": self._thinking_level.upper(),
             }
         if tools and self.card.supports_tools:
             setup["tools"] = [

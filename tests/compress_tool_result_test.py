@@ -12,6 +12,7 @@ from agentscope.message import (
     TextBlock,
     DataBlock,
     Base64Source,
+    URLSource,
 )
 from agentscope.state import AgentState
 from agentscope.tool import Toolkit
@@ -88,6 +89,35 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(reserved, tool_result)
         self.assertIsNone(offload)
+
+    async def test_keep_images_that_exactly_fill_limit(self) -> None:
+        """Offload only the pages beyond the last image that fits."""
+        pages = [
+            DataBlock(
+                source=URLSource(
+                    url=f"https://example.com/page-{i}.png",
+                    media_type="image/png",
+                ),
+            )
+            for i in range(3)
+        ]
+        result = ToolResultBlock(id="pages", name="render_pdf", output=pages)
+
+        for count in (1, 2):
+            with self.subTest(count=count):
+                limit = await self.mock_model.count_tokens(
+                    [AssistantMsg(self.agent.name, content=pages[:count])],
+                    None,
+                )
+                self.agent.context_config.tool_result_limit = limit
+                (
+                    reserved,
+                    offload,
+                ) = await self.agent._split_tool_result_for_compression(result)
+
+                self.assertEqual(reserved.output, pages[:count])
+                self.assertIsNotNone(offload)
+                self.assertEqual(offload.output, pages[count:])
 
     async def test_boundary_last_block_text(self) -> None:
         """Test when boundary is the last block and it is a TextBlock."""

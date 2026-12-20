@@ -165,6 +165,13 @@ class TextBlockStartEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the text block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Whether this block resumes the preceding text verbatim."""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat start events from older pickles as independent text."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class TextBlockDeltaEvent(EventBase):
@@ -390,6 +397,10 @@ class ToolResultDataDeltaEvent(EventBase):
     """Unique identifier of the data block created by this event."""
     media_type: str
     """MIME type of the binary content."""
+    name: str | None = None
+    """Name of the data, e.g. the source file name of a file returned by a
+    tool. Carried so that a reply rebuilt from the event stream keeps the
+    same name as the tool result it was built from."""
     data: str | None = None
     """Base64-encoded binary data, mutually exclusive with `url`."""
     url: str | None = None
@@ -403,6 +414,11 @@ class ToolResultDataDeltaEvent(EventBase):
                 "Exactly one of `data` or `url` must be provided.",
             )
         return self
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat data delta events from older pickles as unnamed."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("name", None)
 
 
 class ToolResultEndEvent(EventBase):
@@ -504,6 +520,8 @@ class UserInterruptEvent(EventBase):
     interrupted tool result, emits a fallback assistant message, ends
     the reply with :attr:`ReplyEndReason.INTERRUPTED`, and does **not**
     enter the reasoning-acting loop.
+
+    A stale ``reply_id`` is ignored without modifying the current reply.
 
     .. note:: This event is only meaningful for parked replies. To
         interrupt a running (actively-generating) reply, cancel the
