@@ -13,6 +13,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from pytest import MonkeyPatch
+
 from agentscope.tool import LocalBackend
 from agentscope.workspace._k8s._k8s_backend import K8sBackend
 from agentscope.workspace._overwrite import WriteUnconfirmedError
@@ -99,9 +101,9 @@ class TestK8sBackendReadFile(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(transport.stop)
         # BSD tar on macOS otherwise adds AppleDouble metadata members,
         # which are not produced by tar in a Linux Pod.
-        environment = patch.dict(os.environ, {"COPYFILE_DISABLE": "1"})
-        environment.start()
-        self.addCleanup(environment.stop)
+        environment = MonkeyPatch()
+        self.addCleanup(environment.undo)
+        environment.setenv("COPYFILE_DISABLE", "1")
 
     async def test_read_leading_hyphen_filenames(self) -> None:
         """Option-like names must be read as literal file operands."""

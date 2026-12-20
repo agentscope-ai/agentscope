@@ -778,6 +778,53 @@ class TestDashScopeCosyVoiceTTSModel(IsolatedAsyncioTestCase):
         self.assertIsNotNone(synth.init_kwargs["callback"])
         synth.call.assert_called_once_with(text="Hello")
 
+    async def test_stalled_stream_times_out(self) -> None:
+        """A missing terminal callback must not cause repeated waits."""
+        self.mock_synthesizer_class.side_effect = None
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                model = self._make_model(stream=True)
+                stream = await model.synthesize("Hello")
+                cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+                if partial:
+                    cb.on_data(b"PCM")
+                    self.assertFalse((await anext(stream)).is_last)
+
+                with patch.object(
+                    cb.chunk_event,
+                    "wait",
+                    side_effect=[False, AssertionError("repeated wait")],
+                ) as wait:
+                    with self.assertRaisesRegex(RuntimeError, "timed out"):
+                        await anext(stream)
+                    wait.assert_called_once_with(30)
+
+    async def test_callback_arriving_at_stream_timeout(self) -> None:
+        """Honor completion or an error delivered as the wait expires."""
+        self.mock_synthesizer_class.side_effect = None
+        model = self._make_model(stream=True)
+        stream = await model.synthesize("Hello")
+        cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+
+        def finish(_timeout: int) -> bool:
+            cb.on_complete()
+            return False
+
+        with patch.object(cb.chunk_event, "wait", side_effect=finish):
+            self.assertTrue((await anext(stream)).is_last)
+        await stream.aclose()
+
+        stream = await model.synthesize("Next")
+        cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+
+        def fail(_timeout: int) -> bool:
+            cb.on_error("provider failure")
+            return False
+
+        with patch.object(cb.chunk_event, "wait", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "provider failure"):
+                await anext(stream)
+
     async def test_model_cards_and_credential_wiring(self) -> None:
         """Cards stay isolated by adapter and route through the credential."""
         cosyvoice_cards = DashScopeCosyVoiceTTSModel.list_models()

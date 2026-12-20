@@ -7,6 +7,7 @@ import re
 from ._bash_parser import BashCommandParser
 from .._base import ToolBase, ToolMiddlewareBase
 from .._constants import (
+    DANGEROUS_COMMANDS,
     DEFAULT_DANGEROUS_FILES,
     DEFAULT_DANGEROUS_DIRECTORIES,
 )
@@ -166,6 +167,8 @@ easier to review tool calls and give permission.
                 directory check.
             cwd (`str | os.PathLike[str] | None`, optional):
                 The working directory used when executing bash commands.
+                Defaults to the backend working directory. Relative paths
+                are resolved against that directory.
             middlewares (`List[ToolMiddlewareBase] | None`, optional):
                 Tool middlewares wrapping the tool execution.
             backend (`BackendBase | None`, optional):
@@ -183,18 +186,27 @@ easier to review tool calls and give permission.
         from ._backend import LocalBackend
 
         super().__init__(middlewares=middlewares)
-        self._bash_parser = BashCommandParser()
-
         self.dangerous_files = list(dangerous_files)
         self.dangerous_directories = list(dangerous_directories)
         self._cwd = os.fspath(cwd) if cwd is not None else None
         self._backend = backend or LocalBackend()
+        self._bash_parser = BashCommandParser(os_name=self._backend.os_name)
         if max_output_chars is not None and max_output_chars <= 0:
             raise ValueError(
                 "max_output_chars must be a positive integer or None, "
                 f"got {max_output_chars}.",
             )
         self.max_output_chars = max_output_chars
+
+    async def _get_effective_cwd(self) -> str:
+        """Resolve the directory used by permission checks and execution."""
+        if self._cwd is not None and self._backend.isabs(self._cwd):
+            return self._cwd
+        backend_cwd = await self._backend.getcwd()
+        if self._cwd is None:
+            return backend_cwd
+        # Preserve symlink/.. traversal for the backend filesystem.
+        return self._backend.join_path(backend_cwd, self._cwd)
 
     async def check_read_only(
         self,
@@ -231,7 +243,8 @@ easier to review tool calls and give permission.
         This method implements Bash-specific permission checks:
 
         0. Injection risk check (bypass-immune safety ASK if command
-           contains dynamic expansion like ``$(...)`` or ``<(...)``)
+           contains dynamic expansion like ``$(...)`` or ``<(...)``,
+           or a file target contains variable expansions)
         1. Read-only command check — auto-ALLOW in **every mode**
            (including DEFAULT) for known-safe read-only commands
            (``ls``, ``pwd``, ``git status``, ``cat``, etc.). This is
@@ -277,7 +290,13 @@ easier to review tool calls and give permission.
         # statically analyzed (command substitution, process substitution,
         # control flow, etc.). Must run before read-only check so that
         # `$(rm -rf /)` inside an otherwise-safe command is caught.
-        injection_reason = self._bash_parser.check_injection_risk(command)
+        # Check dynamic expansion only in file operands and redirects.
+        parser = self._bash_parser.for_permission_check()
+        injection_reason = parser.check_injection_risk(
+            command,
+        ) or parser.check_path_expansion_risk(
+            command,
+        )
         if injection_reason:
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
@@ -288,7 +307,7 @@ easier to review tool calls and give permission.
             )
 
         # 1. Check if command is read-only (auto-allow)
-        if self._bash_parser.is_read_only_command(command):
+        if parser.is_read_only_command(command):
             return PermissionDecision(
                 behavior=PermissionBehavior.ALLOW,
                 message="Permission granted for read-only command",
@@ -296,19 +315,27 @@ easier to review tool calls and give permission.
             )
 
         # 2. Check for dangerous commands (safety check, bypass-immune)
-        dangerous_pattern = self._bash_parser.check_dangerous_command(command)
-        if dangerous_pattern:
+        reason = parser.check_dangerous_command(command)
+        if reason:
+            matched = reason in DANGEROUS_COMMANDS
+            message = (
+                f"Command contains dangerous pattern: {reason}"
+                if matched
+                else reason
+            )
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Command contains dangerous "
-                f"pattern: {dangerous_pattern}",
-                decision_reason="Safety check: dangerous command pattern "
-                "detected",
+                message=f"Permission required: {message}",
+                decision_reason=(
+                    "Safety check: dangerous command pattern detected"
+                    if matched
+                    else reason
+                ),
                 bypass_immune=True,
             )
 
         # 3. Check for sed constraints (safety check, bypass-immune)
-        sed_error = self._bash_parser.check_sed_constraints(
+        sed_error = parser.check_sed_constraints(
             command,
             self.dangerous_files,
         )
@@ -322,8 +349,16 @@ easier to review tool calls and give permission.
             )
 
         # 4. Check for dangerous paths in sensitive config files/dirs
-        # (safety check, bypass-immune)
-        dangerous_paths = self._extract_dangerous_paths_from_bash(command)
+        # (safety check, bypass-immune). Relative targets are resolved
+        # against the effective directory the command will run in, not the
+        # launcher's process cwd.
+        effective_cwd = await self._get_effective_cwd()
+        file_paths = parser.extract_file_paths(command)
+        dangerous_paths = [
+            path
+            for _, path in file_paths
+            if self._is_dangerous_path(path, base_dir=effective_cwd)
+        ]
         if dangerous_paths:
             paths_str = ", ".join(dangerous_paths)
             return PermissionDecision(
@@ -340,7 +375,10 @@ easier to review tool calls and give permission.
         # Checked separately from step 4 because these paths are not in the
         # dangerous_files/directories lists — they are system-level paths
         # that should never be removed regardless of user configuration.
-        removal_path = await self._check_dangerous_removal_path(command)
+        removal_path = await self._check_dangerous_removal_path(
+            file_paths,
+            base_dir=effective_cwd,
+        )
         if removal_path:
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
@@ -377,33 +415,36 @@ easier to review tool calls and give permission.
             # filesystem command: checking only the first word of the raw
             # string would let ``touch ./a && curl ... | sh`` ride on
             # ``touch`` and auto-allow arbitrary code execution.
-            tree = self._bash_parser.parser.parse(bytes(command, "utf8"))
-            subcommands = self._bash_parser.split_compound_command(
-                tree.root_node,
-                command,
-            )
+            root = parser.file_root(command)
+            subcommands = parser.split_compound_command(root, command)
             base_commands = {
                 sub.strip().split()[0] for sub in subcommands if sub.strip()
             }
 
-            if base_commands and base_commands <= filesystem_commands:
-                # Collect every target path: file arguments AND output
-                # redirections. ``extract_file_paths`` includes both.
-                target_paths = [
-                    path
-                    for _cmd, path in self._bash_parser.extract_file_paths(
-                        command,
-                    )
-                ]
+            if (
+                base_commands
+                and base_commands <= filesystem_commands
+                and not parser.has_variable_redirect(root)
+            ):
                 # Conservative: only auto-allow when we extracted at least
                 # one target AND every target resolves inside a working
                 # directory. An empty list means the parser found nothing
                 # actionable (or the command has no args) — in that case
                 # we fall through to PASSTHROUGH rather than blindly
-                # allowing.
-                if target_paths and all(
-                    self._path_in_allowed_working_path(path, context)
-                    for path in target_paths
+                # allowing. A runtime-expanded argument (e.g. $HOME/x)
+                # cannot be resolved at parse time; fail closed so dropping
+                # it cannot turn an outside target into an auto-allow.
+                if (
+                    file_paths
+                    and not parser.has_indeterminate_file_paths(command)
+                    and all(
+                        self._path_in_allowed_working_path(
+                            path,
+                            context,
+                            base_dir=effective_cwd,
+                        )
+                        for _, path in file_paths
+                    )
                 ):
                     return PermissionDecision(
                         behavior=PermissionBehavior.ALLOW,
@@ -508,9 +549,10 @@ easier to review tool calls and give permission.
         # Replace \* with placeholder
         pattern = pattern.replace("\\*", ESCAPED_STAR)
 
-        # Manually escape regex special characters (except *)
+        # Manually escape regex special characters (except *); escape
+        # backslashes first so remaining lone backslashes stay literal.
         # Don't use re.escape() as it escapes spaces too
-        special_chars = r".^$+?{}[]|()"
+        special_chars = r"\.^$+?{}[]|()"
         for char in special_chars:
             pattern = pattern.replace(char, "\\" + char)
 
@@ -521,18 +563,15 @@ easier to review tool calls and give permission.
         pattern = pattern.replace(ESCAPED_STAR, r"\*")
         pattern = pattern.replace(ESCAPED_BACKSLASH, r"\\")
 
-        # Special optimization: "git *" should match both "git" and "git add"
-        # Pattern: if ends with .*, make it optional
-        if pattern.endswith(".*"):
-            base_pattern = pattern[:-2]  # Remove .*
-            # Try exact match first (handles trailing space)
-            base_pattern = base_pattern.rstrip()
-            if re.fullmatch(base_pattern, command):
-                return True
-
-        # Full regex match
+        # Full regex match (DOTALL so * spans embedded/quoted newlines)
         try:
-            return bool(re.fullmatch(pattern, command))
+            # Special optimization: "git *" should match both "git" and
+            # "git add"
+            if pattern.endswith(".*"):
+                base_pattern = pattern[:-2].rstrip()
+                if re.fullmatch(base_pattern, command, re.DOTALL):
+                    return True
+            return bool(re.fullmatch(pattern, command, re.DOTALL))
         except re.error:
             # Invalid regex, fall back to substring matching
             return rule_content.replace("*", "") in command
@@ -583,36 +622,11 @@ easier to review tool calls and give permission.
 
         return rules
 
-    def _extract_dangerous_paths_from_bash(
+    async def _check_dangerous_removal_path(
         self,
-        command: str,
-    ) -> list[str]:
-        """Extract dangerous paths from a bash command using tree-sitter.
-
-        Checks for dangerous paths in:
-        - File-manipulating commands (rm, mv, cp, chmod, chown, sed, touch)
-        - Output redirections (>, >>)
-
-        Args:
-            command (`str`):
-                The bash command string
-
-        Returns:
-            `list[str]`:
-                List of dangerous paths found in the command
-        """
-        dangerous_paths = []
-
-        # Use tree-sitter to extract file paths
-        file_paths = self._bash_parser.extract_file_paths(command)
-
-        for _cmd_name, path in file_paths:
-            if self._is_dangerous_path(path):
-                dangerous_paths.append(path)
-
-        return dangerous_paths
-
-    async def _check_dangerous_removal_path(self, command: str) -> str | None:
+        file_paths: list[tuple[str, str]],
+        base_dir: str | None = None,
+    ) -> str | None:
         """Check if a rm/rmdir command targets a critical system path.
 
         Detects commands like `rm -rf /`, `rm -rf /usr`, `rmdir ~` that
@@ -628,52 +642,27 @@ easier to review tool calls and give permission.
         - Direct children of root (/usr, /etc, /tmp, /var, etc.)
 
         Args:
-            command (`str`):
-                The bash command string
+            file_paths:
+                Parsed command names and file operands.
+            base_dir (`str | None`, optional):
+                The effective command directory. Resolved when omitted.
 
         Returns:
             `str | None`:
                 The dangerous path if found, None otherwise
         """
-        tokens = command.strip().split()
-        if not tokens:
-            return None
-
-        # Find rm or rmdir subcommands (handle compound commands)
-        try:
-            tree = self._bash_parser.parser.parse(bytes(command, "utf8"))
-            subcommands = self._bash_parser.split_compound_command(
-                tree.root_node,
-                command,
-            )
-        except Exception:
-            subcommands = [command]
-
-        # Check each subcommand for rm/rmdir
-        for subcmd in subcommands:
-            subcmd_tokens = subcmd.strip().split()
-            if not subcmd_tokens:
-                continue
-            base = subcmd_tokens[0]
-            if base not in ("rm", "rmdir"):
-                continue
-
-            # Collect non-flag arguments as potential paths
-            i = 1
-            while i < len(subcmd_tokens):
-                tok = subcmd_tokens[i]
-                # Skip flags
-                if tok.startswith("-"):
-                    i += 1
-                    continue
-                path = tok.strip("'\"")
-                if await self._is_dangerous_removal_path(path):
+        for name, path in file_paths:
+            if name in ("rm", "rmdir"):
+                if await self._is_dangerous_removal_path(path, base_dir):
                     return path
-                i += 1
 
         return None
 
-    async def _is_dangerous_removal_path(self, path: str) -> bool:
+    async def _is_dangerous_removal_path(
+        self,
+        path: str,
+        base_dir: str | None = None,
+    ) -> bool:
         """Check if a path is a critical system directory that must not be
         removed.
 
@@ -684,6 +673,8 @@ easier to review tool calls and give permission.
         Args:
             path (`str`):
                 The path to check (may be relative, absolute, or contain ~)
+            base_dir (`str | None`, optional):
+                The effective command directory. Resolved when omitted.
 
         Returns:
             `bool`:
@@ -700,10 +691,11 @@ easier to review tool calls and give permission.
         # Expand tilde and resolve to an absolute path inside the
         # backend environment.  Don't resolve symlinks — ``/tmp`` is a
         # symlink on macOS but is still a root-child and should be
-        # flagged.
+        # flagged. Dynamic variables already require explicit review.
         expanded = await self._backend.expanduser(path)
-        backend_cwd = await self._backend.getcwd()
-        abs_path = self._backend.abspath(expanded, cwd=backend_cwd)
+        if base_dir is None:
+            base_dir = await self._get_effective_cwd()
+        abs_path = self._backend.abspath(expanded, cwd=base_dir)
 
         # Home directory
         home = await self._backend.expanduser("~")
@@ -774,7 +766,7 @@ easier to review tool calls and give permission.
                 shell_command = ["/bin/sh", "-c", command]
             result = await self._backend.exec_shell(
                 shell_command,
-                cwd=self._cwd,
+                cwd=await self._get_effective_cwd(),
                 timeout=timeout_sec,
             )
 
