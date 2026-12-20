@@ -2199,19 +2199,19 @@ class Agent:
                 ):
                     yield evt
 
-                yield ToolResultEndEvent(
-                    reply_id=self.state.reply_id,
-                    tool_call_id=tool_result.id,
-                    state=tool_result.state,
-                    metadata=tool_result.metadata,
-                )
-
                 self._save_to_context([tool_result])
 
                 # Update the state according to the execution result state
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
+                )
+
+                yield ToolResultEndEvent(
+                    reply_id=self.state.reply_id,
+                    tool_call_id=tool_result.id,
+                    state=tool_result.state,
+                    metadata=tool_result.metadata,
                 )
 
         else:
