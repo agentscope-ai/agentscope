@@ -134,6 +134,45 @@ class DiscoveryTest(TestCase):
                 )
             self.assertFalse(path.exists())
 
+    def test_default_policy_preserves_interpreter_symlink_chain(self) -> None:
+        """Venv launchers need every intermediate executable spelling."""
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            launchers = [
+                base / name / "python" for name in ("venv", "opt", "real")
+            ]
+            for launcher in launchers:
+                launcher.parent.mkdir()
+            launchers[2].touch()
+            try:
+                alias = base / "linked-prefix"
+                alias.symlink_to(launchers[1].parent, target_is_directory=True)
+                launchers[1].symlink_to(launchers[2])
+                launchers[0].symlink_to(alias / "python")
+            except OSError:
+                self.skipTest("symlink creation unavailable")
+            with patch.object(_discovery, "policy_path", return_value=None):
+                backend = FinShieldBackend(
+                    executable=sys.executable,
+                    python=str(launchers[0]),
+                    workdir=str(base / "data"),
+                )
+            backend.runtime = replace(backend.runtime, platform="linux")
+            with backend.runtime_context() as runtime:
+                policy = json.loads(
+                    Path(runtime.policy_path).read_text(encoding="utf-8"),
+                )
+                self.assertIn(
+                    str(alias),
+                    policy["filesystem"]["read_only_paths"],
+                )
+                self.assertIn("/proc", policy["filesystem"]["read_only_paths"])
+                for launcher in launchers:
+                    self.assertIn(
+                        str(launcher.parent.resolve()),
+                        policy["filesystem"]["read_only_paths"],
+                    )
+
     def test_custom_policy_is_never_rewritten(self) -> None:
         """Default preparation does not edit a selected policy or its scope."""
         with tempfile.TemporaryDirectory() as root:

@@ -79,11 +79,40 @@ class FinShieldBackend(BackendBase):
         # Control input needs a visible directory before the confined worker
         # can initialize it. Bootstrap creates only its own empty data dir.
         read_only = {
+            sys.prefix,
+            sys.base_prefix,
             os.path.realpath(sys.prefix),
             os.path.realpath(sys.base_prefix),
             str(Path(__file__).resolve().parents[2]),
             str(Path(self.runtime.python).absolute().parent),
         }
+        # venv launchers can traverse more than one symlink (Homebrew does).
+        # Seatbelt needs each launcher directory, not only the final binary.
+        launcher = Path(self.runtime.python).absolute()
+        for _ in range(40):
+            read_only.add(str(launcher.parent))
+            read_only.add(str(launcher.parent.resolve()))
+            if not launcher.is_symlink():
+                break
+            target = Path(os.readlink(launcher))
+            launcher = Path(
+                os.path.abspath(
+                    target
+                    if target.is_absolute()
+                    else launcher.parent / target,
+                ),
+            )
+        if self.runtime.platform == "linux":
+            # The worker must positively verify kernel confinement itself.
+            read_only.add("/proc")
+        elif self.runtime.platform == "darwin":
+            # Match the personal policy's standard read-only runtime roots.
+            # Homebrew launchers and extension libraries span these prefixes.
+            read_only.update(
+                path
+                for path in ("/opt/homebrew", "/usr/local")
+                if Path(path).is_dir()
+            )
         for source in read_only:
             try:
                 common = os.path.commonpath([self.workdir, source])

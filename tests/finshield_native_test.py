@@ -9,6 +9,7 @@ import asyncio
 import ctypes
 import json
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -168,7 +169,22 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
                     and all(c in "0123456789abcdef" for c in self.root.name)
                 )
             ):
-                await self.workspace.get_backend().delete_path(str(self.root))
+                if (
+                    os.name == "posix"
+                    and os.getenv("FINSHIELD_NATIVE_DEFAULTS") == "1"
+                ):
+                    # Default policies protect their writable root from unlink.
+                    # The test host owns this freshly allocated UUID directory.
+                    self.assertFalse(self.root.is_symlink())
+                    self.assertEqual(
+                        self.root.resolve().parent,
+                        self.parent.resolve(),
+                    )
+                    shutil.rmtree(self.root)
+                else:
+                    await self.workspace.get_backend().delete_path(
+                        str(self.root),
+                    )
         finally:
             await self.workspace.close()
 
