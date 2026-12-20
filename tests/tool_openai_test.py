@@ -3,6 +3,8 @@
 
 import base64
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch, mock_open, MagicMock
 
 from agentscope.message import ImageBlock, TextBlock, AudioBlock
@@ -635,22 +637,26 @@ class TestOpenAIAudioToText:
 
     def test_audio_to_text_file_not_found(self) -> None:
         """Test error handling when local file not found"""
-        with patch(
-            "agentscope.tool._multi_modality._openai_tools.os.path.exists",
-        ) as mock_exists:
-            mock_exists.return_value = False
-
+        client = Mock()
+        with (
+            TemporaryDirectory() as directory,
+            patch("openai.OpenAI", return_value=client),
+        ):
+            missing_file = str(Path(directory) / "nonexistent.mp3")
             result = openai_audio_to_text(
-                audio_file_url="./nonexistent.mp3",
+                audio_file_url=missing_file,
                 api_key="test_key",
             )
 
+        client.audio.transcriptions.create.assert_not_called()
         assert isinstance(result, ToolResponse)
         assert result.content == [
             TextBlock(
                 type="text",
-                text="Error: Failed to transcribe audio: File not found: "
-                "./nonexistent.mp3",
+                text=(
+                    f"Error: Failed to transcribe audio: "
+                    f"File not found: {missing_file}"
+                ),
             ),
         ]
 
