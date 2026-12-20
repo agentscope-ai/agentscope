@@ -11,7 +11,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import AsyncMock, patch
 
 from agentscope.mcp import MCPClient, StdioMCPConfig
@@ -96,6 +96,40 @@ class WorkerFunctionTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.exit_code, 7)
         self.assertEqual(result.stdout, b"\x00\xff")
+
+    async def test_missing_command_keeps_status(self) -> None:
+        """A missing executable remains a normal command-not-found result."""
+        result = await self.workspace.get_backend().exec_shell(
+            [str(self.root / "nonexistent-command")],
+            timeout=5,
+        )
+        self.assertEqual(result.exit_code, 127)
+        self.assertTrue(result.stderr)
+
+    @skipUnless(os.name == "nt", "requires Windows command jobs")
+    async def test_windows_assignment_failure_does_not_start_command(
+        self,
+    ) -> None:
+        """A refused job assignment cannot execute the suspended payload."""
+        marker = self.root / "must-not-run.txt"
+        with patch(
+            "agentscope.workspace._finshield._windows."
+            "WindowsCommandJob.assign_and_resume",
+            side_effect=PermissionError("owned assignment failure"),
+        ):
+            with self.assertRaises(PermissionError):
+                await self.workspace.get_backend().exec_shell(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import pathlib,sys; pathlib.Path(sys.argv[1])"
+                        ".write_text('unexpected execution')",
+                        str(marker),
+                    ],
+                    timeout=5,
+                )
+        self.assertFalse(marker.exists())
 
     async def test_glob_uses_selected_python_and_installed_helper(
         self,

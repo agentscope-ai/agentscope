@@ -155,6 +155,54 @@ async def exec_posix(
     return ExecResult(process.returncode or 0, stdout, stderr)
 
 
+async def exec_windows(
+    command: list[str],
+    *,
+    cwd: str,
+    timeout: float | None = None,
+) -> Any:
+    """End inherited output pipes by terminating the exact command job."""
+    from agentscope.tool import ExecResult
+    from agentscope.workspace._finshield._windows import WindowsCommandJob
+
+    job = WindowsCommandJob()
+    try:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                # CREATE_NO_WINDOW | CREATE_SUSPENDED
+                creationflags=0x08000004,
+            )
+        except OSError as error:
+            return ExecResult(127, b"", str(error).encode("utf-8"))
+        try:
+            job.assign_and_resume(process.pid)
+        except BaseException:
+            process.kill()
+            await process.communicate()
+            raise
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout,
+            )
+        except asyncio.TimeoutError:
+            job.terminate()
+            await process.communicate()
+            return ExecResult(-1, b"", b"timed out")
+        except asyncio.CancelledError:
+            job.terminate()
+            await asyncio.shield(process.communicate())
+            raise
+        return ExecResult(process.returncode or 0, stdout, stderr)
+    finally:
+        job.close()
+
+
 async def dispatch(request: dict[str, Any]) -> Any:
     """Run a fixed set of Backend operations in the protected process."""
     from agentscope.tool import LocalBackend
@@ -234,8 +282,9 @@ async def dispatch(request: dict[str, Any]) -> Any:
     if action not in allowed:
         raise ValueError(f"Unsupported FinShield worker operation: {action}")
     arguments = decode(request["args"])
-    if action == "exec_shell" and os.name == "posix":
-        return await exec_posix(
+    if action == "exec_shell":
+        execute = exec_windows if os.name == "nt" else exec_posix
+        return await execute(
             *arguments,
             **decode(request.get("kwargs", {})),
         )

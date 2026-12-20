@@ -135,7 +135,9 @@ an explicit server environment and marker file. It verifies that the MCP server
 and cancelled/timed-out commands have ended their owned lifetimes. POSIX checks
 unique file locks held until process exit, including a child inheriting the
 command's pipes. Each lock is checked while the process is active and again
-after shutdown. Diagnostic PIDs can belong to a private Linux PID namespace;
+after shutdown. Windows also checks a descendant that inherits output pipes;
+its command worker assigns a suspended process to a nested job before resume.
+Diagnostic PIDs can belong to a private Linux PID namespace;
 they are never used to query or signal host processes. Windows checks its global
 process IDs read-only. POSIX commands own a process group; cancellation
 first lets the native worker drain that group before a forced launcher stop.

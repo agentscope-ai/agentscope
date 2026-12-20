@@ -223,6 +223,11 @@ if os.name == 'posix':
     while not ready.exists():
         time.sleep(0.05)
     pids.append(child.pid)
+else:
+    child = subprocess.Popen([
+        sys.executable, '-I', '-c', 'import time; time.sleep(90)',
+    ])
+    pids.append(child.pid)
 namespace = (os.readlink('/proc/self/ns/pid')
              if sys.platform == 'linux' else None)
 marker.write_text(json.dumps({{'pids': pids, 'pid_namespace': namespace}}))
