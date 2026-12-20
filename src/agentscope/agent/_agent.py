@@ -1875,6 +1875,46 @@ class Agent:
             ):
                 yield evt
 
+        # Commit a completed response before any end event can suspend the
+        # generator: a consumer may close the stream on one of those events.
+        length_content: list = []
+        length_calls: list = []
+        length_metadata: dict[str, Any] = {}
+        if stream_error is None and completed_response is not None:
+            usage = completed_response.usage
+            if completed_response.finished_reason == FinishedReason.LENGTH:
+                length_content = [
+                    b
+                    for b in completed_response.content
+                    if not isinstance(b, ToolCallBlock)
+                ]
+                length_calls = [
+                    b
+                    for b in completed_response.content
+                    if isinstance(b, ToolCallBlock)
+                ]
+                self._save_to_context(length_content, usage)
+                if length_calls:
+                    # Even a tool-only response without usage needs
+                    # diagnostics.
+                    self.state.append_context(self.name, [])
+                    reply = self.state.get_reply_message(self.name)
+                    assert reply is not None
+                    diagnostics = [
+                        call.model_dump(include={"id", "name", "input"})
+                        for call in length_calls
+                    ]
+                    reply.metadata.setdefault(
+                        "truncated_tool_calls",
+                        [],
+                    ).extend(diagnostics)
+                    length_metadata["truncated_tool_calls"] = diagnostics
+            else:
+                self._save_to_context(
+                    list(completed_response.content),
+                    usage,
+                )
+
         # Send the ended events for the remaining active blocks
         for text_id in block_ids["text"].values():
             yield TextBlockEndEvent(
@@ -1942,49 +1982,22 @@ class Agent:
         )
 
         if completed_response.finished_reason == FinishedReason.LENGTH:
-            content = [
-                b
-                for b in completed_response.content
-                if not isinstance(b, ToolCallBlock)
-            ]
-            calls = [
-                b
-                for b in completed_response.content
-                if isinstance(b, ToolCallBlock)
-            ]
-            self._save_to_context(content, usage)
-            metadata = {}
-            if calls:
-                # Even a tool-only response without usage needs diagnostics.
-                self.state.append_context(self.name, [])
-                reply = self.state.get_reply_message(self.name)
-                assert reply is not None
-                diagnostics = [
-                    call.model_dump(include={"id", "name", "input"})
-                    for call in calls
-                ]
-                reply.metadata.setdefault("truncated_tool_calls", []).extend(
-                    diagnostics,
-                )
-                metadata["truncated_tool_calls"] = diagnostics
-                for call in calls:
-                    for event in self._interrupted_tool_events(
-                        self.state.reply_id,
-                        call,
-                        "Tool call truncated at the model output limit.",
-                    ):
-                        yield event
+            for call in length_calls:
+                for event in self._interrupted_tool_events(
+                    self.state.reply_id,
+                    call,
+                    "Tool call truncated at the model output limit.",
+                ):
+                    yield event
             yield AssistantMsg(
                 id=self.state.reply_id,
                 name=self.name,
-                content=content,
-                metadata=metadata,
+                content=length_content,
+                metadata=length_metadata,
                 usage=self._get_reply_usage(),
                 finished_reason=ReplyFinishedReason.LENGTH,
             )
             return
-
-        self._save_to_context(list(completed_response.content), usage)
 
         # A thinking-only response is an intermediate reasoning step rather
         # than a user-visible final answer. Keep the ReAct loop running so the
