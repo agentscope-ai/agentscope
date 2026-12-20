@@ -386,7 +386,13 @@ time.sleep(90)
             b"NATIVE_GREP_MARKER\n",
         )
         tool = (await self.workspace.list_tools())[3]
-        result = await tool(pattern="NATIVE_GREP_MARKER", path=str(self.root))
+        # A root-wide --hidden search must still report protected .env denies.
+        # Search only the owned text fixture rather than weakening that guard.
+        result = await tool(
+            pattern="NATIVE_GREP_MARKER",
+            path=str(self.root),
+            glob="*.txt",
+        )
         self.assertEqual(result.state, ToolResultState.SUCCESS)
         self.assertIn("grep.txt", str(result))
 
