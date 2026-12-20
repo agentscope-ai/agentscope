@@ -1,0 +1,120 @@
+# Local FinShield workspace
+
+This contribution branch targets native Windows, macOS, and Linux. The
+adapter is under review and is not part of an official AgentScope release.
+Native acceptance must be recorded separately for each OS and architecture.
+
+FinShield supplies the native execution boundary: AppContainer on Windows,
+Seatbelt on macOS, and the bubblewrap-based runtime on Linux. AgentScope's
+controller stays outside that boundary; workspace commands, file operations,
+skills, and local stdio MCP servers execute through the selected runtime.
+The selected policy determines access. This is not a virtual machine.
+
+## Install and prepare
+
+1. Install FinShield using the [public installation guide](https://finshield.finogeeks.club/en/getting-started/install.html).
+2. Select an existing policy and complete the normal host setup. On Windows,
+   select the prepared Effective YAML for the installed runtime. The adapter
+   does not install the runtime, request elevation, or change authorization.
+3. Install this AgentScope branch in a Python environment readable and
+   executable under that policy. Keep its interpreter and package code outside
+   payload-writable directories. The worker requires the same AgentScope
+   version as the controller.
+
+```shell
+python -m pip install "agentscope @ git+https://github.com/GenTang/agentscope@codex/finshield-workspace"
+```
+
+Choose a workspace parent already writable by the selected policy. Host-created
+private temporary directories can have restrictive ACLs on Windows. Let the
+workspace initialize its own directory below the allowed parent.
+
+Linux requires the runtime's native dependencies and the selected policy's
+enforced user/mount namespace and seccomp configuration. Older runtime releases
+may require explicit `FINSAFE_BWRAP_USERNS`, `FINSAFE_BWRAP_HARDEN_ARGV`,
+`FINSAFE_BWRAP_SECCOMP`, and `FINSAFE_BWRAP_SECCOMP_PROFILE` launch settings;
+follow the installation and policy documentation for that exact release.
+The adapter refuses missing or degraded native execution evidence.
+
+## Use the SDK
+
+Set `FINSHIELD_EXECUTABLE`, `FINSHIELD_POLICY_PATH`, and `FINSHIELD_WORKDIR`
+to native absolute paths on this host, then run:
+
+```python
+import asyncio
+import os
+import sys
+
+from agentscope.tool import Toolkit
+from agentscope.workspace import FinShieldWorkspace
+
+
+async def main():
+    async with FinShieldWorkspace(
+        executable=os.environ["FINSHIELD_EXECUTABLE"],
+        policy_path=os.environ["FINSHIELD_POLICY_PATH"],
+        python=sys.executable,
+        workdir=os.environ["FINSHIELD_WORKDIR"],
+    ) as workspace:
+        backend = workspace.get_backend()
+        path = backend.join_path(workspace.workdir, "result.txt")
+        await backend.write_file(path, b"Hello from FinShield")
+        print((await backend.read_file(path)).decode())
+        toolkit = Toolkit(tools=await workspace.list_tools())
+        # Bind toolkit to the existing AgentScope Agent as usual.
+
+
+asyncio.run(main())
+```
+
+Windows tools use PowerShell. macOS/Linux tools use Bash. An optional protected
+interpreter is selected explicitly through `python`; Glob and skill helpers
+use that interpreter rather than assuming `python3` is on PATH. Grep requires
+`rg` installed and executable inside the selected policy.
+
+For an AgentScope service, install the `service` extra and use
+`FinShieldWorkspaceManager` from `agentscope.app.workspace_manager`. It takes
+`basedir`, `executable`, `policy_path`, and `python`, plus the normal isolation
+policy. Closing a workspace retains its files; `reset()` clears AgentScope's
+owned skills, sessions, offloaded data, and MCP declarations. Separate
+directories do not by themselves establish cross-user kernel isolation.
+
+## Local MCP servers
+
+Pass normal `MCPClient` / `StdioMCPConfig` declarations through `default_mcps`
+or `workspace.add_mcp()`. The adapter wraps only the live transport. The
+original server declaration remains what is persisted and restored.
+
+The protected worker consumes bootstrap configuration before launching the
+MCP server. Stdio remains a live MCP channel, not a captured JSON execution
+envelope. Explicit MCP environment entries are delivered to the protected
+server; host model and publisher credentials are excluded from the default
+launcher environment. HTTP MCP is currently rejected rather than connected
+from the ordinary host.
+
+## Verify the selected installation
+
+Set these fixture inputs explicitly:
+
+| Variable | Value |
+| --- | --- |
+| `FINSHIELD_NATIVE` | `1` |
+| `FINSHIELD_EXECUTABLE` | Installed native CLI path |
+| `FINSHIELD_POLICY_PATH` | Existing selected policy; prepared YAML on Windows |
+| `FINSHIELD_PYTHON` | Protected interpreter containing this AgentScope build |
+| `FINSHIELD_TEST_ROOT` | Existing allowed parent for owned test workspaces |
+
+```shell
+python -m pytest tests/finshield_native_test.py -q
+```
+
+The suite checks real binary file effects, command exit status, Glob, a real
+MCP tool invocation, its file effect, and shutdown. It creates uniquely named
+test directories and removes them through the selected native runtime. Without
+the explicit fixture, tests are skipped; that is not native acceptance.
+
+File streaming and skill archive upload currently buffer each request in
+memory. There is no automatic runtime installation, policy change, retry on a
+weaker backend, idle eviction, or migration of user data. Native validation of
+additional policy profiles, OS versions and architectures remains necessary.
