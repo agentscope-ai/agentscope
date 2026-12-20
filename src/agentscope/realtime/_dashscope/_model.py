@@ -139,6 +139,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._queue = asyncio.Queue()
         self._session_ready.clear()
         self._session_setup_error = None
+        # Response and tool-call bookkeeping is session-scoped: an id
+        # from the closed session cannot be cancelled or completed here.
+        self._item_id = ""
+        self._tool_args.clear()
+        self._tool_names.clear()
 
         credential: DashScopeCredential = self.credential  # type: ignore
         self._ws = await websockets.connect(
@@ -155,8 +160,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             self._read(websocket, queue),
             name="dashscope-rt",
         )
-        await self._send(self._session_update(instructions, tools))
         try:
+            await self._send(self._session_update(instructions, tools))
             await asyncio.wait_for(
                 self._session_ready.wait(),
                 timeout=_SESSION_READY_TIMEOUT_S,
@@ -166,6 +171,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             raise ModelDisconnectedError(
                 "Timed out waiting for DashScope session setup.",
             ) from exc
+        except (Exception, asyncio.CancelledError):
+            # A caller cancelled while the session was being set up must
+            # not leave the socket and the reader running.
+            await self._stop_connection()
+            raise
         if self._session_setup_error is not None:
             error = self._session_setup_error
             await self._stop_connection()

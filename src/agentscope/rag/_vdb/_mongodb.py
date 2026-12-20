@@ -14,7 +14,10 @@ through the constructor arguments:
 """
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Literal
+from uuid import uuid4
 
 from ._vector_store import (
     DocumentSummary,
@@ -22,12 +25,19 @@ from ._vector_store import (
     VectorSearchResult,
     VectorStoreBase,
     _reject_none_metadata_values,
+    _rollback_collection,
     _scope_digest,
 )
 from .._document import Chunk
 
 if TYPE_CHECKING:
     from pymongo import AsyncMongoClient
+
+
+_prepared_index: ContextVar[tuple["MongoDBStore", str] | None] = ContextVar(
+    "mongodb_prepared_index",
+    default=None,
+)
 
 
 class MongoDBStore(VectorStoreBase):
@@ -115,7 +125,13 @@ class MongoDBStore(VectorStoreBase):
                 The shared async client instance.
         """
         if self._client is None:
-            from pymongo import AsyncMongoClient
+            try:
+                from pymongo import AsyncMongoClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "MongoDBStore requires pymongo. "
+                    'Install it with: pip install "agentscope[vdb-mongodb]"',
+                ) from error
 
             self._client = AsyncMongoClient(
                 self._uri,
@@ -147,9 +163,7 @@ class MongoDBStore(VectorStoreBase):
         return self._db()[collection]
 
     async def create_collection(self, name: str, dimensions: int) -> None:
-        """Create a new MongoDB collection with a vector search index.
-
-        No-op if the collection already exists.
+        """Create any missing collection or index and wait until queryable.
 
         Args:
             name (`str`):
@@ -157,19 +171,118 @@ class MongoDBStore(VectorStoreBase):
             dimensions (`int`):
                 The fixed vector dimensionality for this collection.
         """
-        if await self.has_collection(name):
+        await self.ensure_collection(name, dimensions)
+
+    async def ensure_document_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Ensure the MongoDB collection exists for document operations."""
+        if not await self.has_collection(name):
+            from pymongo.errors import OperationFailure
+
+            try:
+                await self._db().create_collection(name, check_exists=False)
+            except OperationFailure as exc:
+                if exc.code != 48:  # NamespaceExists
+                    raise
+
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> Callable[[], Awaitable[None]]:
+        """Finish a cancelled allocation and roll back the verified UUID."""
+        allocation = asyncio.create_task(self._allocate_collection(name))
+        try:
+            return await asyncio.shield(allocation)
+        except asyncio.CancelledError:
+
+            async def undo() -> None:
+                rollback = await allocation
+                await rollback()
+
+            await _rollback_collection(name, undo)
+            raise
+
+    async def _allocate_collection(
+        self,
+        name: str,
+    ) -> Callable[[], Awaitable[None]]:
+        """Verify ownership and bind rollback to the collection UUID."""
+        db = self._db()
+        validator = {"$jsonSchema": {"description": uuid4().hex}}
+        await db.create_collection(
+            name,
+            check_exists=False,
+            validator=validator,
+        )
+        cursor = await db.list_collections(filter={"name": name})
+        metadata = await anext(cursor, {})
+        collection_uuid = metadata.get("info", {}).get("uuid")
+        if (
+            metadata.get("options", {}).get("validator") != validator
+            or collection_uuid is None
+        ):
+            raise RuntimeError(f"Could not verify ownership of {name!r}.")
+
+        async def rollback() -> None:
+            await db.command({"drop": name, "collectionUUID": collection_uuid})
+
+        return rollback
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
+    ) -> None:
+        """Submit a missing index and optionally wait until it is queryable.
+
+        If the build fails, repair the index in MongoDB and retry.
+        Existing definitions are managed by the index owner.
+        """
+        col = self._col(name)
+        index = await self._get_vector_index(col)
+        if index is None:
+            from pymongo.errors import OperationFailure
+            from pymongo.operations import SearchIndexModel
+
+            model = SearchIndexModel(
+                definition=self._vector_index_definition(dimensions),
+                name=self._index_name,
+                type="vectorSearch",
+            )
+            try:
+                await col.create_search_index(model)
+            except OperationFailure as exc:
+                if exc.code != 68:  # IndexAlreadyExists
+                    raise
+        elif index.get("queryable"):
             return
 
-        from pymongo.operations import SearchIndexModel
+        if wait:
+            await self._wait_for_index_ready(col, name)
 
-        await self._db().create_collection(name)
-        col = self._col(name)
+    async def _get_vector_index(self, col: Any) -> dict | None:
+        """Return the named search index, or None if it is missing."""
+        cursor = await col.list_search_indexes(self._index_name)
+        return await anext(cursor, None)
 
+    def _vector_index_definition(
+        self,
+        dimensions: int | Callable[[], int],
+    ) -> dict:
+        """Build the configured definition for a new vector search index."""
         fields: list[dict[str, Any]] = [
             {
                 "type": "vector",
                 "path": "vector",
-                "numDimensions": dimensions,
+                "numDimensions": (
+                    dimensions() if callable(dimensions) else dimensions
+                ),
                 "similarity": self._distance,
             },
         ]
@@ -178,13 +291,7 @@ class MongoDBStore(VectorStoreBase):
             for field_path in self._filter_fields
         )
 
-        model = SearchIndexModel(
-            definition={"fields": fields},
-            name=self._index_name,
-            type="vectorSearch",
-        )
-        await col.create_search_index(model)
-        await self._wait_for_index_ready(col, name)
+        return {"fields": fields}
 
     async def delete_collection(self, name: str) -> None:
         """Delete a collection and all its data.
@@ -225,17 +332,23 @@ class MongoDBStore(VectorStoreBase):
                 :class:`TimeoutError`.
 
         Raises:
+            `RuntimeError`:
+                If MongoDB reports a failed, non-queryable index.
             `TimeoutError`:
                 If the index is not queryable within ``timeout`` seconds.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            async for index in await collection.list_search_indexes(
-                self._index_name,
-            ):
+            index = await self._get_vector_index(collection)
+            if index is not None:
                 if index.get("queryable"):
                     return
-                break
+                if index.get("status") == "FAILED":
+                    raise RuntimeError(
+                        f"Vector search index {self._index_name!r} on "
+                        f"collection {collection_name!r} failed to build. "
+                        "Repair the index in MongoDB and retry.",
+                    )
             await asyncio.sleep(0.5)
 
         raise TimeoutError(
@@ -245,6 +358,8 @@ class MongoDBStore(VectorStoreBase):
 
     async def _ensure_index_ready(self, collection: str) -> None:
         """Ensure the vector search index is queryable before reads."""
+        if _prepared_index.get() == (self, collection):
+            return
         await self._wait_for_index_ready(self._col(collection), collection)
 
     # ------------------------------------------------------------------
@@ -273,9 +388,9 @@ class MongoDBStore(VectorStoreBase):
         if not records:
             return
 
+        col = self._col(collection)
         from pymongo import ReplaceOne
 
-        col = self._col(collection)
         operations = [
             ReplaceOne(
                 {"_id": self._record_id(record)},
@@ -314,6 +429,23 @@ class MongoDBStore(VectorStoreBase):
             record_id = f"{record_id}_{digest}"
         return record_id
 
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
+        query = {
+            "document_id": document_id,
+            **(self._build_metadata_filter(metadata_filter) or {}),
+        }
+        projection = {"chunk.chunk_index": 1, "chunk.total_chunks": 1}
+        return [
+            (row["chunk"]["chunk_index"], row["chunk"]["total_chunks"])
+            async for row in self._col(collection).find(query, projection)
+        ]
+
     async def delete(
         self,
         collection: str,
@@ -342,6 +474,15 @@ class MongoDBStore(VectorStoreBase):
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def prepared_search_batch(self, collection: str) -> Iterator[None]:
+        """Share readiness with the vector queries spawned in this batch."""
+        token = _prepared_index.set((self, collection))
+        try:
+            yield
+        finally:
+            _prepared_index.reset(token)
 
     async def search(
         self,

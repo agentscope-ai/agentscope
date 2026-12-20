@@ -4,13 +4,14 @@
 import asyncio
 import base64
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Type
 
 from pydantic import BaseModel, Field
 
 from ...credential import DashScopeCredential
 from ...message import TextBlock
-from .._asr_base import ASRModelBase
+from ...types import JSONSerializableObject
+from .._asr_base import ASRModelBase, ASRProviderError
 from .._asr_response import ASRResponse
 
 
@@ -93,6 +94,14 @@ class DashScopeASRModel(ASRModelBase):
         self.api_key = credential.api_key.get_secret_value()
         self.base_address = self._resolve_base_address(credential.base_url)
 
+    @staticmethod
+    def get_provider_exceptions() -> tuple[Type[Exception], ...]:
+        """Expose DashScope SDK and HTTP transport failures."""
+        from dashscope.common.error import DashScopeException
+        from requests.exceptions import RequestException
+
+        return (ASRProviderError, DashScopeException, RequestException)
+
     async def transcribe(
         self,
         audio: bytes | None = None,
@@ -108,17 +117,19 @@ class DashScopeASRModel(ASRModelBase):
                 The filename used to determine the audio format and MIME
                 type.
             **kwargs (`Any`):
-                Additional options passed to the DashScope API.
+                Additional options passed to the DashScope API. A ``model``
+                override applies only to this call.
 
         Returns:
             `ASRResponse`:
-                The final recognized text.
+                The final recognized text with the provider request ID and
+                usage in ``metadata`` when available.
 
         Raises:
             `ValueError`:
                 If the audio is empty or its filename has an unsupported
                 extension.
-            `RuntimeError`:
+            `ASRProviderError`:
                 If DashScope rejects the request or omits the transcript.
         """
         if not audio:
@@ -131,7 +142,8 @@ class DashScopeASRModel(ASRModelBase):
         data_uri = f"data:{media_type};base64,{encoded_audio}"
         options = self.parameters.model_dump(exclude_none=True)
         options.update(kwargs)
-        for parameter in _UNSUPPORTED_PARAMETERS.get(self.model, set()):
+        model = options.pop("model", self.model)
+        for parameter in _UNSUPPORTED_PARAMETERS.get(model, set()):
             options.pop(parameter, None)
         options["format"] = options.get("format", audio_format)
 
@@ -141,7 +153,7 @@ class DashScopeASRModel(ASRModelBase):
             dashscope.MultiModalConversation.call,
             api_key=self.api_key,
             base_address=self.base_address,
-            model=self.model,
+            model=model,
             messages=[
                 {
                     "role": "user",
@@ -157,7 +169,10 @@ class DashScopeASRModel(ASRModelBase):
             **options,
         )
         if response.status_code != 200:
-            raise RuntimeError(f"DashScope ASR API error: {response}")
+            raise ASRProviderError(
+                "DashScope ASR API request failed.",
+                status_code=response.status_code,
+            )
 
         output = response.output
         text = (
@@ -166,13 +181,32 @@ class DashScopeASRModel(ASRModelBase):
             else getattr(output, "text", None)
         )
         if not isinstance(text, str):
-            raise RuntimeError("DashScope ASR response did not contain text")
-        return ASRResponse(content=TextBlock(text=text))
+            raise ASRProviderError(
+                "DashScope ASR response did not contain text",
+            )
+
+        metadata: dict[str, JSONSerializableObject] = {}
+        request_id = getattr(response, "request_id", None)
+        if isinstance(request_id, str) and request_id:
+            metadata["request_id"] = request_id
+        usage = getattr(response, "usage", None)
+        if isinstance(usage, dict):
+            metadata["usage"] = dict(usage)
+        return ASRResponse(
+            content=TextBlock(text=text),
+            metadata=metadata or None,
+        )
 
     @staticmethod
     def _resolve_audio_format(filename: str) -> tuple[str, str]:
         """Return the DashScope format and MIME type for a filename."""
         suffix = Path(filename).suffix.lower()
+        if suffix == ".pcm":
+            raise ValueError(
+                "Unsupported audio file format: .pcm. For raw PCM16LE, "
+                "add a WAV header with the original sample rate, channel "
+                "count, and sample width, then use a .wav filename.",
+            )
         result = _AUDIO_FORMATS.get(suffix)
         if result is None:
             raise ValueError(

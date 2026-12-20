@@ -86,7 +86,13 @@ class MilvusLiteStore(VectorStoreBase):
     def get_client(self) -> "MilvusClient":
         """Lazily create and cache the Milvus client."""
         if self._client is None:
-            from pymilvus import MilvusClient
+            try:
+                from pymilvus import MilvusClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "MilvusLiteStore requires pymilvus. "
+                    'Install it with: pip install "agentscope[vdb-milvus]"',
+                ) from error
 
             self._client = MilvusClient(uri=self._uri, **self._client_kwargs)
         return self._client
@@ -295,6 +301,31 @@ class MilvusLiteStore(VectorStoreBase):
             raw = f"{raw}\0{digest}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
+        client = self.get_client()
+        await self._ensure_loaded(client, collection)
+        expr = self._build_document_filter(document_id)
+        scope = self._build_metadata_filter(metadata_filter)
+        if scope:
+            expr = f"{expr} and {scope}"
+        rows = await asyncio.to_thread(
+            self._query_all_rows,
+            client,
+            collection,
+            expr,
+            ["id", "chunk"],
+        )
+        return [
+            (row["chunk"]["chunk_index"], row["chunk"]["total_chunks"])
+            for row in rows
+        ]
+
     async def delete(
         self,
         collection: str,
@@ -413,7 +444,8 @@ class MilvusLiteStore(VectorStoreBase):
             self._query_all_rows,
             client,
             collection,
-            metadata_filter,
+            self._build_metadata_filter(metadata_filter),
+            ["id", "document_id", "chunk"],
         )
         summaries: dict[str, DocumentSummary] = {}
         seen_ids: set[str] = set()
@@ -444,11 +476,10 @@ class MilvusLiteStore(VectorStoreBase):
         self,
         client: "MilvusClient",
         collection: str,
-        metadata_filter: dict[str, Any] | None,
+        expr: str,
+        output_fields: list[str],
     ) -> list[dict[str, Any]]:
-        """Query all rows needed by ``list_documents``."""
-        output_fields = ["id", "document_id", "chunk"]
-        expr = self._build_metadata_filter(metadata_filter)
+        """Read every matching entity, including across iterator batches."""
 
         if hasattr(client, "query_iterator"):
             iterator = client.query_iterator(
