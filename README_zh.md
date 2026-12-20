@@ -133,7 +133,7 @@ SDK 层 —— 用一整套丰富的构建模块组合出你的智能体：
 | [**权限与 HITL**](https://docs.agentscope.io/latest/zh/building-blocks/permission-system/overview) | 对工具和资源的细粒度控制、确认、bypass 模式 |
 | [**中间件**](https://docs.agentscope.io/latest/zh/building-blocks/middleware) | 贯穿整个循环的可组合钩子 —— 回复、推理、行动、模型调用、权限检查、上下文压缩、系统提示 |
 | [**记忆**](https://docs.agentscope.io/latest/zh/building-blocks/long-term-memory) | Agentic Memory，可切换后端（ReMe、Mem0） |
-| [**工作空间 / 沙箱**](https://docs.agentscope.io/latest/zh/building-blocks/workspace/overview) | 隔离工具与代码执行 —— local、Docker、Apple Container、Bubblewrap、E2B、OpenSandbox、Daytona、K8s；[FinShield 本机工作空间](examples/workspace/finshield-workspace.md)接入贡献 |
+| [**工作空间 / 沙箱**](https://docs.agentscope.io/latest/zh/building-blocks/workspace/overview) | 隔离工具与代码执行 —— local、Docker、Apple Container、Bubblewrap、E2B、OpenSandbox、Daytona、K8s；[FinShield 本机工作空间](examples/workspace/finshield-workspace_zh.md)接入贡献 |
 
 使用 AgentScope 2.0，在终端中启动你的第一个智能体：
 

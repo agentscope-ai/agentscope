@@ -20,8 +20,7 @@ python -m pip install --upgrade agentscope
 ```
 
 Follow the [FinShield installation guide](https://github.com/finogeeks/finsafe/blob/main/docs/en/getting-started/install.md)
-and complete its host setup. Windows requires its normal managed preparation;
-Linux requires the runtime's enforced namespace and seccomp configuration.
+and complete the host setup for your operating system.
 
 ## Run
 
@@ -54,8 +53,49 @@ python demo.py
 
 It prints `Hello from FinShield` and the location of `hello.txt`.
 The workspace automatically selects the installed CLI, current Python, and a
-separate data directory. Files remain after closing. Obtain its tools with
-`await workspace.list_tools()` when configuring an Agent's `Toolkit`.
+separate data directory. Files remain after closing.
+
+## Give sandbox tools to an Agent
+
+`Toolkit` is the Agent's collection of tools. Populate it with the tools from
+`FinShieldWorkspace` so their execution goes through FinShield.
+
+Reuse your already configured AgentScope chat model as `model`. This example
+prepares a task file and asks the Agent to read it using the `Read` tool:
+
+```python
+from agentscope.agent import Agent
+from agentscope.message import UserMsg
+from agentscope.tool import Toolkit
+from agentscope.workspace import FinShieldWorkspace
+
+
+async def run_agent(model):
+    async with FinShieldWorkspace() as workspace:
+        backend = workspace.get_backend()
+        path = backend.join_path(workspace.workdir, "todo.txt")
+        await backend.write_file(
+            path,
+            "Install FinShield\nConnect AgentScope\n".encode("utf-8"),
+        )
+
+        # These tools are already bound to FinShield's execution backend.
+        toolkit = Toolkit(tools=await workspace.list_tools())
+        agent = Agent(
+            name="assistant",
+            system_prompt="Use the Read tool before answering about the file.",
+            model=model,  # Reuse your existing model configuration.
+            toolkit=toolkit,
+        )
+        reply = await agent.reply(
+            UserMsg("user", f"Read {path} and tell me the pending tasks."),
+        )
+        print(reply.get_text_content())
+```
+
+Call `await run_agent(model)` from your existing async application. The Agent
+can read the file through its tool and answer from the two task lines. Other
+tool commands and file operations use the same FinShield workspace.
 
 ## Optional overrides
 
@@ -73,15 +113,3 @@ workspace = FinShieldWorkspace(
     # workdir=r"D:\AgentData\my-agent",
 )
 ```
-
-Windows uses FinShield's prepared policy. On macOS/Linux, a configured
-AgentScope policy is used when present; otherwise the adapter prepares a
-short-lived policy with writes scoped to its workspace and read access to
-Python and SDK code. Existing policy files are not rewritten.
-
-> **Limits**
->
-> - The built-in Unix workspace policy uses the host network. Pass your own
->   `policy_path` to select different file or network rules.
-> - Grep requires `rg` installed and allowed by the selected policy.
-> - MCP connections through this workspace support local stdio.

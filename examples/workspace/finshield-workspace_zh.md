@@ -18,8 +18,7 @@ pageType: task
 python -m pip install --upgrade agentscope
 ```
 
-按 [FinShield 安装指南](https://github.com/finogeeks/finsafe/blob/main/docs/zh-CN/getting-started/install.md)完成安装和主机准备。
-Windows 完成正常的主机准备流程；Linux 配好运行时所需的命名空间和 seccomp 强制执行。
+按 [FinShield 安装指南](https://github.com/finogeeks/finsafe/blob/main/docs/zh-CN/getting-started/install.md)完成本机安装和主机准备。
 
 ## 运行
 
@@ -52,7 +51,45 @@ python demo.py
 
 程序会输出 `Hello from FinShield` 和 `hello.txt` 的位置。
 工作区会自动选择本机 FinShield、当前 Python 环境，并分配独立的数据目录。关闭后文件会保留。
-给 Agent 配置 `Toolkit` 时，通过 `await workspace.list_tools()` 获取工作区工具。
+
+## 把沙箱工具交给 Agent
+
+`Toolkit` 是 Agent 的工具箱。把 `FinShieldWorkspace` 提供的工具装进去，Agent 调用这些工具时就会通过 FinShield 执行。
+
+下面复用你已经配置好的 AgentScope 模型 `model`。示例先准备一个待办文件，再让 Agent 使用 `Read` 工具读取它：
+
+```python
+from agentscope.agent import Agent
+from agentscope.message import UserMsg
+from agentscope.tool import Toolkit
+from agentscope.workspace import FinShieldWorkspace
+
+
+async def run_agent(model):
+    async with FinShieldWorkspace() as workspace:
+        backend = workspace.get_backend()
+        path = backend.join_path(workspace.workdir, "todo.txt")
+        await backend.write_file(
+            path,
+            "安装 FinShield\n接入 AgentScope\n".encode("utf-8"),
+        )
+
+        # 把已经绑定 FinShield 的工具放进 Agent 的工具箱。
+        toolkit = Toolkit(tools=await workspace.list_tools())
+        agent = Agent(
+            name="assistant",
+            system_prompt="请先使用 Read 工具读取文件，再根据内容回答。",
+            model=model,  # 沿用现有模型配置。
+            toolkit=toolkit,
+        )
+        reply = await agent.reply(
+            UserMsg("user", f"请读取 {path}，告诉我有哪些待办事项。"),
+        )
+        print(reply.get_text_content())
+```
+
+在现有的异步程序中调用 `await run_agent(model)`。
+Agent 可以使用工具读取文件，并根据两行内容回答待办事项。其他工具命令和文件操作也使用同一个 FinShield 工作区。
 
 ## 需要自定义时再配置
 
@@ -69,12 +106,3 @@ workspace = FinShieldWorkspace(
     # workdir=r"D:\AgentData\my-agent",
 )
 ```
-
-Windows 沿用 FinShield 已准备的策略。macOS/Linux 优先使用已配置的 AgentScope 专用策略；
-没有时自动准备短命令配置，写权限限定到该工作区，Python 和 SDK 代码只读。已有策略文件保持原样。
-
-> **限制**
->
-> - Unix 内置工作区配置使用宿主网络；需要指定其他文件或网络规则时，传入自己的 `policy_path`。
-> - Grep 需要本机安装 `rg`，且所选策略允许执行它。
-> - 通过此工作区连接的 MCP 服务支持本机 stdio。
