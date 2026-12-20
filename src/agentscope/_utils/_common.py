@@ -198,11 +198,12 @@ def _json_loads_with_repair(
                 )
             else:
                 return parsed
-    except json.JSONDecodeError as e:
-        reference = _bare_value_reference(e)
+    except (json.JSONDecodeError, RecursionError) as e:
+        if isinstance(e, json.JSONDecodeError):
+            reference = _bare_value_reference(e)
         error_message = (
             f"Error: When decoding your tool arguments from JSON format "
-            f"to a Python dictionary, a JSONDecodeError was raised with "
+            f"to a Python dictionary, a {type(e).__name__} was raised with "
             f"message: {str(e)}."
         )
 

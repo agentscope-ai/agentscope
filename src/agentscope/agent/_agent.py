@@ -1451,7 +1451,7 @@ class Agent:
             raw = inputs.get(block_id, "")
             try:
                 arguments.append(json.dumps(json.loads(raw), sort_keys=True))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 arguments.append(raw.strip())
 
         count = 0
