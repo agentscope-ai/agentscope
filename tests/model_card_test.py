@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import mock_open, patch
 
 import yaml
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field, ValidationError
 
 from agentscope.app._router._schema._tts_model import ListTTSModelsResponse
@@ -608,6 +609,60 @@ class EmbeddingModelCardTest(TestCase):
 
 class RealtimeModelCardTest(TestCase):
     """Verify realtime parameter filtering."""
+
+    def test_nested_schema_and_visible_required_parameters(self) -> None:
+        """Keep referenced definitions and filter removed required fields."""
+
+        class AudioOptions(BaseModel):
+            """Nested realtime audio configuration."""
+
+            sample_rate: int
+
+        class Parameters(BaseModel):
+            """Parameters with both visible and hidden required fields."""
+
+            audio: AudioOptions
+            language: str
+            internal: int
+            legacy: str
+            optional: int = 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "realtime-card.yaml")
+            path.write_text(
+                "name: custom\n"
+                "label: Custom\n"
+                "parameter_overrides:\n"
+                "  internal: {hidden: true}\n"
+                "  legacy: null\n",
+                encoding="utf-8",
+            )
+            card = RealtimeModelCard.from_yaml(path, Parameters)
+            schema = card.parameter_schema
+            self.assertEqual(
+                schema["$defs"],
+                Parameters.model_json_schema()["$defs"],
+            )
+            self.assertEqual(schema["required"], ["audio", "language"])
+            self.assertNotIn("internal", schema["properties"])
+            self.assertNotIn("legacy", schema["properties"])
+
+            validator = Draft202012Validator(schema)
+            self.assertTrue(
+                validator.is_valid(
+                    {"audio": {"sample_rate": 16000}, "language": "en"},
+                ),
+            )
+            self.assertFalse(validator.is_valid({}))
+            self.assertFalse(
+                validator.is_valid(
+                    {"audio": {}, "language": "en"},
+                ),
+            )
+            self.assertEqual(
+                RealtimeModelCard.list_from_directory(tmp, Parameters),
+                [card],
+            )
 
     def test_null_override_removes_parameter_without_validation_error(
         self,
