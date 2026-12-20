@@ -9,10 +9,10 @@ import asyncio
 import ctypes
 import json
 import os
-import signal
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 from unittest import IsolatedAsyncioTestCase, skipUnless
 
 from agentscope.mcp import MCPClient, StdioMCPConfig
@@ -21,6 +21,10 @@ from agentscope.workspace import FinShieldWorkspace
 
 
 SERVER = """import json, os, pathlib, sys
+if os.name == "posix":
+    import fcntl
+    lifetime = open("mcp-lifetime.lock", "wb")
+    fcntl.flock(lifetime, fcntl.LOCK_EX)
 pathlib.Path("mcp-pid.txt").write_text(str(os.getpid()))
 for line in sys.stdin:
     request = json.loads(line)
@@ -93,24 +97,19 @@ def running(pid: int) -> bool:
             )
         finally:
             kernel.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    if os.path.exists("/proc/self/stat"):
-        # Minimal Linux fixture PID1 can retain exited orphan zombies.
+    raise RuntimeError("POSIX process lifetime uses owned file locks")
+
+
+def locked(path: Path) -> bool:
+    """Observe an owned process lease, independent of PID namespaces."""
+    import fcntl
+
+    with path.open("rb") as stream:
         try:
-            state = (
-                Path(f"/proc/{pid}/stat")
-                .read_text(
-                    encoding="utf-8",
-                )
-                .rsplit(")", 1)[1]
-            )
-        except FileNotFoundError:
-            return False
-        return state.split()[0] != "Z"
-    return True
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
 
 @skipUnless(
@@ -144,34 +143,91 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
         finally:
             await self.workspace.close()
 
-    async def assert_exited(self, pids: list[int]) -> None:
-        """Fail on native leaks; emergency cleanup never counts as a pass."""
+    async def assert_exited(
+        self,
+        pids: list[int],
+        locks: list[Path],
+    ) -> None:
+        """Check exact leases on POSIX; never signal namespace-local PIDs."""
+
+        def active() -> bool:
+            if os.name == "posix":
+                self.assertEqual(len(locks), len(pids))
+                return any(locked(path) for path in locks)
+            return any(running(pid) for pid in pids)
+
         deadline = time.monotonic() + 10
-        while (
-            any(running(pid) for pid in pids) and time.monotonic() < deadline
-        ):
+        while active() and time.monotonic() < deadline:
             await asyncio.sleep(0.1)
-        alive = [pid for pid in pids if running(pid)]
-        if alive:
-            for pid in alive:
+        self.assertFalse(active(), "Native process lifetime did not end")
+        print("Native process lifetimes ended; diagnostic PIDs:", pids)
+
+    def lifetime_paths(self, marker: Path) -> list[Path]:
+        """Only these unique fixture paths carry the process leases."""
+        if os.name != "posix":
+            return []
+        return [
+            marker.with_suffix(".parent.lock"),
+            marker.with_suffix(".child.lock"),
+        ]
+
+    async def wait_ready(
+        self,
+        marker: Path,
+        task: asyncio.Task[Any],
+    ) -> list[int]:
+        """Wait for owned code to hold leases before checking its exit."""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if marker.is_file():
                 try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            self.fail(f"Native process cleanup failed: {alive}")
-        print("Native processes exited:", pids)
+                    record = json.loads(marker.read_text(encoding="utf-8"))
+                except (ValueError, OSError):
+                    await asyncio.sleep(0.1)
+                    continue
+                if os.name == "posix":
+                    for path in self.lifetime_paths(marker):
+                        self.assertTrue(locked(path), "Process exited early")
+                print(
+                    "Native PID namespace (diagnostic only):",
+                    record.get("pid_namespace"),
+                )
+                return record["pids"]
+            if task.done():
+                await task
+                self.fail("Command ended before its native readiness marker")
+            await asyncio.sleep(0.1)
+        self.fail("Native command never became ready")
 
     def sleeper(self, marker: Path) -> list[str]:
-        """Write owned PIDs; POSIX also checks a descendant with open pipes."""
-        script = (
-            "import json,os,pathlib,subprocess,sys,time; "
-            "pids=[os.getpid()]; "
-            "pids += [subprocess.Popen([sys.executable,'-c',"
-            "'import time; time.sleep(90)']).pid] "
-            "if os.name=='posix' else []; "
-            f"pathlib.Path({str(marker)!r}).write_text(json.dumps(pids)); "
+        """Hold unique leases for the command and a POSIX descendant."""
+        child = (
+            "import fcntl,os,pathlib,sys,time; "
+            "lifetime=open(sys.argv[1],'wb'); "
+            "fcntl.flock(lifetime,fcntl.LOCK_EX); "
+            "pathlib.Path(sys.argv[2]).write_text(str(os.getpid())); "
             "time.sleep(90)"
         )
+        script = f"""import json,os,pathlib,subprocess,sys,time
+marker = pathlib.Path({str(marker)!r})
+pids = [os.getpid()]
+if os.name == 'posix':
+    import fcntl
+    lifetime = open(str(marker.with_suffix('.parent.lock')), 'wb')
+    fcntl.flock(lifetime, fcntl.LOCK_EX)
+    ready = marker.with_suffix('.child.ready')
+    child = subprocess.Popen([
+        sys.executable, '-I', '-c', {child!r},
+        str(marker.with_suffix('.child.lock')), str(ready),
+    ])
+    while not ready.exists():
+        time.sleep(0.05)
+    pids.append(child.pid)
+namespace = (os.readlink('/proc/self/ns/pid')
+             if sys.platform == 'linux' else None)
+marker.write_text(json.dumps({{'pids': pids, 'pid_namespace': namespace}}))
+time.sleep(90)
+"""
         return [os.environ["FINSHIELD_PYTHON"], "-I", "-c", script]
 
     async def test_native_tool_effects(self) -> None:
@@ -201,20 +257,27 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
         )
 
     async def test_native_command_timeout(self) -> None:
-        """A command deadline ends owned processes and preserves status."""
+        """A command deadline ends exact leases and preserves status."""
         marker = self.root / "timeout-pids.json"
-        result = await self.workspace.get_backend().exec_shell(
-            self.sleeper(marker),
-            timeout=5,
+        task = asyncio.create_task(
+            self.workspace.get_backend().exec_shell(
+                self.sleeper(marker),
+                timeout=5,
+            ),
         )
-        self.assertEqual(result.exit_code, -1)
-        self.assertIn(b"timed out", result.stderr)
-        await self.assert_exited(
-            json.loads(marker.read_text(encoding="utf-8")),
-        )
+        try:
+            pids = await self.wait_ready(marker, task)
+            result = await task
+            self.assertEqual(result.exit_code, -1)
+            self.assertIn(b"timed out", result.stderr)
+            await self.assert_exited(pids, self.lifetime_paths(marker))
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_native_command_cancellation(self) -> None:
-        """Cancelling an unbounded call waits for native process cleanup."""
+        """Cancellation ends exact leases without trusting diagnostic PIDs."""
         marker = self.root / "cancel-pids.json"
         task = asyncio.create_task(
             self.workspace.get_backend().exec_shell(
@@ -223,23 +286,11 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
             ),
         )
         try:
-            deadline = time.monotonic() + 60
-            pids = []
-            while not pids and time.monotonic() < deadline:
-                if marker.is_file():
-                    try:
-                        pids = json.loads(marker.read_text(encoding="utf-8"))
-                    except ValueError:
-                        pass
-                if task.done():
-                    await task
-                    self.fail("Command ended before its cancellation marker")
-                await asyncio.sleep(0.1)
-            self.assertTrue(pids, "Native command never became ready")
+            pids = await self.wait_ready(marker, task)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
-            await self.assert_exited(pids)
+            await self.assert_exited(pids, self.lifetime_paths(marker))
         finally:
             if not task.done():
                 task.cancel()
@@ -318,6 +369,8 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
             ),
             b"MCP_NATIVE_OK",
         )
+        if os.name == "posix":
+            self.assertTrue(locked(self.root / "mcp-lifetime.lock"))
         await self.workspace.remove_mcp(
             "native_fixture",
             agent_id="native",
@@ -326,4 +379,5 @@ class FinShieldNativeTest(IsolatedAsyncioTestCase):
         self.assertFalse(client.is_connected)
         await self.assert_exited(
             [int((self.root / "mcp-pid.txt").read_text(encoding="utf-8"))],
+            [self.root / "mcp-lifetime.lock"] if os.name == "posix" else [],
         )

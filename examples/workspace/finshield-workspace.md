@@ -131,8 +131,12 @@ python -m pytest tests/finshield_native_test.py -q
 The suite checks binary file effects, command exit status, shell/Read/Write/Edit
 tools, Glob, deadlines, task cancellation, and a real MCP tool invocation with
 an explicit server environment and marker file. It verifies that the MCP server
-and cancelled/timed-out commands have exited. POSIX also checks a child that
-inherits the command's pipes. POSIX commands own a process group; cancellation
+and cancelled/timed-out commands have ended their owned lifetimes. POSIX checks
+unique file locks held until process exit, including a child inheriting the
+command's pipes. Each lock is checked while the process is active and again
+after shutdown. Diagnostic PIDs can belong to a private Linux PID namespace;
+they are never used to query or signal host processes. Windows checks its global
+process IDs read-only. POSIX commands own a process group; cancellation
 first lets the native worker drain that group before a forced launcher stop.
 
 The optional denial case reads only the explicitly selected owned canary,
