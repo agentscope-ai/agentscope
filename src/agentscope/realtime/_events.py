@@ -48,8 +48,6 @@ class SpeechStartedEvent(ModelEvent):
 
     item_id: str = ""
     at_ms: int = 0
-    input_buffer_generation: int | None = None
-    """Input buffer at detection time, when tracked by the adapter."""
 
 
 class SpeechEndedEvent(ModelEvent):
@@ -57,15 +55,6 @@ class SpeechEndedEvent(ModelEvent):
 
     item_id: str = ""
     at_ms: int = 0
-    input_buffer_generation: int | None = None
-    """Input buffer at detection time, when tracked by the adapter."""
-
-
-class InputCommittedEvent(ModelEvent):
-    """Bind a local turn to the provider item before transcription."""
-
-    item_id: str
-    generation: int
 
 
 class InputTranscriptionEvent(ModelEvent):
@@ -168,15 +157,3 @@ class ModelErrorEvent(ModelEvent):
     message: str = ""
     response: ResponseDoneEvent | None = None
     """The terminal response when the error is scoped to one reply."""
-
-    recoverable: bool = False
-    """Whether input and the active reply can continue after this error."""
-
-    input_buffer_generation: int | None = None
-    """Buffer generation after the adapter invalidated rejected input."""
-
-
-class TurnRejectedEvent(ModelErrorEvent):
-    """A rejected request scoped to one submitted user turn."""
-
-    generation: int

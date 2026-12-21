@@ -3,9 +3,6 @@
 import asyncio
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from contextvars import ContextVar
-from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
@@ -16,22 +13,6 @@ from ._events import ModelEvent
 from ._model_card import RealtimeModelCard
 from ..credential import CredentialBase
 from ..message import Msg, ToolResultBlock
-
-
-@dataclass
-class _TurnCommit:
-    """Coordinate an agent turn without changing public model signatures."""
-
-    is_current: Callable[[], bool]
-    # None on acceptance, otherwise the provider's rejection message.
-    ack: asyncio.Future[str | None] | None = None
-
-
-# Concurrent tool requests must not inherit another task's speech turn.
-_turn_commit: ContextVar[_TurnCommit | None] = ContextVar(
-    "realtime_turn_commit",
-    default=None,
-)
 
 
 class ModelDisconnectedError(ConnectionError):
@@ -71,8 +52,8 @@ class RealtimeModelBase(ABC):
     supports_image_input: bool = False
     """Whether this adapter and model accept image snapshots."""
 
-    interrupt_pending_responses: Callable[[], bool] | None = None
-    """Invalidate queued replies and report whether one needs cancellation."""
+    image_commit_sent: asyncio.Event | None = None
+    """For a joint commit, set once audio can enter the next buffer."""
 
     input_buffer_generation: int = 0
     """Increment when a new input buffer invalidates queued snapshots."""
