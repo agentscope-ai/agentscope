@@ -337,13 +337,18 @@ class PermissionEngine:
         decision: PermissionDecision,
         tool: "ToolBase",
         identity: tuple | None,
+        *,
+        policy: PermissionContext | None = None,
     ) -> PermissionDecision:
         """Bind an AUTO grant to the live target at the dispatch boundary."""
         if decision.behavior != PermissionBehavior.ALLOW:
             return decision
-        policy = (
-            self.context_provider() if self.context_provider else self.context
-        )
+        if policy is None:
+            policy = (
+                self.context_provider()
+                if self.context_provider
+                else self.context
+            )
         if (
             policy.mode != PermissionMode.AUTO
             or tool.approval_identity() == identity
@@ -713,9 +718,20 @@ class PermissionEngine:
         decision = await state.check_dispatch_policy(decision)
         if decision.behavior != PermissionBehavior.ALLOW:
             return decision
-        policy = state.effective_permission_context
-        if not confirmed and policy.mode == PermissionMode.AUTO:
-            if basis != (policy, self._live_authority()):
+        # Delegated agents refresh their parent restrictions via the provider.
+        policy = (
+            self.context_provider()
+            if self.context_provider
+            else state.effective_permission_context
+        )
+        if not confirmed:
+            # Leaving AUTO invalidates its grant without rereading evidence.
+            current = (
+                (policy, self._live_authority())
+                if policy.mode == PermissionMode.AUTO
+                else None
+            )
+            if basis != current:
                 return replace(
                     decision,
                     behavior=PermissionBehavior.ASK
@@ -724,7 +740,12 @@ class PermissionEngine:
                     message="Authorization changed before tool dispatch",
                     review=None,
                 )
-        return self.recheck_tool_identity(decision, tool, identity)
+        return self.recheck_tool_identity(
+            decision,
+            tool,
+            identity,
+            policy=policy,
+        )
 
     def _authorization_basis(self, context: dict[str, Any]) -> tuple:
         """Snapshot original instructions and any mutable scope or media."""

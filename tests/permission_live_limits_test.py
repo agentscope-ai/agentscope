@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from permission_review_test import _review, _tool
 from realtime_agent_test import ScriptedModel
+from realtime_delegation_test import _create_live_agent
 from service_scheduler_test import _SchedulerFireTestBase, _make_record
 from schedule_router_test import _Scheduler
 from utils import MockModel
@@ -345,6 +346,65 @@ class LiveApprovalLimitsTest(IsolatedAsyncioTestCase):
                     self.assertEqual(decision, expected)
                 else:
                     self.assertEqual(decision.review, _review())
+
+    async def test_auto_grant_invalidated_during_dispatch_guard(self) -> None:
+        """Check both mode changes and live parent limits after the guard."""
+        for delegated, mode, limit in (
+            (False, PermissionMode.ASK, None),
+            (False, PermissionMode.ASK, "read_only"),
+            (False, PermissionMode.BYPASS, "read_only"),
+            (True, PermissionMode.AUTO, "read_only"),
+            (True, PermissionMode.AUTO, "deny"),
+        ):
+            with self.subTest(delegated=delegated, mode=mode, limit=limit):
+                executed = []
+
+                def write() -> str:
+                    executed.append(True)
+                    return "written"
+
+                toolkit = Toolkit(tools=[FunctionTool(write)])
+                if delegated:
+                    live = _create_live_agent(MockModel(), toolkit)
+                    self.addAsyncCleanup(live.close)
+                    state = live.state
+                    state.permission_context.mode = PermissionMode.AUTO
+                    with patch.object(live, "_schedule_client_delegation"):
+                        live._start_client_delegation("task")
+                    agent = live._delegations["task"].agent
+                    assert agent is not None
+                else:
+                    agent = Agent(
+                        "agent",
+                        "Help",
+                        MockModel(),
+                        toolkit=toolkit,
+                    )
+                    state = agent.state
+                    state.permission_context.mode = PermissionMode.AUTO
+
+                async def guard(_trigger: str | None) -> bool:
+                    state.permission_context = PermissionContext(
+                        mode=mode,
+                        read_only=limit == "read_only",
+                        deny_rules={"write": [_deny("write")]}
+                        if limit == "deny"
+                        else {},
+                    )
+                    return True
+
+                state._permission_guard = guard
+                reviewer = AsyncMock(return_value=_review())
+                agent._engine.reviewer = reviewer
+                call = ToolCallBlock(id="one", name="write", input="{}")
+                agent.state.append_context(agent.name, [call])
+                events = [
+                    type(e) async for e in agent._execute_tool_call(call)
+                ]
+                self.assertEqual(
+                    (events, executed, reviewer.await_count),
+                    ([RequireUserConfirmEvent], [], 1),
+                )
 
     async def test_agents_rebind_before_execution(self) -> None:
         """Replacing live state during review blocks actual tool execution."""
