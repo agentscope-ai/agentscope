@@ -4,7 +4,7 @@ import inspect
 from typing import Any, Dict, TYPE_CHECKING
 from urllib.parse import urlparse
 
-from ...message import Msg, TextBlock, ToolCallBlock
+from ...message import HintBlock, Msg, TextBlock, ToolCallBlock
 
 from ._attributes import (
     SpanAttributes,
@@ -435,6 +435,10 @@ def _get_agent_messages(
             current_role = None
             parts: list[dict[str, Any]] = []
             for block in m.get_content_blocks():
+                if isinstance(block, HintBlock):
+                    if current_role == "tool":
+                        current_role = None
+                    continue
                 if (
                     m.role == "assistant"
                     and isinstance(block, TextBlock)

@@ -34,6 +34,7 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    HintBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -245,6 +246,36 @@ class TracingExtractorTest(TestCase):
         )
         self.assertEqual(len(assistant.get_content_blocks()), 6)
         self.assertEqual(assistant.role, "assistant")
+
+    def test_hint_separates_tool_results(self) -> None:
+        """A hint ends a tool message without exposing the hint itself."""
+        assistant = AssistantMsg(
+            name="test-agent",
+            content=[
+                ToolResultBlock(id="call-1", name="lookup", output="first"),
+                HintBlock(hint="Check another source."),
+                ToolResultBlock(id="call-2", name="lookup", output="second"),
+            ],
+        )
+        self.assertEqual(
+            _get_agent_messages(assistant),
+            [
+                {
+                    "role": "tool",
+                    "parts": [
+                        {
+                            "type": "tool_call_response",
+                            "id": call_id,
+                            "response": response,
+                        },
+                    ],
+                }
+                for call_id, response in (
+                    ("call-1", "first"),
+                    ("call-2", "second"),
+                )
+            ],
+        )
 
     def test_messages_skip_empty_assistant_placeholder(self) -> None:
         """An in-progress placeholder is not a message in the trace."""
