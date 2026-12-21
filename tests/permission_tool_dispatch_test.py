@@ -3,6 +3,7 @@
 # pylint: disable=protected-access,cell-var-from-loop
 import asyncio
 import json
+from dataclasses import dataclass
 from functools import partial
 from itertools import product
 from typing import AsyncGenerator, Callable
@@ -61,14 +62,18 @@ class DispatchTest(IsolatedAsyncioTestCase):
         def bind(target: str) -> Callable:
             return lambda: target
 
+        @dataclass
         class Renderer:
-            """A callable with an opaque execution target."""
+            """Equal, unhashable receivers can represent distinct targets."""
 
-            def __init__(self, target: str) -> None:
-                self.target = target
+            target: str
 
             def __call__(self) -> str:
                 return self.target
+
+            def render(self, suffix: str = "") -> str:
+                """Render the current target."""
+                return self.target + suffix
 
         def build(func: Callable, state: AgentState) -> Agent:
             tool = FunctionTool(
@@ -86,7 +91,17 @@ class DispatchTest(IsolatedAsyncioTestCase):
             )
 
         original = partial(render, "a")
+        renderer = Renderer("a")
         cases = (
+            ("rewrapped", renderer.render, renderer.render, True),
+            ("new receiver", renderer.render, Renderer("a").render, False),
+            ("new method", renderer.render, renderer.__call__, False),
+            (
+                "new method argument",
+                partial(renderer.render, "a"),
+                partial(renderer.render, "b"),
+                False,
+            ),
             ("same", original, partial(render, "a"), True),
             ("function", original, partial(alternate, "a"), False),
             ("argument", original, partial(render, "b"), False),

@@ -3,13 +3,14 @@
 import asyncio
 import inspect
 import json
+import os
 import uuid
 import warnings
 from copy import copy, deepcopy
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from functools import partial
 from typing import Callable, Any, AsyncGenerator, Generator, get_args
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 import anyio
 import mcp
@@ -50,6 +51,28 @@ from ..message import (
 
 # A wrapper may be rebuilt around the same live closure after a checkpoint.
 _FUNCTION_BINDINGS: WeakKeyDictionary[Callable, str] = WeakKeyDictionary()
+_METHOD_RECEIVERS: dict[int, tuple[ref[object], str]] = {}
+
+
+def _receiver_binding(receiver: object) -> str | None:
+    """Identify a live receiver without relying on its hash or equality."""
+    key = id(receiver)
+    binding = _METHOD_RECEIVERS.get(key)
+    if binding is None:
+        try:
+            reference = ref(
+                receiver,
+                lambda _: _METHOD_RECEIVERS.pop(key, None),
+            )
+        except TypeError:
+            # Non-weakrefable objects must keep the original wrapper.
+            return None
+        binding = _METHOD_RECEIVERS.setdefault(
+            key,
+            (reference, uuid.uuid4().hex),
+        )
+    # An address may be reused after the original receiver is gone.
+    return binding[1] if binding[0]() is receiver else None
 
 
 def _model_argument_error(key: str | int, exc: Exception) -> ValueError:
@@ -188,6 +211,15 @@ class FunctionTool(ToolBase):
                 binding(func.args),
                 binding(tuple(func.keywords.items())),
             )
+        if inspect.ismethod(func):
+            receiver = _receiver_binding(func.__self__)
+            if receiver is not None:
+                return (
+                    "method",
+                    os.getpid(),
+                    receiver,
+                    self._function_identity(func.__func__),
+                )
         identity = _implementation_identity(func)
         if not inspect.isfunction(func):
             return identity, self._instance_binding(), id(func)
