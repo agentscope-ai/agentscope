@@ -89,7 +89,7 @@ class ConsoleRenderer:
             async for event in agent.reply_stream(msg):
                 renderer.render(event)
         except BaseException:
-            renderer.reset()
+            renderer.reset(flush_pending=True)
             raise
 
     The renderer streams the first text block of each reply immediately.
@@ -140,17 +140,26 @@ class ConsoleRenderer:
         """The reply message accumulated from the rendered events."""
         return self._msg
 
-    def reset(self) -> None:
+    def reset(self, *, flush_pending: bool = False) -> None:
         """Release all accumulated messages and end any streamed line.
 
-        Call this when abandoning a stream or when it raises without a
-        ``ReplyEndEvent``. ``last_msg`` becomes ``None``. Do not reset on a
-        normal HITL pause: its pending replies are needed when resuming.
+        By default, discard queued text when abandoning a stream. Pass
+        ``flush_pending=True`` on failure to print text received before a
+        missing ``ReplyEndEvent``. ``last_msg`` becomes ``None``. Do not reset
+        on a normal HITL pause: pending replies are needed when resuming.
         """
-        self._active_msgs.clear()
-        self._open_text_blocks.clear()
-        self._msg = None
-        self._break_line(quiet_ok=True)
+        try:
+            if flush_pending:
+                # Finish the visible line before switching to other replies.
+                if self._line_reply_id is not None:
+                    self._flush_text(self._line_reply_id, final=True)
+                for reply_id in tuple(self._open_text_blocks):
+                    self._flush_text(reply_id, final=True)
+        finally:
+            self._active_msgs.clear()
+            self._open_text_blocks.clear()
+            self._msg = None
+            self._break_line(quiet_ok=True)
 
     def render(self, event: AgentEvent) -> None:
         """Render the given agent event to the console.
@@ -249,8 +258,8 @@ class ConsoleRenderer:
         if not (quiet_ok or self._show(1)):
             return
         if self._line_reply_id is not None:
-            self.console.print()
             self._line_reply_id = None
+            self.console.print()
 
     def _stream(
         self,
