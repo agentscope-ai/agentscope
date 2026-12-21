@@ -706,7 +706,7 @@ class AgentState(BaseModel):
         """Whether the current reply written by ``name`` has
         any tool call still awaiting an outside response — an
         ``ASKING`` user confirmation or a ``SUBMITTED`` external
-        execution with no matching tool result yet.
+        execution with no matching completed tool result yet.
 
         Args:
             name (`str | None`):
@@ -783,7 +783,9 @@ class AgentState(BaseModel):
             call.id: call for call in message.get_content_blocks("tool_call")
         }
         consumed = {
-            block.id for block in message.get_content_blocks("tool_result")
+            block.id
+            for block in message.get_content_blocks("tool_result")
+            if block.state != ToolResultState.RUNNING
         }
         if not event.execution_results:
             if any(
@@ -811,8 +813,14 @@ class AgentState(BaseModel):
                     f"Expected tool {call.name!r} for call {call.id!r}.",
                 )
             if result.state == ToolResultState.RUNNING:
-                raise ValueError(
-                    f"Expected a terminal result for call {call.id!r}.",
+                if "state" in result.model_fields_set:
+                    raise ValueError(
+                        f"Expected a terminal result for call {call.id!r}.",
+                    )
+                # Legacy receipts omitted state. Normalize them before
+                # validating successful outputs against the tool schema.
+                result = result.model_copy(
+                    update={"state": ToolResultState.SUCCESS},
                 )
             pending.append(result)
             consumed.add(result.id)
@@ -826,7 +834,8 @@ class AgentState(BaseModel):
     ) -> list[ToolCallBlock]:
         """Get the current reply's tool calls still awaiting an
         outside response — an ``ASKING`` user confirmation or a
-        ``SUBMITTED`` external execution with no matching tool result yet.
+        ``SUBMITTED`` external execution with no matching completed
+        tool result yet.
 
         Args:
             name (`str | None`):
@@ -839,7 +848,11 @@ class AgentState(BaseModel):
         last_msg = self.get_reply_message(name)
         if last_msg is None:
             return []
-        result_ids = {b.id for b in last_msg.get_content_blocks("tool_result")}
+        result_ids = {
+            b.id
+            for b in last_msg.get_content_blocks("tool_result")
+            if b.state != ToolResultState.RUNNING
+        }
         return [
             tc
             for tc in last_msg.get_content_blocks("tool_call")
@@ -850,10 +863,10 @@ class AgentState(BaseModel):
         ]
 
     def get_unfinished_tool_calls(self, name: str) -> list[ToolCallBlock]:
-        """Get the current reply's tool calls with no matching tool result
-        yet, whatever their state. A reply accumulates into a single message,
-        so the calls of the finished reasoning-acting rounds are excluded
-        while the ones of the ongoing round are returned.
+        """Get calls in the current reply that still need a result.
+
+        A running result keeps its call open until the result ends or an
+        external receipt explicitly finishes the call.
 
         Args:
             name (`str`):
@@ -867,9 +880,15 @@ class AgentState(BaseModel):
         last_msg = self.get_reply_message(name)
         if last_msg is None:
             return []
-        result_ids = {b.id for b in last_msg.get_content_blocks("tool_result")}
-        return [
-            tc
-            for tc in last_msg.get_content_blocks("tool_call")
-            if tc.id not in result_ids
-        ]
+        calls = last_msg.get_content_blocks("tool_call")
+        # External receipts may omit the result state (default RUNNING).
+        # A FINISHED call still needs a matching result in the context.
+        finished_ids = {
+            call.id for call in calls if call.state == ToolCallState.FINISHED
+        }
+        result_ids = {
+            b.id
+            for b in last_msg.get_content_blocks("tool_result")
+            if b.state != ToolResultState.RUNNING or b.id in finished_ids
+        }
+        return [call for call in calls if call.id not in result_ids]

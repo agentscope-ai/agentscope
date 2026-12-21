@@ -33,6 +33,7 @@ import jsonschema
 from pydantic import BaseModel, ValidationError
 
 from ._tool_dispatch import dispatch_stream
+from ._tool_replay import interrupt_running_results, replayed_results
 from ._config import (
     ContextConfig,
     ReActConfig,
@@ -984,6 +985,20 @@ class Agent:
     # Agent core methods, including _reply, _reasoning, _acting, etc.
     # ======================================================================
 
+    @staticmethod
+    def interrupt_reply(
+        state: AgentState,
+        name: str,
+        **kwargs: Any,
+    ) -> Iterator[AgentEvent]:
+        """Close pending calls, including results already opened by replay."""
+        # Commit the entire batch before exposing the first event.
+        events = [
+            *interrupt_running_results(state, name, resuming=False),
+            *Agent._interrupt_pending_reply(state, name, **kwargs),
+        ]
+        yield from events
+
     async def _reply(
         self,
         inputs: Msg
@@ -1083,7 +1098,7 @@ class Agent:
                 yield item
 
     @staticmethod
-    def interrupt_reply(
+    def _interrupt_pending_reply(
         state: AgentState,
         name: str,
         *,
@@ -2293,6 +2308,9 @@ class Agent:
         self._prepared_receipt = None
         # Isolate the checked values from edits by the caller or middleware.
         receipt = event.model_copy(deep=True)
+        message = self.state.get_reply_message(self.name)
+        if message is not None:
+            replayed_results(message, receipt.execution_results)
         for result in receipt.execution_results:
             await self._check_external_result(result)
         self._prepared_receipt = receipt
@@ -2387,6 +2405,7 @@ class Agent:
                 if prepared
                 else event.execution_results
             )
+            running, remaining = replayed_results(last_msg, results)
             for tool_result in results:
                 if not prepared:
                     await self._check_external_result(tool_result)
@@ -2404,11 +2423,15 @@ class Agent:
 
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
-                    tool_result.output,
+                    remaining.get(tool_result.id, tool_result.output),
                 ):
                     yield evt
 
-                self._save_to_context([tool_result])
+                if tool_result.id in running:
+                    index, _ = running[tool_result.id]
+                    last_msg.content[index] = tool_result
+                else:
+                    self._save_to_context([tool_result])
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
@@ -2426,6 +2449,13 @@ class Agent:
 
         else:
             raise ValueError(f"Invalid event type: {event}")
+        # Close replayed local calls before counting the resumed round.
+        for evt in interrupt_running_results(
+            self.state,
+            self.name,
+            resuming=True,
+        ):
+            yield evt
 
         # Count the round if this event completed its last tool call.
         if not self.state.get_unfinished_tool_calls(self.name):
