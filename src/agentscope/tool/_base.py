@@ -290,9 +290,13 @@ class ToolBase(ABC):
                 _implementation_identity(self.__call__),
                 _implementation_identity(self.call),
             )
+        return self._instance_binding(), self.approval_identity()
+
+    def _instance_binding(self) -> str:
+        """Limit approvals of opaque bindings to this tool instance."""
         if self._confirmation_binding is None:
             self._confirmation_binding = uuid.uuid4().hex
-        return self._confirmation_binding, self.approval_identity()
+        return self._confirmation_binding
 
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
         """Dispatch toolkit inputs through the existing tool entry point."""

@@ -3,6 +3,7 @@
 # pylint: disable=protected-access,cell-var-from-loop
 import asyncio
 import json
+from functools import partial
 from itertools import product
 from typing import AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase
@@ -35,6 +36,7 @@ from agentscope.permission import (
     PermissionReview,
     PermissionRule,
 )
+from agentscope.state import AgentState
 from agentscope.tool import (
     FunctionTool,
     Toolkit,
@@ -46,6 +48,164 @@ from agentscope.tool import (
 
 class DispatchTest(IsolatedAsyncioTestCase):
     """Exercise the actual toolkit and the client-side reply projection."""
+
+    async def test_confirmation_tracks_function_bindings(self) -> None:
+        """An old card cannot approve or remember a replacement function."""
+
+        def render(target: str) -> str:
+            return target
+
+        def alternate(target: str) -> str:
+            return target.upper()
+
+        def bind(target: str) -> Callable:
+            return lambda: target
+
+        class Renderer:
+            """A callable with an opaque execution target."""
+
+            def __init__(self, target: str) -> None:
+                self.target = target
+
+            def __call__(self) -> str:
+                return self.target
+
+        def build(func: Callable, state: AgentState) -> Agent:
+            tool = FunctionTool(
+                func,
+                name="render",
+                description="Render",
+                input_schema={},
+            )
+            return Agent(
+                "agent",
+                "Help",
+                MockModel(),
+                state=state,
+                toolkit=Toolkit(tools=[tool]),
+            )
+
+        original = partial(render, "a")
+        cases = (
+            ("same", original, partial(render, "a"), True),
+            ("function", original, partial(alternate, "a"), False),
+            ("argument", original, partial(render, "b"), False),
+            (
+                "keyword",
+                partial(render, target="a"),
+                partial(render, target="b"),
+                False,
+            ),
+            ("closure", bind("a"), bind("b"), False),
+            ("instance", Renderer("a"), Renderer("b"), False),
+            ("method", Renderer("a").__call__, Renderer("b").__call__, False),
+        )
+        for (label, first, second, same), remember in product(
+            cases,
+            (False, True),
+        ):
+            with self.subTest(binding=label, remember=remember):
+                agent = build(first, AgentState())
+                call = ToolCallBlock(id="one", name="render", input="{}")
+                agent.state.append_context(agent.name, [call])
+                (card,) = [e async for e in agent._execute_tool_call(call)]
+                self.assertIsInstance(card, RequireUserConfirmEvent)
+                restored = AgentState.model_validate_json(
+                    agent.state.model_dump_json(),
+                )
+                agent = build(second, restored)
+                answer = ConfirmResult(
+                    request_id=card.id,
+                    confirmed=True,
+                    tool_call=card.tool_calls[0],
+                    rules=card.tool_calls[0].suggested_rules
+                    if remember
+                    else None,
+                )
+                async for _ in agent._handle_incoming_event(
+                    UserConfirmResultEvent(
+                        reply_id=card.reply_id,
+                        confirm_results=[answer],
+                    ),
+                ):
+                    self.fail("Unexpected confirmation event")
+                (call,) = restored.get_unfinished_tool_calls(agent.name)
+                results = [
+                    "ask"
+                    if isinstance(e, RequireUserConfirmEvent)
+                    else e.state
+                    async for e in agent._execute_tool_call(call)
+                    if isinstance(
+                        e,
+                        (RequireUserConfirmEvent, ToolResultEndEvent),
+                    )
+                ]
+                self.assertEqual(
+                    (results, list(restored.permission_context.allow_rules)),
+                    (
+                        ["success" if same else "ask"],
+                        ["render"] if same and remember else [],
+                    ),
+                )
+
+    async def test_permission_hook_runs_once_per_unchanged_call(self) -> None:
+        """Final policy checks must not consume a second application grant."""
+
+        class Quota(MiddlewareBase):
+            """Consume one application grant per invocation."""
+
+            async def on_check_permission(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable,
+            ) -> PermissionDecision:
+                checks.append(input_kwargs["tool_call"].id)
+                if len(checks) > 1:
+                    return PermissionDecision(PermissionBehavior.DENY, "Used")
+                grant = (
+                    await next_handler(**input_kwargs)
+                    if delegate
+                    else PermissionDecision(PermissionBehavior.ALLOW, "Grant")
+                )
+                if revoked:
+                    tool._permission = PermissionDecision(
+                        PermissionBehavior.DENY,
+                        "Disabled before dispatch",
+                    )
+                return grant
+
+        for mode, delegate, revoked in product(
+            PermissionMode,
+            (False, True),
+            (False, True),
+        ):
+            with self.subTest(mode=mode, delegate=delegate, revoked=revoked):
+                checks: list[str] = []
+                tool = FunctionTool(
+                    lambda: "ok",
+                    name="read",
+                    is_read_only=True,
+                )
+                agent = Agent(
+                    "agent",
+                    "Help",
+                    MockModel(),
+                    toolkit=Toolkit(tools=[tool]),
+                    middlewares=[Quota()],
+                )
+                agent.state.permission_context.mode = mode
+                call = ToolCallBlock(id="one", name="read", input="{}")
+                agent.state.append_context(agent.name, [call])
+                results = [
+                    e.state
+                    async for e in agent._execute_tool_call(call)
+                    if isinstance(e, ToolResultEndEvent)
+                ]
+                self.assertEqual(
+                    (checks, results),
+                    (["one"], ["denied" if revoked else "success"]),
+                )
 
     async def test_cached_acting_output_rechecks_before_publication(
         self,

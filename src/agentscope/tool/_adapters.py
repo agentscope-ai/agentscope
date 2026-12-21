@@ -3,10 +3,13 @@
 import asyncio
 import inspect
 import json
+import uuid
 import warnings
 from copy import copy, deepcopy
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from functools import partial
 from typing import Callable, Any, AsyncGenerator, Generator, get_args
+from weakref import WeakKeyDictionary
 
 import anyio
 import mcp
@@ -43,6 +46,10 @@ from ..message import (
     ToolResultState,
     URLSource,
 )
+
+
+# A wrapper may be rebuilt around the same live closure after a checkpoint.
+_FUNCTION_BINDINGS: WeakKeyDictionary[Callable, str] = WeakKeyDictionary()
 
 
 def _model_argument_error(key: str | int, exc: Exception) -> ValueError:
@@ -159,12 +166,55 @@ class FunctionTool(ToolBase):
         self._permission = permission
         self._cache_call_parameters()
 
+    def _function_identity(self, func: Callable) -> tuple:
+        """Include Python bindings that are absent from the tool schema."""
+
+        def binding(value: Any) -> tuple:
+            """Avoid invoking user repr or equality on opaque values."""
+            if value is None or type(value) in (bool, int, float, str, bytes):
+                return (type(value).__name__, value)
+            if type(value) is tuple:
+                return ("tuple", tuple(binding(v) for v in value))
+            # Keep opaque captures local to the original Python callable.
+            key = _FUNCTION_BINDINGS.get(func)
+            if key is None:
+                key = _FUNCTION_BINDINGS.setdefault(func, uuid.uuid4().hex)
+            return ("instance", key, id(value))
+
+        if type(func) is partial:
+            return (
+                "partial",
+                self._function_identity(func.func),
+                binding(func.args),
+                binding(tuple(func.keywords.items())),
+            )
+        identity = _implementation_identity(func)
+        if not inspect.isfunction(func):
+            return identity, self._instance_binding(), id(func)
+        if not (func.__closure__ or func.__defaults__ or func.__kwdefaults__):
+            return identity
+        try:
+            captures = tuple(c.cell_contents for c in func.__closure__ or ())
+        except ValueError:
+            # An empty closure cell has no portable value yet.
+            return identity, binding(func)
+        return (
+            identity,
+            binding(captures),
+            binding(func.__defaults__),
+            binding(tuple((func.__kwdefaults__ or {}).items())),
+        )
+
     def _confirmation_scope(self) -> tuple:
         """Distinguish functions registered under the same public name."""
         return (
             *super()._confirmation_scope(),
-            _implementation_identity(self._func),
+            self._function_identity(self._func),
         )
+
+    def approval_identity(self) -> tuple:
+        """Catch rebinding while a review or confirmation is pending."""
+        return id(self), self.confirmation_identity()
 
     def __getstate__(self) -> Any:
         """Rebuild argument adapters lazily after restoring the callable."""

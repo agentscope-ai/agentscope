@@ -42,7 +42,7 @@ from ._config import (
     _validate_context_config_ratios,
 )
 from ..state import AgentState, ReplyContext
-from ..permission import PermissionReviewer
+from ..permission import PermissionContext, PermissionReviewer
 from ..permission._evidence import contains_authorization_media
 from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
@@ -2827,6 +2827,14 @@ class Agent:
         )
 
         rechecks: list[ApprovalRecheck] = []
+        engine_allowed = False
+
+        def current_policy() -> PermissionContext:
+            if self._engine.context_provider:
+                return self._engine.context_provider()
+            return self.state.effective_permission_context
+
+        policy_before = current_policy().model_copy(deep=True)
 
         async def execute_chain(
             index: int = 0,
@@ -2835,20 +2843,18 @@ class Agent:
             tool_input: dict[str, Any] = deepcopy(tool_input),
         ) -> PermissionDecision:
             """Execute the check_permission middleware chain."""
+            nonlocal engine_allowed
             if index >= len(self._check_permission_middlewares):
-                policy = (
-                    self._engine.context_provider()
-                    if self._engine.context_provider
-                    else self.state.effective_permission_context
-                )
-                if at_dispatch or policy.mode == PermissionMode.AUTO:
+                if at_dispatch or current_policy().mode == PermissionMode.AUTO:
                     tool_call, tool, tool_input = validated
-                return await self._check_permission_impl(
+                result = await self._check_permission_impl(
                     tool_call,
                     tool,
                     tool_input,
                     rechecks,
                 )
+                engine_allowed = result.behavior == PermissionBehavior.ALLOW
+                return result
 
             mw = self._check_permission_middlewares[index]
             input_kwargs = {
@@ -2869,21 +2875,42 @@ class Agent:
                 next_handler=next_handler,
             )
 
-        decision = await execute_chain()
-        if (
-            at_dispatch
-            and not rechecks
-            and decision.behavior == PermissionBehavior.ALLOW
-        ):
-            # Middleware can grant a soft ASK or skip the engine. Enforce
-            # current hard limits on the actual invocation after it returns.
-            hard_check = await self._engine.check_permission(
+        async def recheck_grant(
+            grant: PermissionDecision,
+        ) -> PermissionDecision:
+            """Recheck policy without consuming an application grant twice."""
+            if policy_before != current_policy():
+                return await self._check_permission(
+                    *validated,
+                    at_dispatch=True,
+                )
+            if engine_allowed:
+                live = await self._check_permission_impl(*validated)
+                if live.behavior != PermissionBehavior.ALLOW:
+                    return live
+                return grant
+            # An application may resolve a soft ASK or skip the engine.
+            return await check_hard_limits(grant)
+
+        async def check_hard_limits(
+            grant: PermissionDecision,
+        ) -> PermissionDecision:
+            """An application grant never overrides a hard denial."""
+            current = await self._engine.check_permission(
                 validated[1],
                 validated[2],
                 confirmed=True,
             )
-            if hard_check.behavior == PermissionBehavior.DENY:
-                return hard_check
+            if current.behavior == PermissionBehavior.DENY:
+                return current
+            return grant
+
+        decision = await execute_chain()
+        if not rechecks and decision.behavior == PermissionBehavior.ALLOW:
+            if at_dispatch:
+                return await check_hard_limits(decision)
+            if dispatch_rechecks is not None:
+                rechecks.append(recheck_grant)
         if dispatch_rechecks is not None:
             dispatch_rechecks.extend(rechecks)
             return decision
