@@ -2154,7 +2154,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
             await model.push_image(self._jpeg())
 
     async def test_manual_commit_waits_for_ack(self) -> None:
-        """A pre-audio burst contributes just its newest frame to the turn."""
+        """Commit the latest image and request a reply only after the ACK."""
         vad = Mock(spec=VADBase)
         vad.push.side_effect = [
             SpeechTransition.STARTED,
@@ -2163,12 +2163,17 @@ class DashScopeImagesTest(_DashScopeSocketCase):
         agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
         jpeg = self._jpeg()
         audio = AudioFrame(pcm=bytes(2))
+        forwarded = asyncio.Event()
 
         async def frames() -> AsyncIterator[TransportFrame]:
             yield ImageFrame(data=self._jpeg(16))
             yield ImageFrame(data=jpeg)
             yield audio
+            # Finish validation before the next frame triggers VAD end.
+            if agent._image_task is not None:
+                await agent._image_task
             yield audio
+            forwarded.set()
             await self.socket.response_requested.wait()
 
         transport = AsyncMock(spec=TransportBase)
@@ -2176,7 +2181,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
         async with agent:
             end = asyncio.create_task(agent._pump_uplink(transport))
             self.addCleanup(end.cancel)
-            await asyncio.wait_for(self.socket.commit_sent.wait(), timeout=1)
+            await asyncio.wait_for(forwarded.wait(), timeout=1)
             setup = json.loads(self.socket.sent[0])
             self.assertIsNone(setup["session"]["turn_detection"])
             expected = [
