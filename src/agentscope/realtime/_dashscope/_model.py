@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 from collections import deque, OrderedDict
+from dataclasses import dataclass
 from importlib.util import find_spec
 from io import BytesIO
 from typing import Any, AsyncIterator, Literal
@@ -25,6 +26,14 @@ _COMMIT_TIMEOUT_S = 5.0
 _MAX_JPEG_BYTES = 256 * 1024 // 4 * 3
 _IMAGE_INTERVAL_S = 1.0
 _REALTIME_PATH = "/api-ws/v1/realtime"
+
+
+@dataclass
+class _PendingCreate:
+    """Keep a stopped request in wire order until confirmed or rejected."""
+
+    generation: int | None
+    interrupted: bool = False
 
 
 def _validate_jpeg(data: bytes) -> None:
@@ -142,7 +151,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         # Image appends have no success ACK. Bound the history per socket.
         self._image_event_ids: deque[str] = deque(maxlen=64)
         # Only outstanding requests need a turn. A tool follow-up has none.
-        self._pending_creates: OrderedDict[str, int | None] = OrderedDict()
+        self._pending_creates: OrderedDict[str, _PendingCreate] = OrderedDict()
+        self.interrupt_pending_responses = self._interrupt_pending_responses
         self._confirmed_creates: deque[str] = deque(maxlen=64)
         self._active_create_id: str | None = None
         self._cancelled = False
@@ -375,7 +385,9 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             ack = self._wait_for_commit(future, websocket)
             turn = _turn_commit.get()
             if turn is None:
-                await ack
+                rejection = await ack
+                if rejection is not None:
+                    raise ModelDisconnectedError(rejection)
             else:
                 turn.ack = asyncio.create_task(ack)
 
@@ -383,19 +395,17 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self,
         future: asyncio.Future[str | None],
         websocket: Any,
-    ) -> None:
+    ) -> str | None:
         """A missing ACK invalidates the remaining untagged confirmations."""
         try:
-            error = await asyncio.wait_for(future, timeout=_COMMIT_TIMEOUT_S)
-            if error is not None:
-                raise ModelDisconnectedError(error)
+            return await asyncio.wait_for(future, timeout=_COMMIT_TIMEOUT_S)
         except asyncio.TimeoutError as exc:
             if self._ws is websocket:
                 await self._stop_connection()
             raise ModelDisconnectedError(
                 "Timed out waiting for DashScope turn commit.",
             ) from exc
-        except (asyncio.CancelledError, ModelDisconnectedError):
+        except asyncio.CancelledError:
             if self._ws is websocket:
                 await self._stop_connection()
             raise
@@ -451,7 +461,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             event_id = f"event_{uuid.uuid4().hex}"
             if self._image_response_id == "" and submitted is not None:
                 self._image_response_id = event_id
-            self._pending_creates[event_id] = self._manual_commit_generation
+            self._pending_creates[event_id] = _PendingCreate(submitted)
             self._manual_commit_generation = None
             try:
                 await self._send(
@@ -465,7 +475,13 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Remove only the failed send or rejected request."""
         if self._image_response_id == event_id:
             self._image_response_id = None
-        return self._pending_creates.pop(event_id, None)
+        pending = self._pending_creates.pop(event_id, None)
+        return pending.generation if pending else None
+
+    def _interrupt_pending_responses(self) -> None:
+        """Cancel unconfirmed replies when their IDs become available."""
+        for pending in self._pending_creates.values():
+            pending.interrupted = True
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
@@ -556,6 +572,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 except Exception:  # noqa: BLE001
                     logger.exception("DashScopeRealtimeModel: bad frame")
                     continue
+                if (
+                    isinstance(event, me.ResponseCreatedEvent)
+                    and self._cancelled
+                ):
+                    await self._send({"type": "response.cancel"})
+                    continue
                 if event is not None:
                     queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001
@@ -614,7 +636,27 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             error.get("type") == "server_error" or code == "internal_error"
         )
         if param == "input_audio_buffer.commit":
-            self._fail_commits(message)
+            if len(self._commits) > 1:
+                # Even voice-only commits reserve ACK positions. Clearing
+                # them would let a late ACK confirm an unrelated image.
+                detail = message or code or error.get("type") or "unknown"
+                raise ModelDisconnectedError(
+                    f"Ambiguous DashScope commit rejection: {detail}",
+                )
+            if self._commits:
+                submitted, future = self._commits.popleft()
+                if future is not None and not future.done():
+                    future.set_result(message)
+                if self._manual_commit_generation == submitted:
+                    self._manual_commit_generation = None
+                for pending in self._pending_creates.values():
+                    if pending.generation == submitted:
+                        pending.interrupted = True
+                return me.TurnRejectedEvent(
+                    code=code,
+                    message=message,
+                    generation=submitted,
+                )
         elif (
             server_error
             and self._item_id
@@ -699,7 +741,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 self._active_create_id = None
                 if self._pending_creates:
                     # response.created acknowledges sends in wire order.
-                    request, _ = self._pending_creates.popitem(last=False)
+                    request, pending = self._pending_creates.popitem(
+                        last=False,
+                    )
+                    self._cancelled = pending.interrupted
                     self._active_create_id = request
                     self._confirmed_creates.append(request)
                 if self._image_response_id == (self._active_create_id or ""):
@@ -724,6 +769,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                         message=error.get("message") or "",
                     )
                 return done
+
+            case str() if self._cancelled and kind.startswith("response."):
+                # Ignore output and tool calls until the next response.
+                return None
 
             case "response.audio.delta" | "response.audio_transcript.delta":
                 delta = data.get("delta")

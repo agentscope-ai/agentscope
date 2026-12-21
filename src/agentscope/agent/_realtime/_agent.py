@@ -936,14 +936,14 @@ class RealtimeAgent:
 
     async def _respond_after_commit(
         self,
-        ack: asyncio.Future[None],
+        ack: asyncio.Future[str | None],
         token: object,
         generation: int,
     ) -> None:
         """Consume every ACK even after an interrupt revoked the reply."""
         try:
-            await ack
-            if self._commit_token is token:
+            rejection = await ack
+            if rejection is None and self._commit_token is token:
                 self._metrics.turn_committed_at = time.monotonic()
                 await self.model.request_response()
         except ModelDisconnectedError as exc:
@@ -1012,6 +1012,8 @@ class RealtimeAgent:
         """
         # Leave the ACK waiter alive so a late ACK cannot settle a new turn.
         self._commit_token = None
+        if self.model.interrupt_pending_responses is not None:
+            self.model.interrupt_pending_responses()
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             await self._interrupt_live_speech()
             return

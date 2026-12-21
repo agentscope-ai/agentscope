@@ -1131,6 +1131,62 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
         await self._interrupt_before_ack(self._jpeg())
         self.assertEqual(self._sent()[1]["type"], "input_image_buffer.append")
 
+    async def test_interrupt_after_create_before_confirmation(self) -> None:
+        """A stopped request consumes its confirmation without playing it."""
+        async with self._local_agent() as agent:
+            transport = Mock(spec=TransportBase)
+            agent._transport = transport
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            self._stage_image()
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(self._pending_work(agent), 1)
+            self.assertEqual(self._response_count(), 1)
+            await agent.interrupt()
+            await agent.interrupt()
+            # Queue another request without triggering a second VAD barge-in.
+            await self.model.request_response()
+            self.assertEqual(self._response_count(), 2)
+            finished = asyncio.Event()
+            handle = agent._on_model_event
+
+            async def observe(event: me.ModelEvent) -> None:
+                await handle(event)
+                if (
+                    isinstance(event, me.ResponseDoneEvent)
+                    and event.item_id == "new"
+                ):
+                    finished.set()
+
+            with patch.object(agent, "_on_model_event", observe):
+                for item in ("old", "new"):
+                    for frame in (
+                        {"type": "response.created", "response": {"id": item}},
+                        {
+                            "type": "response.audio_transcript.delta",
+                            "delta": item,
+                        },
+                        {"type": "response.audio.delta", "delta": "YWI="},
+                        {"type": "response.done", "response": {"id": item}},
+                    ):
+                        self.socket.incoming.put_nowait(json.dumps(frame))
+                await asyncio.wait_for(finished.wait(), 1)
+            self.assertEqual(
+                self._sent().count({"type": "response.cancel"}),
+                1,
+            )
+            transport.send_audio.assert_awaited_once_with(b"ab", "new")
+            self.assertEqual(
+                [(m.id, m.get_text_content()) for m in agent.state.context],
+                [("new", "new")],
+            )
+            self.assertFalse(
+                any(
+                    getattr(e, "reply_id", "") == "old"
+                    for e in agent.drain_events()
+                ),
+            )
+
     async def test_interrupt_during_commit_send(self) -> None:
         """A stop during socket backpressure also suppresses the reply."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
@@ -2107,6 +2163,72 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             self.assertTrue(self.socket.closed)
             self.assertFalse(agent._connected)
             self.assertEqual(self._response_count(), 0)
+
+    async def test_ambiguous_audio_commits_retire_socket(self) -> None:
+        """A late audio ACK cannot advance speech or release an image."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            for _ in range(2):
+                await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+                await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            old = self.socket
+            reader = self.model._reader
+            assert reader is not None
+            old.incoming.put_nowait(
+                '{"type":"error","error":'
+                '{"param":"input_audio_buffer.commit"}}',
+            )
+            await asyncio.wait_for(asyncio.shield(reader), 1)
+            self.assertTrue(old.closed)
+            self.socket = self.connect.return_value = _OpenSocket()
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            self._stage_image()
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            ack = '{"type":"input_audio_buffer.committed"}'
+            old.incoming.put_nowait(ack)
+            waiting = self._pending_work(agent)
+            await asyncio.wait({waiting}, timeout=0.02)
+            self.assertEqual(self._response_count(), 0)
+            self.socket.incoming.put_nowait(ack)
+            await asyncio.wait_for(waiting, 1)
+            self.assertEqual(self._response_count(), 1)
+
+    async def test_single_image_rejection_keeps_connection(self) -> None:
+        """A known rejection releases its waiter without losing new speech."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            self._stage_image()
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            await agent._forward_audio(b"ef", SpeechTransition.STARTED)
+            self.socket.incoming.put_nowait(
+                '{"type":"error","error":'
+                '{"param":"input_audio_buffer.commit","message":"rejected"}}',
+            )
+            await asyncio.wait_for(self._pending_work(agent), 1)
+            self.assertFalse(self.socket.closed)
+            self.assertEqual(self._response_count(), 0)
+            await agent._forward_audio(b"gh", SpeechTransition.ENDED)
+            self.assertEqual(self._response_count(), 1)
+
+    async def test_single_commit_rejection_preserves_new_speech(self) -> None:
+        """A single rejected commit cannot invalidate newer input."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            await agent._forward_audio(b"ef", SpeechTransition.STARTED)
+            current = agent._user_turn
+            error = self.model._parse_error(
+                {"param": "input_audio_buffer.commit"},
+            )
+            assert error is not None
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertIs(agent._user_turn, current)
+            await agent._forward_audio(b"gh", SpeechTransition.ENDED)
+            self.assertEqual(self._response_count(), 2)
+            self.assertFalse(self.socket.closed)
 
 
 @unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")

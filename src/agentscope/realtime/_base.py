@@ -23,7 +23,8 @@ class _TurnCommit:
     """Coordinate an agent turn without changing public model signatures."""
 
     is_current: Callable[[], bool]
-    ack: asyncio.Future[None] | None = None
+    # None on acceptance, otherwise the provider's rejection message.
+    ack: asyncio.Future[str | None] | None = None
 
 
 # Concurrent tool requests must not inherit another task's speech turn.
@@ -69,6 +70,9 @@ class RealtimeModelBase(ABC):
 
     supports_image_input: bool = False
     """Whether this adapter and model accept image snapshots."""
+
+    interrupt_pending_responses: Callable[[], None] | None = None
+    """Mark unconfirmed response requests as stopped on interruption."""
 
     input_buffer_generation: int = 0
     """Increment when a new input buffer invalidates queued snapshots."""
