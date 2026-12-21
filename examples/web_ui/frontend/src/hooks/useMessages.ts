@@ -38,7 +38,12 @@ import {
 	type ExternalSubmission,
 	type ToolSubmissionIssue,
 } from '@/lib/external-receipt';
-import { appendMessageEvent, audioDeltaUrl, confirmationId, STEERING_HINT_SOURCE } from '@/lib/message-events';
+import {
+	appendMessageEvent,
+	audioDeltaUrl,
+	confirmationId,
+	STEERING_HINT_SOURCE,
+} from '@/lib/message-events';
 import { getPendingHitlCalls } from '@/lib/pendingToolCalls';
 import type { VoicePlayback, VoiceSubmissionObserver } from '@/lib/pipelineVoiceSession';
 
