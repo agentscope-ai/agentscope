@@ -517,7 +517,7 @@ class RealtimeAgent:
             return False
         return True
 
-    async def _ensure_connected(self) -> bool:
+    async def _ensure_connected(self, *, start_turn: bool = False) -> bool:
         """Re-establish the session and hand it the audio kept while it
         was down; ``False`` while the provider is still unreachable.
 
@@ -527,6 +527,9 @@ class RealtimeAgent:
             return True
         if not await self._try_connect():
             return False
+        if start_turn:
+            # A rejection during replay must invalidate this same turn.
+            self._start_user_turn()
         for buffered in self._backlog:
             await self.model.push_audio(buffered)
         self._backlog.clear()
@@ -885,15 +888,23 @@ class RealtimeAgent:
     ) -> None:
         """Body of :meth:`_on_audio`; raises on a closed model session."""
         pushed = False
+        replay_turn = False
         if not self._connected:
             self._backlog.append(pcm)
             del self._backlog[:-_BACKLOG_FRAMES]
-            if not await self._ensure_connected():
+            # Both VAD edges can arrive during backoff. Bind the turn to
+            # the new buffer before sending even the first cached frame.
+            replay_turn = speech is not None and isinstance(
+                self.model,
+                _DeferredCommitModel,
+            )
+            if not await self._ensure_connected(start_turn=replay_turn):
                 return
             pushed = True
 
         if speech is SpeechTransition.STARTED:
-            self._start_user_turn()
+            if not replay_turn:
+                self._start_user_turn()
             await self.model.start_turn()
             await self._barge_in()
         elif speech is SpeechTransition.ENDED:

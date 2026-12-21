@@ -1117,6 +1117,81 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 1,
             )
 
+    async def _check_replayed_turn(
+        self,
+        *,
+        at_end: bool,
+        reject: bool,
+    ) -> None:
+        """Reconnect on a VAD edge and settle the replayed audio by ACK."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        push = self.model.push_audio
+
+        async def replay(pcm: bytes) -> None:
+            await push(pcm)
+            if reject and pcm == b"ab":
+                error = self.model._parse(
+                    {
+                        "type": "error",
+                        "error": {"param": "input_audio_buffer.append"},
+                    },
+                )
+                assert isinstance(error, me.ModelErrorEvent)
+                with self.assertLogs("as", level="ERROR"):
+                    await agent._on_model_event(error)
+
+        async def acknowledge() -> None:
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed"}',
+            )
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+
+        async with agent:
+            agent._mark_disconnected()
+            self.socket = _OpenSocket()
+            self.connect.return_value = self.socket
+            agent._retry_at = float("inf") if at_end else 0
+            with patch.object(self.model, "push_audio", replay):
+                await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+                agent._retry_at = 0
+                await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            await acknowledge()
+
+            start = {"type": "input_audio_buffer.append", "audio": "YWI="}
+            end = {"type": "input_audio_buffer.append", "audio": "Y2Q="}
+            commit = {"type": "input_audio_buffer.commit"}
+            response = {"type": "response.create"}
+            expected = [start, end, commit] if at_end else [start, commit, end]
+            if reject:
+                self.assertEqual(agent._pending_user_turns, {})
+            else:
+                expected.append(response)
+            self.assertEqual(self._sent(), expected)
+
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            await acknowledge()
+            self.assertEqual(
+                self._sent(),
+                expected + [start, commit, end, response],
+            )
+
+    async def test_reconnect_on_speech_start(self) -> None:
+        """A replayed start can request a response after the ACK."""
+        await self._check_replayed_turn(at_end=False, reject=False)
+
+    async def test_reconnect_on_speech_end(self) -> None:
+        """Replay a start buffered during backoff before committing."""
+        await self._check_replayed_turn(at_end=True, reject=False)
+
+    async def test_rejected_replay_on_speech_start(self) -> None:
+        """Do not reopen a rejected turn after replaying the start."""
+        await self._check_replayed_turn(at_end=False, reject=True)
+
+    async def test_rejected_replay_on_speech_end(self) -> None:
+        """Replaying the whole turn does not override its rejection."""
+        await self._check_replayed_turn(at_end=True, reject=True)
+
 
 class DashScopeInputErrorTest(_DashScopeSocketCase):
     """Rejected input and failed commits must only end the affected turn."""
