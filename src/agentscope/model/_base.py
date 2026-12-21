@@ -47,6 +47,46 @@ _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
 
 
+def _estimate_input_tokens(text_bytes: int, data_blocks: int) -> int:
+    """Estimate the token count from UTF-8 bytes and data blocks."""
+    return (
+        int(text_bytes / 4 + 0.5)
+        + data_blocks * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
+    )
+
+
+def _fit_tool_result_prefix(
+    blocks: list[TextBlock | DataBlock],
+    limit: int,
+) -> tuple[int, bool]:
+    """Find the longest prefix of whole blocks that fits the token limit.
+
+    Returns:
+        `tuple[int, bool]`:
+            The number of whole blocks to keep and whether they use
+            the entire token budget.
+    """
+    text_bytes = 0
+    data_blocks = 0
+    boundary_index = 0
+    budget_exhausted = False
+
+    # The caller already counted the full result and found it too large.
+    for index in range(len(blocks) - 1):
+        block = blocks[index]
+        if isinstance(block, TextBlock):
+            text_bytes += len(block.text.encode("utf-8"))
+        else:
+            data_blocks += 1
+        estimate = _estimate_input_tokens(text_bytes, data_blocks)
+        if estimate > limit:
+            break
+        boundary_index = index + 1
+        budget_exhausted = estimate == limit
+
+    return boundary_index, budget_exhausted
+
+
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     """Repair incomplete tool arguments in a final model response."""
     if response.finished_reason == FinishedReason.LENGTH:
@@ -687,8 +727,6 @@ class ChatModelBase:
             `int`:
                 The number of tokens in the model.
         """
-        cnt = 0
-
         acc_texts = []
         data_blocks = []
         for msg in messages:
@@ -742,13 +780,10 @@ class ChatModelBase:
         # Add the multimodal tokens. Binary payloads are not consumed by
         # multimodal models as base64 text, and file URLs should not count as
         # only a path string. Use a stable flat estimate for all DataBlocks.
-        cnt += len(data_blocks) * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
-
-        # Count the text tokens
-        acc_text = "".join(acc_texts)
-        cnt += int(len(acc_text.encode("utf-8")) / 4 + 0.5)
-
-        return cnt
+        return _estimate_input_tokens(
+            len("".join(acc_texts).encode("utf-8")),
+            len(data_blocks),
+        )
 
     async def generate_structured_output(
         self,

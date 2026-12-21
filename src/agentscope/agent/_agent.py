@@ -88,6 +88,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
+from ..model._base import _fit_tool_result_prefix
 from ..message import (
     Msg,
     AssistantMsg,
@@ -127,6 +128,8 @@ from ..workspace import Offloader, WorkspaceBase
 # The name of the tool that the agent uses to compress its own context
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
+# Keep the original counter to detect runtime overrides on the base class.
+_DEFAULT_COUNT_TOKENS = ChatModelBase.count_tokens
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
@@ -3467,45 +3470,44 @@ class Agent:
         if n_tokens <= limit:
             return tool_result, None
 
-        # Use a copied block for token counting
-        copied_tool_result = deepcopy(tool_result)
-
-        # Normalized into content blocks
-        if isinstance(copied_tool_result.output, str):
-            copied_tool_result.output = [
-                TextBlock(text=copied_tool_result.output),
-            ]
+        blocks = tool_result.output
+        if isinstance(blocks, str):
+            blocks = [TextBlock(text=blocks)]
 
         # Keep the longest prefix of whole blocks that fits the limit.
-        boundary_index = 0
-        budget_exhausted = False
-        for i in range(len(copied_tool_result.output) - 1, 0, -1):
-            copied_tool_result.output = tool_result.output[:i]
-            cur_tokens = await self.model.count_tokens(
-                [
-                    AssistantMsg(
-                        self.name,
-                        content=copied_tool_result.output,
-                    ),
-                ],
-                None,
+        counter = getattr(self.model.count_tokens, "__func__", None)
+        if counter is _DEFAULT_COUNT_TOKENS:
+            # Adding blocks never lowers the built-in estimate, so we can
+            # stop as soon as a prefix exceeds the limit.
+            boundary_index, budget_exhausted = _fit_tool_result_prefix(
+                blocks,
+                limit,
             )
-            if cur_tokens <= limit:
-                boundary_index = i
-                budget_exhausted = cur_tokens == limit
-                break
+        else:
+            # With a custom counter, a longer prefix may fit even when a
+            # shorter one exceeds the limit. Search backwards so the first
+            # prefix that fits is the longest.
+            boundary_index = 0
+            budget_exhausted = False
+            for i in range(len(blocks) - 1, 0, -1):
+                cur_tokens = await self.model.count_tokens(
+                    [AssistantMsg(self.name, content=blocks[:i])],
+                    None,
+                )
+                if cur_tokens <= limit:
+                    boundary_index = i
+                    budget_exhausted = cur_tokens == limit
+                    break
 
         # The blocks to reserve and offload (deep copy to avoid
         # modifying original)
-        reserved_blocks: list = [
-            deepcopy(b) for b in tool_result.output[:boundary_index]
-        ]
+        reserved_blocks: list = [deepcopy(b) for b in blocks[:boundary_index]]
         offload_blocks: list = [
-            deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
+            deepcopy(b) for b in blocks[boundary_index + 1 :]
         ]
 
         # Only split the next text block if there is still room for it.
-        boundary_block = tool_result.output[boundary_index]
+        boundary_block = blocks[boundary_index]
         if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text

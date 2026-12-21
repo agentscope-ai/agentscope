@@ -2,6 +2,7 @@
 """The unittests for the tool result compression."""
 # pylint: disable=protected-access, unused-argument
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import MockModel, AnyString
 
@@ -118,6 +119,60 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
                 self.assertEqual(reserved.output, pages[:count])
                 self.assertIsNotNone(offload)
                 self.assertEqual(offload.output, pages[count:])
+
+    async def test_mixed_result_counts_text_across_blocks_once(self) -> None:
+        """Count the combined UTF-8 bytes without rebuilding every prefix."""
+        blocks: list[DataBlock | TextBlock] = []
+        for i in range(64):
+            source = URLSource(
+                url=f"https://example.com/{i}.png",
+                media_type="image/png",
+            )
+            blocks.extend([DataBlock(source=source), TextBlock(text="\u20ac")])
+        result = ToolResultBlock(id="preview", name="preview", output=blocks)
+        # Three euro signs count as two tokens together, three separately.
+        self.agent.context_config.tool_result_limit = (
+            await self.mock_model.count_tokens(
+                [AssistantMsg(self.agent.name, content=blocks[:6])],
+                None,
+            )
+        )
+        with patch(
+            "agentscope.agent._agent.AssistantMsg",
+            wraps=AssistantMsg,
+        ) as build_message:
+            (
+                reserved,
+                offload,
+            ) = await self.agent._split_tool_result_for_compression(result)
+
+        self.assertEqual(reserved.output, blocks[:6])
+        self.assertIsNotNone(offload)
+        self.assertEqual(offload.output, blocks[6:])
+        build_message.assert_called_once()
+
+    async def test_nonmonotonic_token_counter(self) -> None:
+        """A custom tokenizer may fit three blocks even when two overflow."""
+        blocks = [TextBlock(text=part) for part in "abcde"]
+        result = ToolResultBlock(id="logs", name="logs", output=blocks)
+
+        async def mock_count_tokens(
+            messages: list,
+            tools: list | None = None,
+        ) -> int:
+            """Simulate a tokenizer with non-monotonic token counts."""
+            tokens_by_length = (0, 80, 101, 100, 120, 150)
+            return tokens_by_length[len(messages[0].content)]
+
+        self.mock_model.count_tokens = mock_count_tokens
+        (
+            reserved,
+            offload,
+        ) = await self.agent._split_tool_result_for_compression(result)
+
+        self.assertEqual(reserved.output, blocks[:3])
+        self.assertIsNotNone(offload)
+        self.assertEqual(offload.output, blocks[3:])
 
     async def test_boundary_last_block_text(self) -> None:
         """Test when boundary is the last block and it is a TextBlock."""
