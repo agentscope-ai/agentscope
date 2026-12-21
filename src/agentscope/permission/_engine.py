@@ -747,6 +747,41 @@ class PermissionEngine:
             policy=policy,
         )
 
+    async def check_execution(
+        self,
+        state: "AgentState",
+        decision: PermissionDecision,
+        tool: "ToolBase",
+        arguments: dict,
+        approved: PermissionContext,
+        confirmed: bool,
+    ) -> PermissionDecision:
+        """Recheck restrictions after START without requesting a new review."""
+        decision = await state.check_dispatch_policy(decision)
+        if decision.behavior != PermissionBehavior.ALLOW:
+            return decision
+        self.context = (
+            self.context_provider()
+            if self.context_provider
+            else state.effective_permission_context
+        )
+        if self.context == approved:
+            return decision
+        current, _ = await self._evaluate(tool, deepcopy(arguments))
+        # A new rule for another tool does not revoke this review.
+        reviewed = (
+            decision.review is not None
+            and decision.review.allowed
+            and self.context.mode == PermissionMode.AUTO
+            and self._restriction_rules(tool, approved.ask_rules)
+            == self._restriction_rules(tool, self.context.ask_rules)
+        )
+        if current.behavior == PermissionBehavior.ASK and (
+            confirmed or reviewed
+        ):
+            return decision
+        return self._resolve_pending(tool, current)
+
     def _authorization_basis(self, context: dict[str, Any]) -> tuple:
         """Snapshot original instructions and any mutable scope or media."""
         messages = context.get("messages", [])

@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from typing import AsyncGenerator, AsyncIterator
 
 from ..exception import AgentOrientedException
+from ..message import TextBlock, ToolResultState
 from ..tool import ToolChunk, ToolResponse
 
 
@@ -35,6 +36,7 @@ async def dispatch_stream(
     stream: AsyncGenerator[ToolChunk | ToolResponse, None],
     ready: asyncio.Future,
     start: asyncio.Future,
+    dispatched: asyncio.Future,
 ) -> AsyncIterator[AsyncIterator[ToolChunk | ToolResponse]]:
     """Run acting until dispatch and stream its results with backpressure."""
     queue: asyncio.Queue = asyncio.Queue()
@@ -44,13 +46,13 @@ async def dispatch_stream(
     end = object()
 
     async def produce() -> None:
-        token = _dispatch_ready.set(start)
+        token = _dispatch_ready.set(dispatched)
         try:
             async with aclosing(stream):
                 async for item in stream:
                     if closing:
                         continue
-                    if ready.done():
+                    if dispatched.done():
                         await slot.acquire()
                         queue.put_nowait(item)
                     else:
@@ -69,13 +71,23 @@ async def dispatch_stream(
             if not ready.done():
                 # Middleware can supply a result without invoking a tool.
                 ready.set_result(None)
+            if not dispatched.done():
+                dispatched.set_result(None)
             queue.put_nowait(end)
 
     async def chunks() -> AsyncIterator[ToolChunk | ToolResponse]:
-        # The caller has advanced past TOOL_RESULT_START. Release the tool
-        # and start its offload timeout together, never on stream close.
+        # Recheck live policy only after the consumer advances past START.
         if not start.done():
             start.set_result(None)
+        denial = await dispatched
+        if denial is not None:
+            chunk = ToolChunk(
+                content=[TextBlock(text=denial)],
+                state=ToolResultState.DENIED,
+            )
+            yield chunk
+            yield ToolResponse().append_chunk(chunk)
+            return
         for item in buffered:
             yield item
         while True:

@@ -2975,14 +2975,10 @@ class Agent:
         | CustomEvent,
         None,
     ]:
-        """Execute a single tool call with permission checking and context
-        management.
+        """Approve a tool call, emit its events and persist its result.
 
-        This method handles the full tool call lifecycle: input validation,
-        permission checking, event emission, and context writes.  The raw
-        tool execution (``toolkit.call_tool``) is delegated to
-        :meth:`_acting`, which is the hook point for ``on_acting``
-        middleware.
+        Local execution waits for the consumer to advance past START and
+        for a final policy check on the bound tool.
 
         Args:
             tool_call (`ToolCallBlock`):
@@ -2999,27 +2995,11 @@ class Agent:
                 first ASK).
 
         Yields:
-            `RequireUserConfirmEvent \
-            | RequireExternalExecutionEvent \
-            | ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent \
-            | CustomEvent`:
-                The events generated during the tool call execution.
+            Approval requests or the tool result stream.
         """
-        # ===================================================================
-        # Step 1: Check and parse the tool call input:
-        #  - if failed, directly return the error message to the agent
-        #  - if success, continue to permission checking and tool execution
-        # ===================================================================
         try:
             tool, parsed_input = await self._resolve_tool_call(tool_call)
 
-        # The exceptions that
-        #  - cannot found tool
-        #  - tool not available
-        #  - input parsing failure
         except AgentOrientedException as e:
             async for evt in self._handle_error_tool_call(
                 tool_call,
@@ -3071,6 +3051,7 @@ class Agent:
                 )
                 ready = asyncio.get_running_loop().create_future()
                 start = ready.get_loop().create_future()
+                dispatched = ready.get_loop().create_future()
                 claimed = False
 
                 async def authorize(
@@ -3165,6 +3146,13 @@ class Agent:
                                 current,
                                 guards,
                             )
+                        approved = (
+                            snapshot[0]
+                            if snapshot is not None
+                            else deepcopy(
+                                self.state.effective_permission_context,
+                            )
+                        )
                         current = await self._engine.check_dispatch(
                             self.state,
                             current,
@@ -3197,10 +3185,22 @@ class Agent:
                         return False
                     # Release approval guards before waiting for the consumer.
                     await start
+                    current = await self._engine.check_execution(
+                        self.state,
+                        current,
+                        bound,
+                        arguments,
+                        approved,
+                        confirmed,
+                    )
+                    if current.behavior != PermissionBehavior.ALLOW:
+                        dispatched.set_result(current.message)
+                        return False
                     if bound is target and (
                         target.approval_identity() != target_identity
                     ):
                         raise PermissionError("Approved tool changed")
+                    dispatched.set_result(None)
                     return bound
 
                 if tool.is_external_tool:
@@ -3219,6 +3219,7 @@ class Agent:
                                 ),
                                 ready,
                                 start,
+                                dispatched,
                             ),
                         )
                     except AgentOrientedException as exc:
@@ -3247,31 +3248,12 @@ class Agent:
                     yield evt
                 return
 
-            if tool.is_external_tool:
-                tool_call.input = json.dumps(parsed_input, ensure_ascii=False)
-            else:
-                self._update_tool_call_state(
-                    tool_call.id,
-                    ToolCallState.ALLOWED,
-                )
-            yield ToolResultStartEvent(
-                reply_id=self.state.reply_id,
-                tool_call_id=tool_call.id,
-                tool_call_name=tool_call.name,
-                tool_call_input=rewritten_input,
-            )
-            if tool.is_external_tool:
-                request = RequireExternalExecutionEvent(
-                    reply_id=self.state.reply_id,
-                    tool_calls=[tool_call],
-                )
-                approval = self.state.reply_context.approval_for(tool_call.id)
-                approval.external_request_id = request.id
-                yield request
-                return
-
-            assert chunks is not None
-            async for evt in self._tool_result_events(tool_call, chunks):
+            async for evt in self._tool_result_events(
+                tool_call,
+                chunks,
+                rewritten_input,
+                parsed_input if tool.is_external_tool else None,
+            ):
                 yield evt
 
     async def _permission_events(
@@ -3361,9 +3343,34 @@ class Agent:
     async def _tool_result_events(
         self,
         tool_call: ToolCallBlock,
-        chunks: AsyncIterator[ToolChunk | ToolResponse],
+        chunks: AsyncIterator[ToolChunk | ToolResponse] | None,
+        rewritten_input: str | None,
+        external_input: dict | None,
     ) -> AsyncGenerator:
-        """Convert the committed tool stream to events and persist it."""
+        """Open the result stream and persist the final outcome."""
+        if external_input is not None:
+            tool_call.input = json.dumps(external_input, ensure_ascii=False)
+        else:
+            self._update_tool_call_state(
+                tool_call.id,
+                ToolCallState.ALLOWED,
+            )
+        yield ToolResultStartEvent(
+            reply_id=self.state.reply_id,
+            tool_call_id=tool_call.id,
+            tool_call_name=tool_call.name,
+            tool_call_input=rewritten_input,
+        )
+        if external_input is not None:
+            request = RequireExternalExecutionEvent(
+                reply_id=self.state.reply_id,
+                tool_calls=[tool_call],
+            )
+            approval = self.state.reply_context.approval_for(tool_call.id)
+            approval.external_request_id = request.id
+            yield request
+            return
+        assert chunks is not None
         async for chunk in chunks:
             # The ToolResponse is the last and completed tool result here
             if isinstance(chunk, ToolResponse):

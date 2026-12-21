@@ -1113,6 +1113,93 @@ class DispatchTest(IsolatedAsyncioTestCase):
                     await asyncio.wait_for(stopped.wait(), 2)
                 self.assertEqual(calls, ["done"] if offload else [])
 
+    async def test_restrict_after_start(self) -> None:
+        """A live restriction can still stop a previously approved write."""
+        for mode, change, parallel in product(
+            PermissionMode,
+            ("none", "read_only", "deny", "unrelated", "stored"),
+            (False, True),
+        ):
+            with self.subTest(mode=mode, change=change, parallel=parallel):
+                calls = []
+
+                def edit() -> str:
+                    calls.append("edit")
+                    return "done"
+
+                tool = FunctionTool(edit, is_concurrency_safe=parallel)
+                reviewer = AsyncMock(return_value=_review())
+                model = MockModel(stream=False, context_size=32768)
+                agent = Agent(
+                    "agent",
+                    "Help",
+                    model,
+                    toolkit=Toolkit(tools=[tool]),
+                    permission_reviewer=reviewer,
+                )
+                state = agent.state
+                state.permission_context.mode = mode
+                guard = AsyncMock(return_value=True)
+                state._permission_guard = guard
+                call = ToolCallBlock(id="one", name="edit", input="{}")
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                message = UserMsg("user", "Edit")
+                if mode == PermissionMode.ASK:
+                    await agent.reply(message)
+                    (card,) = state.get_awaiting_tool_calls(agent.name)
+                    message = UserConfirmResultEvent(
+                        reply_id=state.reply_id,
+                        confirm_results=[
+                            ConfirmResult(
+                                request_id=state.confirmation_request(
+                                    None,
+                                    call.id,
+                                ),
+                                tool_call=card,
+                                confirmed=True,
+                            ),
+                        ],
+                    )
+                events = []
+                async for event in agent.reply_stream(message):
+                    if isinstance(event, ToolResultStartEvent):
+                        events.append("start")
+                        if change == "read_only":
+                            state.permission_context.read_only = True
+                        elif change in ("deny", "unrelated"):
+                            name = "edit" if change == "deny" else "other"
+                            agent._engine.add_rule(
+                                PermissionRule(
+                                    tool_name=name,
+                                    rule_content=None,
+                                    behavior=PermissionBehavior.DENY,
+                                    source="session",
+                                ),
+                            )
+                        elif change == "stored":
+                            guard.return_value = False
+                    elif isinstance(event, ToolResultEndEvent):
+                        events.append(event.state)
+
+                self.assertEqual(
+                    (events, calls),
+                    (["start", "success"], ["edit"])
+                    if change in ("none", "unrelated")
+                    else (["start", "denied"], []),
+                )
+                self.assertEqual(
+                    reviewer.await_count,
+                    int(mode == PermissionMode.AUTO),
+                )
+
     async def test_rebinding_while_start_is_pending(self) -> None:
         """Resuming the stream cannot approve a replacement function."""
         calls = []

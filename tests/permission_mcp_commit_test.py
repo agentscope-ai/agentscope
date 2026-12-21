@@ -98,7 +98,7 @@ class MCPCommitTest(IsolatedAsyncioTestCase):
                 )
 
     async def test_chat_guard_commit_orders_updates(self) -> None:
-        """Submit under the guard and keep the committed route."""
+        """Keep the bound route but honor a new read-only restriction."""
         for before, stop in product((True, False), ("input", "read_only")):
             with self.subTest(before=before, stop=stop):
                 original, replacement = _session(), _session()
@@ -169,7 +169,7 @@ class MCPCommitTest(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (ends, calls, replacement.call_tool.await_count),
                     (["denied"], [], 0)
-                    if before
+                    if before or stop == "read_only"
                     else (["success"], [("render", {"v": 1})], 0),
                 )
 
