@@ -34,8 +34,8 @@ from agentscope.types import ReplyFinishedReason
 REPLY_ID = "reply-test"
 
 
-class ConsoleRendererTest(TestCase):
-    """Test cases for the console renderer."""
+class _RendererTestCase(TestCase):
+    """Shared console renderer and event helpers."""
 
     def setUp(self) -> None:
         """Create a renderer that prints into a string buffer."""
@@ -68,6 +68,10 @@ class ConsoleRendererTest(TestCase):
             ],
             TextBlockEndEvent(reply_id=REPLY_ID, block_id=block_id),
         ]
+
+
+class ConsoleRendererTest(_RendererTestCase):
+    """Test cases for the console renderer."""
 
     def test_text_streaming(self) -> None:
         """Text deltas are printed as they arrive."""
@@ -253,6 +257,7 @@ class ConsoleRendererTest(TestCase):
             messages.append(ref(self.renderer.last_msg))
 
         self.render_all(self.text_events("partial")[:-1])
+        self.render_all(self.text_events("abandoned", "other")[:-1])
         self.renderer.reset()
         self.renderer.reset()
 
@@ -500,3 +505,129 @@ class ConsoleRendererTest(TestCase):
             msg.finished_reason,
             ReplyFinishedReason.INTERRUPTED,
         )
+
+
+class InterleavedTextTest(_RendererTestCase):
+    """Test text ordering within and across replies."""
+
+    def test_other_text_start_does_not_split_current_line(self) -> None:
+        """A silent reply must wait for its first delta to switch lines."""
+        self.renderer.verbosity = "quiet"
+        start, first, last, end = self.text_events("Hello")
+        self.render_all(
+            [
+                start,
+                first,
+                TextBlockStartEvent(reply_id="other", block_id="t1"),
+            ],
+        )
+        self.assertEqual(self.output(), "Hel")
+        self.render_all(
+            [
+                last,
+                end,
+                TextBlockDeltaEvent(
+                    reply_id="other",
+                    block_id="t1",
+                    delta="World",
+                ),
+                TextBlockEndEvent(reply_id="other", block_id="t1"),
+            ],
+        )
+        self.assertEqual(self.output(), "Hello\nWorld\n")
+
+    def test_reply_heading_starts_on_its_own_line(self) -> None:
+        """A visible reply heading ends the preceding streamed line."""
+        self.render_all(self.text_events("Hello")[:-1])
+        self.renderer.render(
+            ReplyStartEvent(session_id="s", reply_id="other", name="Member"),
+        )
+        lines = self.output().splitlines()
+        self.assertEqual(lines[0], "Hello")
+        self.assertIn("Member", lines[1])
+
+    def test_interleaved_text_streams_in_block_order(self) -> None:
+        """Stream A immediately, then release B when A ends."""
+        for continues, separator in ((False, "\n"), (True, "")):
+            with self.subTest(continues_text=continues):
+                buffer = StringIO()
+                renderer = ConsoleRenderer(console=Console(file=buffer))
+                start, first, last, end = self.text_events("New!", "a")
+                renderer.render(start)
+                renderer.render(first)
+                self.assertEqual(buffer.getvalue(), "New")
+                renderer.render(
+                    TextBlockStartEvent(
+                        reply_id=REPLY_ID,
+                        block_id="b",
+                        continues_text=continues,
+                    ),
+                )
+                _, prefix, suffix, finish = self.text_events("York", "b")
+                renderer.render(prefix)
+                renderer.render(last)
+                self.assertEqual(buffer.getvalue(), "New!")
+                renderer.render(end)
+                self.assertEqual(buffer.getvalue(), f"New!{separator}Yor")
+                renderer.render(suffix)
+                renderer.render(finish)
+                expected = f"New!{separator}York"
+                self.assertEqual(buffer.getvalue(), f"{expected}\n")
+                self.assertEqual(
+                    renderer.last_msg.get_text_content(),
+                    expected,
+                )
+
+    def test_later_block_ends_first(self) -> None:
+        """A completed block still waits for its predecessor."""
+        start, first, last, end = self.text_events("New!", "a")
+        self.render_all([start, first, *self.text_events("York", "b")])
+        self.assertEqual(self.output(), "New")
+        self.render_all([last, end])
+        self.assertEqual(self.output(), "New!\nYork\n")
+
+    def test_reply_end_flushes_only_its_own_pending_text(self) -> None:
+        """A missing block end must not affect another reply."""
+        self.renderer.verbosity = "quiet"
+        self.render_all(
+            [
+                *self.text_events("first", "a")[:-1],
+                *self.text_events("second", "b")[:-1],
+                TextBlockStartEvent(reply_id="member", block_id="a"),
+                TextBlockDeltaEvent(
+                    reply_id="member",
+                    block_id="a",
+                    delta="member",
+                ),
+                TextBlockEndEvent(reply_id="member", block_id="a"),
+            ],
+        )
+        self.assertEqual(self.output(), "first\nmember\n")
+        self.render_all(
+            [
+                ReplyEndEvent(session_id="s", reply_id="member"),
+                ReplyEndEvent(session_id="s", reply_id=REPLY_ID),
+            ],
+        )
+        self.assertEqual(self.output(), "first\nmember\nsecond\n")
+        previous = ref(self.renderer.last_msg.content[0])
+        self.renderer.render(
+            ReplyStartEvent(session_id="s", reply_id="next", name="Next"),
+        )
+        self.assertIsNone(previous())
+
+    def test_other_reply_ending_does_not_split_current_line(self) -> None:
+        """A paused reply can end while another reply is streaming."""
+        start, first, last, end = self.text_events("hello")
+        self.render_all(
+            [
+                TextBlockStartEvent(reply_id="other", block_id="t1"),
+                start,
+                first,
+                TextBlockEndEvent(reply_id="other", block_id="t1"),
+                ReplyEndEvent(session_id="s", reply_id="other"),
+                last,
+                end,
+            ],
+        )
+        self.assertEqual(self.output(), "hello\n")
