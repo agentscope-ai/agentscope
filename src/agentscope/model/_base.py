@@ -9,7 +9,7 @@ from contextlib import aclosing
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from pathlib import Path
-from typing import Type, Any, AsyncGenerator
+from typing import Type, Any, AsyncGenerator, cast
 
 import jsonschema
 from pydantic import (
@@ -210,6 +210,40 @@ def _fit_tool_result_prefix(
         budget_exhausted = estimate == limit
 
     return boundary_index, budget_exhausted
+
+
+def _is_replayable_reasoning_item(
+    reasoning_item_id: Any,
+    reasoning_item_raw: Any,
+) -> bool:
+    """Whether the Responses formatter replays the raw reasoning item."""
+    return (
+        bool(reasoning_item_id)
+        and isinstance(reasoning_item_raw, dict)
+        and reasoning_item_raw.get("type") == "reasoning"
+        and reasoning_item_raw.get("id") == reasoning_item_id
+    )
+
+
+def _reasoning_item_text(reasoning_item_raw: dict[str, Any]) -> str:
+    """Return the countable text of a replayed Responses reasoning item.
+
+    ``encrypted_content`` is an opaque provider-issued payload which the
+    provider interprets as its own reasoning state instead of tokenizing as
+    user text. Its encoded length is not the number of tokens it occupies
+    in the context window, so it must not be estimated as text by dividing
+    its byte length. The readable fields (summary, reasoning text and item
+    metadata) are counted instead.
+    """
+    return json.dumps(
+        {
+            key: value
+            for key, value in reasoning_item_raw.items()
+            if key != "encrypted_content"
+        },
+        ensure_ascii=False,
+        default=str,
+    )
 
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
@@ -908,6 +942,13 @@ class ChatModelBase:
         line breaks and non-ASCII characters. It does not include provider
         chat templates.
 
+        Readable ``ThinkingBlock`` content replayed by the formatters, such
+        as the summary and reasoning text of a Responses reasoning item, is
+        counted with the same text estimate. Opaque fields such as
+        ``encrypted_content`` and Anthropic thinking signatures are serialized
+        by the provider rather than tokenized as user text, so their encoded
+        size is not counted as tokens.
+
         Subclasses may override this method to provide a more accurate
         implementation tailored to their specific tokenizer.
 
@@ -924,12 +965,46 @@ class ChatModelBase:
         acc_texts = []
         data_blocks = []
         for msg in messages:
+            # The Responses formatter replays one reasoning item per
+            # ``reasoning_item_id`` in a message, even when the item's
+            # summary and raw content arrive in separate ThinkingBlocks.
+            replayed_reasoning_items: set[str] = set()
             for block in msg.get_content_blocks():
                 if isinstance(block, TextBlock):
                     acc_texts.append(block.text)
 
                 elif isinstance(block, ThinkingBlock):
-                    acc_texts.append(block.thinking)
+                    reasoning_item_id = getattr(
+                        block,
+                        "reasoning_item_id",
+                        None,
+                    )
+                    reasoning_item_raw = getattr(
+                        block,
+                        "reasoning_item_raw",
+                        None,
+                    )
+                    if reasoning_item_id:
+                        if reasoning_item_id in replayed_reasoning_items:
+                            continue
+                        replayed_reasoning_items.add(reasoning_item_id)
+
+                    if _is_replayable_reasoning_item(
+                        reasoning_item_id,
+                        reasoning_item_raw,
+                    ):
+                        # The raw item already contains the summary/content
+                        # text held in ``thinking``; count the readable
+                        # fields once instead of counting both.
+                        acc_texts.append(
+                            _reasoning_item_text(
+                                cast(dict[str, Any], reasoning_item_raw),
+                            ),
+                        )
+                    else:
+                        acc_texts.append(block.thinking)
+                        if reasoning_item_id:
+                            acc_texts.append(reasoning_item_id)
 
                 elif isinstance(block, HintBlock):
                     # ``hint`` may be a plain string or a list of
