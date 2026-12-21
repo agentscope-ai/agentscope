@@ -3148,8 +3148,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             offloader=FixedPathOffloader(),
         )
         expected_state = agent.state.model_copy(deep=True)
-        # Only the latest request is kept
-        expected_state.context = expected_state.context[-1:]
+        expected_state.context = []
 
         await agent.compress_context()
 
@@ -3219,6 +3218,27 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
         return agent, model
 
     @staticmethod
+    def _set_summary(
+        model: RecordingStructuredMockModel,
+        n_tokens_per_field: int,
+    ) -> None:
+        """Make the model write a summary with the given field size."""
+        model.set_structured_response(
+            StructuredResponse(
+                content={
+                    key: _text("x", n_tokens_per_field)
+                    for key in [
+                        "task_overview",
+                        "current_state",
+                        "important_discoveries",
+                        "next_steps",
+                        "context_to_preserve",
+                    ]
+                },
+            ),
+        )
+
+    @staticmethod
     def _ids(messages: list[Msg]) -> list[str]:
         """Get the message ids."""
         return [msg.id for msg in messages]
@@ -3241,11 +3261,11 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
 
         await agent.reply(UserMsg("User", "my question", id="request"))
 
-        # The unanswered request isn't summarized, only the older messages are
+        # The request is summarized with the older messages, and kept as well
         self.assertEqual(len(model.recorded_structured_messages), 1)
         self.assertListEqual(
             self._ids(model.recorded_structured_messages[0][1:-1]),
-            ["old_1", "old_2"],
+            ["old_1", "old_2", "request"],
         )
         # The model input is the system prompt, the summary and the request
         self.assertEqual(len(model.recorded_messages), 1)
@@ -3336,6 +3356,28 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
             ["call_8", "call_8"],
         )
 
+    async def test_reserved_request_stays_in_place(self) -> None:
+        """A request that the split already reserved keeps its position after
+        the earlier reserved messages."""
+        agent, _ = self._make_agent(
+            [
+                UserMsg("User", "hi", id="old_1"),
+                AssistantMsg("Friday", _tool_pairs(10, 80), id="old_2"),
+                UserMsg("User", "my question", id="request"),
+            ],
+        )
+
+        await agent.compress_context()
+
+        self.assertListEqual(
+            self._ids(agent.state.context),
+            ["old_2", "request"],
+        )
+        self.assertListEqual(
+            [block.id for block in agent.state.context[0].content],
+            ["call_9", "call_9"],
+        )
+
     async def test_consecutive_user_messages_are_kept_together(self) -> None:
         """A request sent as several messages is kept completely."""
         agent, model = self._make_agent(
@@ -3351,7 +3393,7 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
 
         self.assertListEqual(
             self._ids(model.recorded_structured_messages[0][1:-1]),
-            ["old_1", "old_2"],
+            ["old_1", "old_2", "request_1", "request_2"],
         )
         self.assertListEqual(
             self._ids(agent.state.context),
@@ -3380,9 +3422,14 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
 
         await agent.compress_context()
 
+        summarized = model.recorded_structured_messages[0][1:-1]
         self.assertListEqual(
-            self._ids(model.recorded_structured_messages[0][1:-1]),
-            ["old_1", "old_2"],
+            self._ids(summarized),
+            ["old_1", "old_2", "request"],
+        )
+        self.assertListEqual(
+            [block.text for block in summarized[-1].content],
+            [_text("q", 30)],
         )
         self.assertListEqual(self._ids(agent.state.context), ["request"])
         self.assertListEqual(
@@ -3390,31 +3437,33 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
             [_text("q", 30), _text("d", 80)],
         )
 
-    async def test_long_request_is_left_to_the_summary(self) -> None:
-        """A request is kept only if the compressed context is below the
-        ratio where the next compression isn't due right away."""
+    async def test_request_is_kept_below_the_limit(self) -> None:
+        """A request is kept only if the compressed context, including the
+        new summary and the tool schemas, is below the ratio where the next
+        compression isn't due right away."""
 
         def read_report() -> str:
             """Read a report."""
             return "report"
 
         tool = FunctionTool(read_report, description=_text("t", 100))
-        cases: list[tuple[int, list, list[str]]] = [
-            (580, [], ["request"]),
-            (600, [], []),
-            # The tool schemas count towards the limit
-            (500, [tool], []),
+        # The compressed context is 10 + 500 tokens plus the summary
+        cases: list[tuple[str, int, list, list[str]]] = [
+            ("short summary", 1, [], ["request"]),
+            ("long summary", 20, [], []),
+            ("tool schemas", 1, [tool], []),
         ]
-        for n_tokens, tools, expected_ids in cases:
-            with self.subTest(n_tokens=n_tokens):
+        for name, n_tokens_per_field, tools, expected_ids in cases:
+            with self.subTest(name):
                 agent, model = self._make_agent(
                     [
                         UserMsg("User", "hi", id="old_1"),
-                        AssistantMsg("Friday", _text("a", 250), id="old_2"),
-                        UserMsg("User", _text("q", n_tokens), id="request"),
+                        AssistantMsg("Friday", _text("a", 300), id="old_2"),
+                        UserMsg("User", _text("q", 500), id="request"),
                     ],
                     tools=tools,
                 )
+                self._set_summary(model, n_tokens_per_field)
 
                 await agent.compress_context()
 
@@ -3422,18 +3471,51 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
                     self._ids(agent.state.context),
                     expected_ids,
                 )
-                # The request is either kept or summarized, never dropped
-                self.assertEqual(
-                    "request"
-                    in self._ids(model.recorded_structured_messages[0]),
-                    not expected_ids,
-                )
 
-    async def test_request_without_older_messages_is_summarized(
+    async def test_long_summary_does_not_compress_every_step(self) -> None:
+        """A request that doesn't fit next to a long summary doesn't make
+        every later step compress again."""
+
+        def read_report() -> str:
+            """Read a report."""
+            return "ok"
+
+        agent, model = self._make_agent(
+            [
+                UserMsg("User", "hi", id="old_1"),
+                AssistantMsg("Friday", _text("a", 300), id="old_2"),
+            ],
+            tools=[FunctionTool(read_report, is_read_only=True)],
+        )
+        self._set_summary(model, 60)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id=f"call_{index}",
+                            name="read_report",
+                            input="{}",
+                        ),
+                    ],
+                    is_last=True,
+                )
+                for index in range(4)
+            ]
+            + [ChatResponse(content=[TextBlock(text="done")], is_last=True)],
+        )
+
+        await agent.reply(UserMsg("User", _text("q", 500), id="request"))
+
+        self.assertEqual(len(model.recorded_messages), 5)
+        self.assertEqual(len(model.recorded_structured_messages), 1)
+
+    async def test_request_is_kept_below_the_given_trigger_ratio(
         self,
     ) -> None:
-        """There is always something to summarize, even if the context only
-        contains the request."""
+        """A request isn't kept if the compressed context would still reach
+        the trigger ratio of the given config, which would make it larger
+        than before the compression."""
         agent, model = self._make_agent(
             [UserMsg("User", _text("q", 300), id="request")],
         )

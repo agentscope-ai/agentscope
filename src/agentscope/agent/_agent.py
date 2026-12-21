@@ -572,20 +572,6 @@ class Agent:
             # system prompt and summary (if any) already exceed the context
             # length, which we have handled before.
 
-        (
-            msgs_to_compress,
-            msgs_to_reserve,
-        ) = await self._reserve_latest_request(
-            msgs_to_compress,
-            msgs_to_reserve,
-            (
-                self.context_config.trigger_ratio
-                - self.context_config.context_buffer_ratio
-            )
-            * self.model.context_size,
-            tools,
-        )
-
         # Prepare the messages to compress
         msgs_system = [
             SystemMsg(
@@ -764,15 +750,22 @@ class Agent:
                 elif offload_reminder not in new_summary:
                     new_summary += f"\n{offload_reminder}"
 
+            reserved = await self._reserve_latest_request(
+                msgs_to_reserve,
+                new_summary,
+                cfg,
+                tools,
+            )
+
             # Clear the read tool cache
-            await self._clear_unreserved_read_cache(msgs_to_reserve)
+            await self._clear_unreserved_read_cache(reserved)
 
             # The current reply msg may be fully compressed, so keep its usage
             current_reply_usage = self._get_reply_usage()
 
             # Update the context and summary
             self.state.summary = new_summary
-            self.state.context = msgs_to_reserve
+            self.state.context = reserved
 
             if (
                 current_reply_usage is not None
@@ -3125,32 +3118,33 @@ class Agent:
 
     async def _reserve_latest_request(
         self,
-        msgs_to_compress: list[Msg],
         msgs_to_reserve: list[Msg],
-        max_tokens: float,
+        summary: str | list[TextBlock],
+        cfg: ContextConfig,
         tools: list[dict],
-    ) -> tuple[list[Msg], list[Msg]]:
-        """Keep the latest user messages next to the summary.
+    ) -> list[Msg]:
+        """Keep the latest user messages next to the new summary.
 
         The reserved tokens may be used up by the fixed input (system prompt,
         summary and tool schemas) or by the tool results of the current reply,
         which would leave the request being answered only to the summary.
 
         Args:
-            msgs_to_compress (`list[Msg]`):
-                The messages to be compressed.
             msgs_to_reserve (`list[Msg]`):
-                The messages to be reserved.
-            max_tokens (`float`):
-                The maximum input tokens after the compression. A request
-                that doesn't fit is left to the summary, otherwise the next
-                compression would be due right away.
+                The messages reserved by the split.
+            summary (`str | list[TextBlock]`):
+                The new summary.
+            cfg (`ContextConfig`):
+                The context config of this compression.
             tools (`list[dict]`):
                 The tools JSON schemas used for token counting.
 
         Returns:
-            `tuple[list[Msg], list[Msg]]`:
-                The message objects to be compressed and reserved.
+            `list[Msg]`:
+                The messages to be reserved. The request is added only if the
+                compressed context stays below the ratio where compression is
+                recommended, otherwise the next compression would be due right
+                away.
         """
         context = self.state.context
         end = len(context)
@@ -3164,25 +3158,32 @@ class Agent:
         n_blocks = {msg.id: len(msg.content) for msg in request}
         kept = [msg for msg in msgs_to_reserve if msg.id in n_blocks]
         if sum(len(msg.content) for msg in kept) == sum(n_blocks.values()):
-            return msgs_to_compress, msgs_to_reserve
+            return msgs_to_reserve
 
-        # An unanswered request doesn't belong in the summary, while the work
-        # already done for it can't be summarized without it
-        older = context[:start] if end == len(context) else msgs_to_compress
         reserved = request + [
             msg for msg in msgs_to_reserve if msg.id not in n_blocks
         ]
-        system_msg = SystemMsg(
-            name="system",
-            content=await self._get_system_prompt(),
+        # The agent's own ratios, so that the compression tool, which lowers
+        # the trigger ratio, keeps the same limit
+        max_ratio = min(
+            self.context_config.trigger_ratio
+            - self.context_config.context_buffer_ratio,
+            cfg.trigger_ratio,
         )
-        if (
-            not older
-            or await self.model.count_tokens([system_msg, *reserved], tools)
-            >= max_tokens
-        ):
-            return msgs_to_compress, msgs_to_reserve
-        return deepcopy(older), deepcopy(reserved)
+        n_tokens = await self.model.count_tokens(
+            [
+                SystemMsg(
+                    name="system",
+                    content=await self._get_system_prompt(),
+                ),
+                UserMsg(name="user", content=summary),
+                *reserved,
+            ],
+            tools,
+        )
+        if n_tokens >= max_ratio * self.model.context_size:
+            return msgs_to_reserve
+        return reserved
 
     async def _split_context_for_compression(
         self,
