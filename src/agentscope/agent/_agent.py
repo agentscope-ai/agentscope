@@ -2182,15 +2182,15 @@ class Agent:
                     ToolCallState.FINISHED,
                 )
 
-            for evt in self._interrupt_running_results(
-                self.state,
-                self.name,
-                resuming=True,
-            ):
-                yield evt
-
         else:
             raise ValueError(f"Invalid event type: {event}")
+        # Close replayed local calls before counting the resumed round.
+        for evt in self._interrupt_running_results(
+            self.state,
+            self.name,
+            resuming=True,
+        ):
+            yield evt
 
     async def _handle_incoming_messages(
         self,
