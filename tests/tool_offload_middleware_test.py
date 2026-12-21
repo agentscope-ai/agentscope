@@ -25,7 +25,14 @@ from agentscope.app._manager import BackgroundTaskManager, TaskStatus
 from agentscope.app._manager._background_task_manager import (
     BackgroundTaskRecord,
 )
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
+from agentscope.event import ReplyEndEvent
+from agentscope.message import (
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+    UserMsg,
+)
+from agentscope.model import ChatResponse
 from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
@@ -155,6 +162,60 @@ class FastTool(ToolBase):
         )
 
 
+class BlockingTool(FastTool):
+    """Record calls and block until the agent interrupts them."""
+
+    name: str = "blocking_tool"
+    is_concurrency_safe: bool = False
+
+    def __init__(self, n_calls: int = 1) -> None:
+        self.records: list[str] = []
+        self.started = asyncio.Event()
+        self.n_calls = n_calls
+
+    async def __call__(self, value: str) -> ToolChunk:
+        """Signal when all expected calls are running."""
+        self.records.append(f"start {value}")
+        if len(self.records) == self.n_calls:
+            self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.records.append(f"cancelled {value}")
+            raise
+        return await super().__call__(value)
+
+
+class ConcurrentBlockingTool(BlockingTool):
+    """A concurrency-safe blocking tool, run in parallel by the agent."""
+
+    name: str = "concurrent_blocking_tool"
+    is_concurrency_safe: bool = True
+
+
+def _interrupted_result(tool_call_id: str, name: str) -> dict:
+    """The tool result the toolkit yields for a cancelled tool call."""
+    return {
+        "type": "tool_result",
+        "id": tool_call_id,
+        "name": name,
+        "output": [
+            {
+                "type": "text",
+                "text": "<system-reminder>The tool call has been "
+                "interrupted by the user.</system-reminder>",
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            },
+        ],
+        "state": "interrupted",
+        "metadata": {},
+        "created_at": AnyString(),
+        "finished_at": None,
+    }
+
+
 class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
     """Test cases for the ToolOffloadMiddleware."""
 
@@ -207,6 +268,54 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
             middlewares=[middleware],
         )
         return agent, middleware
+
+    async def _reply_and_interrupt(self, tool: BlockingTool) -> list[dict]:
+        """Interrupt once all calls start and return their saved results."""
+        agent, _ = self._make_agent(Toolkit(tools=[tool]), timeout_secs=5.0)
+        tool_calls = [
+            ToolCallBlock(
+                id=f"call_{i}",
+                name=tool.name,
+                input=json.dumps({"value": f"r{i}"}),
+            )
+            for i in range(tool.n_calls)
+        ]
+        self.mock_model.set_responses(
+            [[ChatResponse(content=tool_calls, is_last=True)]],
+        )
+        events: list = []
+
+        async def _drive() -> None:
+            async for evt in agent.reply_stream(
+                UserMsg(name="user", content="Hi"),
+            ):
+                events.append(evt)
+
+        task = asyncio.create_task(_drive())
+        try:
+            async with asyncio.timeout(2):
+                await tool.started.wait()
+        finally:
+            task.cancel()
+            done, _ = await asyncio.wait([task], timeout=2)
+            self.assertIn(task, done)
+            task.result()
+
+        self.assertEqual(
+            [
+                e.finished_reason
+                for e in events
+                if isinstance(e, ReplyEndEvent)
+            ],
+            ["interrupted"],
+        )
+        self.assertEqual(self.mock_model.cnt, 1)
+        self.assertEqual(len(self.bg_manager.tasks), 0)
+        return [
+            block.model_dump(mode="json")
+            for block in agent.state.context[-1].content
+            if block.type == "tool_result"
+        ]
 
     # ------------------------------------------------------------------
     # Tests
@@ -808,3 +917,124 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.bg_manager.tasks), 0)
         record = await self.bg_manager.get_task(task_id, user_id="u")
         self.assertEqual(record.status, TaskStatus.CANCELLED)
+
+    async def test_interrupt_cancels_running_tool(self) -> None:
+        """Save the toolkit's interrupted result in the agent context."""
+        tool = BlockingTool()
+        results = await self._reply_and_interrupt(tool)
+        self.assertEqual(tool.records, ["start r0", "cancelled r0"])
+        self.assertEqual(results, [_interrupted_result("call_0", tool.name)])
+
+    async def test_interrupt_parallel_tools_runs_each_once(self) -> None:
+        """Cancel every parallel call without running any of them again."""
+        tool = ConcurrentBlockingTool(n_calls=2)
+        results = await self._reply_and_interrupt(tool)
+        self.assertCountEqual(
+            tool.records,
+            ["start r0", "start r1", "cancelled r0", "cancelled r1"],
+        )
+        self.assertEqual(
+            results,
+            [
+                _interrupted_result("call_0", tool.name),
+                _interrupted_result("call_1", tool.name),
+            ],
+        )
+
+    async def test_interrupt_with_ready_chunk(self) -> None:
+        """A ready queue item must not swallow a simultaneous cancel."""
+
+        class StreamingTool(BlockingTool):
+            """Queue a chunk just before signalling the test to cancel."""
+
+            async def __call__(  # type: ignore[override]
+                self,
+                value: str,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                """Emit progress and block until cancellation."""
+                yield ToolChunk(content=[TextBlock(text="progress")])
+                await super().__call__(value)
+
+        tool = StreamingTool()
+        results = await self._reply_and_interrupt(tool)
+        expected = _interrupted_result("call_0", tool.name)
+        expected["output"][0]["text"] = (
+            "progress" + expected["output"][0]["text"]
+        )
+        self.assertEqual(tool.records, ["start r0", "cancelled r0"])
+        self.assertEqual(results, [expected])
+
+    async def test_interrupt_does_not_wait_forever_for_cleanup(self) -> None:
+        """Blocked tool cleanup must not hold the reply open."""
+        release = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        class SlowCleanupTool(BlockingTool):
+            """Keep cleanup pending until the reply has ended."""
+
+            async def __call__(self, value: str) -> ToolChunk:
+                """Wait for an explicit release during cleanup."""
+                try:
+                    return await super().__call__(value)
+                finally:
+                    await release.wait()
+                    cleaned.set()
+
+        tool = SlowCleanupTool()
+        try:
+            results = await self._reply_and_interrupt(tool)
+            self.assertFalse(cleaned.is_set())
+            self.assertEqual(tool.records, ["start r0", "cancelled r0"])
+            self.assertEqual([r["state"] for r in results], ["interrupted"])
+        finally:
+            release.set()
+            await asyncio.wait_for(cleaned.wait(), timeout=2)
+
+    async def test_interrupt_without_interrupted_result_reraises(
+        self,
+    ) -> None:
+        """If the cancelled task yields no interrupted result, because it
+        was cancelled before it reached the toolkit, the cancellation is
+        re-raised instead of swallowed."""
+
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[FastTool()]),
+            timeout_secs=5.0,
+        )
+        entered = asyncio.Event()
+        records: list[str] = []
+
+        async def next_handler(**_kwargs: Any) -> AsyncGenerator:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                records.append("cancelled")
+                raise
+            yield ToolChunk(content=[TextBlock(text="never reached")])
+
+        async def _consume() -> None:
+            async for _ in middleware.on_acting(
+                agent=agent,
+                input_kwargs={
+                    "tool_call": ToolCallBlock(
+                        id="call_early",
+                        name="fast_tool",
+                        input=json.dumps({"value": "hello"}),
+                    ),
+                },
+                next_handler=next_handler,
+            ):
+                pass
+
+        task = asyncio.create_task(_consume())
+        try:
+            async with asyncio.timeout(2):
+                await entered.wait()
+        finally:
+            task.cancel()
+        done, _ = await asyncio.wait([task], timeout=2)
+        self.assertIn(task, done)
+        with self.assertRaises(asyncio.CancelledError):
+            task.result()
+        self.assertListEqual(records, ["cancelled"])

@@ -3,6 +3,7 @@
 import asyncio
 import locale
 import signal
+from contextlib import suppress
 
 from ._renderer import ConsoleRenderer, Verbosity
 from ..agent import Agent
@@ -93,7 +94,9 @@ async def _run_reply(
         except BaseException:
             # Failed streams may omit REPLY_END for several participants.
             pending_requests.clear()
-            renderer.reset()
+            # A broken output stream must not mask the original failure.
+            with suppress(Exception):
+                renderer.reset(flush_pending=True)
             raise
 
     task = asyncio.ensure_future(consume())
