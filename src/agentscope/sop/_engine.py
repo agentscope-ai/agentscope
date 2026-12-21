@@ -113,6 +113,12 @@ class SOPEngine:
                 continue
             if record.phase is SOPPhase.FAILED:
                 return
+            # A parked reply may still need an interrupt to close it.
+            if not interrupting and record.attempts_exhausted(
+                step.max_attempts,
+            ):
+                record.phase = SOPPhase.FAILED
+                return
 
             while True:
                 # The answer goes to the step that parked; a fresh
@@ -140,7 +146,7 @@ class SOPEngine:
                 if (
                     not interrupting
                     and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
-                    and len(record.verifications) >= step.max_attempts
+                    and record.attempts_exhausted(step.max_attempts)
                 ):
                     # Settle the attempt before consumers can checkpoint it.
                     record.phase = SOPPhase.FAILED

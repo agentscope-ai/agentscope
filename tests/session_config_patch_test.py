@@ -15,12 +15,12 @@ import tempfile
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app import create_app
-from agentscope.app.message_bus import MessageBusKeys, RedisMessageBus
+from agentscope.app.message_bus import MessageBusKeys
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
@@ -49,7 +49,6 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
         # pylint does not recognise the unittest-native helper.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
 
         # Record every ``state`` argument storage receives, so a test can
         # assert on what the handler chose to write rather than on what
@@ -57,36 +56,21 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
         recorded_states: list[Any] = []
 
         class _Storage(RedisStorage):
-            async def __aenter__(self) -> Any:
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                self._client = None
-
             async def upsert_session(self, *args: Any, **kwargs: Any) -> Any:
+                """Record state changes before persisting the session."""
                 recorded_states.append(kwargs.get("state"))
                 return await super().upsert_session(*args, **kwargs)
 
-        class _Bus(RedisMessageBus):
-            async def __aenter__(self) -> Any:
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                self._client = None
-
         self.recorded_states = recorded_states
-        self.bus = _Bus()
+        storage, self.bus = fake_backends(self, _Storage)
         app = create_app(
-            storage=_Storage(),
+            storage=storage,
             message_bus=self.bus,
             workspace_manager=LocalWorkspaceManager(workdir),
             enable_index_worker=False,
         )
         self.client = self.enterContext(TestClient(app))
 
-        storage = app.state.storage
         self.agent_id = await storage.upsert_agent(
             "alice",
             AgentRecord(

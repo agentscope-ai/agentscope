@@ -73,6 +73,96 @@ class OllamaEmbeddingCallTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_retry_on_transient_error(self) -> None:
+        """Retry connection failures after the Ollama SDK translates them."""
+        respond = Mock(
+            side_effect=[
+                httpx.ConnectError("connection refused"),
+                httpx.Response(200, json={"embeddings": [[0.1, 0.2]]}),
+            ],
+        )
+        client = ollama.AsyncClient(
+            host="http://offline.invalid:11434",
+            transport=httpx.MockTransport(respond),
+            trust_env=False,
+        )
+        self.addAsyncCleanup(client._client.aclose)
+        with patch("ollama.AsyncClient", return_value=client):
+            model = OllamaEmbeddingModel(
+                credential=_cred(),
+                model="nomic-embed-text",
+                dimensions=2,
+                retry_delay=0.0,
+            )
+
+        result = await model(["hello"])
+
+        self.assertEqual(result.embeddings, [[0.1, 0.2]])
+        self.assertEqual(respond.call_count, 2)
+
+    async def test_configured_parameters_reach_sdk_and_cache(self) -> None:
+        """Send configured options while allowing per-call overrides."""
+        captured: list[dict] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={"embeddings": [[1.0, 2.0]]},
+            )
+
+        client = ollama.AsyncClient(
+            host="http://offline.invalid:11434",
+            transport=httpx.MockTransport(respond),
+            trust_env=False,
+        )
+        self.addAsyncCleanup(client._client.aclose)
+        parameters = OllamaEmbeddingModel.Parameters(
+            truncate=False,
+            options={"num_ctx": 4096},
+            keep_alive="10m",
+        )
+        before = parameters.model_dump()
+        with TemporaryDirectory() as cache_dir:
+            with patch("ollama.AsyncClient", return_value=client):
+                model = OllamaEmbeddingModel(
+                    credential=_cred(),
+                    model="embed",
+                    dimensions=2,
+                    parameters=parameters,
+                    embedding_cache=FileEmbeddingCache(cache_dir=cache_dir),
+                )
+            first = await model(["hello"])
+            override = await model(["hello"], truncate=True)
+            cached = await model(["hello"])
+
+        self.assertEqual(
+            captured,
+            [
+                {
+                    "input": ["hello"],
+                    "model": "embed",
+                    "dimensions": 2,
+                    "truncate": False,
+                    "options": {"num_ctx": 4096},
+                    "keep_alive": "10m",
+                },
+                {
+                    "input": ["hello"],
+                    "model": "embed",
+                    "dimensions": 2,
+                    "truncate": True,
+                    "options": {"num_ctx": 4096},
+                    "keep_alive": "10m",
+                },
+            ],
+        )
+        self.assertEqual(
+            (first.source, override.source, cached.source),
+            ("api", "api", "cache"),
+        )
+        self.assertEqual(parameters.model_dump(), before)
+
     async def test_dimensions_and_host(self) -> None:
         """Dimensions and host are set correctly from constructor."""
         model = OllamaEmbeddingModel(

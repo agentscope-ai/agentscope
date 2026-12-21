@@ -8,12 +8,10 @@ import tempfile
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.sop import SOPRunState
 
@@ -27,29 +25,6 @@ MODEL = {
 }
 
 
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
-
-
 class SOPRouterTest(IsolatedAsyncioTestCase):
     """Procedures, their runs, and the verdicts people file."""
 
@@ -57,7 +32,7 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
         """Start an app and register the agent a procedure refers to."""
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         self._client = self.enterContext(
             TestClient(
                 create_app(

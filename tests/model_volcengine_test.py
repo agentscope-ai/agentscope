@@ -672,10 +672,42 @@ class TestVolcengineModelParameters(unittest.TestCase):
         )
         self.assertEqual(model.parameters.reasoning_effort, "high")
 
+        params = VolcengineChatModel.Parameters(reasoning_effort="max")
+        self.assertEqual(params.reasoning_effort, "max")
         with self.assertRaises(ValueError):
             VolcengineChatModel.Parameters.model_validate(
-                {"reasoning_effort": "max"},
+                {"reasoning_effort": "invalid"},
             )
+
+    def test_december_cards(self) -> None:
+        """Check effective effort levels, media, and Ark token limits."""
+        turbo = (
+            "doubao-seed-evolving",
+            "doubao-seed-2-2-turbo-261215",
+            "coze-2-2-turbo-261215",
+        )
+        flash = (
+            "deepseek-v4-1-flash-261214",
+            "deepseek-v4-1-flash-economy-261214",
+        )
+        actual = {}
+        for card in VolcengineChatModel.list_models():
+            if card.name in turbo + flash:
+                fields = card.parameter_schema["properties"]
+                actual[card.name] = (
+                    card.context_size,
+                    card.output_size,
+                    "audio/wav" in card.input_types,
+                    fields["reasoning_effort"]["anyOf"][0]["enum"],
+                )
+        levels = ["low", "high", "max"]
+        self.assertEqual(
+            actual,
+            {
+                **{key: (1024000, 256000, True, levels) for key in turbo},
+                **{key: (1024000, 384000, False, levels) for key in flash},
+            },
+        )
 
     def test_verified_model_card(self) -> None:
         """The versioned model ID is discoverable with Ark capabilities."""
