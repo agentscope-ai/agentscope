@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from contextvars import Context
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -18,7 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 
 import agentscope
 from agentscope import _config
-from agentscope.agent import AgentBase
+from agentscope.agent import AgentBase, UserAgent
 from agentscope.message import Msg
 
 
@@ -178,6 +178,88 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
         self.assertTrue(Context().run(lambda: _config.trace_enabled))
         self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
 
+    def test_concurrent_studio_registration(self) -> None:
+        """Reject a competing endpoint before it changes Studio state."""
+        started = threading.Event()
+        resume = threading.Event()
+        studio = "https://a.test"
+
+        def register(url: str, **_kwargs: Any) -> Mock:
+            if url == f"{studio}/trpc/registerRun":
+                started.set()
+                self.assertTrue(resume.wait(5))
+            return Mock()
+
+        with (
+            patch("agentscope.requests.post", side_effect=register) as post,
+            patch("socketio.Client"),
+            patch.object(UserAgent, "_input_method", None),
+            patch.object(AgentBase, "_class_pre_print_hooks", {}) as hooks,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            first = pool.submit(
+                agentscope.init,
+                studio_url=studio,
+                run_id="startup",
+                global_trace_enabled=True,
+            )
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(ValueError):
+                    agentscope.init(studio_url="https://b.test")
+                with self.assertRaises(ValueError):
+                    agentscope.tracing.setup_tracing(self.other)
+                self.assertEqual(hooks, {})
+                post.assert_called_once()
+            finally:
+                resume.set()
+            first.result(timeout=5)
+            hook = hooks["as_studio_forward_message_pre_print_hook"]
+            self.assertEqual(
+                hook.keywords,
+                {"studio_url": studio, "run_id": "startup"},
+            )
+            method = vars(UserAgent)["_input_method"]
+            self.assertEqual(
+                (method.studio_url, method.run_id),
+                (studio, "startup"),
+            )
+            self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
+
+    def test_studio_failure_releases_endpoint(self) -> None:
+        """A failed registration must leave other endpoints available."""
+        with (
+            patch("agentscope.requests.post", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            agentscope.init(
+                studio_url="https://a.test",
+                global_trace_enabled=True,
+            )
+        agentscope.init(tracing_url=self.other, global_trace_enabled=True)
+        self.make_exporter.assert_called_once_with(endpoint=self.other)
+
+    def test_exporter_failure_does_not_install_studio(self) -> None:
+        """Disconnect the prepared input and leave existing hooks alone."""
+        self.make_exporter.side_effect = RuntimeError("setup failed")
+        with (
+            patch("agentscope.requests.post"),
+            patch("socketio.Client") as client,
+            patch.object(UserAgent, "override_class_input_method") as install,
+            patch("agentscope._equip_as_studio_hooks") as hooks,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "setup failed"):
+                agentscope.init(
+                    studio_url="https://a.test",
+                    global_trace_enabled=True,
+                )
+            install.assert_not_called()
+            hooks.assert_not_called()
+            client.return_value.disconnect.assert_called()
+        self.make_exporter.side_effect = None
+        agentscope.init(tracing_url=self.other, global_trace_enabled=True)
+        self.assertEqual(_config.trace_endpoints, {self.other})
+
     async def test_tracing_in_fresh_context(self) -> None:
         """Process-wide tracing respects explicit context overrides."""
         exporter = self.exporter
@@ -241,17 +323,30 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
         registered = post.call_args.kwargs["json"]["id"]
         self.assertEqual(registered, "startup")
         self.assertEqual(Context().run(lambda: _config.run_id), original)
+        Context().run(
+            agentscope.init,
+            tracing_url=self.endpoint,
+            global_trace_enabled=True,
+        )
         for run_id in [None, "request", None]:
             ctx = Context()
             ctx.run(agentscope.init, run_id=run_id)
             await ctx.run(asyncio.create_task, Agent().reply())
 
+        Context().run(
+            agentscope.init,
+            tracing_url=self.endpoint,
+            run_id="replacement",
+            global_trace_enabled=True,
+        )
+        await Context().run(asyncio.create_task, Agent().reply())
+        self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
         self.assertEqual(
             [
                 json.loads(span.attributes["gen_ai.conversation.id"])
                 for span in self.exporter.get_finished_spans()
             ],
-            [registered, "request", registered],
+            [registered, "request", registered, "replacement"],
         )
 
 

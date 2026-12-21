@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """The run instance configuration in agentscope."""
+from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import RLock
+from typing import Iterator
 
 
 class _ConfigCls:
@@ -21,6 +24,8 @@ class _ConfigCls:
         self._project = project
         self._name = name
         self._trace_enabled = trace_enabled
+        self.trace_lock = RLock()
+        self._pending_endpoints: list[tuple[str, bool]] = []
         self.trace_endpoints: frozenset[str] = frozenset()
         self.default_trace_run_id: str | None = None
 
@@ -64,15 +69,38 @@ class _ConfigCls:
         """Set the run name."""
         self._name.set(value)
 
+    @contextmanager
+    def reserve_trace_endpoint(
+        self,
+        endpoint: str | None,
+        global_enabled: bool,
+    ) -> Iterator[None]:
+        """Reserve the endpoint without holding a lock during Studio I/O."""
+        if not endpoint:
+            yield
+            return
+
+        reservation = (endpoint, global_enabled)
+        with self.trace_lock:
+            self.check_trace_endpoint(endpoint, global_enabled)
+            self._pending_endpoints.append(reservation)
+        try:
+            yield
+        finally:
+            with self.trace_lock:
+                self._pending_endpoints.remove(reservation)
+
     def check_trace_endpoint(
         self,
         endpoint: str,
         global_enabled: bool,
     ) -> None:
         """Keep process-wide tracing on one AgentScope collector."""
-        if not global_enabled and self.default_trace_run_id is None:
-            return
-        if self.trace_endpoints - {endpoint}:
+        exclusive = global_enabled or self.default_trace_run_id is not None
+        if (exclusive and self.trace_endpoints - {endpoint}) or any(
+            url != endpoint and (exclusive or pending_global)
+            for url, pending_global in self._pending_endpoints
+        ):
             raise ValueError(
                 "Process-wide tracing requires a single tracing endpoint.",
             )

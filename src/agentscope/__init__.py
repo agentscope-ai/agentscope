@@ -107,6 +107,8 @@ def init(
             enabled only in the current context and its descendants.
             Later calls with False do not undo a process-wide opt-in.
             Spans use the startup run ID unless a context sets its own.
+            Repeating global setup keeps the default run ID unless you
+            explicitly pass a replacement.
 
     Raises:
         ValueError: If process-wide tracing would use multiple AgentScope
@@ -115,58 +117,66 @@ def init(
     endpoint = tracing_url
     if not endpoint and studio_url:
         endpoint = studio_url.rstrip("/") + "/v1/traces"
-    if endpoint:
-        # Reject known conflicts before changing the run or registering it.
-        _config.check_trace_endpoint(endpoint, global_trace_enabled)
+    with _config.reserve_trace_endpoint(endpoint, global_trace_enabled):
+        if project:
+            _config.project = project
 
-    if project:
-        _config.project = project
+        if name:
+            _config.name = name
 
-    if name:
-        _config.name = name
+        if run_id:
+            _config.run_id = run_id
+        elif studio_url and global_trace_enabled:
+            _config.run_id = _config.trace_run_id
 
-    if run_id:
-        _config.run_id = run_id
+        setup_logger(logging_level, logging_path)
+        if not endpoint:
+            return
 
-    setup_logger(logging_level, logging_path)
+        studio_input = _register_studio(studio_url) if studio_url else None
+        # Publish the run ID and Studio hooks together after setup succeeds.
+        try:
+            with _config.trace_lock:
+                tracing.setup_tracing(
+                    endpoint=endpoint,
+                    global_trace_enabled=global_trace_enabled,
+                )
+                if not global_trace_enabled:
+                    _config.trace_enabled = True
+                elif run_id:
+                    _config.default_trace_run_id = run_id
 
-    if studio_url:
-        # Register the run
-        data = {
-            "id": _config.run_id,
-            "project": _config.project,
-            "name": _config.name,
-            "timestamp": _config.created_at,
-            "pid": os.getpid(),
-            "status": "running",
-            # Deprecated fields
-            "run_dir": "",
-        }
-        response = requests.post(
-            url=f"{studio_url}/trpc/registerRun",
-            json=data,
-        )
-        response.raise_for_status()
+                if studio_input is not None:
+                    agent.UserAgent.override_class_input_method(studio_input)
+                    _equip_as_studio_hooks(studio_input.studio_url)
+        except Exception:
+            if studio_input is not None:
+                studio_input.sio.disconnect()
+            raise
 
-        from .agent import UserAgent, StudioUserInput
 
-        UserAgent.override_class_input_method(
-            StudioUserInput(
-                studio_url=studio_url,
-                run_id=_config.run_id,
-                max_retries=3,
-            ),
-        )
-
-        _equip_as_studio_hooks(studio_url)
-
-    if endpoint:
-        tracing.setup_tracing(
-            endpoint=endpoint,
-            global_trace_enabled=global_trace_enabled,
-        )
-        if not global_trace_enabled:
-            _config.trace_enabled = True
+def _register_studio(studio_url: str) -> agent.StudioUserInput:
+    """Prepare the Studio connection before publishing the class hooks."""
+    data = {
+        "id": _config.run_id,
+        "project": _config.project,
+        "name": _config.name,
+        "timestamp": _config.created_at,
+        "pid": os.getpid(),
+        "status": "running",
+        # Deprecated fields
+        "run_dir": "",
+    }
+    response = requests.post(
+        url=f"{studio_url}/trpc/registerRun",
+        json=data,
+    )
+    response.raise_for_status()
+    return agent.StudioUserInput(
+        studio_url=studio_url,
+        run_id=_config.run_id,
+        max_retries=3,
+    )
 
 
 __all__ = [

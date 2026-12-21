@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """The tracing interface class in agentscope."""
-from threading import Lock
 from typing import TYPE_CHECKING
 
 from .. import _config
@@ -9,9 +8,6 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 else:
     Tracer = "Tracer"
-
-
-_setup_lock = Lock()
 
 
 def setup_tracing(
@@ -25,14 +21,14 @@ def setup_tracing(
         endpoint (`str`):
             The endpoint URL for the tracing exporter.
         global_trace_enabled (`bool`):
-            Enable tracing in fresh contexts using the current run ID.
+            Use the current run ID when first enabling global tracing.
     """
-    with _setup_lock:
+    with _config.trace_lock:
         _config.check_trace_endpoint(endpoint, global_trace_enabled)
         if endpoint not in _config.trace_endpoints:
             _register_exporter(endpoint)
             _config.trace_endpoints |= {endpoint}
-        if global_trace_enabled:
+        if global_trace_enabled and _config.default_trace_run_id is None:
             _config.default_trace_run_id = _config.run_id
 
 
