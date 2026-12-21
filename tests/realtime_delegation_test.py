@@ -22,7 +22,7 @@ from agentscope.message import TextBlock, ToolCallBlock, ToolResultBlock
 from agentscope.model import ChatResponse
 from agentscope.realtime import OpenAILiveModel
 from agentscope.state import AgentState
-from agentscope.tool import AskUser, FunctionTool, Toolkit
+from agentscope.tool import AskUser, FunctionTool, TaskCreate, Toolkit
 
 
 def _create_live_agent(model: MockModel, toolkit: Toolkit) -> RealtimeAgent:
@@ -131,6 +131,62 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             confirm_results=[
                 ConfirmResult(confirmed=True, tool_call=tc) for tc in calls
             ],
+        )
+
+    async def test_live_changes_survive_delegation_completion(self) -> None:
+        """Completing a parked tool must not restore an older snapshot."""
+        live, backend, _ = await self._start(True, ["one"])
+        await TaskCreate()(
+            subject="Call the landlord",
+            description="Check Friday delivery",
+            _agent_state=live.state,
+        )
+        live.state.tool_context.activated_groups.append("booking")
+        self.assertFalse(backend.state.tasks_context.tasks)
+        self.assertFalse(backend.state.tool_context.activated_groups)
+
+        await live.send(self._input(backend, True, ["one"]))
+        await asyncio.gather(*list(live._tasks))
+        self.assertNotIn("task", live._delegations)
+        self.assertEqual(
+            [task.subject for task in live.state.tasks_context.tasks],
+            ["Call the landlord"],
+        )
+        self.assertEqual(live.state.tool_context.activated_groups, ["booking"])
+
+    async def test_conflicting_task_ids_keep_the_live_task(self) -> None:
+        """Independent TaskCreate calls both allocate the next numeric ID."""
+        live, backend, _ = await self._start(True, ["one"])
+        for agent, name in [(live, "Call"), (backend, "Review")]:
+            await TaskCreate()(
+                subject=name,
+                description="Lease",
+                _agent_state=agent.state,
+            )
+        await live.send(self._input(backend, True, ["one"]))
+        await asyncio.gather(*list(live._tasks))
+        self.assertEqual(
+            [(t.id, t.subject) for t in live.state.tasks_context.tasks],
+            [("1", "Call")],
+        )
+
+    async def test_delegated_tasks_sync_without_aliasing(self) -> None:
+        """Changes from an uncontested delegation are still checkpointed."""
+        live, backend, _ = await self._start(True, ["one"])
+        await TaskCreate()(
+            subject="Review lease",
+            description="Check dates",
+            _agent_state=backend.state,
+        )
+        await live.send(self._input(backend, True, ["one"]))
+        await asyncio.gather(*list(live._tasks))
+        self.assertEqual(
+            [task.subject for task in live.state.tasks_context.tasks],
+            ["Review lease"],
+        )
+        self.assertIsNot(
+            live.state.tasks_context.tasks[0],
+            backend.state.tasks_context.tasks[0],
         )
 
     async def test_duplicates_during_execution_and_result_send(self) -> None:
