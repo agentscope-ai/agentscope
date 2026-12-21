@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Shared behavior required of both message bus implementations."""
 import asyncio
+from collections.abc import Mapping
+from unittest.mock import patch
 
 from agentscope.app.message_bus import MessageBus
 
@@ -9,6 +11,7 @@ class MessageBusContract:
     """Concrete test cases supply a fresh bus for every test."""
 
     bus: MessageBus
+    local_locks: Mapping[str, asyncio.Lock]
 
     async def test_push_drain_returns_payloads_in_order(self) -> None:
         """Entries pushed in order come back out in order, once each."""
@@ -114,20 +117,34 @@ class MessageBusContract:
     async def test_second_acquirer_waits_until_release(self) -> None:
         """A second ``acquire_lock`` on the same key blocks until the
         first releases."""
-        attempting = asyncio.Event()
+        waiting = asyncio.Event()
         entered = asyncio.Event()
 
         async def _challenger() -> None:
-            attempting.set()
             async with self.bus.acquire_lock("k", ttl_secs=10):
+                self.assertTrue(
+                    waiting.is_set(),
+                    "The challenger bypassed the held mutex",
+                )
                 entered.set()
 
-        async with asyncio.TaskGroup() as group:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
             async with self.bus.acquire_lock("k", ttl_secs=10):
-                group.create_task(_challenger())
-                await asyncio.wait_for(attempting.wait(), timeout=2)
+                self.assertIn("k", self.local_locks)
+                lock = self.local_locks["k"]
+                acquire = lock.acquire
+
+                async def _observe_contention() -> bool:
+                    self.assertTrue(lock.locked())
+                    waiting.set()
+                    return await acquire()
+
+                # Only the holder's mutex can signal actual contention.
+                with patch.object(lock, "acquire", _observe_contention):
+                    group.create_task(_challenger())
+                    await waiting.wait()
                 self.assertFalse(entered.is_set())
-            await asyncio.wait_for(entered.wait(), timeout=2)
+        self.assertTrue(entered.is_set())
 
     async def test_set_then_exists_and_getall(self) -> None:
         """``registry_set`` stores a field; ``exists`` and ``getall``

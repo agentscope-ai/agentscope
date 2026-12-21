@@ -2,11 +2,11 @@
 """Test per-scope MCP isolation through the HTTP API and real Redis."""
 import os
 import tempfile
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, SkipTest
 from uuid import uuid4
 
 import httpx
-import redis.asyncio as aioredis
+import redis
 from http_server_test_support import serve_http
 
 from agentscope.app import create_app
@@ -19,22 +19,27 @@ from agentscope.mcp import MCPClient, HttpMCPConfig
 class TestPerAgentMCPAPI(IsolatedAsyncioTestCase):
     """Per-agent MCP isolation via full HTTP API stack."""
 
-    async def asyncSetUp(self) -> None:
-        """Scope the server, workspaces and HTTP connections to one test."""
-        port = int(os.environ.get("AGENTSCOPE_TEST_REDIS_PORT", "6379"))
-        async with aioredis.Redis(host="127.0.0.1", port=port) as redis:
+    port: int
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Probe Redis once and skip only when the default is unavailable."""
+        cls.port = int(os.environ.get("AGENTSCOPE_TEST_REDIS_PORT", "6379"))
+        with redis.Redis(host="127.0.0.1", port=cls.port) as client:
             try:
-                await redis.ping()
-            except aioredis.ConnectionError:
+                client.ping()
+            except redis.ConnectionError as exc:
                 if "AGENTSCOPE_TEST_REDIS_PORT" in os.environ:
                     raise
-                self.skipTest("Local Redis is unavailable")
+                raise SkipTest("Local Redis is unavailable") from exc
 
+    async def asyncSetUp(self) -> None:
+        """Scope the server, workspaces and HTTP connections to one test."""
         # pylint: disable-next=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
         app = create_app(
-            storage=RedisStorage(host="127.0.0.1", port=port),
-            message_bus=RedisMessageBus(host="127.0.0.1", port=port),
+            storage=RedisStorage(host="127.0.0.1", port=self.port),
+            message_bus=RedisMessageBus(host="127.0.0.1", port=self.port),
             workspace_manager=LocalWorkspaceManager(
                 basedir=workdir,
                 default_mcps=[

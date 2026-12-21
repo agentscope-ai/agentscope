@@ -73,6 +73,7 @@ class TestMessageBusContract(MessageBusContract, IsolatedAsyncioTestCase):
         self.bus = await self.enterAsyncContext(
             RedisMessageBus(connection_pool=client.connection_pool),
         )
+        self.local_locks = self.bus._local_locks
 
 
 class TestConditionalQueueRemoval(IsolatedAsyncioTestCase):

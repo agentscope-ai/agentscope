@@ -24,6 +24,7 @@ class TestMessageBusContract(MessageBusContract, IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.bus = await self.enterAsyncContext(InMemoryMessageBus())
+        self.local_locks = self.bus._locks  # pylint: disable=protected-access
 
 
 class TestQueuePrimitive(IsolatedAsyncioTestCase):
