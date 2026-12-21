@@ -820,7 +820,9 @@ class DashScopeResponseControlTest(IsolatedAsyncioTestCase):
         async def capture(payload: dict) -> None:
             sent.append(payload)
 
-        for card in DashScopeRealtimeModel.list_models():
+        cards = DashScopeRealtimeModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             with self.subTest(model=card.name):
                 model = DashScopeRealtimeModel(
                     card.name,
