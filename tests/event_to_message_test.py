@@ -1754,7 +1754,7 @@ class ThinkingBlockReasoningMetadataReplayTest(TestCase):
             ),
         )
 
-        block = msg.get_content_blocks("thinking")[0]
+        (block,) = list(msg.get_content_blocks("thinking"))
         self.assertEqual(block.thinking, "Check the order details.")
         self.assertEqual(block.reasoning_item_id, "rs-order")
         self.assertEqual(block.reasoning_item_raw, reasoning_item_raw)
@@ -1788,6 +1788,6 @@ class ThinkingBlockReasoningMetadataReplayTest(TestCase):
         )
         msg.append_event(event)
 
-        block = msg.get_content_blocks("thinking")[0]
+        (block,) = list(msg.get_content_blocks("thinking"))
         self.assertEqual(block.reasoning_item_id, "rs-order")
         self.assertEqual(block.reasoning_item_raw, reasoning_item_raw)

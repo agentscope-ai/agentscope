@@ -2325,7 +2325,7 @@ class TestStreamReplayPreservesReasoningMetadata(IsolatedAsyncioTestCase):
 
             self.assertIsNotNone(replay)
             assert replay is not None
-            thinking_blocks = replay.get_content_blocks("thinking")
+            thinking_blocks = list(replay.get_content_blocks("thinking"))
             self.assertTrue(
                 any(
                     getattr(block, "reasoning_item_id", None) == "rs-order"
