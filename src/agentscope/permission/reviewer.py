@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Independent chat-model and classifier approval reviewers."""
 import asyncio
+import inspect
 import json
 import math
 from copy import deepcopy
@@ -126,10 +127,17 @@ class ChatPermissionReviewer:
 
         async with asyncio.timeout(self.call_timeout):
             await self._check_budget(payload)
-            response = await self.model.generate_structured_output(
+            generate = self.model.generate_structured_output
+            # Some custom models accept only messages and structured_model.
+            options = {"_prepare_input": prepare_input}
+            try:
+                inspect.signature(generate).bind_partial(**options)
+            except (TypeError, ValueError):
+                options = {}
+            response = await generate(
                 messages=deepcopy(payload.messages),
                 structured_model=PermissionReview,
-                _prepare_input=prepare_input,
+                **options,
             )
         return PermissionReview.model_validate(response.content)
 

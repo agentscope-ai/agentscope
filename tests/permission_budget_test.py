@@ -155,6 +155,39 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
         reviewer = ChatPermissionReviewer(model)
         return reviewer, calls
 
+    async def test_strict_model_signature(self) -> None:
+        """Custom models can accept just the messages and schema."""
+        calls = []
+
+        class StrictModel(MockModel):
+            """Implement the two-argument structured output interface."""
+
+            async def generate_structured_output(
+                self,
+                messages: list,
+                structured_model: type,
+            ) -> StructuredResponse:
+                roles = [msg.role for msg in messages]
+                calls.append((roles, structured_model))
+                return StructuredResponse(content=_review().model_dump())
+
+        reviewer = ChatPermissionReviewer(StrictModel(context_size=32768))
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive):
+                calls.clear()
+                decision = await PermissionEngine(
+                    PermissionContext(mode="auto", interactive=interactive),
+                    reviewer=reviewer,
+                ).check_permission(_tool(), {})
+                self.assertEqual(
+                    calls,
+                    [(["system", "user"], PermissionReview)],
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.review),
+                    (PermissionBehavior.ALLOW, _review()),
+                )
+
     async def test_small_context_uses_token_units(self) -> None:
         """A short approval request fits a supported 8K model."""
         reviewer, calls = self._chat()
