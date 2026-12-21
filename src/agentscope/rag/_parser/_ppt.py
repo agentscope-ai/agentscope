@@ -29,6 +29,10 @@ from ._utils import (
 )
 
 _MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_DGM_NS = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+_SMARTART_URI = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 # The shape elements python-pptx has a shape class for. It also lists
 # ``p:contentPart`` (ink) as a shape, but has no class for it.
 _SHAPE_TAGS = frozenset(
@@ -368,6 +372,89 @@ def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
     return "\n".join(blocks), not has_values
 
 
+def _extract_smartart_text(shape: Any) -> str | None:
+    """Return the text of a SmartArt diagram, or ``None`` if the shape
+    holds none.
+
+    python-pptx has no SmartArt support: the diagram is a plain
+    ``graphicFrame`` whose ``a:graphicData`` points at a related
+    ``diagramData`` part holding the points and their connections. Every
+    point with text becomes one or more lines, indented by its depth in
+    the diagram (a connection runs from the parent point to its child;
+    the ``doc`` root point does not count as a level).
+    Diagrams without any text yield ``None`` so that the
+    ``mc:Fallback`` picture, if any, is used instead.
+
+    Args:
+        shape (`Any`):
+            The shape to inspect.
+
+    Returns:
+        `str | None`:
+            The diagram text, or ``None`` when the shape is not a
+            SmartArt diagram or the diagram has no text.
+    """
+    # pylint: disable-next=protected-access
+    graphic_data = shape._element.find(f"{_A_NS}graphic/{_A_NS}graphicData")
+    if graphic_data is None or graphic_data.get("uri") != _SMARTART_URI:
+        return None
+    rel_ids = graphic_data.find(_DGM_NS + "relIds")
+    data_id = None if rel_ids is None else rel_ids.get(_R_NS + "dm")
+    if data_id is None or data_id not in shape.part.rels:
+        logger.warning("SmartArt diagram without a data part is skipped.")
+        return None
+    from lxml import etree
+
+    root = etree.fromstring(shape.part.rels[data_id].target_part.blob)
+
+    # The ``doc`` point is the diagram root rather than a visible node,
+    # so its children are not indented.
+    roots = {
+        point.get("modelId")
+        for point in root.iter(_DGM_NS + "pt")
+        if point.get("type") == "doc"
+    }
+    parents: dict[str, str] = {}
+    for connection in root.iter(_DGM_NS + "cxn"):
+        if connection.get("srcId") not in roots:
+            parents.setdefault(
+                connection.get("destId"),
+                connection.get("srcId"),
+            )
+
+    lines: list[str] = []
+    depths: dict[str, int] = {}
+    for point in root.iter(_DGM_NS + "pt"):
+        paragraphs = []
+        for para in point.iter(_A_NS + "p"):
+            text = "".join(
+                run.text or "" for run in para.iter(_A_NS + "t")
+            ).strip()
+            if text:
+                paragraphs.append(text)
+        if not paragraphs:
+            continue
+        model_id = point.get("modelId")
+        chain: list[str] = []
+        current = model_id
+        while (
+            current in parents
+            and current not in depths
+            and current not in chain
+        ):
+            chain.append(current)
+            current = parents[current]
+        base = depths.get(current, 0)
+        for level, node in enumerate(reversed(chain), 1):
+            depths[node] = base + level
+        depths.setdefault(model_id, 0)
+        indent = "  " * depths[model_id]
+        lines.extend(indent + paragraph for paragraph in paragraphs)
+    if not lines:
+        return None
+    return "\n".join(lines)
+
+
 class PPTParser(ParserBase):
     """Parser for PowerPoint ``.pptx`` files.
 
@@ -633,7 +720,20 @@ class PPTParser(ParserBase):
                     prefer_fallback,
                 )
 
-            # 3. Text frames.
+            # 3. SmartArt diagrams keep their text in a related part.
+            try:
+                smartart = _extract_smartart_text(shape)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(
+                    "Failed to extract SmartArt from slide %d: %s",
+                    slide_no,
+                    e,
+                )
+                smartart = None
+            if smartart:
+                return _ShapeContent(smartart)
+
+            # 4. Text frames.
             if getattr(shape, "has_text_frame", False):
                 try:
                     text = "\n".join(

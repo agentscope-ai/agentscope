@@ -130,6 +130,136 @@ def _make_pptx_with_alternate_content(kind: str = "text") -> bytes:
     return buffer.getvalue()
 
 
+def _make_pptx_with_smartart(
+    text: bool = True,
+    wrap: bool = False,
+    data_id: str | None = None,
+) -> bytes:
+    """Build a PPTX with a SmartArt diagram between two text boxes.
+
+    python-pptx cannot author SmartArt, so the ``graphicFrame`` and its
+    ``diagramData`` part are written by hand. The diagram holds a
+    ``Plan`` node with ``Build`` (two paragraphs) and ``Run`` children,
+    or no text at all when ``text`` is ``False``.
+
+    Args:
+        text (`bool`, defaults to ``True``):
+            Whether the diagram points carry text.
+        wrap (`bool`, defaults to ``False``):
+            Whether to wrap the diagram in ``mc:AlternateContent`` the
+            way PowerPoint does, with a picture as the fallback.
+        data_id (`str | None`, defaults to ``None``):
+            Overrides the relationship id written into ``dgm:relIds``.
+
+    Returns:
+        `bytes`: The PPTX file.
+    """
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    from pptx.opc.package import Part
+    from pptx.opc.packuri import PackURI
+    from pptx.util import Inches
+
+    mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    pml = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    dgm = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+
+    def point(model_id: int, *paragraphs: str, kind: str = "node") -> str:
+        body = "".join(
+            f"<a:p><a:r><a:t>{paragraph}</a:t></a:r></a:p>"
+            for paragraph in paragraphs
+        )
+        return (
+            f'<dgm:pt modelId="{model_id}" type="{kind}">'
+            f"<dgm:t>{body or '<a:bodyPr/>'}</dgm:t></dgm:pt>"
+        )
+
+    words = ("Plan", "Build", "Run") if text else ()
+    points = "".join(
+        [
+            point(0, kind="doc"),
+            point(1, words[0] if words else ""),
+            point(
+                2,
+                words[1] if words else "",
+                "second para" if words else "",
+            ),
+            point(3, words[2] if words else ""),
+        ],
+    )
+    data_xml = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>"
+        f'<dgm:dataModel xmlns:dgm="{dgm}" xmlns:a="{a}">'
+        f"<dgm:ptLst>{points}</dgm:ptLst>"
+        '<dgm:cxnLst><dgm:cxn srcId="0" destId="1" parTransId="1"'
+        ' sibTransId="2"/><dgm:cxn srcId="1" destId="2" parTransId="1"'
+        ' sibTransId="2"/><dgm:cxn srcId="1" destId="3" parTransId="1"'
+        ' sibTransId="2"/></dgm:cxnLst></dgm:dataModel>'
+    )
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])  # blank
+    slide.shapes.add_textbox(
+        0,
+        0,
+        Inches(1),
+        Inches(1),
+    ).text_frame.text = "Before"
+    content_type = (
+        "application/vnd.openxmlformats-officedocument"
+        ".drawingml.diagramData+xml"
+    )
+    diagram = Part(
+        PackURI("/ppt/diagrams/data1.xml"),
+        content_type,
+        prs.part.package,
+        data_xml.encode("utf-8"),
+    )
+    data_rel = slide.part.relate_to(diagram, RT.DIAGRAM_DATA)
+    frame_xml = (
+        f'<p:graphicFrame xmlns:p="{pml}" xmlns:a="{a}" '
+        f'xmlns:r="{rel}" xmlns:dgm="{dgm}">'
+        '<p:nvGraphicFramePr><p:cNvPr id="10" name="Diagram 9"/>'
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+        '<p:xfrm><a:off x="100000" y="100000"/>'
+        '<a:ext cx="3000000" cy="2000000"/></p:xfrm>'
+        f'<a:graphic><a:graphicData uri="{dgm}">'
+        f'<dgm:relIds r:dm="{data_id or data_rel}" r:lo="{data_rel}"'
+        f' r:qs="{data_rel}" r:cs="{data_rel}"/>'
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    choice = etree.fromstring(frame_xml)
+    if wrap:
+        alternate = etree.SubElement(
+            slide.shapes.element,
+            f"{{{mc}}}AlternateContent",
+            nsmap={"mc": mc},
+        )
+        etree.SubElement(
+            alternate,
+            f"{{{mc}}}Choice",
+            Requires="dgm14",
+        ).append(choice)
+        picture = slide.shapes.add_picture(io.BytesIO(_PNG_PIXEL), 0, 0)
+        picture.element.getparent().remove(picture.element)
+        etree.SubElement(alternate, f"{{{mc}}}Fallback").append(
+            picture.element,
+        )
+    else:
+        slide.shapes.element.append(choice)
+    slide.shapes.add_textbox(
+        0,
+        Inches(3),
+        Inches(1),
+        Inches(1),
+    ).text_frame.text = "After"
+    buffer = io.BytesIO()
+    prs.save(buffer)
+    return buffer.getvalue()
+
+
 def _make_pptx_with_group() -> bytes:
     """Build a PPTX whose slide holds a text box and a group of two boxes.
 
@@ -2126,3 +2256,91 @@ class PPTChartTest(IsolatedAsyncioTestCase):
             '["Observations", "10.0", "30.0", ""]]',
             "After\n</slide>",
         )
+
+
+@skipUnless(_HAS_PPTX, "python-pptx is not installed")
+class PPTParserSmartArtTest(IsolatedAsyncioTestCase):
+    """SmartArt diagrams, which python-pptx exposes as bare graphic frames."""
+
+    async def _texts(self, **kwargs: Any) -> list[str]:
+        """Return the text of every section of a deck with a diagram."""
+        kwargs.setdefault("slide_prefix", None)
+        kwargs.setdefault("slide_suffix", None)
+        deck = kwargs.pop("deck", {})
+        sections = await PPTParser(**kwargs).parse(
+            _make_pptx_with_smartart(**deck),
+            "demo.pptx",
+        )
+        return [
+            section.content.text
+            for section in sections
+            if isinstance(section.content, TextBlock)
+        ]
+
+    async def test_diagram_text_keeps_its_hierarchy(self) -> None:
+        """Points are indexed in order, children indented under parents."""
+        self.assertEqual(
+            await self._texts(),
+            ["Before\nPlan\n  Build\n  second para\n  Run\nAfter"],
+        )
+
+    async def test_diagram_is_inline_text(self) -> None:
+        """Diagram text joins the surrounding text whatever the table
+        and image options are."""
+        cases: list[dict[str, Any]] = [
+            {"separate_table": True},
+            {"include_image": True, "table_format": "json"},
+        ]
+        for kwargs in cases:
+            with self.subTest(**kwargs):
+                self.assertEqual(
+                    await self._texts(**kwargs),
+                    ["Before\nPlan\n  Build\n  second para\n  Run\nAfter"],
+                )
+
+    async def test_wrapped_diagram_prefers_its_text(self) -> None:
+        """The Choice branch wins over the fallback picture."""
+        sections = await PPTParser(
+            include_image=True,
+            slide_prefix=None,
+            slide_suffix=None,
+        ).parse(
+            _make_pptx_with_smartart(wrap=True),
+            "demo.pptx",
+        )
+        self.assertEqual(
+            [
+                (section.content.type, section.content.text)
+                for section in sections
+                if isinstance(section.content, TextBlock)
+            ],
+            [("text", "Before\nPlan\n  Build\n  second para\n  Run\nAfter")],
+        )
+
+    async def test_diagram_without_text_uses_fallback_picture(self) -> None:
+        """A textless diagram yields to the fallback picture."""
+        sections = await PPTParser(include_image=True).parse(
+            _make_pptx_with_smartart(text=False, wrap=True),
+            "demo.pptx",
+        )
+        self.assertEqual(
+            [section.content.type for section in sections],
+            ["text", "data", "text"],
+        )
+        self.assertEqual(sections[1].metadata["media_type"], "image/png")
+
+    async def test_diagram_without_text_is_skipped(self) -> None:
+        """A textless diagram without a fallback leaves no gap."""
+        self.assertEqual(
+            await self._texts(deck={"text": False}),
+            ["Before\nAfter"],
+        )
+
+    async def test_missing_data_part_is_skipped(self) -> None:
+        """A dangling relationship is reported and does not break the slide."""
+        with self.assertLogs("as", level="WARNING") as logs:
+            self.assertEqual(
+                await self._texts(deck={"data_id": "rId99"}),
+                ["Before\nAfter"],
+            )
+        self.assertTrue(any("SmartArt" in line for line in logs.output))
