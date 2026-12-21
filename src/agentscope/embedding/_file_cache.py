@@ -139,10 +139,11 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             raise FileNotFoundError(f"File {path_file} does not exist.")
 
     async def clear(self) -> None:
-        """Clear the cache directory by removing all files."""
-        for filename in os.listdir(self.cache_dir):
-            if filename.endswith(".npy"):
-                os.remove(os.path.join(self.cache_dir, filename))
+        """Remove NumPy cache files without touching directories."""
+        with os.scandir(self.cache_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".npy") and entry.is_file():
+                    os.remove(entry.path)
 
     def _get_cache_size(self) -> float:
         """Get the current size of the cache directory in MB."""

@@ -68,6 +68,27 @@ def _vectors(count: int) -> list:
 class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
     """The size limit must never cost more entries than it stores."""
 
+    async def test_clear_skips_directories_and_non_cache_files(self) -> None:
+        """Only NumPy cache files should be removed."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            os.mkdir(os.path.join(directory, "nested.npy"))
+            with open(
+                os.path.join(directory, "keep.txt"),
+                "w",
+                encoding="utf-8",
+            ) as file:
+                file.write("keep")
+            await cache.store([[1.0]], "entry")
+
+            await cache.clear()
+
+            self.assertIsNone(await cache.retrieve("entry"))
+            self.assertEqual(
+                set(os.listdir(directory)),
+                {"nested.npy", "keep.txt"},
+            )
+
     async def test_unlimited_writes_skip_directory_scan(self) -> None:
         """Storing or replacing a vector needs no scan without limits."""
         with tempfile.TemporaryDirectory() as directory:
