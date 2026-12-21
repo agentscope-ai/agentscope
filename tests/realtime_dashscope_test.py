@@ -921,6 +921,11 @@ class _DashScopeSocketCase(IsolatedAsyncioTestCase):
         Image.new("RGB", (width, 8)).save(buffer, format="JPEG")
         return buffer.getvalue()
 
+    @staticmethod
+    def _pending_work(agent: RealtimeAgent) -> asyncio.Future:
+        """Wait for the current batch without including subsequent turns."""
+        return asyncio.gather(*agent._tasks)
+
     def _sent(self) -> list[dict]:
         return [json.loads(s) for s in self.socket.sent[1:]]
 
@@ -968,7 +973,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                     '{"type":"input_audio_buffer.committed"}',
                 )
                 await asyncio.wait_for(task, 1)
-                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertFalse(self.socket.closed)
             self.assertEqual(self._response_count(), 0)
 
@@ -997,12 +1002,12 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
             with patch.object(self.socket, "send", capture):
                 await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertEqual(self._response_count(), 0)
 
     @asynccontextmanager
     async def _blocked_cancel(self) -> AsyncIterator[RealtimeAgent]:
-        """Pause the second cancel while the prior response is still open."""
+        """Pause cancellation of a response created after speech began."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         blocked = asyncio.Event()
         release = asyncio.Event()
@@ -1015,22 +1020,20 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 await release.wait()
 
         async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             created = self.model._parse(
                 {"type": "response.created", "response": {"id": "previous"}},
             )
             assert created is not None
             await agent._on_model_event(created)
-            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             with patch.object(self.socket, "send", capture):
                 await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-                done = agent._commit_done
-                assert done is not None
+                done = self._pending_work(agent)
                 self.socket.incoming.put_nowait(
                     '{"type":"input_audio_buffer.committed"}',
                 )
                 await asyncio.wait_for(blocked.wait(), 1)
                 expected = [
-                    {"type": "response.cancel"},
                     {"type": "input_audio_buffer.append", "audio": "AAA="},
                     {"type": "input_audio_buffer.commit"},
                     {"type": "input_audio_buffer.append", "audio": "AAA="},
@@ -1041,7 +1044,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                     yield agent
                 finally:
                     release.set()
-                    await asyncio.wait_for(done.wait(), 1)
+                    await asyncio.wait_for(done, 1)
 
     async def test_normal_reply_after_cancel(self) -> None:
         """An uninterrupted turn requests exactly one new reply."""
@@ -1092,7 +1095,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
         self.assertEqual(self._sent(), before)
         self.assertEqual(new_socket.sent[1:], [])
 
-    async def _stream_until_eof(self, agent: RealtimeAgent) -> asyncio.Event:
+    async def _stream_until_eof(self, agent: RealtimeAgent) -> asyncio.Future:
         """Disconnect the transport immediately after local VAD ends."""
         transport = AsyncMock(spec=TransportBase)
         transport.input_sample_rate = self.model.input_sample_rate
@@ -1103,7 +1106,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
             nonlocal done
             yield AudioFrame(pcm=bytes(2))
             yield AudioFrame(pcm=bytes(2))
-            done = agent._commit_done
+            done = self._pending_work(agent)
 
         transport.incoming = frames
         async for _ in agent.reply_stream(transport):
@@ -1123,19 +1126,17 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
         """A late ACK after disconnect cannot answer either turn."""
         async with self._local_agent() as agent:
             first = await asyncio.wait_for(self._stream_until_eof(agent), 1)
-            self.assertFalse(first.is_set())
-            self.assertIsNone(agent._commit_done)
+            self.assertFalse(first.done())
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-            second = agent._commit_done
-            assert second is not None
+            second = self._pending_work(agent)
             ack = '{"type":"input_audio_buffer.committed"}'
             self.socket.incoming.put_nowait(ack)
-            await asyncio.wait_for(first.wait(), 1)
-            self.assertFalse(second.is_set())
+            await asyncio.wait_for(first, 1)
+            self.assertFalse(second.done())
             self.assertEqual(self._response_count(), 0)
             self.socket.incoming.put_nowait(ack)
-            await asyncio.wait_for(second.wait(), 1)
+            await asyncio.wait_for(second, 1)
             self.assertEqual(self._response_count(), 1)
 
     async def test_eof_before_ack_timeout(self) -> None:
@@ -1146,7 +1147,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 0,
             ):
                 done = await asyncio.wait_for(self._stream_until_eof(agent), 1)
-                await asyncio.wait_for(done.wait(), 1)
+                await asyncio.wait_for(done, 1)
             self.assertFalse(agent._connected)
             self.assertTrue(self.socket.closed)
             self.assertEqual(self._response_count(), 0)
@@ -1156,12 +1157,11 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
         async with self._local_agent() as agent:
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-            done = agent._commit_done
-            assert done is not None
+            done = self._pending_work(agent)
 
             async def drain() -> None:
                 self.model._parse({"type": "input_audio_buffer.committed"})
-                await asyncio.wait_for(done.wait(), 1)
+                await asyncio.wait_for(done, 1)
 
             transport = AsyncMock(spec=TransportBase)
             transport.incoming.return_value.__aiter__.return_value = []
@@ -1180,8 +1180,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                     agent._forward_audio(bytes(2), SpeechTransition.ENDED),
                     1,
                 )
-                assert agent._commit_done is not None
-                waiters.append(agent._commit_done)
+                waiters.append(self._pending_work(agent))
             self.assertEqual(
                 [item["type"] for item in self._sent()],
                 [
@@ -1192,11 +1191,11 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 * 2,
             )
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(waiters[0].wait(), 1)
-            self.assertFalse(waiters[1].is_set())
+            await asyncio.wait_for(waiters[0], 1)
+            self.assertFalse(waiters[1].done())
             self.assertEqual(self._response_count(), 0)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(waiters[1].wait(), 1)
+            await asyncio.wait_for(waiters[1], 1)
             self.assertEqual(self.model.image_input_delay, 0)
             self.assertEqual(self._response_count(), 1)
 
@@ -1227,7 +1226,7 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
             self.socket.incoming.put_nowait(
                 '{"type":"input_audio_buffer.committed"}',
             )
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
 
         async with agent:
             agent._mark_disconnected()
@@ -1258,30 +1257,37 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 expected + [start, commit, end, RESPONSE_CREATE],
             )
 
-    async def test_reconnect_on_speech_start(self) -> None:
-        """A replayed start can request a response after the ACK."""
-        await self._check_replayed_turn(at_end=False, reject=False)
-
-    async def test_reconnect_on_speech_end(self) -> None:
-        """Replay a start buffered during backoff before committing."""
-        await self._check_replayed_turn(at_end=True, reject=False)
-
-    async def test_rejected_replay_on_speech_start(self) -> None:
-        """Do not reopen a rejected turn after replaying the start."""
-        await self._check_replayed_turn(at_end=False, reject=True)
-
-    async def test_rejected_replay_on_speech_end(self) -> None:
-        """Replaying the whole turn does not override its rejection."""
-        await self._check_replayed_turn(at_end=True, reject=True)
+    async def test_replay_on_either_vad_edge(self) -> None:
+        """Replayed speech can still be accepted or rejected on either edge."""
+        for at_end in (False, True):
+            for reject in (False, True):
+                with self.subTest(at_end=at_end, reject=reject):
+                    self.connect.return_value = _OpenSocket()
+                    await self._check_replayed_turn(
+                        at_end=at_end,
+                        reject=reject,
+                    )
 
 
 class DashScopeResponseRejectionTest(_DashScopeSocketCase):
     """A rejected response request belongs to its original audio turn."""
 
+    @staticmethod
+    def _reply_ends(
+        agent: RealtimeAgent,
+    ) -> list[tuple[str, ReplyFinishedReason]]:
+        """Exclude the user turns, whose IDs are assigned by the agent."""
+        return [
+            (e.reply_id, e.finished_reason)
+            for e in agent.drain_events()
+            if isinstance(e, ReplyEndEvent)
+            and e.reply_id in ("r1", "r2", "r3")
+        ]
+
     async def _commit(self, agent: RealtimeAgent) -> str:
         await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
         self.model._parse({"type": "input_audio_buffer.committed"})
-        await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+        await asyncio.wait_for(self._pending_work(agent), 1)
         self.assertEqual(self._sent()[-1], RESPONSE_CREATE)
         return self._sent()[-1]["event_id"]
 
@@ -1315,7 +1321,7 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             if stage == "waiting":
                 await self._reject(agent, first)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertEqual(self._response_count(), 2)
             if stage == "requested":
                 await self._reject(agent, first)
@@ -1339,29 +1345,16 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                 [(second.reply_id, "second")],
             )
             self.assertEqual(
-                [
-                    e.finished_reason
-                    for e in agent.drain_events()
-                    if isinstance(e, ReplyEndEvent) and e.reply_id == "r2"
-                ],
-                [ReplyFinishedReason.COMPLETED],
+                self._reply_ends(agent),
+                [("r2", ReplyFinishedReason.COMPLETED)],
             )
 
-    async def test_rejection_during_next_speech(self) -> None:
-        """The new audio buffer remains eligible for a response."""
-        await self._check_late_rejection("speaking")
-
-    async def test_rejection_before_next_ack(self) -> None:
-        """The new ACK still authorizes exactly one response."""
-        await self._check_late_rejection("waiting")
-
-    async def test_rejection_after_next_request(self) -> None:
-        """The newest request must keep its pending transcript."""
-        await self._check_late_rejection("requested")
-
-    async def test_rejection_during_next_reply(self) -> None:
-        """A new assistant response continues to completion."""
-        await self._check_late_rejection("streaming")
+    async def test_late_rejection_preserves_next_turn(self) -> None:
+        """An old rejection cannot affect any stage of the next turn."""
+        for stage in ("speaking", "waiting", "requested", "streaming"):
+            with self.subTest(stage=stage):
+                self.socket = self.connect.return_value = _OpenSocket()
+                await self._check_late_rejection(stage)
 
     async def _response_event(
         self,
@@ -1395,11 +1388,7 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
     ) -> None:
         await self._reject(agent, request, type="server_error")
         self.assertEqual(
-            [
-                (e.reply_id, e.finished_reason)
-                for e in agent.drain_events()
-                if isinstance(e, ReplyEndEvent) and e.reply_id in ("r1", "r2")
-            ],
+            self._reply_ends(agent),
             [(item_id, ReplyFinishedReason.ERROR)],
         )
 
@@ -1430,16 +1419,15 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             await self._start_response(agent, "r1")
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await self._commit(agent)
+            self.assertEqual(
+                self._sent().count({"type": "response.cancel"}),
+                1,
+            )
             await self._reject(agent)
             third = await self._start_response(agent, "r3")
             await self._reject(agent, third, type="server_error")
             self.assertEqual(
-                [
-                    (e.reply_id, e.finished_reason)
-                    for e in agent.drain_events()
-                    if isinstance(e, ReplyEndEvent)
-                    and e.reply_id in ("r1", "r3")
-                ],
+                self._reply_ends(agent),
                 [
                     ("r1", ReplyFinishedReason.INTERRUPTED),
                     ("r3", ReplyFinishedReason.ERROR),
@@ -1469,36 +1457,58 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                 with self.subTest(fault=fault):
                     _, second = await self._two_requests(agent)
                     await self._response_event(agent, "response.created", "r1")
+                    await agent._on_model_event(
+                        me.InputTranscriptionEvent(item_id="u1", text="one"),
+                    )
+                    pending = list(agent._pending_user_turns)
+                    self.assertEqual(len(pending), 1)
                     await self._reject(agent, **fault)
+                    self.assertEqual(list(agent._pending_user_turns), pending)
                     self.assertEqual(
-                        [
-                            e.finished_reason
-                            for e in agent.drain_events()
-                            if isinstance(e, ReplyEndEvent)
-                            and e.reply_id == "r1"
-                        ],
-                        [ReplyFinishedReason.ERROR],
+                        self._reply_ends(agent),
+                        [("r1", ReplyFinishedReason.ERROR)],
                     )
                     await self._response_event(agent, "response.created", "r2")
+                    await agent._on_model_event(
+                        me.InputTranscriptionEvent(item_id="u2", text="two"),
+                    )
+                    self.assertEqual(
+                        [
+                            (e.reply_id, e.delta)
+                            for e in agent.drain_events()
+                            if isinstance(e, TextBlockDeltaEvent)
+                        ],
+                        [(pending[0], "two")],
+                    )
                     await self._fail_response(agent, "r2", second)
 
-    async def test_rejected_first_create_preserves_second(self) -> None:
-        """A rejected queue head never consumes a creation event."""
-        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
-        async with agent:
-            first, second = await self._two_requests(agent)
-            await self._reject(agent, first)
-            await self._response_event(agent, "response.created", "r2")
-            await self._fail_response(agent, "r2", second)
+    async def test_rejection_removes_only_the_matching_create(self) -> None:
+        """Keep the other request and its transcription in either order."""
+        for rejected in (0, 1):
+            with self.subTest(rejected=rejected):
+                self.socket = self.connect.return_value = _OpenSocket()
+                agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+                async with agent:
+                    requests = await self._two_requests(agent)
+                    turns = list(agent._pending_user_turns)
+                    await self._reject(agent, requests[rejected])
+                    survivor = 1 - rejected
+                    self.assertEqual(
+                        list(agent._pending_user_turns),
+                        [turns[survivor]],
+                    )
+                    await self._response_event(agent, "response.created", "r1")
+                    await self._fail_response(agent, "r1", requests[survivor])
 
-    async def test_rejected_second_create_preserves_first(self) -> None:
-        """An out-of-order rejection removes only its own request."""
+    async def test_ambiguous_rejection_does_not_shift_the_queue(self) -> None:
+        """An unidentified failure cannot select one of two pending turns."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
-            first, second = await self._two_requests(agent)
-            await self._reject(agent, second)
-            await self._response_event(agent, "response.created", "r1")
-            await self._fail_response(agent, "r1", first)
+            await self._two_requests(agent)
+            await self._reject(agent)
+            self.assertEqual(agent._pending_user_turns, {})
+            third = await self._start_response(agent, "r1")
+            await self._fail_response(agent, "r1", third)
 
     async def test_failed_send_preserves_pending_create(self) -> None:
         """An unsent request must not shift subsequent confirmations."""
@@ -1526,13 +1536,8 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                     request = await self._start_response(agent, item_id)
                     await self._reject(agent, request, **fault)
                     self.assertEqual(
-                        [
-                            e.finished_reason
-                            for e in agent.drain_events()
-                            if isinstance(e, ReplyEndEvent)
-                            and e.reply_id == item_id
-                        ],
-                        [ReplyFinishedReason.ERROR],
+                        self._reply_ends(agent),
+                        [(item_id, ReplyFinishedReason.ERROR)],
                     )
                     await self._response_event(agent, "response.done", item_id)
                     self.assertEqual(list(agent.drain_events()), [])
@@ -1547,32 +1552,12 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             await self._reject(agent, first, type="server_error")
             await self._response_event(agent, "response.done", "r2")
             self.assertEqual(
-                [
-                    (e.reply_id, e.finished_reason)
-                    for e in agent.drain_events()
-                    if isinstance(e, ReplyEndEvent)
-                    and e.reply_id in ("r1", "r2")
-                ],
+                self._reply_ends(agent),
                 [
                     ("r1", ReplyFinishedReason.COMPLETED),
                     ("r2", ReplyFinishedReason.COMPLETED),
                 ],
             )
-
-    async def test_current_rejection_preserves_older_transcript(self) -> None:
-        """An error for B cannot retire A's outstanding transcription."""
-        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
-        async with agent:
-            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
-            first = agent._user_turn
-            assert first is not None
-            await self._commit(agent)
-            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
-            second = await self._commit(agent)
-            await self._reject(agent, second)
-            self.assertIsNone(agent._user_turn)
-            self.assertEqual(list(agent._pending_user_turns), [first.reply_id])
-            self.assertEqual(self._response_count(), 2)
 
     async def test_reconnect_forgets_response_requests(self) -> None:
         """An ID from another socket follows normal unknown-ID handling."""
@@ -1616,7 +1601,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
                 if delivery == "before_ack":
                     await agent._on_model_event(error)
                 self.model._parse({"type": "input_audio_buffer.committed"})
-                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                await asyncio.wait_for(self._pending_work(agent), 1)
                 if delivery == "after_ack":
                     await agent._on_model_event(error)
             self.assertEqual(agent._pending_user_turns, {})
@@ -1625,23 +1610,18 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertEqual(
                 self._sent(),
                 [audio, commit, audio] * 2 + [RESPONSE_CREATE],
             )
 
-    async def test_rejection_handled_before_commit(self) -> None:
-        """Local VAD can end after the agent has cleared the turn."""
-        await self._check_rejected_turn("before_commit")
-
-    async def test_rejection_handled_between_commit_and_ack(self) -> None:
-        """The reader rejected input before the agent submitted it."""
-        await self._check_rejected_turn("before_ack")
-
-    async def test_rejection_handled_after_ack(self) -> None:
-        """The ACK can arrive before downlink handles the rejection."""
-        await self._check_rejected_turn("after_ack")
+    async def test_input_rejection_around_commit(self) -> None:
+        """Downlink delivery may precede the commit or follow its ACK."""
+        for delivery in ("before_commit", "before_ack", "after_ack"):
+            with self.subTest(delivery=delivery):
+                self.socket = self.connect.return_value = _OpenSocket()
+                await self._check_rejected_turn(delivery)
 
     async def test_rejection_during_image_drain(self) -> None:
         """Check the input buffer after waiting for a pending image."""
@@ -1660,7 +1640,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             with patch.object(agent, "_wait_for_image_upload", reject):
                 await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertEqual(self._response_count(), 0)
 
     async def test_delayed_speech_start_before_input_error(self) -> None:
@@ -1694,8 +1674,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
         async with agent:
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-            done = agent._commit_done
-            assert done is not None
+            done = self._pending_work(agent)
             error = self.model._parse(
                 {
                     "type": "error",
@@ -1707,10 +1686,9 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
                 with self.assertLogs("as", level="ERROR"):
                     await agent._on_model_event(error)
                 self.assertIsNone(agent._user_turn)
-                self.assertIsNone(agent._commit_done)
-            self.assertFalse(done.is_set())
+            self.assertFalse(done.done())
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(done.wait(), 1)
+            await asyncio.wait_for(done, 1)
             if delayed:
                 with self.assertLogs("as", level="ERROR"):
                     await agent._on_model_event(error)
@@ -1731,8 +1709,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
         async with agent:
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-            first = agent._commit_done
-            assert first is not None
+            first = self._pending_work(agent)
             error = self.model._parse(
                 {
                     "type": "error",
@@ -1742,18 +1719,17 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             assert isinstance(error, me.ModelErrorEvent)
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-            second = agent._commit_done
-            assert second is not None
+            second = self._pending_work(agent)
             current = agent._user_turn
             assert current is not None
             with self.assertLogs("as", level="ERROR"):
                 await agent._on_model_event(error)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(first.wait(), 1)
-            self.assertFalse(second.is_set())
+            await asyncio.wait_for(first, 1)
+            self.assertFalse(second.done())
             self.assertEqual(self._response_count(), 0)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(second.wait(), 1)
+            await asyncio.wait_for(second, 1)
             self.assertEqual(self._response_count(), 1)
             self.assertEqual(
                 list(agent._pending_user_turns),
@@ -1773,8 +1749,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
         async with agent:
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
-            done = agent._commit_done
-            assert done is not None
+            done = self._pending_work(agent)
             event = self.model._parse(
                 {
                     "type": "response.done",
@@ -1784,7 +1759,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             assert isinstance(event, me.ModelErrorEvent)
             await agent._on_model_event(event)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(done.wait(), 1)
+            await asyncio.wait_for(done, 1)
             self.assertEqual(self._sent()[-1], RESPONSE_CREATE)
 
     async def test_commit_timeout_after_interrupt(self) -> None:
@@ -1798,7 +1773,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
                 await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
                 await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
                 await agent.interrupt()
-                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertFalse(agent._connected)
             self.assertTrue(self.socket.closed)
             self.assertEqual(self._response_count(), 0)
@@ -1814,7 +1789,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             self.socket = _OpenSocket()
             self.connect.return_value = self.socket
             await agent.connect()
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertTrue(previous.closed)
             self.assertTrue(agent._connected)
             self.assertFalse(self.socket.closed)
@@ -1834,7 +1809,7 @@ class DashScopeInputErrorTest(_DashScopeSocketCase):
             self.socket.incoming.put_nowait(
                 '{"type":"input_audio_buffer.committed"}',
             )
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertTrue(self.socket.closed)
             self.assertFalse(agent._connected)
             self.assertEqual(self._response_count(), 0)
@@ -2083,8 +2058,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
         async def frames() -> AsyncIterator[TransportFrame]:
             yield audio
             yield audio
-            first = agent._commit_done
-            assert first is not None
+            first = self._pending_work(agent)
             error = self.model._parse(
                 {
                     "type": "error",
@@ -2093,7 +2067,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
             )
             assert isinstance(error, me.ModelErrorEvent)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await first.wait()
+            await first
             yield ImageFrame(data=jpeg)
             if decoding:
                 yield audio
@@ -2721,7 +2695,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
                 '{"type":"input_audio_buffer.committed"}',
             )
             await asyncio.wait_for(end, 1)
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertFalse(self.socket.closed)
             self.assertIs(agent._user_turn, turn)
             self.assertEqual(
@@ -2758,7 +2732,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
                 for frame in (ack, error) if ack_first else (error, ack):
                     self.socket.incoming.put_nowait(frame)
                 await asyncio.wait_for(end, 1)
-                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                await asyncio.wait_for(self._pending_work(agent), 1)
                 self.assertEqual(self._sent()[-1], RESPONSE_CREATE)
                 await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
                 second = agent._user_turn
@@ -2820,7 +2794,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
             for _ in range(2):
                 self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             self.assertEqual(agent._pending_user_turns, {})
             self.assertEqual(self._response_count(), 0)
 
@@ -2996,7 +2970,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
             assert second is not None
             await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
             self.model._parse({"type": "input_audio_buffer.committed"})
-            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            await asyncio.wait_for(self._pending_work(agent), 1)
             await agent._on_model_event(
                 me.InputTranscriptionEvent(item_id="u2", text="second"),
             )

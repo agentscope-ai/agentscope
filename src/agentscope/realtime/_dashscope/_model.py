@@ -5,7 +5,7 @@ import base64
 import json
 import time
 import uuid
-from collections import deque
+from collections import deque, OrderedDict
 from collections.abc import Callable
 from importlib.util import find_spec
 from io import BytesIO
@@ -142,16 +142,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._buffer_has_image = False
         # Image appends have no success ACK. Bound the history per socket.
         self._image_event_ids: deque[str] = deque(maxlen=64)
-        # A create rejection can outlive its turn, even after another ACK.
-        self._response_turns: deque[tuple[str, int]] = deque(maxlen=64)
-        # response.created has no request ID. Keep every send in wire order.
-        self._pending_create_ids: deque[str] = deque()
+        # Only outstanding requests need a turn. A tool follow-up has none.
+        self._pending_creates: OrderedDict[str, int | None] = OrderedDict()
+        self._confirmed_creates: deque[str] = deque(maxlen=64)
         self._active_create_id: str | None = None
+        self._cancelled = False
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
-        self._image_commit_generation: int | None = None
-        # A manual image turn tracks its create ID until the response ID
-        # arrives. Server VAD has no client request and uses an empty ID.
+        # An image commit starts with an empty ID. Manual mode binds it to
+        # the create request, then both modes bind it to the response.
         self._image_response_id: str | None = None
         # Each manual commit consumes one ACK, even after interruption.
         self._commits: deque[asyncio.Future[str | None]] = deque()
@@ -351,7 +350,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     async def start_turn(self) -> None:
         """Do not attribute new speech errors to a previous image."""
         self._manual_commit_generation = None
-        self._image_commit_generation = None
         self._image_response_id = None
 
     async def commit_turn(self) -> None:
@@ -369,14 +367,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         websocket = self._ws
         future = asyncio.get_running_loop().create_future()
         self._commits.append(future)
-        has_image = self._buffer_has_image
         # A manual commit starts the next buffer at send time. Its ACK
         # may arrive after the next turn has already supplied audio.
         submitted = self.input_buffer_generation
-        self._advance_input_buffer()
+        self._advance_input_buffer(committed=True)
         self._manual_commit_generation = submitted
-        if has_image:
-            self._image_commit_generation = self.input_buffer_generation
         try:
             await self._send(payload)
         except (Exception, asyncio.CancelledError):
@@ -407,11 +402,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 await self._stop_connection()
             raise
 
-    def _advance_input_buffer(self, *, server_commit: bool = False) -> None:
+    def _advance_input_buffer(self, *, committed: bool = False) -> None:
         """Invalidate outstanding work while preserving image pacing."""
         self._manual_commit_generation = None
         self._image_response_id = (
-            "" if server_commit and self._buffer_has_image else None
+            "" if committed and self._buffer_has_image else None
         )
         self.input_buffer_generation += 1
         self._buffer_has_audio = False
@@ -421,8 +416,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Forget audio readiness and release any pending commit."""
         self._advance_input_buffer()
         self._image_event_ids.clear()
-        self._response_turns.clear()
-        self._pending_create_ids.clear()
+        self._pending_creates.clear()
+        self._confirmed_creates.clear()
         self._active_create_id = None
         self._next_image_at = 0.0
         self._fail_commits("Session closed during commit.")
@@ -459,22 +454,13 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         if not valid():
             return
         websocket = self._ws
-        if self._item_id:
-            await self.cancel_response()
+        await self.cancel_response()
         if self._ws is websocket and valid():
             event_id = f"event_{uuid.uuid4().hex}"
-            if self._image_commit_generation == self.input_buffer_generation:
+            if self._image_response_id == "" and submitted is not None:
                 self._image_response_id = event_id
-            self._image_commit_generation = None
-            if (
-                submitted is not None
-                and submitted == self._manual_commit_generation
-            ):
-                # Register before send. Follow-up tool requests must not
-                # inherit the user turn that triggered the first response.
-                self._response_turns.append((event_id, submitted))
-                self._manual_commit_generation = None
-            self._pending_create_ids.append(event_id)
+            self._pending_creates[event_id] = self._manual_commit_generation
+            self._manual_commit_generation = None
             try:
                 await self._send(
                     {"type": "response.create", "event_id": event_id},
@@ -483,16 +469,17 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 self._discard_create(event_id)
                 raise
 
-    def _discard_create(self, event_id: str) -> None:
+    def _discard_create(self, event_id: str) -> int | None:
         """Remove only the failed send or rejected request."""
-        if event_id in self._pending_create_ids:
-            self._pending_create_ids.remove(event_id)
-            if self._image_response_id == event_id:
-                self._image_response_id = None
+        if self._image_response_id == event_id:
+            self._image_response_id = None
+        return self._pending_creates.pop(event_id, None)
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
-        if self._item_id:
+        if self._item_id and not self._cancelled:
+            # Barge-in and the next request can precede response.done.
+            self._cancelled = True
             await self._send({"type": "response.cancel"})
 
     # ------------------------------------------------------------------
@@ -589,17 +576,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     def _may_be_image_error(self) -> bool:
         """Fallback for errors without a rejected request ID or parameter."""
-        if (
-            self._image_response_id == ""
-            or self._image_response_id in self._pending_create_ids
-        ):
-            # A rejected response.create may never receive response.done.
+        if self._image_response_id == "":
+            return self._manual_commit_generation is not None
+        if self._image_response_id in self._pending_creates:
             return False
-        if self._buffer_has_image:
-            return True
-        if self._image_commit_generation == self.input_buffer_generation:
-            return True
-        return bool(self._item_id and self._item_id == self._image_response_id)
+        return self._buffer_has_image or (
+            self._image_response_id is not None
+            and self._image_response_id == self._item_id
+        )
 
     def _finish_response(self, item_id: str) -> None:
         """Release only the response identified by a terminal frame."""
@@ -610,85 +594,74 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             self._image_response_id = None
 
     def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
-        """Match rejected image requests even across turn boundaries."""
+        """Scope failures by request ID before applying input cleanup."""
         message = error.get("message") or ""
-        param = error.get("param")
-        event_id = error.get("event_id")
         code = error.get("code") or ""
+        param = error.get("param") or ""
+        request = error.get("event_id") or ""
+        failure = me.ModelErrorEvent(code=code, message=message)
+        if not self._session_ready.is_set():
+            reason = f"DashScope session setup failed: {message}"
+            self._fail_session_setup(reason)
+            return failure
+
+        unscoped = not request and not param
         server_error = (
             error.get("type") == "server_error" or code == "internal_error"
         )
-        ready = self._session_ready.is_set()
-        recoverable = (
-            ready
-            and not server_error
-            and code != "COMMON_ERROR"
-            and event_id in (None, "")
-            and param in (None, "")
-            and self._may_be_image_error()
-        )
-        create_rejection = param == "response.create" or (
-            not param and error.get("type") == "invalid_request_error"
-        )
-        if (
-            not event_id
-            and self._pending_create_ids
-            and create_rejection
-            and not recoverable
-            and not server_error
-        ):
-            # A pending create can be rejected while an older reply streams.
-            event_id = self._pending_create_ids[0]
-        if not ready:
-            self._fail_session_setup(
-                f"DashScope session setup failed: {message}",
-            )
-        elif param == "input_audio_buffer.commit":
+        if param == "input_audio_buffer.commit":
             self._fail_commits(message)
-        elif event_id:
-            self._discard_create(event_id)
-            if server_error and event_id == self._active_create_id:
-                # A terminal fault need not be followed by response.done.
-                done = me.ResponseDoneEvent(item_id=self._item_id)
-                self._finish_response(done.item_id)
-                return me.ModelErrorEvent(
-                    code=code,
-                    message=message,
-                    response=done,
-                )
-            for request_id, submitted in reversed(self._response_turns):
-                if request_id != event_id:
-                    continue
-                return me.ModelErrorEvent(
-                    code=code,
-                    message=message,
-                    rejected_turn_generation=submitted,
-                )
-        if ready and not server_error and self.supports_image_input:
+        elif (
+            server_error
+            and self._item_id
+            and (unscoped or request == self._active_create_id)
+        ):
+            # Do not invalidate newer audio or its pending transcription.
+            failure.response = me.ResponseDoneEvent(item_id=self._item_id)
+            self._finish_response(self._item_id)
+            return failure
+        elif request in self._confirmed_creates:
+            # A late rejection cannot undo an already confirmed request.
+            failure.recoverable = True
+            return failure
+        elif not server_error and self.supports_image_input:
             root = param.partition(".")[0] if isinstance(param, str) else ""
             if root in ("image", "input_image_buffer") or (
-                param in (None, "") and event_id in self._image_event_ids
+                not param and request in self._image_event_ids
             ):
                 logger.warning("DashScope rejected an image: %s", message)
                 return None
-        untagged_create = not event_id and (
-            param == "response.create" or (not param and not self._item_id)
+            if (
+                unscoped
+                and code != "COMMON_ERROR"
+                and self._may_be_image_error()
+            ):
+                failure.recoverable = True
+                return failure
+
+        # Never guess which of several pending requests was rejected.
+        rejected = param == "response.create" or (
+            unscoped
+            and not server_error
+            and error.get("type") == "invalid_request_error"
         )
-        if untagged_create and not recoverable and self._pending_create_ids:
-            # An untagged rejection before creation consumes the next slot.
-            self._discard_create(self._pending_create_ids[0])
-        generation = None
-        if ready and not recoverable and "image/jpeg" in self.card.input_types:
-            # The ACK can wake the response task before downlink sees this
-            # error. Invalidate input now, keeping the ACK slots in order.
+        if not request and rejected and len(self._pending_creates) == 1:
+            request = next(iter(self._pending_creates))
+        if request in self._pending_creates:
+            submitted = self._discard_create(request)
+            if submitted is not None:
+                return me.TurnRejectedEvent(
+                    code=code,
+                    message=message,
+                    generation=submitted,
+                )
+        elif not request and (unscoped or rejected):
+            self._pending_creates.clear()
+
+        if "image/jpeg" in self.card.input_types:
             self._advance_input_buffer()
-            generation = self.input_buffer_generation
-        return me.ModelErrorEvent(
-            code=code,
-            message=message,
-            recoverable=recoverable,
-            input_buffer_generation=generation,
-        )
+            failure.input_buffer_generation = self.input_buffer_generation
+        return failure
 
     # pylint: disable=too-many-return-statements
     def _parse(self, data: dict) -> me.ModelEvent | None:
@@ -704,7 +677,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                         future.set_result(None)
                 else:
                     # Only server VAD advances the buffer on receipt.
-                    self._advance_input_buffer(server_commit=True)
+                    self._advance_input_buffer(committed=True)
                 return None
 
             case "session.updated":
@@ -713,11 +686,13 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
             case "response.created":
                 self._item_id = data.get("response", {}).get("id", "")
-                self._active_create_id = (
-                    self._pending_create_ids.popleft()
-                    if self._pending_create_ids
-                    else None
-                )
+                self._cancelled = False
+                self._active_create_id = None
+                if self._pending_creates:
+                    # response.created acknowledges sends in wire order.
+                    request, _ = self._pending_creates.popitem(last=False)
+                    self._active_create_id = request
+                    self._confirmed_creates.append(request)
                 if self._image_response_id == (self._active_create_id or ""):
                     self._image_response_id = self._item_id or None
                 return me.ResponseCreatedEvent(item_id=self._item_id)
