@@ -18,6 +18,26 @@ AgentScope 实现了基于 OpenTelemetry 的追踪来监控和调试
 
 .. note:: 连接到 :ref:`studio` 或第三方平台应该在应用程序开始时通过调用 ``agentscope.init`` 函数完成。
 
+默认情况下，只有当前上下文及继承该上下文的任务会开启追踪。
+如果服务器在独立的新上下文中处理请求，可以在启动时为整个进程开启追踪。
+
+.. code-block:: python
+
+    import agentscope
+
+    agentscope.init(
+        tracing_url="http://localhost:4318/v1/traces",
+        global_trace_enabled=True,
+    )
+
+该选项也会追踪同一进程中的其他独立运行。请求未指定 ``run_id`` 时，
+追踪记录使用首次成功初始化时的全局运行 ID。重复初始化会复用已有的
+导出器和 Studio 连接。更换追踪端点、全局运行 ID 或已连接的 Studio
+会引发 ``ValueError``。
+
+即使只在当前上下文开启追踪，OpenTelemetry 的处理器仍共享同一个 Provider。
+如果不同端点需要接收彼此隔离的数据，请使用独立进程。
+
 AgentScope Studio
 ---------------------------------------
 

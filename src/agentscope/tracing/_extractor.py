@@ -58,7 +58,7 @@ def _get_common_attributes() -> Dict[str, str]:
     """
     return {
         SpanAttributes.GEN_AI_CONVERSATION_ID: _serialize_to_str(
-            _config.run_id,
+            _config.trace_run_id,
         ),
     }
 
