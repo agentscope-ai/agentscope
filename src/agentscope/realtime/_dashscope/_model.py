@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from importlib.util import find_spec
@@ -139,6 +140,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_setup_error: Exception | None = None
         self._buffer_has_audio = False
         self._buffer_has_image = False
+        # Image appends have no success ACK. Bound the history per socket.
+        self._image_event_ids: deque[str] = deque(maxlen=64)
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
         self._image_commit_generation: int | None = None
@@ -302,10 +305,13 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             return
         self._next_image_at = time.monotonic() + _IMAGE_INTERVAL_S
         # The reader can receive an error or a VAD commit during send.
+        event_id = f"event_{uuid.uuid4().hex}"
+        self._image_event_ids.append(event_id)
         self._buffer_has_image = True
         await self._send(
             {
                 "type": "input_image_buffer.append",
+                "event_id": event_id,
                 "image": base64.b64encode(data).decode("ascii"),
             },
         )
@@ -405,6 +411,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     def _reset_input(self) -> None:
         """Forget audio readiness and release any pending commit."""
         self._advance_input_buffer()
+        self._image_event_ids.clear()
         self._next_image_at = 0.0
         self._fail_commits("Session closed during commit.")
 
@@ -543,31 +550,47 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_setup_error = ModelDisconnectedError(message)
         self._session_ready.set()
 
+    def _may_be_image_error(self, kind: str | None) -> bool:
+        """Fallback for errors without a rejected request ID or parameter."""
+        if self._buffer_has_image:
+            return True
+        if self._image_commit_generation == self.input_buffer_generation:
+            return True
+        if self._image_response_id == "":
+            # A request rejection can precede response.created. Do not
+            # assume that a generic failure here will have a response.done.
+            return kind == "invalid_request_error"
+        return bool(self._item_id and self._item_id == self._image_response_id)
+
     def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
-        """Route errors by their parameter, independent of arrival order."""
+        """Match rejected image requests even across turn boundaries."""
         message = error.get("message") or ""
         param = error.get("param")
+        event_id = error.get("event_id")
+        code = error.get("code") or ""
+        kind = error.get("type")
+        server_error = kind == "server_error" or code == "internal_error"
         ready = self._session_ready.is_set()
         if not ready:
             self._fail_session_setup(
                 f"DashScope session setup failed: {message}",
             )
-        elif (
-            self.supports_image_input
-            and isinstance(param, str)
-            and param.partition(".")[0] in ("image", "input_image_buffer")
-        ):
-            # A model error would also discard the user's audio turn.
-            logger.warning("DashScope rejected an image: %s", message)
-            return None
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
-        # After requesting a response, only a confirmed response ID can
-        # protect the stream. A failed create must still surface as an error.
-        recoverable = param in (None, "") and (
-            self._buffer_has_image
-            or self._image_commit_generation == self.input_buffer_generation
-            or bool(self._item_id and self._item_id == self._image_response_id)
+        elif not server_error and self.supports_image_input:
+            root = param.partition(".")[0] if isinstance(param, str) else ""
+            if root in ("image", "input_image_buffer") or (
+                param in (None, "") and event_id in self._image_event_ids
+            ):
+                logger.warning("DashScope rejected an image: %s", message)
+                return None
+        recoverable = (
+            ready
+            and not server_error
+            and code != "COMMON_ERROR"
+            and event_id in (None, "")
+            and param in (None, "")
+            and self._may_be_image_error(kind)
         )
         generation = None
         if ready and not recoverable and "image/jpeg" in self.card.input_types:
@@ -576,7 +599,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             self._advance_input_buffer()
             generation = self.input_buffer_generation
         return me.ModelErrorEvent(
-            code=error.get("code", ""),
+            code=code,
             message=message,
             recoverable=recoverable,
             input_buffer_generation=generation,

@@ -14,6 +14,7 @@ from typing import AsyncIterator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
+from utils import AnyString
 
 from agentscope.agent import RealtimeAgent
 from agentscope.credential import DashScopeCredential
@@ -1597,6 +1598,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
             {"type": "input_audio_buffer.append", "audio": "AAA="},
             {
                 "type": "input_image_buffer.append",
+                "event_id": AnyString(),
                 "image": base64.b64encode(expected_image).decode("ascii"),
             },
         ]
@@ -1741,6 +1743,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
             ],
@@ -1810,6 +1813,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
                 append,
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
                 commit,
@@ -1916,6 +1920,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(fast).decode("ascii"),
                 },
             ],
@@ -1942,6 +1947,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
             ],
@@ -1983,6 +1989,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
                 {"type": "input_audio_buffer.commit"},
@@ -2021,6 +2028,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(first).decode("ascii"),
                 },
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
@@ -2050,6 +2058,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(latest).decode("ascii"),
                 },
             ],
@@ -2090,6 +2099,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
             ],
@@ -2113,6 +2123,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
             ],
@@ -2158,6 +2169,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
                 {
                     "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
                     "image": base64.b64encode(jpeg).decode("ascii"),
                 },
                 {"type": "input_audio_buffer.commit"},
@@ -2220,10 +2232,140 @@ class DashScopeImagesTest(_DashScopeSocketCase):
             self._sent(),
             [
                 {"type": "input_audio_buffer.append", "audio": "AAA="},
-                {"type": "input_image_buffer.append", "image": encoded[0]},
-                {"type": "input_image_buffer.append", "image": encoded[1]},
+                {
+                    "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
+                    "image": encoded[0],
+                },
+                {
+                    "type": "input_image_buffer.append",
+                    "event_id": AnyString(),
+                    "image": encoded[1],
+                },
             ],
         )
+
+
+@unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
+class DashScopeImageRequestTest(_DashScopeSocketCase):
+    """Only a rejected image request can be identified by its event ID."""
+
+    async def test_rejection_during_send_and_after_next_turn(self) -> None:
+        """Register each image before send and retain older IDs briefly."""
+        await self.model.connect("test")
+        send = self.socket.send
+        ids = []
+
+        async def capture(payload: str) -> None:
+            await send(payload)
+            frame = json.loads(payload)
+            if frame["type"] == "input_image_buffer.append":
+                ids.append(frame["event_id"])
+                if len(ids) == 2:
+                    self.assertIsNone(
+                        self.model._parse_error({"event_id": ids[1]}),
+                    )
+
+        with (
+            patch.object(self.socket, "send", capture),
+            patch(
+                "agentscope.realtime._dashscope._model._IMAGE_INTERVAL_S",
+                0,
+            ),
+            self.assertLogs("as", level="WARNING"),
+        ):
+            for _ in range(2):
+                await self.model.push_audio(bytes(2))
+                await self.model.push_image(self._jpeg())
+                self.model._parse({"type": "input_audio_buffer.committed"})
+            self.assertEqual(len(set(ids)), 2)
+            self.assertTrue(all(ids))
+            await self.model.start_turn()
+            await self.model.push_audio(bytes(2))
+            generation = self.model.input_buffer_generation
+            self.assertIsNone(self.model._parse_error({"event_id": ids[0]}))
+            self.assertEqual(self.model.input_buffer_generation, generation)
+
+    async def test_outer_event_id_does_not_identify_request(self) -> None:
+        """The outer ID names the error, not the rejected request."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(self._jpeg())
+        generation = self.model.input_buffer_generation
+        self.assertEqual(
+            self.model._parse(
+                {
+                    "type": "error",
+                    "event_id": self._sent()[-1]["event_id"],
+                    "error": {"event_id": "other_request"},
+                },
+            ),
+            me.ModelErrorEvent(input_buffer_generation=generation + 1),
+        )
+
+    async def test_reconnect_forgets_image_ids(self) -> None:
+        """An earlier socket cannot classify a new session's errors."""
+        await self.model.connect("test")
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(self._jpeg())
+        event_id = self._sent()[-1]["event_id"]
+        self.connect.return_value = _OpenSocket()
+        await self.model.connect("test")
+        generation = self.model.input_buffer_generation
+        self.assertEqual(
+            self.model._parse_error({"event_id": event_id}),
+            me.ModelErrorEvent(input_buffer_generation=generation + 1),
+        )
+
+    async def test_unidentified_image_decode_failure(self) -> None:
+        """DashScope can reject decoding without an ID or terminal event."""
+        await self.model.connect("test", turn_detection_disabled=True)
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(self._jpeg())
+        ack = await self.model.submit_turn()
+        assert ack is not None
+        self.model._parse({"type": "input_audio_buffer.committed"})
+        await ack
+        await self.model.request_response()
+        generation = self.model.input_buffer_generation
+        self.assertEqual(
+            self.model._parse_error({"type": "invalid_request_error"}),
+            me.ModelErrorEvent(recoverable=True),
+        )
+        self.assertEqual(
+            self.model._parse_error({"code": "COMMON_ERROR"}),
+            me.ModelErrorEvent(
+                code="COMMON_ERROR",
+                input_buffer_generation=generation + 1,
+            ),
+        )
+
+    async def test_explicit_failures_override_image_context(self) -> None:
+        """A real server or audio failure must invalidate the input."""
+        await self.model.connect("test")
+        with patch(
+            "agentscope.realtime._dashscope._model._IMAGE_INTERVAL_S",
+            0,
+        ):
+            for fields in (
+                {"type": "server_error"},
+                {"code": "internal_error"},
+                {"param": "input_audio_buffer.append"},
+            ):
+                with self.subTest(fields=fields):
+                    await self.model.push_audio(bytes(2))
+                    await self.model.push_image(self._jpeg())
+                    event_id = self._sent()[-1]["event_id"]
+                    generation = self.model.input_buffer_generation
+                    self.assertEqual(
+                        self.model._parse_error(
+                            {"event_id": event_id, **fields},
+                        ),
+                        me.ModelErrorEvent(
+                            code=fields.get("code", ""),
+                            input_buffer_generation=generation + 1,
+                        ),
+                    )
 
 
 @unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
@@ -2499,6 +2641,63 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
     async def test_delayed_error_after_manual_response_created(self) -> None:
         """The image can be rejected after manual response creation."""
         await self._check_streaming_reply(manual=True)
+
+    async def test_image_id_before_response_created(self) -> None:
+        """A delayed rejection must leave the original transcript open."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            user_id = await self._commit_image(agent)
+            image_id = self._sent()[1]["event_id"]
+            with self.assertLogs("as", level="WARNING"):
+                self.assertIsNone(
+                    self.model._parse(
+                        {
+                            "type": "error",
+                            "event_id": "server_event",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "event_id": image_id,
+                            },
+                        },
+                    ),
+                )
+            await agent._on_model_event(
+                me.InputTranscriptionEvent(item_id="u1", text="Hi"),
+            )
+            self.assertEqual([m.id for m in agent.state.context], [user_id])
+            self.assertEqual(
+                [
+                    e.reply_id
+                    for e in agent.drain_events()
+                    if isinstance(e, ReplyEndEvent)
+                ],
+                [user_id],
+            )
+
+    async def test_server_error_ends_active_image_response(self) -> None:
+        """A server failure may never be followed by response.done."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await self._commit_image(agent)
+            created = self.model._parse(
+                {"type": "response.created", "response": {"id": "r1"}},
+            )
+            assert isinstance(created, me.ResponseCreatedEvent)
+            await agent._on_model_event(created)
+            error = self.model._parse_error(
+                {"type": "server_error", "code": "internal_error"},
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertEqual(
+                [
+                    e.finished_reason
+                    for e in agent.drain_events()
+                    if isinstance(e, ReplyEndEvent) and e.reply_id == "r1"
+                ],
+                [ReplyFinishedReason.ERROR],
+            )
 
     async def test_new_local_speech_during_image_response(self) -> None:
         """An unfinished response cannot mask errors in new local audio."""
