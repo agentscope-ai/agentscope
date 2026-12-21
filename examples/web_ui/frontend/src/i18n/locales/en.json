@@ -833,6 +833,7 @@
 		"read-only": "Allow only read-only operations",
 		"read-only-tooltip": "When on, tools must identify an operation as read-only for it to run, even in bypass mode. When off, changes follow your permission rules and approval mode.",
 		"workspace-edits": "Skip approval for workspace edits",
+		"workspace-edits-paused": "On (inactive while read-only)",
 		"workspace-edits-tooltip": "When on, eligible file operations in working directories can run without approval, including creating, editing, moving and deleting files. When off, normal approval rules apply.",
 		"workspace-edits-disabled-tooltip": "Read-only access blocks file changes. Turning it off restores your previous setting.",
 		"unattended": "Unattended: deny unresolved approvals"
