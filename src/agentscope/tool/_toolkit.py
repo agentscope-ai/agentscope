@@ -67,6 +67,19 @@ def _tool_input(
     return kwargs, inject_state
 
 
+def _is_native_json(value: Any) -> bool:
+    """JSON encoding can silently coerce tuples and non-string keys."""
+    kind = type(value)
+    if kind is list:
+        return all(_is_native_json(item) for item in value)
+    if kind is dict:
+        return all(
+            type(key) is str and _is_native_json(item)
+            for key, item in value.items()
+        )
+    return value is None or kind in (str, int, float, bool)
+
+
 def _dispatch_arguments(
     tool: ToolBase,
     final: dict,
@@ -90,23 +103,16 @@ def _dispatch_arguments(
     projected = {}
     if not middleware:
         return arguments, injected, projected, None
-    try:
-        key = json.dumps(arguments, sort_keys=True)
-    except TypeError:
-        for name, value in arguments.items():
-            try:
-                json.dumps(value)
-            except TypeError:
-                pass
-            else:
-                continue
-            try:
-                public = to_jsonable_python(value, by_alias=True)
-                projected[name] = value, json.dumps(public, sort_keys=True)
-                arguments[name] = public
-            except Exception:
-                raise ValueError("Invalid public tool arguments") from None
-        key = json.dumps(arguments, sort_keys=True)
+    for name, value in arguments.items():
+        if _is_native_json(value):
+            continue
+        try:
+            public = to_jsonable_python(value, by_alias=True)
+            projected[name] = value, json.dumps(public, sort_keys=True)
+            arguments[name] = public
+        except Exception:
+            raise ValueError("Invalid public tool arguments") from None
+    key = json.dumps(arguments, sort_keys=True, allow_nan=False)
     return arguments, injected, projected, key
 
 

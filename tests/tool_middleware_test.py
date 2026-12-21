@@ -361,6 +361,56 @@ class AgentMiddlewareTest(IsolatedAsyncioTestCase):
                 states, _ = await self._run_tool(tool, {"options": {}})
                 self.assertEqual((states, calls), (["error"], []))
 
+    async def test_untyped_json_coercion(self) -> None:
+        """Reject implicit JSON conversions without a declared inverse."""
+        calls = []
+
+        def lookup(value: Any) -> str:
+            calls.append(value)
+            return "done"
+
+        for value in (
+            {1: "preview"},
+            (1, 2),
+            [{"nested": {1: "preview"}}],
+            {1: "preview", "1": "other"},
+            float("nan"),
+        ):
+            with self.subTest(value=value):
+                calls.clear()
+                tool = FunctionTool(
+                    lookup,
+                    is_read_only=True,
+                    middlewares=[_Inject(value=value)],
+                )
+                states, _ = await self._run_tool(tool, {"value": {}})
+                self.assertEqual((states, calls), (["error"], []))
+
+    async def test_declared_integer_keys(self) -> None:
+        """Approve string keys and rebuild integer keys from the schema."""
+        checked = []
+        calls = []
+
+        def lookup(value: dict[int, str]) -> str:
+            calls.append(value)
+            return value[1]
+
+        async def check(tool: ToolBase, arguments: dict) -> bool:
+            checked.append(arguments)
+            return True
+
+        tool = FunctionTool(lookup, middlewares=[_Inject(value={1: "ok"})])
+        call = ToolCallBlock(id="one", name=tool.name, input='{"value": {}}')
+        stream = Toolkit(tools=[tool]).call_tool(
+            call,
+            AgentState(),
+            before_call=check,
+        )
+        results = [item async for item in stream]
+        self.assertEqual(results[-1].state, "success")
+        self.assertEqual(checked, [{"value": {"1": "ok"}}])
+        self.assertEqual(calls, [{1: "ok"}])
+
     async def test_lossless_public_argument(self) -> None:
         """Rebuild typed inputs from approved JSON with public aliases."""
 
