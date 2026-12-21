@@ -10,7 +10,9 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
+from agentscope.agent import RealtimeAgent
 from agentscope.credential import DashScopeCredential
+from agentscope.event import ModelCallEndEvent, ReplyEndEvent, ReplyStartEvent
 from agentscope.realtime import (
     DashScopeAudioRealtimeModel,
     DashScopeRealtimeModel,
@@ -24,6 +26,7 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    Usage,
     UserMsg,
 )
 
@@ -808,6 +811,227 @@ class DashScopeParseTest(unittest.TestCase):
             ],
             [None, None, me.ModelErrorEvent(code="E1", message="boom")],
         )
+
+    def test_failed_response_is_an_error(self) -> None:
+        """Keep the provider error and usage on failed responses."""
+        adapters = (
+            DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED),
+            DashScopeAudioRealtimeModel("qwen-audio-3.0-realtime-plus", CRED),
+        )
+        for model in adapters:
+            with self.subTest(adapter=type(model).__name__):
+                model._parse(
+                    {"type": "response.created", "response": {"id": "r1"}},
+                )
+                event = model._parse(
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "id": "r1",
+                            "status": "failed",
+                            "usage": {"input_tokens": 18, "output_tokens": 3},
+                            "status_details": {
+                                "error": {
+                                    "code": "server_error",
+                                    "message": "boom",
+                                },
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(
+                    event,
+                    me.ModelErrorEvent(
+                        response=me.ResponseDoneEvent(
+                            item_id="r1",
+                            input_tokens=18,
+                            output_tokens=3,
+                        ),
+                        code="server_error",
+                        message="boom",
+                    ),
+                )
+                self.assertEqual(model._item_id, "")
+
+    def test_failed_response_without_details_uses_a_generic_code(
+        self,
+    ) -> None:
+        """A failure without error details still ends as an error."""
+        for response in (
+            {"status": "failed"},
+            {"status": "failed", "status_details": None},
+        ):
+            with self.subTest(response=response):
+                model = DashScopeRealtimeModel(
+                    "qwen3.5-omni-flash-realtime",
+                    CRED,
+                )
+                model._parse(
+                    {"type": "response.created", "response": {"id": "r1"}},
+                )
+                event = model._parse(
+                    {"type": "response.done", "response": response},
+                )
+                self.assertEqual(
+                    event,
+                    me.ModelErrorEvent(
+                        response=me.ResponseDoneEvent(item_id="r1"),
+                        code="response_failed",
+                        message="",
+                    ),
+                )
+                self.assertEqual(model._item_id, "")
+
+    def test_response_done_with_null_usage_fields_defaults_to_zero(
+        self,
+    ) -> None:
+        """Null token counts do not crash ResponseDoneEvent validation."""
+        event = self.model._parse(
+            {
+                "type": "response.done",
+                "response": {
+                    "id": "r1",
+                    "usage": {"input_tokens": None, "output_tokens": None},
+                },
+            },
+        )
+        self.assertEqual(
+            event,
+            me.ResponseDoneEvent(
+                item_id="r1",
+                input_tokens=0,
+                output_tokens=0,
+            ),
+        )
+        self.assertEqual(self.model._item_id, "")
+
+    def test_stale_response_done_preserves_active_response_id(self) -> None:
+        """Late completion or failure for an older reply keeps active id."""
+        for model_cls, model_name in (
+            (DashScopeRealtimeModel, "qwen3.5-omni-flash-realtime"),
+            (DashScopeAudioRealtimeModel, "qwen-audio-3.0-realtime-plus"),
+        ):
+            for status in ("completed", "failed"):
+                with self.subTest(adapter=model_cls.__name__, status=status):
+                    model = model_cls(model_name, CRED)
+                    model._parse(
+                        {"type": "response.created", "response": {"id": "r1"}},
+                    )
+                    model._parse(
+                        {"type": "response.created", "response": {"id": "r2"}},
+                    )
+                    model._parse(
+                        {
+                            "type": "response.done",
+                            "response": {"id": "r1", "status": status},
+                        },
+                    )
+                    self.assertEqual(model._item_id, "r2")
+                    delta = model._parse(
+                        {
+                            "type": "response.audio_transcript.delta",
+                            "delta": "still active",
+                        },
+                    )
+                    self.assertEqual(
+                        delta,
+                        me.TranscriptDeltaEvent(
+                            item_id="r2",
+                            delta="still active",
+                        ),
+                    )
+
+
+class DashScopeResponseFailureTest(IsolatedAsyncioTestCase):
+    """Replay failed and stale responses through the adapter and agent."""
+
+    async def test_failed_response_preserves_user_turn_and_usage(
+        self,
+    ) -> None:
+        """A delayed input transcript still settles its original turn."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED)
+        agent = RealtimeAgent("Friday", "", model)
+        frames = [
+            {"type": "input_audio_buffer.speech_started", "item_id": "u1"},
+            {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+            {"type": "response.created", "response": {"id": "r1"}},
+            {
+                "type": "response.done",
+                "response": {"id": "older", "status": "failed"},
+            },
+            {"type": "response.audio_transcript.delta", "delta": "Hi"},
+            {
+                "type": "response.done",
+                "response": {
+                    "status": "failed",
+                    "usage": {"input_tokens": 18, "output_tokens": 3},
+                },
+            },
+            {"type": TRANSCRIPTION_DONE, "item_id": "u1", "transcript": "Hi"},
+        ]
+        for frame in frames:
+            event = model._parse(frame)
+            assert event is not None
+            await agent._on_model_event(event)
+
+        lifecycle: list[
+            tuple[str, str] | tuple[str, str, str] | tuple[str, str, int, int]
+        ] = []
+        while not agent._out.empty():
+            public = agent._out.get_nowait().event
+            if isinstance(public, ReplyStartEvent):
+                lifecycle.append(("start", public.reply_id))
+            elif isinstance(public, ReplyEndEvent):
+                lifecycle.append(
+                    ("end", public.reply_id, public.finished_reason),
+                )
+            elif isinstance(public, ModelCallEndEvent):
+                lifecycle.append(
+                    (
+                        "usage",
+                        public.reply_id,
+                        public.input_tokens,
+                        public.output_tokens,
+                    ),
+                )
+        self.assertEqual(
+            lifecycle,
+            [
+                ("start", "u1"),
+                ("start", "r1"),
+                ("usage", "r1", 18, 3),
+                ("end", "r1", "error"),
+                ("end", "u1", "completed"),
+            ],
+        )
+        self.assertEqual(
+            [
+                (msg.id, msg.get_text_content(), msg.usage)
+                for msg in agent.state.context
+            ],
+            [
+                ("r1", "Hi", Usage(input_tokens=18, output_tokens=3)),
+                ("u1", "Hi", None),
+            ],
+        )
+
+    async def test_stale_response_done_keeps_cancel_response_working(
+        self,
+    ) -> None:
+        """A late response.done does not prevent cancelling the active one."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED)
+        sent: list[dict] = []
+
+        async def capture(payload: dict) -> None:
+            sent.append(payload)
+
+        model._send = capture  # type: ignore[method-assign]
+        model._parse({"type": "response.created", "response": {"id": "r1"}})
+        model._parse({"type": "response.created", "response": {"id": "r2"}})
+        model._parse({"type": "response.done", "response": {"id": "r1"}})
+        await model.cancel_response()
+
+        self.assertListEqual(sent, [{"type": "response.cancel"}])
 
 
 class DashScopeResponseControlTest(IsolatedAsyncioTestCase):
