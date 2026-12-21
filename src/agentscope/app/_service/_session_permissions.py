@@ -40,9 +40,21 @@ async def refresh_session_permissions(
     state = session.state
     previous = state.member_limits.get(leader_id)
     state.inherit_member_scope(leader.state, key=leader_id)
+    limits = state.member_limits[leader_id]
+    member = next(
+        (m for m in team.data.members if m.session_id == session.id),
+        None,
+    )
+    # Legacy rosters contained only created workers. Bound inherited grants
+    # without overwriting the worker's own, potentially stricter settings.
+    if member is None or (
+        member.role == "created" and not member.override_leader_mode
+    ):
+        current = leader.state.effective_permission_context
+        limits.mode = current.mode
+        limits.allow_workspace_edits = current.allow_workspace_edits
     if previous is not None:
         # The worker can start before the leader saves its current turn.
-        limits = state.member_limits[leader_id]
         limits.evidence = retain_authorization_evidence(
             [*previous.evidence, *limits.evidence],
             [],

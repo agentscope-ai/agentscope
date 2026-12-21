@@ -417,7 +417,13 @@ class MemberApprovalRetryTest(_ChannelDeliveryFixture):
         service._channel_clients = None
         worker = storage.session
         worker.team_id = "team"
-        team = SimpleNamespace(session_id="leader", leader_agent_id="boss")
+        team = TeamRecord(
+            id="team",
+            user_id=storage.session.user_id,
+            session_id="leader",
+            leader_agent_id="boss",
+            data=TeamData(name="Test", member_ids=[storage.session.agent_id]),
+        )
         self.enterContext(
             patch.object(
                 storage,
@@ -487,7 +493,13 @@ class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
         service._channel_clients = None
         ids = ("user-1", "session-1", "agent-1")
         storage.session.team_id = "team"
-        team = SimpleNamespace(session_id="leader", leader_agent_id="boss")
+        team = TeamRecord(
+            id="team",
+            user_id=storage.session.user_id,
+            session_id="leader",
+            leader_agent_id="boss",
+            data=TeamData(name="Test", member_ids=[storage.session.agent_id]),
+        )
         executed = []
 
         def say(content: str) -> str:

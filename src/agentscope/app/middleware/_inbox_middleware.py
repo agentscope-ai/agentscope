@@ -185,7 +185,8 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         decision = await next_handler(**input_kwargs)
         if (
             decision.behavior != PermissionBehavior.ALLOW
-            or agent.state.permission_context.mode != PermissionMode.AUTO
+            or agent.state.effective_permission_context.mode
+            != PermissionMode.AUTO
             or agent.state.reply_context.has_user_confirmation(
                 input_kwargs["tool_call"],
             )

@@ -311,6 +311,8 @@ class ReplyContext(BaseModel):
 class _MemberLimits(BaseModel):
     """Additional restrictions for the current delegated team turn."""
 
+    mode: PermissionMode = PermissionMode.BYPASS
+    allow_workspace_edits: bool = True
     read_only: bool
     interactive: bool
     deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
@@ -619,13 +621,18 @@ class AgentState(BaseModel):
         denials = {
             name: list(rules) for name, rules in context.deny_rules.items()
         }
+        mode = context.mode
         for scope in limits:
+            mode = mode.restricted_by(scope.mode)
             for name, rules in scope.deny_rules.items():
                 current = denials.setdefault(name, [])
                 current.extend(rule for rule in rules if rule not in current)
         return context.model_copy(
             update={
                 "deny_rules": denials,
+                "mode": mode,
+                "allow_workspace_edits": context.allow_workspace_edits
+                and all(limit.allow_workspace_edits for limit in limits),
                 "read_only": context.read_only
                 or any(limit.read_only for limit in limits),
                 "interactive": context.interactive

@@ -433,7 +433,7 @@ optional):
             )
             worker_permission_context = _merge_leader_permissions(
                 template,
-                leader_state.permission_context,
+                leader_state.effective_permission_context,
             )
             worker_state = AgentState(
                 permission_context=worker_permission_context,
@@ -485,6 +485,7 @@ optional):
                     agent_id=worker_agent.id,
                     session_id=worker_session.id,
                     role="created",
+                    override_leader_mode=template.override_leader_mode,
                 ),
             ]
             await self._storage.upsert_team(self._user_id, team)

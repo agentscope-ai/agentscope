@@ -611,6 +611,79 @@ class TestAgentCreate(_TeamToolsTestBase):
             ]
             self.assertEqual((results, calls), (["denied"], []))
 
+    async def test_worker_refreshes_inherited_grants(self) -> None:
+        """Revoking inherited grants must not change a pinned template."""
+        args = {
+            "storage": self.storage,
+            "message_bus": self.bus,
+            "user_id": self.user_id,
+            "agent_id": self.leader_agent.id,
+            "session_id": self.leader_session.id,
+        }
+        grant = UpdateSessionRequest(
+            permission_mode="bypass",
+            allow_workspace_edits=True,
+        )
+        await update_session(body=grant, **args)
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        pinned = DEFAULT_SUB_AGENT_TEMPLATE.model_copy(
+            update={
+                "override_leader_mode": True,
+                "permission_context": leader.state.permission_context,
+            },
+        )
+        await self._spawn_worker_with_template(
+            leader.state,
+            DEFAULT_SUB_AGENT_TEMPLATE,
+        )
+        await self._spawn_worker_with_template(leader.state, pinned, "pinned")
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        workers = [
+            await self.storage.get_session(
+                self.user_id,
+                member.agent_id,
+                member.session_id,
+            )
+            for member in team.data.members
+        ]
+        for body, expected in (
+            (
+                UpdateSessionRequest(
+                    permission_mode="ask",
+                    allow_workspace_edits=False,
+                ),
+                (PermissionMode.ASK, False),
+            ),
+            (grant, (PermissionMode.BYPASS, True)),
+        ):
+            await update_session(body=body, **args)
+            policies = []
+            for worker in workers:
+                await refresh_session_permissions(
+                    self.storage,
+                    self.user_id,
+                    worker,
+                )
+                ctx = worker.state.effective_permission_context
+                policies.append((ctx.mode, ctx.allow_workspace_edits))
+            self.assertEqual(
+                policies,
+                [expected, (PermissionMode.BYPASS, True)],
+            )
+
+        # Relaxing the leader must never widen local worker settings.
+        worker = workers[0]
+        worker.state.permission_context = PermissionContext()
+        await refresh_session_permissions(self.storage, self.user_id, worker)
+        self.assertEqual(
+            worker.state.effective_permission_context,
+            PermissionContext(),
+        )
+
     async def test_created_worker_enforces_parent_denials(self) -> None:
         """Direct, team, and scheduled restrictions survive template flags."""
         calls = []
@@ -1681,6 +1754,17 @@ class TestAgentInviteSuccess(_AgentInviteTestBase):
         self.assertEqual(
             borrowed.state.permission_context,
             PermissionContext(),
+        )
+
+        # An invited session uses its own grants, even after a refresh.
+        borrowed.state.permission_context = PermissionContext(
+            mode=PermissionMode.BYPASS,
+            allow_workspace_edits=True,
+        )
+        await refresh_session_permissions(self.storage, self.user_id, borrowed)
+        self.assertEqual(
+            borrowed.state.effective_permission_context,
+            borrowed.state.permission_context,
         )
 
         # Initial prompt was delivered to the borrowed session only.
