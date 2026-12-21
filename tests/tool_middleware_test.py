@@ -20,6 +20,8 @@ from pydantic import (
     Field,
     ValidationError,
     WithJsonSchema,
+    field_serializer,
+    field_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
@@ -327,6 +329,75 @@ class AgentMiddlewareTest(IsolatedAsyncioTestCase):
             (["success"], [effective.hex]),
         )
         self.assertEqual(received, [effective, edited, effective])
+
+    async def test_lossy_public_argument(self) -> None:
+        """Never execute values omitted or changed by serialization."""
+
+        class Options(BaseModel):
+            """Both settings are part of the public input schema."""
+
+            precision: int = Field(default=1, exclude=True)
+            scale: int = 1
+
+            @field_serializer("scale")
+            def serialize_scale(self, value: int) -> int:
+                """Simulate a serializer that clips the input."""
+                return min(value, 2)
+
+        calls = []
+
+        def calculate(options: Options) -> str:
+            calls.append((options.precision, options.scale))
+            return "done"
+
+        for value in (Options(precision=3), Options(scale=3)):
+            with self.subTest(options=value):
+                calls.clear()
+                tool = FunctionTool(
+                    calculate,
+                    is_read_only=True,
+                    middlewares=[_Inject(options=value)],
+                )
+                states, _ = await self._run_tool(tool, {"options": {}})
+                self.assertEqual((states, calls), (["error"], []))
+
+    async def test_lossless_public_argument(self) -> None:
+        """Rebuild typed inputs from approved JSON with public aliases."""
+
+        validations = []
+
+        class Options(BaseModel):
+            """Public input with a strict date."""
+
+            day: date = Field(alias="when", strict=True)
+
+            @field_validator("day")
+            @classmethod
+            def record_day(cls, value: date) -> date:
+                """Record each conversion of the approved value."""
+                validations.append(value)
+                return value
+
+        calls = []
+
+        def lookup(options: Options) -> str:
+            calls.append(options)
+            return options.day.isoformat()
+
+        original = Options(when=date(2026, 1, 2))
+        validations.clear()
+        tool = FunctionTool(
+            lookup,
+            is_read_only=True,
+            middlewares=[_Inject(options=original)],
+        )
+        result = await self._run_tool(
+            tool,
+            {"options": {"when": "2026-01-01"}},
+        )
+        self.assertEqual(result, (["success"], ["2026-01-02"]))
+        self.assertEqual(calls, [original])
+        self.assertEqual(validations, [original.day])
 
     async def test_retry_after_timeout(self) -> None:
         """Retry a failed call only while the same operation is allowed."""

@@ -8,6 +8,7 @@ import uuid
 import warnings
 from copy import copy, deepcopy
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Any, AsyncGenerator, Generator, get_args
 from weakref import WeakKeyDictionary, ref
@@ -90,6 +91,13 @@ def _model_argument_error(key: str | int, exc: Exception) -> ValueError:
         if errors and errors[0]["type"] in get_args(ErrorType):
             code = errors[0]["type"]
     return ValueError(f"Invalid argument '{key}' [type={code}]")
+
+
+@dataclass
+class _CheckedArgument:
+    """A value validated once from the approved JSON."""
+
+    value: Any
 
 
 class FunctionTool(ToolBase):
@@ -325,6 +333,30 @@ class FunctionTool(ToolBase):
                 public[key] = public.pop(name)
         return public, injected
 
+    def _checked_argument(
+        self,
+        key: str,
+        value: Any,
+        original: Any,
+    ) -> _CheckedArgument:
+        """Require the approved JSON to reconstruct the middleware value."""
+        if (
+            not hasattr(self, "_arguments")
+            or key not in self._arguments
+            or type(self).__call__ is not ToolBase.__call__
+        ):
+            return super()._checked_argument(key, value, original)
+        _, adapter = self._arguments[key]
+        if adapter is None:
+            return super()._checked_argument(key, value, original)
+        try:
+            restored = adapter.validate_json(json.dumps(value))
+            if type(restored) is not type(original) or restored != original:
+                raise ValueError("Lossy tool argument conversion")
+            return _CheckedArgument(restored)
+        except Exception as exc:
+            raise _model_argument_error(key, exc) from None
+
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
         """Convert only declared model inputs after middleware runs."""
         if (
@@ -366,7 +398,9 @@ class FunctionTool(ToolBase):
                     raise ValueError(f"Ambiguous positional argument '{key}'")
 
                 value = inputs.pop(source)
-                if adapter is not None:
+                if isinstance(value, _CheckedArgument):
+                    value = value.value
+                elif adapter is not None:
                     try:
                         try:
                             payload = json.dumps(value)

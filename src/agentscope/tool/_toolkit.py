@@ -84,21 +84,52 @@ def _dispatch_arguments(
     if state is not None:
         injected["_agent_state"] = state
     # Middleware can retain references while the reviewer awaits.
-    execution = deepcopy(
+    arguments = deepcopy(
         {k: v for k, v in public.items() if k not in injected},
     )
-    arguments = execution
-    key = None
-    if middleware:
-        try:
-            key = json.dumps(arguments, sort_keys=True)
-        except TypeError:
+    projected = {}
+    if not middleware:
+        return arguments, injected, projected, None
+    try:
+        key = json.dumps(arguments, sort_keys=True)
+    except TypeError:
+        for name, value in arguments.items():
             try:
-                arguments = to_jsonable_python(execution, by_alias=True)
-                key = json.dumps(arguments, sort_keys=True)
+                json.dumps(value)
+            except TypeError:
+                pass
+            else:
+                continue
+            try:
+                public = to_jsonable_python(value, by_alias=True)
+                projected[name] = value, json.dumps(public, sort_keys=True)
+                arguments[name] = public
             except Exception:
                 raise ValueError("Invalid public tool arguments") from None
-    return execution, injected, arguments, key
+        key = json.dumps(arguments, sort_keys=True)
+    return arguments, injected, projected, key
+
+
+def _approved_arguments(
+    tool: ToolBase,
+    arguments: dict,
+    projected: dict,
+    injected: dict,
+) -> dict:
+    """Rebuild unchanged typed inputs, respecting edits to each field."""
+    result = {**arguments, **injected}
+    for name, (original, key) in projected.items():
+        if name in arguments and key == json.dumps(
+            arguments[name],
+            sort_keys=True,
+        ):
+            # pylint: disable-next=protected-access
+            result[name] = tool._checked_argument(
+                name,
+                arguments[name],
+                original,
+            )
+    return result
 
 
 def _describe_tool_error(error: Exception) -> str:
@@ -407,9 +438,9 @@ class Toolkit:
                 if published:
                     raise RuntimeError("Tool already dispatched")
                 (
-                    execution,
-                    injected,
                     arguments,
+                    injected,
+                    projected,
                     input_key,
                 ) = _dispatch_arguments(
                     tool_func,
@@ -435,23 +466,28 @@ class Toolkit:
                     ):
                         raise ValueError("Cannot retry a different tool call")
                     dispatched = invocation
-                target = await before_call(tool_func, arguments)
-                permitted = isinstance(target, ToolBase) or bool(target)
-                if not permitted:
+                decision = await before_call(tool_func, arguments)
+                permitted = False
+                if not isinstance(decision, ToolBase) and not decision:
                     return None, None
-                # An edit must take precedence over the typed snapshot.
-                if cached or arguments is not execution:
-                    if input_key == json.dumps(arguments, sort_keys=True):
-                        arguments = execution
-                    elif cached:
-                        permitted = False
-                        raise ValueError(
-                            "Cached result does not match the approved input.",
-                        )
-                return (
-                    {**arguments, **injected},
-                    target if isinstance(target, ToolBase) else tool_func,
+                target = (
+                    decision if isinstance(decision, ToolBase) else tool_func
                 )
+                if cached and input_key != json.dumps(
+                    arguments,
+                    sort_keys=True,
+                ):
+                    raise ValueError(
+                        "Cached result does not match the approved input.",
+                    )
+                prepared = _approved_arguments(
+                    target,
+                    arguments,
+                    projected,
+                    injected,
+                )
+                permitted = True
+                return prepared, target
 
             if before_call is not None and middleware:
                 # pylint: disable-next=protected-access

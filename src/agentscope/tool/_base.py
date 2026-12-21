@@ -305,6 +305,10 @@ class ToolBase(ABC):
         """Separate public inputs from Python-only middleware bindings."""
         return kwargs, {}
 
+    def _checked_argument(self, key: str, value: Any, original: Any) -> Any:
+        """Reject Python values without a declared JSON conversion."""
+        raise ValueError("Invalid public tool arguments")
+
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
         """Dispatch toolkit inputs through the existing tool entry point."""
         result = self(**kwargs)
