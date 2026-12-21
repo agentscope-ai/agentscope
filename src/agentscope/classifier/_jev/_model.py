@@ -23,25 +23,31 @@ from .._usage import ClassifierUsage
 from ...credential import TypeSafeCredential
 
 
-def _to_sdk_question(question: ClassifierQuestion) -> Any:
-    """Translate an AgentScope question to a TypeSafe question."""
+def _to_sdk_question(name: str, question: ClassifierQuestion) -> Any:
+    """Translate an AgentScope question to a TypeSafe question.
+
+    The name stands in for the instructions when the question gives none,
+    so the model is never asked something with no text to it — the same
+    default the OpenAI Decisions adapter uses.
+    """
     from typesafe_sdk import Choice, Noul, Score
 
+    instructions = question.instructions or name
     match question:
         case BinaryQuestion():
             # The binary question maps to TypeSafe's Noul primitive
             criteria = question.criteria and question.criteria.model_dump(
                 exclude_unset=True,
             )
-            return Noul(instructions=question.instructions, criteria=criteria)
+            return Noul(instructions=instructions, criteria=criteria)
         case ChoiceQuestion():
             return Choice(
-                instructions=question.instructions,
+                instructions=instructions,
                 criteria=question.criteria,
             )
         case ScoreQuestion():
             return Score(
-                instructions=question.instructions,
+                instructions=instructions,
                 criteria=question.criteria,
             )
 
@@ -136,21 +142,25 @@ class JevClassifierModel(ClassifierModelBase):
                 The typed questions keyed by name.
             **kwargs (`Any`):
                 Per-call TypeSafe options, e.g. ``extra_headers`` and
-                ``extra_body``.
+                ``extra_body``. ``model`` may also be set here, in which case
+                it overrides the instance default for this call only.
 
         Returns:
             `ClassifierResponse`:
                 The typed probabilistic answers keyed by question name.
         """
         start_time = perf_counter()
+        # Per-call options override defaults.
         response = await self.client.system_one(
-            state=state,
-            questions={
-                name: _to_sdk_question(question)
-                for name, question in questions.items()
+            **{
+                "state": state,
+                "questions": {
+                    name: _to_sdk_question(name, question)
+                    for name, question in questions.items()
+                },
+                "model": self.model,
+                **kwargs,
             },
-            model=self.model,
-            **kwargs,
         )
         return ClassifierResponse(
             model=response.model,

@@ -1,16 +1,25 @@
 # -*- coding: utf-8 -*-
 """AgentScope app factory."""
+import json
+import os
 import secrets
+from weakref import WeakValueDictionary
 from typing import Type, TYPE_CHECKING, Any
+
+from pydantic import TypeAdapter
 
 from ._lifespan import lifespan
 from .access import DenyAllResourceAccessPolicy, ResourceAccessPolicyBase
 from .hub import HubBase, HubError, MCPHubBase, SkillHubBase
+from ._service._session import SessionBusyError
 from .rag.blob_store import BlobStoreBase, LocalBlobStore
 from .rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from .workspace_manager import WorkspaceManagerBase
+from ..workspace import AgentPurgedError
 from ._router import (
+    asr_router,
     agent_router,
+    background_task_router,
     channel_router,
     chat_router,
     credential_router,
@@ -20,20 +29,28 @@ from ._router import (
     embedding_model_router,
     mcp_router,
     model_router,
+    realtime_router,
     tts_model_router,
+    voice_profile_router,
     schedule_router,
     session_router,
     skill_router,
     sop_router,
     workspace_router,
 )
-from ._types import AgentMiddlewareFactory, AgentToolFactory, SubAgentTemplate
+from ._types import (
+    AgentMiddlewareFactory,
+    AgentToolFactory,
+    RealtimeIceServer,
+    SubAgentTemplate,
+)
 from .channel import ChannelBase, ChannelTypeRegistry
 from .message_bus import MessageBus
 from .storage import StorageBase
 from ..agent import Agent
 from ..credential import CredentialFactory, CredentialBase
-from ..rag import ApproxTokenChunker, ChunkerBase, ParserBase, TextParser
+from ..rag import ChunkerBase, ParserBase, TextParser
+from ..rag._chunker import BUILTIN_CHUNKERS
 
 from .._logging import logger
 from .._version import __version__
@@ -76,6 +93,29 @@ def _index_hubs(hubs: list | None, kind: str) -> dict:
     return indexed
 
 
+def _load_realtime_ice_servers(
+    configured: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Load and validate browser-compatible ICE server dictionaries."""
+    servers: Any = configured
+    if servers is None:
+        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS")
+        if not raw:
+            return []
+        try:
+            servers = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "AGENTSCOPE_REALTIME_ICE_SERVERS must be valid JSON.",
+            ) from exc
+
+    validated = TypeAdapter(list[RealtimeIceServer]).validate_python(servers)
+    return [
+        server.model_dump(mode="json", by_alias=True, exclude_none=True)
+        for server in validated
+    ]
+
+
 def create_app(
     storage: StorageBase,
     message_bus: MessageBus,
@@ -88,17 +128,21 @@ def create_app(
     mcp_hubs: list[MCPHubBase] | None = None,
     skill_hubs: list[SkillHubBase] | None = None,
     *,
+    enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
     extra_credentials: list[Type[CredentialBase]] | None = None,
     extra_middlewares: list[FastAPIMiddleware] | None = None,
     extra_agent_middlewares: AgentMiddlewareFactory | None = None,
     extra_agent_tools: AgentToolFactory | None = None,
+    tool_offload_timeout_secs: float | None = 10.0,
     custom_subagent_templates: list[SubAgentTemplate] | None = None,
     custom_agent_cls: Type[Agent] | None = None,
     resource_access_policy: ResourceAccessPolicyBase | None = None,
     channels: list[Type[ChannelBase]] | None = None,
     download_secret: str | None = None,
+    realtime_ice_servers: list[dict[str, Any]] | None = None,
+    allowed_stdio_commands: list[str] | None = None,
     title: str = "AgentScope",
     version: str = __version__,
     **kwargs: Any,
@@ -163,13 +207,27 @@ def create_app(
             ones for overlapping types, with a warning); pass a
             **dict** ``media_type → parser`` for explicit routing
             (one parser bound to multiple types, type aliases, ...).
+            Use lowercase keys. The worker lowercases the upload's
+            Content-Type before lookup but keeps dict keys unchanged.
             Defaults to ``[TextParser()]`` when
             ``knowledge_base_manager`` is set.
+
+            To accept only XLSM workbooks, including uploads labeled
+            ``application/vnd.ms-excel.sheet.macroEnabled.12``, use:
+
+            .. code-block:: python
+
+                from agentscope.rag import ExcelParser
+
+                xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+                knowledge_parsers = {xlsm: ExcelParser()}
+
         knowledge_chunkers (`list[Type[ChunkerBase]] | None`, optional):
             The chunker classes users can choose from when creating a
-            knowledge base.  The chunker type and parameters are pinned
-            on the knowledge base record and reconstructed by the index
-            worker.  Defaults to ``[ApproxTokenChunker]`` when
+            knowledge base. The selected type and parameters are stored
+            on the knowledge base record, may be updated with a full
+            reindex, and are reconstructed by the index worker. Defaults
+            to the built-in chunkers when
             ``knowledge_base_manager`` is set.
         blob_store (`BlobStoreBase | None`, optional):
             Backend storing uploaded document bytes between the
@@ -178,6 +236,12 @@ def create_app(
             :class:`~agentscope.app.rag.blob_store.LocalBlobStore`
             rooted at ``./blobs``.  Its lifecycle (``__aenter__`` /
             ``__aexit__``) is managed by the app lifespan.
+        enable_chunker_updates (`bool`, defaults to ``False``):
+            Allow changing an existing knowledge base's chunker. Enable
+            after its indexing workers, read and write traffic, and chat
+            retrieval have moved to upgraded instances. Once a chunker has
+            changed, all instances must continue to support reindexing,
+            even if further edits are disabled.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an
@@ -213,6 +277,18 @@ def create_app(
             subclasses to register before the app starts.  Equivalent to
             calling :func:`~agentscope.credential.CredentialFactory.
             register_credential` for each class.
+        allowed_stdio_commands (`list[str] | None`, optional):
+            Executables that callers may add to a workspace as stdio
+            MCPs. A stdio server runs a local process, so unrestricted
+            registration can execute code as the service's OS user.
+            Commands match exactly, including any path. Direct
+            registration rejects a disallowed command with HTTP 403.
+            Adding from the library, including from an installed hub
+            card, reports each rejected entry in ``failed``.
+            ``None`` (the default) allows any command. An empty list
+            blocks all new stdio additions through these two routes.
+            Existing workspace entries and ``default_mcps`` are outside
+            the scope of this check.
         extra_middlewares (`list[Middleware] | None`, optional):
             Additional ASGI middlewares to add to the application.
         extra_agent_middlewares (`AgentMiddlewareFactory | None`, optional):
@@ -274,6 +350,12 @@ def create_app(
             be set explicitly behind a load balancer** — otherwise a
             token minted by one replica is rejected by the next, and
             downloads fail at random.
+        realtime_ice_servers (`list[dict[str, Any]] | None`, optional):
+            STUN and TURN servers exposed to browser WebRTC clients. When
+            omitted, the JSON array in
+            ``AGENTSCOPE_REALTIME_ICE_SERVERS`` is used. The default is an
+            empty list, which permits host candidates without silently
+            sending network metadata to a public STUN service.
         title (`str`, defaults to ``"AgentScope"``):
             OpenAPI title shown in the docs UI.
         version (`str`, defaults to the package version):
@@ -299,6 +381,7 @@ def create_app(
     app.state.knowledge_base_manager = knowledge_base_manager
     app.state.extra_agent_middlewares = extra_agent_middlewares
     app.state.extra_agent_tools = extra_agent_tools
+    app.state.tool_offload_timeout_secs = tool_offload_timeout_secs
     app.state.custom_agent_cls = custom_agent_cls
     app.state.resource_access_policy = (
         resource_access_policy or DenyAllResourceAccessPolicy()
@@ -311,7 +394,17 @@ def create_app(
     app.state.channel_type_registry = ChannelTypeRegistry(channels or [])
     app.state.mcp_hubs = _index_hubs(mcp_hubs, "MCP")
     app.state.skill_hubs = _index_hubs(skill_hubs, "skill")
+    app.state.allowed_stdio_commands = (
+        None
+        if allowed_stdio_commands is None
+        else frozenset(allowed_stdio_commands)
+    )
     app.state.download_secret = download_secret or secrets.token_urlsafe(32)
+    app.state.realtime_ice_servers = _load_realtime_ice_servers(
+        realtime_ice_servers,
+    )
+    app.state.realtime_connections = {}
+    app.state.realtime_offer_locks = WeakValueDictionary()
 
     # Parser / chunker / blob-store defaults only make sense when the
     # KB feature is actually enabled.  When ``knowledge_base_manager`` is
@@ -333,7 +426,7 @@ def create_app(
         chunker_classes = list(
             knowledge_chunkers
             if knowledge_chunkers is not None
-            else [ApproxTokenChunker],
+            else BUILTIN_CHUNKERS,
         )
         # Backward compatibility: the deprecated ``knowledge_chunker``
         # instance is only used for its class.
@@ -364,6 +457,7 @@ def create_app(
         app.state.knowledge_parsers = knowledge_parsers
         app.state.knowledge_chunkers = knowledge_chunkers
         app.state.blob_store = blob_store
+    app.state.enable_chunker_updates = enable_chunker_updates
     app.state.enable_index_worker = (
         enable_index_worker and knowledge_base_manager is not None
     )
@@ -387,7 +481,9 @@ def create_app(
 
     # Built-in routers
     for router in (
+        asr_router,
         agent_router,
+        background_task_router,
         chat_router,
         credential_router,
         health_router,
@@ -400,11 +496,35 @@ def create_app(
         sop_router,
         workspace_router,
         model_router,
+        realtime_router,
         tts_model_router,
+        voice_profile_router,
         embedding_model_router,
         channel_router,
     ):
         app.include_router(router)
+
+    @app.exception_handler(SessionBusyError)
+    async def _on_session_busy(
+        _: Request,
+        exc: SessionBusyError,
+    ) -> JSONResponse:
+        """Allow callers to retry deletion after lock contention."""
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(AgentPurgedError)
+    async def _on_agent_purged(
+        _: Request,
+        exc: AgentPurgedError,
+    ) -> JSONResponse:
+        """A skill write that lost the race with agent deletion."""
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": str(exc)},
+        )
 
     @app.exception_handler(HubError)
     async def _on_hub_error(_: Request, exc: HubError) -> JSONResponse:

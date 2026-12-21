@@ -195,6 +195,9 @@ class ProviderNameValues:
     VOLCENGINE = "volcengine"
     """The Volcengine provider name."""
 
+    ZHIPU = "zhipu"
+    """The Zhipu provider name."""
+
     AZURE_AI_OPENAI = (
         GenAIAttributes.GenAiProviderNameValues.AZURE_AI_OPENAI.value
     )
