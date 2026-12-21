@@ -2947,6 +2947,7 @@ class RealtimeAgent:
                 denial = interrupted
                 return False
             current, snapshot = decision, basis
+            approved = self._engine.dispatch_policy(snapshot)
             target_identity = target.approval_identity()
             final_input = json.dumps(arguments, sort_keys=True)
             same_target = target_identity == identity and json.dumps(
@@ -2984,6 +2985,7 @@ class RealtimeAgent:
                 target_identity,
                 snapshot,
                 confirmed and same_target,
+                approved,
             )
             policy = self.state.effective_permission_context
             if (

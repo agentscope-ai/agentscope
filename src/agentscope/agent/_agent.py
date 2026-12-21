@@ -3073,6 +3073,7 @@ class Agent:
                     replaced = target_identity != identity
                     confirmed = was_confirmed and not changed and not replaced
                     current, snapshot = decision, basis
+                    approved = self._engine.dispatch_policy(snapshot)
                     if changed or replaced:
                         jsonschema.validate(arguments, target.input_schema)
                         if isinstance(target, AskUser):
@@ -3146,13 +3147,6 @@ class Agent:
                                 current,
                                 guards,
                             )
-                        approved = (
-                            snapshot[0]
-                            if snapshot is not None
-                            else deepcopy(
-                                self.state.effective_permission_context,
-                            )
-                        )
                         current = await self._engine.check_dispatch(
                             self.state,
                             current,
@@ -3160,6 +3154,7 @@ class Agent:
                             target_identity,
                             snapshot,
                             confirmed,
+                            approved,
                         )
                         if retry:
                             if current.behavior != PermissionBehavior.ALLOW:

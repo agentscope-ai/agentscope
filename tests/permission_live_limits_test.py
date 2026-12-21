@@ -407,6 +407,70 @@ class LiveApprovalLimitsTest(IsolatedAsyncioTestCase):
                     ([RequireUserConfirmEvent], [], 1),
                 )
 
+    async def test_policy_changes_during_final_rule_match(self) -> None:
+        """A suspended allow rule cannot override a new hard restriction."""
+        for realtime, mode in product(
+            (False, True),
+            (PermissionMode.ASK, PermissionMode.BYPASS),
+        ):
+            with self.subTest(realtime=realtime, mode=mode):
+                executed = []
+
+                def write() -> str:
+                    executed.append(True)
+                    return "written"
+
+                tool = FunctionTool(write)
+                agent_class = RealtimeAgent if realtime else Agent
+                agent = agent_class(
+                    "agent",
+                    "Help",
+                    ScriptedModel([[]]) if realtime else MockModel(),
+                    toolkit=Toolkit(tools=[tool]),
+                )
+                policy = agent.state.permission_context
+                policy.mode = mode
+                policy.interactive = False
+                agent._engine.add_rule(
+                    PermissionRule(
+                        tool_name=tool.name,
+                        rule_content="match",
+                        behavior=PermissionBehavior.ALLOW,
+                        source="session",
+                    ),
+                )
+
+                async def match(*_args: object) -> bool:
+                    if matcher.await_count == 2:
+                        await asyncio.sleep(0)
+                        if mode == PermissionMode.ASK:
+                            agent.state.permission_context = PermissionContext(
+                                read_only=True,
+                                interactive=False,
+                            )
+                        else:
+                            agent._engine.add_rule(_deny(tool.name))
+                    return True
+
+                matcher = AsyncMock(side_effect=match)
+                tool.match_rule = matcher
+                call = ToolCallBlock(id="call", name=tool.name, input="{}")
+                agent.state.append_context(agent.name, [call])
+                if realtime:
+                    async with agent:
+                        agent._reply_id = agent.state.context[-1].id
+                        await agent._run_tool(agent._reply_id, call)
+                else:
+                    async for _ in agent._execute_tool_call(call):
+                        pass
+                (result,) = agent.state.context[-1].get_content_blocks(
+                    "tool_result",
+                )
+                self.assertEqual(
+                    (matcher.await_count, executed, result.state),
+                    (2, [], "denied"),
+                )
+
     async def test_agents_rebind_before_execution(self) -> None:
         """Replacing live state during review blocks actual tool execution."""
         for realtime, restriction in product(

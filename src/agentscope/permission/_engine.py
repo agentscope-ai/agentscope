@@ -705,6 +705,15 @@ class PermissionEngine:
             authority = self._live_authority()
         return context.model_copy(deep=True), authority
 
+    def dispatch_policy(self, basis: tuple | None) -> PermissionContext:
+        """Capture policy before the last async checks, reusing AUTO's copy."""
+        if basis is not None:
+            return basis[0]
+        policy = (
+            self.context_provider() if self.context_provider else self.context
+        )
+        return policy.model_copy(deep=True)
+
     async def check_dispatch(
         self,
         state: "AgentState",
@@ -713,6 +722,7 @@ class PermissionEngine:
         identity: tuple,
         basis: tuple | None,
         confirmed: bool,
+        approved: PermissionContext,
     ) -> PermissionDecision:
         """Validate the grant after the final asynchronous policy lookup."""
         decision = await state.check_dispatch_policy(decision)
@@ -724,6 +734,11 @@ class PermissionEngine:
             if self.context_provider
             else state.effective_permission_context
         )
+        if basis is None and policy != approved:
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message="Permissions changed during the final check.",
+            )
         if not confirmed:
             # Leaving AUTO invalidates its grant without rereading evidence.
             current = (
