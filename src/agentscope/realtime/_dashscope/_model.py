@@ -144,6 +144,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._image_event_ids: deque[str] = deque(maxlen=64)
         # A create rejection can outlive its turn, even after another ACK.
         self._response_turns: deque[tuple[str, int]] = deque(maxlen=64)
+        self._pending_create_id: str | None = None
+        self._active_create_id: str | None = None
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
         self._image_commit_generation: int | None = None
@@ -418,6 +420,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._advance_input_buffer()
         self._image_event_ids.clear()
         self._response_turns.clear()
+        self._pending_create_id = None
+        self._active_create_id = None
         self._next_image_at = 0.0
         self._fail_commits("Session closed during commit.")
 
@@ -460,6 +464,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 self._image_response_id = ""
             self._image_commit_generation = None
             event_id = f"event_{uuid.uuid4().hex}"
+            self._pending_create_id = None
             if (
                 submitted is not None
                 and submitted == self._manual_commit_generation
@@ -467,6 +472,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 # Register before send. Follow-up tool requests must not
                 # inherit the user turn that triggered the first response.
                 self._response_turns.append((event_id, submitted))
+                self._pending_create_id = event_id
                 self._manual_commit_generation = None
             await self._send({"type": "response.create", "event_id": event_id})
 
@@ -578,6 +584,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             return True
         return bool(self._item_id and self._item_id == self._image_response_id)
 
+    def _finish_response(self, item_id: str) -> None:
+        """Release only the response identified by a terminal frame."""
+        if item_id == self._item_id:
+            self._item_id = ""
+            self._active_create_id = None
+        if item_id and item_id == self._image_response_id:
+            self._image_response_id = None
+
     def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
         """Match rejected image requests even across turn boundaries."""
         message = error.get("message") or ""
@@ -595,14 +609,22 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
         elif event_id:
+            if server_error and event_id == self._active_create_id:
+                # A terminal fault need not be followed by response.done.
+                done = me.ResponseDoneEvent(item_id=self._item_id)
+                self._finish_response(done.item_id)
+                return me.ModelErrorEvent(
+                    code=code,
+                    message=message,
+                    response=done,
+                )
             for request_id, submitted in reversed(self._response_turns):
                 if request_id != event_id:
                     continue
-                if (
-                    self._image_response_id == ""
-                    and request_id == self._response_turns[-1][0]
-                ):
-                    self._image_response_id = None
+                if request_id == self._pending_create_id:
+                    self._pending_create_id = None
+                    if self._image_response_id == "":
+                        self._image_response_id = None
                 return me.ModelErrorEvent(
                     code=code,
                     message=message,
@@ -659,6 +681,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
             case "response.created":
                 self._item_id = data.get("response", {}).get("id", "")
+                self._active_create_id = self._pending_create_id
+                self._pending_create_id = None
                 if self._image_response_id == "":
                     self._image_response_id = self._item_id or None
                 return me.ResponseCreatedEvent(item_id=self._item_id)
@@ -671,10 +695,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     input_tokens=usage.get("input_tokens") or 0,
                     output_tokens=usage.get("output_tokens") or 0,
                 )
-                if done.item_id == self._item_id:
-                    self._item_id = ""
-                if done.item_id and done.item_id == self._image_response_id:
-                    self._image_response_id = None
+                self._finish_response(done.item_id)
                 if response.get("status") == "failed":
                     details = response.get("status_details") or {}
                     error = details.get("error") or {}

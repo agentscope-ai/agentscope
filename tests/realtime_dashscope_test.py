@@ -1285,13 +1285,18 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
         self.assertEqual(self._sent()[-1], RESPONSE_CREATE)
         return self._sent()[-1]["event_id"]
 
-    async def _reject(self, agent: RealtimeAgent, event_id: str) -> None:
+    async def _reject(
+        self,
+        agent: RealtimeAgent,
+        event_id: str,
+        **fault: str,
+    ) -> None:
         error = self.model._parse(
             {
                 "type": "error",
                 "error": {
-                    "type": "invalid_request_error",
                     "event_id": event_id,
+                    **(fault or {"type": "invalid_request_error"}),
                 },
             },
         )
@@ -1360,6 +1365,67 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
     async def test_rejection_during_next_reply(self) -> None:
         """A new assistant response continues to completion."""
         await self._check_late_rejection("streaming")
+
+    async def _response_event(
+        self,
+        agent: RealtimeAgent,
+        kind: str,
+        item_id: str,
+    ) -> None:
+        event = self.model._parse({"type": kind, "response": {"id": item_id}})
+        assert event is not None
+        await agent._on_model_event(event)
+
+    async def _start_response(self, agent: RealtimeAgent, item_id: str) -> str:
+        await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+        request = await self._commit(agent)
+        await self._response_event(agent, "response.created", item_id)
+        return request
+
+    async def test_tagged_server_failure_ends_reply_once(self) -> None:
+        """Fail immediately even if a terminal frame arrives much later."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            for item_id, fault in (
+                ("r1", {"type": "server_error"}),
+                ("r2", {"code": "internal_error"}),
+            ):
+                with self.subTest(fault=fault):
+                    request = await self._start_response(agent, item_id)
+                    await self._reject(agent, request, **fault)
+                    self.assertEqual(
+                        [
+                            e.finished_reason
+                            for e in agent.drain_events()
+                            if isinstance(e, ReplyEndEvent)
+                            and e.reply_id == item_id
+                        ],
+                        [ReplyFinishedReason.ERROR],
+                    )
+                    await self._response_event(agent, "response.done", item_id)
+                    self.assertEqual(list(agent.drain_events()), [])
+
+    async def test_tagged_server_failure_after_next_reply_starts(self) -> None:
+        """A fault for a finished response cannot end its successor."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            first = await self._start_response(agent, "r1")
+            await self._response_event(agent, "response.done", "r1")
+            await self._start_response(agent, "r2")
+            await self._reject(agent, first, type="server_error")
+            await self._response_event(agent, "response.done", "r2")
+            self.assertEqual(
+                [
+                    (e.reply_id, e.finished_reason)
+                    for e in agent.drain_events()
+                    if isinstance(e, ReplyEndEvent)
+                    and e.reply_id in ("r1", "r2")
+                ],
+                [
+                    ("r1", ReplyFinishedReason.COMPLETED),
+                    ("r2", ReplyFinishedReason.COMPLETED),
+                ],
+            )
 
     async def test_current_rejection_preserves_older_transcript(self) -> None:
         """An error for B cannot retire A's outstanding transcription."""
