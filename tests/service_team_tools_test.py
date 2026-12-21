@@ -361,7 +361,6 @@ class TestAgentCreate(_TeamToolsTestBase):
             hint_payload,
             {
                 "type": "hint",
-                "source_role": None,
                 "id": AnyString(),
                 "created_at": AnyString(),
                 "finished_at": AnyString(),
@@ -1269,7 +1268,6 @@ class TestTeamSay(_TeamToolsTestBase):
             target_inbox[0][1],
             {
                 "type": "hint",
-                "source_role": None,
                 "id": AnyString(),
                 "created_at": AnyString(),
                 "finished_at": AnyString(),

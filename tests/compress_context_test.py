@@ -2130,7 +2130,6 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     },
                     {
                         "type": "hint",
-                        "source_role": None,
                         "hint": [
                             {
                                 "type": "text",
@@ -2158,7 +2157,6 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     },
                     {
                         "type": "hint",
-                        "source_role": None,
                         "hint": (
                             "<system-reminder>The image named 'img4' is "
                             "removed to free up context "
@@ -2354,7 +2352,6 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                             },
                             {
                                 "type": "hint",
-                                "source_role": None,
                                 "hint": [
                                     {
                                         "type": "text",
@@ -2384,7 +2381,6 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                             },
                             {
                                 "type": "hint",
-                                "source_role": None,
                                 "hint": (
                                     "<system-reminder>The image named 'img4' "
                                     "is offloaded into "
@@ -2556,7 +2552,6 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                         },
                         {
                             "type": "hint",
-                            "source_role": None,
                             "hint": [
                                 {
                                     "type": "text",

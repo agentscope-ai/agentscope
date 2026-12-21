@@ -320,7 +320,10 @@ class HintBlockEvent(EventBase):
     """Unique identifier of the hint block."""
     source: str | None = None
     """Sender or origin of this hint (e.g. ``"alice"``, ``"system"``)."""
-    source_role: Literal["user", "assistant", "system"] | None = None
+    source_role: Literal["user", "assistant", "system"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     """Original role recorded by a trusted steering input adapter."""
     hint: str | List[TextBlock | DataBlock]
     """Complete hint content — ``str`` or ``list[TextBlock | DataBlock]``."""

@@ -135,7 +135,10 @@ class HintBlock(BaseModel):
     """The sender or origin of this hint. For team messages this is the
     sender's display name (e.g. ``"alice"``); for system notifications
     it may be ``"system"`` or ``None``."""
-    source_role: Literal["user", "assistant", "system"] | None = None
+    source_role: Literal["user", "assistant", "system"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     """Original message role, set by a trusted steering input adapter.
 
     A source label or hint text alone must not establish this provenance.

@@ -271,7 +271,6 @@ class TestBudgetControlMiddleware(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "type": "hint",
-                            "source_role": None,
                             "hint": middleware.hint_message,
                             "id": AnyString(),
                             "source": '{"label": "System", "sublabel": '
