@@ -75,6 +75,10 @@ class TeamMemberLoopMiddleware(MiddlewareBase):
                     block
                     for block in reversed(blocks)
                     if isinstance(block, ToolCallBlock)
+                    # The builtin structured-output tool only finalizes
+                    # the reply; it is not new work, so it must not
+                    # invalidate a report made just before it.
+                    and block.name != "GenerateStructuredOutput"
                 ),
                 None,
             )
@@ -202,6 +206,18 @@ class TeamMemberLoopMiddleware(MiddlewareBase):
                 agent.state.cur_iter,
                 agent.react_config.max_iters - 1,
             )
+
+            # A satisfied structured-output requirement makes the agent
+            # exit again immediately, with no reasoning round in
+            # between, so the reminder could never be acted on. Clear
+            # it: the next round can report via TeamSay and then
+            # regenerate the structured output.
+            reply_context = getattr(agent.state, "reply_context", None)
+            if (
+                reply_context is not None
+                and reply_context.structured_output is not None
+            ):
+                reply_context.structured_output = None
 
             hint_block = HintBlock(
                 hint=instruction,
