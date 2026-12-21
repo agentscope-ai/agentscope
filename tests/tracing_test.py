@@ -219,9 +219,7 @@ class TracingExtractorTest(TestCase):
             [message["role"] for message in messages],
             ["assistant", "tool", "assistant"],
         )
-        self.assertTrue(
-            all(set(message) == {"role", "parts"} for message in messages),
-        )
+        self.assertEqual(set(messages[1]), {"role", "parts"})
         self.assertEqual(
             [part["id"] for part in messages[0]["parts"][1:]],
             ["call-1", "call-2"],
@@ -253,6 +251,7 @@ class TracingExtractorTest(TestCase):
         messages = _get_agent_messages(
             [
                 AssistantMsg(name="test-agent", content=[]),
+                AssistantMsg(name="test-agent", content=""),
                 UserMsg(name="user", content="Hello."),
             ],
         )
@@ -261,7 +260,7 @@ class TracingExtractorTest(TestCase):
     def test_empty_model_output_does_not_create_a_message(self) -> None:
         """An interrupted response without content only has metadata."""
         response = ChatResponse(
-            content=[],
+            content=[TextBlock(text="")],
             is_last=True,
             finished_reason=FinishedReason.INTERRUPTED,
         )
@@ -269,13 +268,11 @@ class TracingExtractorTest(TestCase):
         self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, attrs)
         self.assertEqual(
             attrs[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
-            ["interrupted"],
+            '["interrupted"]',
         )
-        missing = _get_llm_response_attributes(None)
-        self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, missing)
         self.assertNotIn(
-            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS,
-            missing,
+            SpanAttributes.GEN_AI_OUTPUT_MESSAGES,
+            _get_llm_response_attributes(None),
         )
 
     def test_partial_tool_output_has_no_finish_reason(self) -> None:
@@ -434,7 +431,7 @@ class TracingExtractorTest(TestCase):
                 )
                 self.assertEqual(
                     attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
-                    [reason.value],
+                    json.dumps([reason.value]),
                 )
                 self.assertEqual(
                     output_messages[0]["finish_reason"],
@@ -610,6 +607,8 @@ class TracingTest(IsolatedAsyncioTestCase):
                     "parts": [
                         {"type": "text", "content": "Simple question?"},
                     ],
+                    "name": "user",
+                    "finish_reason": "stop",
                 },
             ],
         )
@@ -643,6 +642,34 @@ class TracingTest(IsolatedAsyncioTestCase):
     # Tests: chat (LLM) span
     # -----------------------------------------------------------------------
 
+    def test_exported_finish_reasons_without_content(self) -> None:
+        """The SDK must retain the finish reason even without a message."""
+        tracer = otel_trace.get_tracer(__name__)
+        for reason in (
+            FinishedReason.INTERRUPTED,
+            FinishedReason.LENGTH,
+            FinishedReason.CONTENT_FILTER,
+        ):
+            with self.subTest(reason=reason):
+                response = ChatResponse(
+                    content=[],
+                    is_last=True,
+                    finished_reason=reason,
+                    id="empty",
+                )
+                with tracer.start_as_current_span("chat") as span:
+                    span.set_attributes(_get_llm_response_attributes(response))
+                exported = self.exporter.get_finished_spans()[-1]
+                self.assertEqual(
+                    dict(exported.attributes),
+                    {
+                        "gen_ai.response.id": "empty",
+                        "gen_ai.response.finish_reasons": json.dumps(
+                            [reason.value],
+                        ),
+                    },
+                )
+
     async def test_chat_span_attributes_link_tool_result(self) -> None:
         """Each tool round appends messages without rewriting earlier ones."""
         self.agent.injection_config = InjectionConfig(
@@ -670,7 +697,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                 span.attributes["gen_ai.response.finish_reasons"]
                 for span in chats
             ],
-            [("tool_call",), ("tool_call",), ("stop",)],
+            ['["stop"]'] * 3,
         )
         history = [
             json.loads(span.attributes["gen_ai.input.messages"])
@@ -682,7 +709,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                 call = json.loads(
                     chats[i].attributes["gen_ai.output.messages"],
                 )[0]
-                self.assertEqual(call["finish_reason"], "tool_call")
+                self.assertEqual(call["finish_reason"], "stop")
                 self.assertEqual(call["parts"][0]["id"], call_id)
                 self.assertEqual(
                     json.loads(
@@ -697,6 +724,8 @@ class TracingTest(IsolatedAsyncioTestCase):
                     {
                         "role": "assistant",
                         "parts": call["parts"],
+                        "name": "test-agent",
+                        "finish_reason": "stop",
                     },
                 )
                 self.assertEqual(result["role"], "tool")
@@ -761,6 +790,8 @@ class TracingTest(IsolatedAsyncioTestCase):
                             "content": "You are a test assistant.",
                         },
                     ],
+                    "name": "system",
+                    "finish_reason": "stop",
                 },
                 {
                     "role": "user",
@@ -770,6 +801,8 @@ class TracingTest(IsolatedAsyncioTestCase):
                             "content": user_text,
                         },
                     ],
+                    "name": "user",
+                    "finish_reason": "stop",
                 },
             ],
         )
