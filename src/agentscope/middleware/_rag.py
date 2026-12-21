@@ -31,7 +31,9 @@ service, to the knowledge-base manager) that constructs the
 """
 import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
+from string import Formatter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -61,6 +63,7 @@ from ..message import (
     ToolResultState,
 )
 from ..permission import PermissionBehavior, PermissionDecision
+from ..rag._knowledge import _read_existing
 from ..tool import ParamsBase, ToolBase, ToolChunk
 
 if TYPE_CHECKING:
@@ -74,8 +77,7 @@ _DEFAULT_HINT_TEMPLATE = (
     "knowledge base(s) and may be helpful for the current "
     "request:\n<content>{context}</content></system-reminder>"
 )
-# Wrapper around the formatted search results.  Must contain a single
-# ``{context}`` placeholder — :func:`_wrap_hint` splits on it.
+# Wrapper around the formatted search results with one context field.
 
 _MAX_CANDIDATE_K = 50
 # Upper bound on the candidates handed to the reranker, both as the
@@ -153,6 +155,7 @@ class _SearchKnowledgeTool(ToolBase):
         rerank_model: "ChatModelBase | None" = None,
         rerank_candidate_k: int | None = None,
         rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
+        existing_collections_only: bool = False,
     ) -> None:
         """Initialize the search tool.
 
@@ -173,11 +176,14 @@ class _SearchKnowledgeTool(ToolBase):
             rerank_prompt (`str`, defaults to \
             ``_DEFAULT_RERANK_PROMPT``):
                 The instruction part of the reranker prompt.
+            existing_collections_only (`bool`):
+                Query hosted collections without creating them on read.
         """
         # ``ToolBase`` expects a list of *tool* middlewares; this tool
         # has none of its own (the owning ``RAGMiddleware`` is an
         # *agent* middleware, not a tool one).
         super().__init__()
+        self._existing_only = existing_collections_only
         self._knowledge_bases = knowledge_bases
         self._top_k = top_k
         self._score_threshold = score_threshold
@@ -319,6 +325,7 @@ class _SearchKnowledgeTool(ToolBase):
                 rerank_model=self._rerank_model,
                 rerank_candidate_k=self._rerank_candidate_k,
                 rerank_prompt=self._rerank_prompt,
+                existing_collections_only=self._existing_only,
             )
         except Exception as e:  # pylint: disable=broad-except
             logger.exception("search_knowledge failed.")
@@ -356,6 +363,7 @@ async def _search_across(
     rerank_model: "ChatModelBase | None" = None,
     rerank_candidate_k: int | None = None,
     rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
+    existing_collections_only: bool = False,
 ) -> list["VectorSearchResult"]:
     """Search every knowledge base concurrently and merge the results.
 
@@ -423,11 +431,17 @@ async def _search_across(
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
-            return await kb.search(
-                queries=queries_list,
-                top_k=rerank_candidate_k,
-                score_threshold=score_threshold,
+            scope = (
+                _read_existing(kb)
+                if existing_collections_only
+                else nullcontext()
             )
+            with scope:
+                return await kb.search(
+                    queries=queries_list,
+                    top_k=rerank_candidate_k,
+                    score_threshold=score_threshold,
+                )
         except Exception as error:
             return error
 
@@ -580,8 +594,8 @@ def _format_results(
 ) -> list[TextBlock | DataBlock]:
     """Render search results as a numbered, cited list of blocks.
 
-    Every result becomes a numbered source citation, including the page
-    number when available, followed by its chunk content (text inlined,
+    Every result becomes a numbered source citation, including the page or
+    slide number when available, followed by its chunk content (text inlined,
     multimodal blocks kept as standalone
     :class:`DataBlock` entries).  Adjacent text fragments are merged
     into a single :class:`TextBlock` so downstream consumers see one
@@ -600,9 +614,11 @@ def _format_results(
     last = len(results)
     for index, result in enumerate(results, start=1):
         source = result.chunk.source
-        page = result.chunk.metadata.get("page")
-        if type(page) is int and page > 0:
-            source = f"{source}, page: {page}"
+        for location in ("page", "slide"):
+            number = result.chunk.metadata.get(location)
+            if type(number) is int and number > 0:
+                source = f"{source}, {location}: {number}"
+                break
         prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):
@@ -630,6 +646,49 @@ def _format_results(
     return merged
 
 
+def _split_hint_template(template: str) -> tuple[str, str]:
+    """Parse a hint template and return the text around its context field.
+
+    Args:
+        template (`str`):
+            Hint format string.
+
+    Returns:
+        `tuple[str, str]`:
+            The literal prefix and suffix with escaped braces resolved.
+
+    Raises:
+        ValueError: If the format string or its fields are invalid.
+    """
+    prefix: list[str] = []
+    suffix: list[str] = []
+    literals = prefix
+    count = 0
+    for literal, field_name, format_spec, conversion in Formatter().parse(
+        template,
+    ):
+        literals.append(literal)
+        if field_name is None:
+            continue
+        if field_name != "context":
+            raise ValueError(
+                f"hint_template has an unknown placeholder: {field_name!r}.",
+            )
+        if format_spec or conversion is not None:
+            raise ValueError(
+                "hint_template must use '{context}' without a format "
+                "specification or conversion.",
+            )
+        count += 1
+        literals = suffix
+    if count != 1:
+        raise ValueError(
+            "hint_template must contain exactly one '{context}' "
+            f"placeholder; found {count}.",
+        )
+    return "".join(prefix), "".join(suffix)
+
+
 def _wrap_hint(
     template: str,
     blocks: list[TextBlock | DataBlock],
@@ -637,11 +696,9 @@ def _wrap_hint(
     """Substitute ``{context}`` in ``template`` with the rendered blocks.
 
     When every block is a :class:`TextBlock` the result is a single
-    ``str`` (cheap, no block overhead).  When the blocks include
-    multimodal :class:`DataBlock` content the template is split on
-    ``{context}`` and the surrounding text is prepended / appended as
-    :class:`TextBlock` items, producing a ``list[TextBlock |
-    DataBlock]`` that preserves the binary payloads end-to-end.
+    ``str``. When the blocks include multimodal :class:`DataBlock`
+    content, the prefix and suffix are added as text around the blocks
+    to preserve the binary payloads.
 
     Args:
         template (`str`):
@@ -654,22 +711,22 @@ def _wrap_hint(
             A plain string for text-only payloads, or a list of blocks
             when binary payloads are involved.
     """
+    prefix, suffix = _split_hint_template(template)
     if all(isinstance(b, TextBlock) for b in blocks):
         joined = "\n".join(b.text for b in blocks)  # type: ignore[union-attr]
-        return template.format(context=joined)
+        return prefix + joined + suffix
 
-    prefix, _, end = template.partition("{context}")
     wrapped: list[TextBlock | DataBlock] = list(blocks)
     if prefix:
         if isinstance(wrapped[0], TextBlock):
             wrapped[0] = TextBlock(text=prefix + wrapped[0].text)
         else:
             wrapped.insert(0, TextBlock(text=prefix))
-    if end:
+    if suffix:
         if isinstance(wrapped[-1], TextBlock):
-            wrapped[-1] = TextBlock(text=wrapped[-1].text + end)
+            wrapped[-1] = TextBlock(text=wrapped[-1].text + suffix)
         else:
-            wrapped.append(TextBlock(text=end))
+            wrapped.append(TextBlock(text=suffix))
     return wrapped
 
 
@@ -806,16 +863,28 @@ class RAGMiddleware(MiddlewareBase):
             ``{query}`` leaves the model with nothing to rank against,
             and an unknown placeholder breaks the prompt at search
             time."""
-            if "{query}" not in value:
+            has_query = False
+            for _, field_name, format_spec, conversion in Formatter().parse(
+                value,
+            ):
+                if field_name is None:
+                    continue
+                if field_name not in ("query", "top_k"):
+                    raise ValueError(
+                        "rerank_prompt has an unknown placeholder: "
+                        f"{field_name!r}.",
+                    )
+                if format_spec or conversion is not None:
+                    raise ValueError(
+                        "rerank_prompt must use '{query}' and '{top_k}' "
+                        "without a format specification or conversion.",
+                    )
+                if field_name == "query":
+                    has_query = True
+            if not has_query:
                 raise ValueError(
                     "rerank_prompt must contain a '{query}' placeholder.",
                 )
-            try:
-                value.format(query="", top_k=1)
-            except (IndexError, KeyError) as e:
-                raise ValueError(
-                    f"rerank_prompt has an unknown placeholder: {e}.",
-                ) from e
             return value
 
         @model_validator(mode="after")
@@ -835,22 +904,8 @@ class RAGMiddleware(MiddlewareBase):
         @field_validator("hint_template")
         @classmethod
         def _validate_hint_template(cls, value: str) -> str:
-            """Reject templates with anything other than exactly one
-            ``{context}`` placeholder — :func:`_wrap_hint` substitutes on
-            the first occurrence, so zero placeholders silently drop the
-            matched content and multiple placeholders duplicate it."""
-            count = value.count("{context}")
-            if count != 1:
-                raise ValueError(
-                    "hint_template must contain exactly one '{context}' "
-                    f"placeholder; found {count}.",
-                )
-            try:
-                value.format(context="")
-            except (IndexError, KeyError) as e:
-                raise ValueError(
-                    f"hint_template has an unknown placeholder: {e}.",
-                ) from e
+            """Require exactly one context field in the hint template."""
+            _split_hint_template(value)
             return value
 
     def __init__(
@@ -858,6 +913,7 @@ class RAGMiddleware(MiddlewareBase):
         knowledge_bases: list["KnowledgeBase"],
         parameters: "RAGMiddleware.Parameters | None" = None,
         rerank_model: "ChatModelBase | None" = None,
+        existing_collections_only: bool = False,
     ) -> None:
         """Initialize the RAG middleware.
 
@@ -872,7 +928,10 @@ class RAGMiddleware(MiddlewareBase):
                 Optional chat model that picks the final ``top_k``
                 chunks out of the ``rerank_candidate_k`` retrieved ones.
                 Best-effort: when it fails, the vector order is kept.
+            existing_collections_only (`bool`):
+                Query hosted collections without creating them on read.
         """
+        self._existing_only = existing_collections_only
         self._knowledge_bases = knowledge_bases
         self._parameters = parameters or RAGMiddleware.Parameters()
         self._rerank_model = rerank_model
@@ -904,6 +963,7 @@ class RAGMiddleware(MiddlewareBase):
                     rerank_model=self._rerank_model,
                     rerank_candidate_k=self._parameters.rerank_candidate_k,
                     rerank_prompt=self._parameters.rerank_prompt,
+                    existing_collections_only=self._existing_only,
                 ),
             ]
         return []
@@ -958,13 +1018,12 @@ class RAGMiddleware(MiddlewareBase):
             # embedding API only does one vector per block for now.
             blocks: list[TextBlock | DataBlock] = []
             for msg in deepcopy(msgs):
-                # Blank text is not a query.  Dropping it — instead of
-                # labelling it — keeps an image-only message a pure
-                # multimodal query rather than a "{name}:" text search.
+                # Handoffs can include blocks that embedding models reject.
                 content = [
                     b
                     for b in msg.content
-                    if not isinstance(b, TextBlock) or b.text.strip()
+                    if (isinstance(b, TextBlock) and b.text.strip())
+                    or isinstance(b, DataBlock)
                 ]
                 first_text = next(
                     (b for b in content if isinstance(b, TextBlock)),
@@ -1036,6 +1095,7 @@ class RAGMiddleware(MiddlewareBase):
                             self._parameters.rerank_candidate_k
                         ),
                         rerank_prompt=self._parameters.rerank_prompt,
+                        existing_collections_only=self._existing_only,
                     )
                 except Exception:  # pylint: disable=broad-except
                     logger.exception(

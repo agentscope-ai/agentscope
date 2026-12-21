@@ -140,7 +140,13 @@ class DockerWorkspace(SandboxedWorkspaceBase):
 
     async def _provision_backend(self) -> None:
         """Build / reuse the image and start the container."""
-        import aiodocker
+        try:
+            import aiodocker
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "DockerWorkspace requires aiodocker. "
+                'Install it with: pip install "agentscope[workspace-docker]"',
+            ) from error
 
         self._client = aiodocker.Docker()
         await self._build_or_reuse_image()

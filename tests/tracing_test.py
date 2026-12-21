@@ -214,6 +214,36 @@ class TracingExtractorTest(TestCase):
 
         self.assertEqual(_get_provider_name(model), "minimax")
 
+    def test_minimax_provider_name_from_openai_base_url(self) -> None:
+        """MiniMax OpenAI-compatible endpoints map to MiniMax with host
+        boundaries."""
+        cases = [
+            ("https://api.minimax.io/v1", "minimax"),
+            ("https://minimax.io/v1", "minimax"),
+            ("https://API.MINIMAX.IO:443/v1", "minimax"),
+            ("https://minimax.io.example.org/v1", "openai"),
+            ("https://notminimax.io/v1", "openai"),
+            ("https://example.org/minimax.io/v1", "openai"),
+            ("https://minimax.io@example.org/v1", "openai"),
+            ("https://api.minimax.cn/v1", "minimax"),
+            ("https://minimax.cn/v1", "minimax"),
+            ("https://notminimax.cn/v1", "openai"),
+            ("https://api.minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com.example.org/v1", "openai"),
+            ("https://notminimaxi.com/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="MiniMax-M2.7",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
+
     def test_volcengine_provider_name_from_openai_base_url(self) -> None:
         """Ark's OpenAI-compatible endpoint should map to Volcengine."""
         model = OpenAIChatModel(

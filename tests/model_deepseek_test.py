@@ -17,7 +17,8 @@ from pydantic import ValidationError
 
 from utils import AnyString
 
-from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock
+from agentscope.agent import Agent
+from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock, UserMsg
 from agentscope.model import DeepSeekChatModel
 from agentscope.credential import DeepSeekCredential
 from agentscope.tool import ToolChoice
@@ -80,6 +81,7 @@ def _make_stream_chunk(
     response_id: str = "deepseek-1",
     usage: dict | None = None,
     has_choices: bool = True,
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
@@ -102,6 +104,8 @@ def _make_stream_chunk(
         delta.reasoning_content = delta_reasoning
         delta.tool_calls = tool_calls
         choice = MagicMock()
+        choice.finish_reason = finish_reason
+        choice.index = 0
         choice.delta = delta
         chunk.choices = [choice]
     else:
@@ -161,6 +165,36 @@ class TestDeepSeekNonStream(IsolatedAsyncioTestCase):
         self.model = _make_model(stream=False)
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
+
+    async def test_next_turn_after_continuation(self) -> None:
+        """Keep continued text intact and reasoning in its own SDK field."""
+        first = _mock_completion(text="HTTP")
+        first.choices[0].finish_reason = "length"
+        create = AsyncMock(
+            side_effect=[
+                first,
+                _mock_completion(text="Client", reasoning="R"),
+                _mock_completion(text="OK"),
+            ],
+        )
+        self.mock_client.chat.completions.create = create
+        self.mock_client.with_options.return_value = self.mock_client
+        self.model.max_continuations = 1
+        agent = Agent(name="writer", system_prompt="Write.", model=self.model)
+        reply = await agent.reply(UserMsg("user", "Go."))
+        self.assertEqual(reply.get_text_content(), "HTTPClient")
+        await agent.reply(UserMsg("user", "Next."))
+        messages = create.await_args.kwargs["messages"]
+        self.assertEqual(
+            [m for m in messages if m["role"] == "assistant"],
+            [
+                {
+                    "role": "assistant",
+                    "content": "HTTPClient",
+                    "reasoning_content": "R",
+                },
+            ],
+        )
 
     async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
@@ -446,7 +480,7 @@ class TestDeepSeekStream(IsolatedAsyncioTestCase):
         chunks = [
             _make_stream_chunk(delta_text="Hello"),
             _make_stream_chunk(delta_text=" world"),
-            _make_stream_chunk(delta_text="!"),
+            _make_stream_chunk(delta_text="!", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 3},
@@ -507,7 +541,7 @@ class TestDeepSeekStream(IsolatedAsyncioTestCase):
             _make_stream_chunk(delta_reasoning="Think"),
             _make_stream_chunk(delta_reasoning="ing..."),
             _make_stream_chunk(delta_text="Answer"),
-            _make_stream_chunk(delta_text=" here."),
+            _make_stream_chunk(delta_text=" here.", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 8},
@@ -596,6 +630,7 @@ class TestDeepSeekStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     _make_tool_call_delta(0, None, None, 'ty":"BJ"}'),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -664,6 +699,7 @@ class TestDeepSeekStream(IsolatedAsyncioTestCase):
                         '{"q":"weather"}',
                     ),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -739,7 +775,7 @@ class TestDeepSeekStream(IsolatedAsyncioTestCase):
     ) -> None:
         """Usage information is captured and present in final response."""
         chunks = [
-            _make_stream_chunk(delta_text="Hi"),
+            _make_stream_chunk(delta_text="Hi", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={

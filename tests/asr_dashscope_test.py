@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, call as expected_call, patch
 
+from requests.exceptions import ReadTimeout
 from websockets.asyncio.server import ServerConnection, serve
 
 from agentscope.asr import (
@@ -18,6 +19,7 @@ from agentscope.asr import (
 )
 from agentscope.credential import DashScopeCredential
 from agentscope.message import TextBlock
+from agentscope.types import JSONSerializableObject
 
 
 class DashScopeASRModelTest(IsolatedAsyncioTestCase):
@@ -48,6 +50,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result.content.text, "你好，AgentScope。")
+        self.assertIsNone(result.metadata)
         call.assert_called_once_with(
             api_key="test-key",
             base_address="https://dashscope.aliyuncs.com/api/v1",
@@ -76,6 +79,46 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             format="webm",
         )
 
+    async def test_preserves_provider_metadata(self) -> None:
+        """Keep provider request IDs and usage independently when present."""
+        model = DashScopeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        usage = {"seconds": 0, "input_tokens": 12}
+        cases: tuple[dict[str, JSONSerializableObject], ...] = (
+            {"request_id": "dashscope-request", "usage": usage},
+            {"request_id": "dashscope-request"},
+            {"usage": usage},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                response = SimpleNamespace(
+                    status_code=200,
+                    output={"text": "hello"},
+                    **metadata,
+                )
+                with patch(
+                    "dashscope.MultiModalConversation.call",
+                    return_value=response,
+                ):
+                    result = await model.transcribe(audio=b"audio")
+
+                assert result.content is not None
+                self.assertEqual(
+                    result,
+                    ASRResponse(
+                        content=TextBlock(
+                            text="hello",
+                            id=result.content.id,
+                            created_at=result.content.created_at,
+                        ),
+                        id=result.id,
+                        created_at=result.created_at,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertNotEqual(result.id, metadata.get("request_id"))
+
     async def test_rejects_invalid_audio(self) -> None:
         """Validate content and filename before contacting DashScope."""
         model = DashScopeASRModel(
@@ -84,8 +127,30 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(ValueError, "audio must not be empty"):
             await model.transcribe(audio=b"", filename="recording.wav")
-        with self.assertRaisesRegex(ValueError, "Unsupported audio"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^Unsupported audio file format: \.txt$",
+        ):
             await model.transcribe(audio=b"audio", filename="recording.txt")
+
+    async def test_raw_pcm_requires_wav_header(self) -> None:
+        """Explain how to wrap raw PCM before calling DashScope."""
+        model = DashScopeASRModel(
+            credential=DashScopeCredential(api_key="test-key"),
+        )
+        with patch("dashscope.MultiModalConversation.call") as call:
+            for filename in ("audio.pcm", "recording.PCM"):
+                with self.subTest(filename=filename):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        r"Unsupported audio file format: \.pcm.*WAV header"
+                        r".*sample rate.*channel count.*sample width",
+                    ):
+                        await model.transcribe(
+                            audio=bytes(320),
+                            filename=filename,
+                        )
+            call.assert_not_called()
 
     async def test_omits_parameters_unsupported_by_qwen_audio_3_0(
         self,
@@ -217,6 +282,18 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
                         ),
                     ],
                 )
+
+    async def test_preserves_transport_errors(self) -> None:
+        """Direct callers can still handle the original transport error."""
+        model = DashScopeASRModel(DashScopeCredential(api_key="test-key"))
+        error = ReadTimeout("timeout")
+        with patch(
+            "dashscope.MultiModalConversation.call",
+            side_effect=error,
+        ):
+            with self.assertRaises(ReadTimeout) as raised:
+                await model.transcribe(b"audio")
+        self.assertIs(raised.exception, error)
 
     async def test_surfaces_provider_error(self) -> None:
         """Raise a useful error when the provider rejects the request."""

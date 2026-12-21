@@ -3,12 +3,16 @@ import { useCallback } from 'react';
 
 import { sessionApi } from '../api';
 import type { SessionView, CreateSessionRequest, UpdateSessionRequest } from '../api';
+import { getBaseUrl, getUserId } from '../api/client';
 
 /** Stable empty list, so `sessions` keeps its identity between renders. */
 const NO_SESSIONS: SessionView[] = [];
 
 /** Every agent's session list, so one mutation refreshes all of them. */
 const SESSIONS_KEY = ['sessions'];
+const SESSION_SEARCH_KEY = ['session-search'] as const;
+export const sessionSearchKey = (agentId?: string | null) =>
+	[...SESSION_SEARCH_KEY, getBaseUrl(), getUserId(), agentId] as const;
 
 /**
  * Manages session views for a given agent.
@@ -48,11 +52,11 @@ export function useSessions(agentId: string | null) {
 		staleTime: 0,
 	});
 
-	/** Drop every agent's list, so both mounts re-read after a write. */
-	const invalidate = useCallback(
-		() => queryClient.invalidateQueries({ queryKey: SESSIONS_KEY }),
-		[queryClient],
-	);
+	/** Refresh active searches in the background while callers wait for lists. */
+	const invalidate = useCallback(() => {
+		void queryClient.invalidateQueries({ queryKey: SESSION_SEARCH_KEY });
+		return queryClient.invalidateQueries({ queryKey: SESSIONS_KEY });
+	}, [queryClient]);
 
 	/**
 	 * Reload the session list.

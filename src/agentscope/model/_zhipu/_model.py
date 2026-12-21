@@ -12,8 +12,13 @@ from .._content_block import (
     _enum_name,
     _openai_compatible_response_block_error,
 )
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import (
+    _CHAT_TERMINAL_REASONS,
+    _chat_finish_reason,
+    _iter_chat_choices,
+)
 from ..._utils._common import _generate_id
 from ...credential import ZhipuCredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
@@ -155,6 +160,7 @@ class ZhipuChatModel(ChatModelBase):
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
         raise_on_content_filter: bool = False,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Zhipu chat model.
 
@@ -186,6 +192,9 @@ class ZhipuChatModel(ChatModelBase):
                 Raise ``ContentBlockedError`` for supported filter signals.
                 Disabled by default. See ``ChatModelBase.__init__`` for
                 compatibility, structured-output, and stream retry limits.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests for length-truncated text.
+                Zero disables automatic continuation.
         """
         super().__init__(
             credential=credential,
@@ -196,6 +205,7 @@ class ZhipuChatModel(ChatModelBase):
             retry_delay=retry_delay,
             context_size=context_size,
             raise_on_content_filter=raise_on_content_filter,
+            max_continuations=max_continuations,
         )
         self.formatter = formatter or ZhipuChatFormatter()
         self.client_kwargs = client_kwargs or {}
@@ -377,7 +387,7 @@ class ZhipuChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -402,7 +412,7 @@ class ZhipuChatModel(ChatModelBase):
                         or 0,
                     )
 
-                if not chunk.choices:
+                if choice is None:
                     # The GLM stream may end with a usage-only chunk that has
                     # no choices (this also happens for ``stream_options``
                     # consumers). Forward it as an empty-content delta so the
@@ -414,7 +424,7 @@ class ZhipuChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                delta_res.finished_reason = _chat_finish_reason([choice])
                 if self.raise_on_content_filter:
                     blocked_error = _zhipu_response_block_error(
                         choice,
@@ -462,7 +472,11 @@ class ZhipuChatModel(ChatModelBase):
                         input=delta_args or "",
                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
@@ -495,6 +509,9 @@ class ZhipuChatModel(ChatModelBase):
                 )
                 if blocked_error is not None:
                     raise blocked_error
+            reason = getattr(choice, "finish_reason", None)
+            if reason not in _CHAT_TERMINAL_REASONS:
+                raise RuntimeError(f"Zhipu generation failed: {reason}.")
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -528,6 +545,7 @@ class ZhipuChatModel(ChatModelBase):
 
         resp_kwargs: dict[str, Any] = {
             "content": content_blocks,
+            "finished_reason": _chat_finish_reason(response.choices),
             "is_last": True,
             "usage": usage,
         }
