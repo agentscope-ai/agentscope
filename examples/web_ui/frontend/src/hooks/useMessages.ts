@@ -20,7 +20,7 @@ import { toast } from 'sonner';
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
 import { ApiError } from '@/api/client';
-import { useAudioManager } from '@/context/AudioContext';
+import { useAudioManager, useReplayController } from '@/context/AudioContext';
 import {
 	getQueueMessages,
 	type ChatInputStartedValue,
@@ -264,6 +264,7 @@ export function useMessages(
 	}, []);
 
 	const audioManager = useAudioManager();
+	const stopReplay = useReplayController()?.stop;
 
 	const optionsRef = useRef(options);
 	useEffect(() => {
@@ -546,6 +547,7 @@ export function useMessages(
 				) {
 					// Steering starts new speech under the same reply ID. A replayed
 					// hint can precede the next block's saved playback position.
+					stopReplay?.();
 					audioManager.stopAllPlayback(true);
 				} else if (event.type === EventType.DATA_BLOCK_START) {
 					const e = event as DataBlockStartEvent;
@@ -589,6 +591,7 @@ export function useMessages(
 		[
 			scheduleUpdate,
 			audioManager,
+			stopReplay,
 			clearInterruptTimer,
 			startItem,
 			applyQueueSnapshot,
@@ -1220,6 +1223,7 @@ export function useMessages(
 		if (!agentId || !sessionId) return;
 		// Silence queued audio now and any new blocks racing the server's reply end.
 		mutedReplyRef.current = currentReplyRef.current?.id ?? null;
+		stopReplay?.();
 		audioManager?.stopAllPlayback();
 		// Only escalate to ``interrupting`` if a reply is actually in
 		// flight; if we're already idle (SSE completed just before the
@@ -1237,7 +1241,7 @@ export function useMessages(
 			setPhase((prev) => (prev === 'interrupting' ? 'idle' : prev));
 			setError(e as Error);
 		}
-	}, [agentId, sessionId, audioManager, clearInterruptTimer]);
+	}, [agentId, sessionId, audioManager, stopReplay, clearInterruptTimer]);
 
 	/**
 	 * Confirm or deny a tool call that a *team member* is awaiting,

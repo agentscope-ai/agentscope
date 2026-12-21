@@ -23,10 +23,12 @@ from utils import MockModel
 
 from agentscope.agent import Agent
 from agentscope.app._bus_ops import (
+    abandon_inbox_consumer,
     cancel_chat_submission,
     delete_chat_input,
     enqueue_chat_input,
     list_chat_inputs,
+    publish_session_event,
 )
 from agentscope.app._chat_input_store import INPUT_EXECUTION, REPLY_SUBMISSION
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
@@ -304,7 +306,53 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
 
     async def test_interrupt_during_tts(self) -> None:
         """End the visible reply when cancelled while draining speech."""
+        await self._check_interrupt_during_tts(repeated=False)
+
+    async def test_repeated_interrupt_during_tts(self) -> None:
+        """Keep the terminal event and checkpoint through repeated stops."""
+        await self._check_interrupt_during_tts(repeated=True)
+
+    async def _check_interrupt_during_tts(self, repeated: bool) -> None:
+        """Interrupt speech after the first audio chunk reaches the bus."""
         streaming = asyncio.Event()
+        ends = []
+        lock = MessageBusKeys.session_lock(self.session.id)
+
+        async def stop_again() -> None:
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertTrue(await self.bus.is_locked(lock))
+
+        async def publish(
+            bus: InMemoryMessageBus,
+            sid: str,
+            event: dict,
+            **kwargs: Any,
+        ) -> str:
+            if repeated and event["type"] == "REPLY_END":
+                await stop_again()
+            cursor = await publish_session_event(bus, sid, event, **kwargs)
+            if event["type"] == "REPLY_END":
+                ends.append((cursor, event))
+            return cursor
+
+        async def abandon(
+            bus: InMemoryMessageBus,
+            *,
+            user_id: str,
+            session_id: str,
+            agent_id: str,
+            **kwargs: Any,
+        ) -> None:
+            if repeated:
+                await stop_again()
+            await abandon_inbox_consumer(
+                bus,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                **kwargs,
+            )
 
         async def speech() -> AsyncGenerator:
             yield TTSResponse(
@@ -324,9 +372,19 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
         self.create_model.side_effect = None
         self.create_model.return_value = model
         self.tts.synthesize = AsyncMock(return_value=speech())
-        with patch(
-            "agentscope.app._service._chat.get_toolkit",
-            new=AsyncMock(return_value=None),
+        with (
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "agentscope.app._service._chat.publish_session_event",
+                publish,
+            ),
+            patch(
+                "agentscope.app._service._chat.abandon_inbox_consumer",
+                abandon,
+            ),
         ):
             task = asyncio.create_task(self._run(UserMsg("user", "hello")))
             try:
@@ -336,14 +394,18 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await task
 
+        self.assertFalse(await self.bus.is_locked(lock))
         key = MessageBusKeys.session_events(self.session.id)
-        events = [event for _, event in await self.bus.log_read(key)]
-        ends = [e for e in events if e["type"] == "REPLY_END"]
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(self.session.id),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
         reply = self.storage.messages[-1]
         self.assertEqual(
-            [(e["reply_id"], e["finished_reason"]) for e in ends],
-            [(reply.id, "interrupted")],
+            [(c, e["reply_id"], e["finished_reason"]) for c, e in ends],
+            [(cursor, reply.id, "interrupted")],
         )
+        self.assertEqual(await self.bus.log_read(key), ends)
         self.assertEqual(
             (
                 reply.finished_at,
@@ -351,7 +413,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
                 reply.get_text_content(),
                 reply.get_content_blocks("data")[0].source.data,
             ),
-            (ends[0]["created_at"], "interrupted", "Hi", "YWJj"),
+            (ends[0][1]["created_at"], "interrupted", "Hi", "YWJj"),
         )
 
     async def test_persist_partial_and_completed_audio(self) -> None:

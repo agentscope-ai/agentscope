@@ -197,7 +197,11 @@ async def _finish_under_lock(work: Coroutine[Any, Any, None]) -> None:
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
-        await task
+        # A further Stop must not cancel the write through its waiter.
+        while not task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        task.result()
         raise
 
 
@@ -1893,6 +1897,7 @@ class ChatService:
             active_reply_id: str | None = None
             reply_msgs: list[Msg] = []
             checkpoint_cursor: str | None = None
+            interrupted_reply: Msg | None = None
             released = False
 
             # Text of the user turn that opened this run, captured
@@ -2225,13 +2230,7 @@ class ChatService:
                             and reply_msg.finished_reason is None
                             and reply_msg.id == agent.state.reply_id
                         ):
-                            checkpoint_cursor = await self._interrupt_reply(
-                                user_id,
-                                session_record,
-                                agent_record,
-                                agent.state,
-                                reply_msg,
-                            )
+                            interrupted_reply = reply_msg
                         raise
                     except Exception as e:  # pylint: disable=broad-except
                         # The lock is already held here, so the reporter
@@ -2289,21 +2288,8 @@ class ChatService:
                     restore_chat_models = True
 
             finally:
-                # An interrupt unwinds past the loop's own exit check, so
-                # the run may still be registered as the inbox consumer.
-                # Hand the registration back and wake the session when
-                # payloads are still queued, otherwise they would wait
-                # for an unrelated trigger.
                 if self._run_registry is not None:
                     self._run_registry.set_reply(session_id, None)
-                if not released:
-                    await abandon_inbox_consumer(
-                        self._message_bus,
-                        user_id=user_id,
-                        session_id=session_id,
-                        agent_id=agent_id,
-                        session_generation=session_record.generation,
-                    )
 
                 # The last turn's reply is only in ``reply_msgs`` when the
                 # loop reached its own bookkeeping — an interrupt lands
@@ -2313,24 +2299,14 @@ class ChatService:
                 ):
                     reply_msgs.append(reply_msg)
 
-                interrupted = any(
-                    msg.finished_reason is ReplyFinishedReason.INTERRUPTED
-                    for msg in reply_msgs
-                )
-
-                # All persistence in a single coroutine, shielded from
-                # outer cancellation.  Must complete BEFORE the session
-                # lock is released — otherwise another worker could
-                # acquire the lock and load a stale state from storage
-                # before this write lands.
-                async def _persist() -> None:
+                async def _persist(cursor: str | None) -> None:
                     try:
                         await self._save_checkpoint(
                             user_id,
                             session_record,
                             reply_msgs,
                             agent.state,
-                            checkpoint_cursor,
+                            cursor,
                             agent_name=agent_record.data.name,
                             requester_id=requester_id,
                             pending_bindings=pending_bindings,
@@ -2385,7 +2361,35 @@ class ChatService:
                                         "finished.",
                                     )
 
-                await _finish_under_lock(_persist())
+                async def _finalize() -> None:
+                    # Keep publication and its checkpoint in the same
+                    # protected task, including the inbox handoff between them.
+                    cursor = checkpoint_cursor
+                    try:
+                        if interrupted_reply is not None:
+                            cursor = await self._interrupt_reply(
+                                user_id,
+                                session_record,
+                                agent_record,
+                                agent.state,
+                                interrupted_reply,
+                            )
+                    finally:
+                        if not released:
+                            await abandon_inbox_consumer(
+                                self._message_bus,
+                                user_id=user_id,
+                                session_id=session_id,
+                                agent_id=agent_id,
+                                session_generation=session_record.generation,
+                            )
+                        await _persist(cursor)
+
+                await _finish_under_lock(_finalize())
+                interrupted = any(
+                    msg.finished_reason is ReplyFinishedReason.INTERRUPTED
+                    for msg in reply_msgs
+                )
 
                 # Still under the session lock, so this config write
                 # cannot race the next turn's snapshot of it. Skipped on
