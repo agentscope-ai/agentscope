@@ -543,6 +543,34 @@ class TestSchedulerOwnership(_SchedulerOwnershipTestBase):
             self.assertListEqual(self.job_ids(owner), [record.id])
 
 
+class TestScheduleView(_SchedulerFireTestBase):
+    """Schedule details expose the configured access settings."""
+
+    async def test_permission_settings(self) -> None:
+        """The same approval mode can have different workspace grants."""
+        record = _make_record()
+        tools = await self.manager.list_tools(
+            record.user_id,
+            record.agent_id,
+            record.data.chat_model_config,
+        )
+        view = next(tool for tool in tools if tool.name == "ScheduleView")
+        for read_only in (False, True):
+            for edits in (False, True):
+                with self.subTest(read_only=read_only, edits=edits):
+                    record.data.read_only = read_only
+                    record.data.allow_workspace_edits = edits
+                    await self.storage.upsert_schedule(record.user_id, record)
+                    result = await view(schedule_id=record.id)
+                    self.assertEqual(result.state, ToolResultState.SUCCESS)
+                    self.assertIn(
+                        "Permission mode: ask\n"
+                        f"Read only:       {read_only}\n"
+                        f"Workspace edits: {edits}\n",
+                        result.content[0].text,
+                    )
+
+
 class TestScheduleDeleteNotification(_SchedulerOwnershipTestBase):
     """Agent-facing deletes notify the node that owns the timers."""
 
