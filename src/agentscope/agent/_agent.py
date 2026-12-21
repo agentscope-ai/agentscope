@@ -2129,13 +2129,17 @@ class Agent:
         if event is None or last_msg is None:
             return
 
+        round_counted = False
         if isinstance(event, UserConfirmResultEvent):
             # The confirmed tool calls
             confirmed_tool_calls = {
                 _.tool_call.id: _ for _ in event.confirm_results
             }
 
-            # Update the state with the confirmed tool calls
+            # Apply every decision before emitting any event: a consumer may
+            # stop at the first denied result, and later confirmations must
+            # still be committed to the context and tool call states.
+            denied_results: list[tuple[ToolCallBlock, str]] = []
             for tool_call in last_msg.get_content_blocks("tool_call"):
                 if len(confirmed_tool_calls) == 0:
                     break
@@ -2160,20 +2164,52 @@ class Agent:
                                 self._engine.add_rule(rule)
 
                     else:
-                        # Update the state to deny and handling
-                        async for evt in self._handle_error_tool_call(
-                            tool_call,
-                            message=(
-                                "<system-reminder>The execution of tool "
-                                f'"{tool_call.name}" is denied by user!'
-                                "</system-reminder>"
-                            ),
-                            state=ToolResultState.DENIED,
-                        ):
-                            yield evt
+                        message = (
+                            "<system-reminder>The execution of tool "
+                            f'"{tool_call.name}" is denied by user!'
+                            "</system-reminder>"
+                        )
+                        self._save_to_context(
+                            [
+                                ToolResultBlock(
+                                    id=tool_call.id,
+                                    name=tool_call.name,
+                                    output=message,
+                                    state=ToolResultState.DENIED,
+                                ),
+                            ],
+                        )
+                        self._update_tool_call_state(
+                            tool_call.id,
+                            ToolCallState.FINISHED,
+                        )
+                        denied_results.append((tool_call, message))
 
                     # Delete for quick lookup and later processing
                     confirmed_tool_calls.pop(tool_call.id)
+
+            # Count the round before any event too: closing the stream at a
+            # denied result must not lose the iteration accounting.
+            if not self.state.get_unfinished_tool_calls(self.name):
+                self.state.cur_iter += 1
+                round_counted = True
+
+            for tool_call, message in denied_results:
+                yield ToolResultStartEvent(
+                    reply_id=self.state.reply_id,
+                    tool_call_id=tool_call.id,
+                    tool_call_name=tool_call.name,
+                )
+                async for evt in self._convert_tool_chunk_to_event(
+                    tool_call.id,
+                    [TextBlock(text=message)],
+                ):
+                    yield evt
+                yield ToolResultEndEvent(
+                    reply_id=self.state.reply_id,
+                    tool_call_id=tool_call.id,
+                    state=ToolResultState.DENIED,
+                )
 
         elif isinstance(event, ExternalExecutionResultEvent):
             # Directly append the execution results into context
@@ -2218,6 +2254,8 @@ class Agent:
             raise ValueError(f"Invalid event type: {event}")
 
         # Count the round if this event completed its last tool call.
+        if round_counted:
+            return
         if not self.state.get_unfinished_tool_calls(self.name):
             self.state.cur_iter += 1
 

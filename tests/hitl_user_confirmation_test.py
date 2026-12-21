@@ -22,9 +22,15 @@ from agentscope.permission import (
 from agentscope.message import (
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
+    ToolResultState,
     UserMsg,
 )
-from agentscope.event import UserConfirmResultEvent, ConfirmResult
+from agentscope.event import (
+    UserConfirmResultEvent,
+    ConfirmResult,
+    ToolResultEndEvent,
+)
 
 
 class MockUserConfirmSequentialTool(ToolBase):
@@ -1935,6 +1941,107 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                             model_call.call_args.kwargs["tool_choice"].mode,
                             "none",
                         )
+
+    async def test_closing_stream_at_first_denied_applies_all_decisions(
+        self,
+    ) -> None:
+        """Later confirmations survive an early close at a denied result."""
+        for second_confirmed in (True, False):
+            with self.subTest(second_confirmed=second_confirmed):
+                await self.asyncSetUp()
+                tool_call_a = ToolCallBlock(
+                    id=self.tool_call_id_1,
+                    name=self.concurrent_tool_name,
+                    input=self.tool_input_1,
+                )
+                tool_call_b = ToolCallBlock(
+                    id=self.tool_call_id_2,
+                    name=MockUserConfirmConcurrentToolB.name,
+                    input=self.tool_input_2,
+                )
+                self.agent.toolkit = Toolkit(
+                    tools=[
+                        MockUserConfirmConcurrentTool(),
+                        MockUserConfirmConcurrentToolB(),
+                    ],
+                )
+                self.model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[tool_call_a, tool_call_b],
+                            is_last=True,
+                        ),
+                        self.final_mock_responses,
+                    ],
+                )
+                parked = await self.agent.reply(
+                    UserMsg(name="user", content=self.user_input_text),
+                )
+                self.assertIsNone(parked.finished_reason)
+                self.assertEqual(
+                    len(
+                        self.agent.state.get_awaiting_tool_calls(
+                            self.agent.name,
+                        ),
+                    ),
+                    2,
+                )
+
+                stream = self.agent.reply_stream(
+                    UserConfirmResultEvent(
+                        reply_id=self.agent.state.reply_id,
+                        confirm_results=[
+                            ConfirmResult(
+                                confirmed=False,
+                                tool_call=tool_call_a,
+                            ),
+                            ConfirmResult(
+                                confirmed=second_confirmed,
+                                tool_call=tool_call_b,
+                            ),
+                        ],
+                    ),
+                )
+                async for event in stream:
+                    if isinstance(event, ToolResultEndEvent):
+                        self.assertEqual(
+                            event.tool_call_id,
+                            self.tool_call_id_1,
+                        )
+                        break
+                await stream.aclose()
+
+                reply_msg = self.agent.state.get_reply_message(self.agent.name)
+                self.assertIsNotNone(reply_msg)
+                calls = {
+                    block.id: block
+                    for block in reply_msg.get_content_blocks("tool_call")
+                }
+                results = {
+                    block.id: block
+                    for block in reply_msg.get_content_blocks("tool_result")
+                }
+                self.assertEqual(
+                    results[self.tool_call_id_1].state,
+                    ToolResultState.DENIED,
+                )
+                if second_confirmed:
+                    self.assertEqual(
+                        calls[self.tool_call_id_2].state,
+                        ToolCallState.ALLOWED,
+                    )
+                else:
+                    self.assertEqual(
+                        results[self.tool_call_id_2].state,
+                        ToolResultState.DENIED,
+                    )
+                    self.assertEqual(
+                        self.agent.state.get_unfinished_tool_calls(
+                            self.agent.name,
+                        ),
+                        [],
+                    )
+                    self.assertEqual(self.agent.state.cur_iter, 1)
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
